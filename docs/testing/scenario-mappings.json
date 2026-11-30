@@ -75,6 +75,7 @@
     { "pattern": "src-tauri/src/clipboard_attachments.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/tools/pptx_edit.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/tools/xlsx.rs", "scenario_id": "UI-007" },
+    { "pattern": "src-tauri/src/tools/read.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/migrations/0027_session_liveness.sql", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/liveness.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/liveness_store.rs", "scenario_id": "HLT-001" },
