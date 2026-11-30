@@ -284,6 +284,7 @@ pub fn classify_provider_failure(message: &str) -> ProviderFailureClass {
         return ProviderFailureClass::AuthExpired;
     }
     if lower.contains("credential_access_required")
+        || lower.contains("credential_unavailable")
         || lower.contains("auth_missing")
         || lower.contains("http 403")
         || lower.contains("403 forbidden")
@@ -574,7 +575,8 @@ impl ModelUnavailable {
     const MARKER: &'static str = "MODEL_UNAVAILABLE:";
 
     pub fn from_decision(decision: super::usage_windows::AvailabilityDecision) -> Self {
-        let reasons = decision.causes.iter().map(|cause| cause.sentence()).collect::<Vec<_>>().join("；");
+        let reasons = decision.causes.iter().map(|cause| cause.sentence()).collect::<Vec<_>>().join("；")
+            .replace("已达订阅用量上限", "订阅额度已达上限（订阅用量上限）");
         Self {
             resume_at_ms: decision.earliest_ms.map(|at| at.saturating_add(250)),
             notice: if decision.waitable {
@@ -1146,7 +1148,13 @@ impl ActiveRouteState {
             }).collect();
             if !causes.is_empty() {
                 let mut unavailable = ModelUnavailable::from_decision(super::usage_windows::availability_decision(causes));
-                if unavailable.resume_at_ms.is_none() {
+                let missing_only = inner.candidates.iter().all(|route|
+                    route.unavailable_cause(config, now, false)
+                        .is_some_and(|cause| cause.kind == super::usage_windows::WaitCauseKind::MissingCredential));
+                if missing_only {
+                    unavailable.resume_at_ms = Some(now.saturating_add(30 * 60_000));
+                    unavailable.notice = "当前没有可用模型：未配置。请配置可用端点；系统自动重试/自愈：30 分钟后重新检查配置。".into();
+                } else if unavailable.resume_at_ms.is_none() {
                     unavailable.resume_at_ms = Some(now.saturating_add(60_000));
                 }
                 if !transient.is_empty() {
@@ -1183,6 +1191,21 @@ impl ActiveRouteState {
                 current.model_id,
                 final_reason.to_string(),
             ));
+        }
+        let now = super::usage_windows::now_ms();
+        let categorized = inner.candidates.iter().filter_map(|candidate| {
+            inner.failures.iter().find(|(endpoint, model, _)|
+                endpoint == &candidate.endpoint_name && model == &candidate.model_id)
+                .and_then(|(_, _, reason)| failure_wait_summary(reason, now))
+                .map(|(summary, resume)| (endpoint_label(&candidate.endpoint_name), summary, resume))
+        }).collect::<Vec<_>>();
+        if categorized.len() == inner.candidates.len() && !categorized.is_empty() {
+            let resume_at_ms = categorized.iter().map(|(_, _, resume)| *resume).min();
+            let details = categorized.iter().map(|(endpoint, summary, _)| format!("{endpoint}：{summary}")).collect::<Vec<_>>().join("；");
+            return ModelUnavailable {
+                resume_at_ms,
+                notice: format!("当前没有可用模型：{details}。可充值或配置可用端点；有明确恢复时间的额度将在重置后自动继续，其他端点由系统自动重试/自愈进行低频检查。"),
+            }.encode();
         }
         let primary = inner.failures.first().map(|(_, _, reason)| concise_reason(reason))
             .unwrap_or_else(|| concise_reason(final_reason));
@@ -1231,6 +1254,48 @@ pub(crate) fn is_transient_failure(reason: &str) -> bool {
     classify_provider_failure(reason) == ProviderFailureClass::TransportUnreachable
         || lower.contains("transport_")
         || (500..=599).any(|status| lower.contains(&format!("http {status}")))
+}
+
+fn failure_reset_ms(reason: &str, marker: &str) -> Option<i64> {
+    let lower = reason.to_ascii_lowercase();
+    let start = lower.find(marker)?;
+    let payload = &reason[start + marker.len()..];
+    serde_json::Deserializer::from_str(payload)
+        .into_iter::<serde_json::Value>()
+        .next()
+        .and_then(Result::ok)
+        .and_then(|value| value["resets_at_ms"].as_i64())
+}
+
+fn failure_wait_summary(reason: &str, now: i64) -> Option<(String, i64)> {
+    let lower = reason.to_ascii_lowercase();
+    let long_probe = now.saturating_add(30 * 60_000);
+    if lower.contains("http 402")
+        || lower.contains("402 payment required")
+        || lower.contains("insufficient balance")
+        || lower.contains("insufficient_balance")
+    {
+        return Some(("余额不足（需要充值）".into(), long_probe));
+    }
+    if lower.contains("daily_budget_exhausted") {
+        let reset = failure_reset_ms(reason, "daily_budget_exhausted:").unwrap_or(long_probe);
+        let clock = chrono::DateTime::from_timestamp_millis(reset)
+            .map(|at| at.with_timezone(&chrono_tz::Asia::Shanghai).format("%m-%d %H:%M").to_string());
+        return Some((format!("今日预算已用完{}", clock.map(|at| format!("，{at} 重置")).unwrap_or_default()), reset));
+    }
+    if lower.contains("credential_unavailable")
+        || lower.contains("credential_access_required")
+        || lower.contains("auth_missing")
+    {
+        return Some(("未配置".into(), long_probe));
+    }
+    if lower.contains("subscription_quota_cap") {
+        let reset = failure_reset_ms(reason, "subscription_quota_cap:").unwrap_or(long_probe);
+        let clock = chrono::DateTime::from_timestamp_millis(reset)
+            .map(|at| at.with_timezone(&chrono_tz::Asia::Shanghai).format("%m-%d %H:%M").to_string());
+        return Some((format!("订阅额度已达上限（订阅用量上限）{}", clock.map(|at| format!("，{at} 重置")).unwrap_or_default()), reset));
+    }
+    None
 }
 
 fn concise_reason(reason: &str) -> String {
@@ -2072,6 +2137,124 @@ mod tests {
         assert_eq!(state.current().endpoint_name, "c");
         assert!(state.advance_after_failure("HTTP 503").is_none());
         assert_eq!(state.current().endpoint_name, "c");
+    }
+
+    #[test]
+    fn m301_provider_exhaustion_uses_category_wording_and_cadence() {
+        let _serial = super::super::usage_windows::clock_test_lock();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-27T12:47:00+08:00").unwrap().timestamp_millis();
+        super::super::usage_windows::set_clock_override_ms(Some(now));
+
+        let cases = [
+            (
+                "HTTP 402 Payment Required: Insufficient Balance",
+                "余额不足（需要充值）",
+                now + 30 * 60_000,
+            ),
+            (
+                &format!("DAILY_BUDGET_EXHAUSTED:{{\"resets_at_ms\":{}}}", now + 11 * 60_000),
+                "今日预算已用完",
+                now + 11 * 60_000,
+            ),
+            (
+                "CREDENTIAL_UNAVAILABLE: endpoint has no credential",
+                "未配置",
+                now + 30 * 60_000,
+            ),
+        ];
+
+        for (reason, wording, expected_resume) in cases {
+            let state = ActiveRouteState::from_plan_with_health(
+                RouteCandidatePlan::new(route("deepseek", "synthetic")),
+                EndpointHealthRegistry::new(Duration::from_secs(120)),
+            );
+            let unavailable = ModelUnavailable::parse(&state.exhausted_error(reason))
+                .unwrap_or_else(|| panic!("{reason} must produce a durable model wait"));
+            assert!(unavailable.notice.contains(wording), "{}", unavailable.notice);
+            assert!(!unavailable.notice.contains("连接出错"), "{}", unavailable.notice);
+            assert_eq!(unavailable.resume_at_ms, Some(expected_resume), "{reason}");
+        }
+        super::super::usage_windows::set_clock_override_ms(None);
+    }
+
+    #[test]
+    fn m301_subscription_quota_waits_until_its_reset() {
+        use super::super::quota_cap::{EndpointQuota, UsageSource, WindowUsage, shared_quota_ledger};
+        let _serial = super::super::usage_windows::clock_test_lock();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-27T12:47:00+08:00").unwrap().timestamp_millis();
+        let reset = now + 73 * 60_000;
+        super::super::usage_windows::set_clock_override_ms(Some(now));
+        let mut candidate = route("chatgpt", "gpt-synthetic");
+        candidate.api_style = ApiStyle::Chatgpt;
+        let state = ActiveRouteState::from_plan_with_health(
+            RouteCandidatePlan::new(candidate.clone()),
+            EndpointHealthRegistry::new(Duration::from_secs(120)),
+        );
+        let mut settings = crate::config::settings::Settings::default();
+        settings.endpoints.insert(candidate.endpoint_name.clone(), crate::config::settings::Endpoint {
+            base_url: candidate.base_url.clone(), key_ref: None, api_style: ApiStyle::Chatgpt,
+            custom_models: vec![], active_model: None,
+        });
+        state.attach_usage_settings(Arc::new(tokio::sync::RwLock::new(settings)));
+        shared_quota_ledger().record_server_usage(&candidate.base_url, EndpointQuota {
+            source: UsageSource::ServerReported,
+            five_hour: WindowUsage { used_ratio: 1.0, resets_at_ms: Some(reset) },
+            weekly: WindowUsage::empty(), observed_at_ms: now,
+        });
+        let unavailable = ModelUnavailable::parse(&state.exhausted_error("subscription_quota_cap"))
+            .expect("subscription exhaustion must produce a durable model wait");
+        assert!(unavailable.notice.contains("订阅额度已达上限"), "{}", unavailable.notice);
+        assert_eq!(unavailable.resume_at_ms, Some(reset + 250));
+        shared_quota_ledger().clear(&candidate.base_url);
+        super::super::usage_windows::set_clock_override_ms(None);
+    }
+
+    #[test]
+    fn m301_network_timeout_keeps_fast_connection_retry() {
+        let _serial = super::super::usage_windows::clock_test_lock();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-27T12:47:00+08:00").unwrap().timestamp_millis();
+        super::super::usage_windows::set_clock_override_ms(Some(now));
+        let state = ActiveRouteState::from_plan_with_health(
+            RouteCandidatePlan::new(route("deepseek", "synthetic")),
+            EndpointHealthRegistry::new(Duration::from_secs(120)),
+        );
+        let unavailable = ModelUnavailable::parse(&state.exhausted_error("transport timeout while connecting"))
+            .expect("network timeout must produce a durable model wait");
+        assert!(unavailable.notice.contains("连接出错"), "{}", unavailable.notice);
+        assert!(unavailable.resume_at_ms.is_some_and(|at| at <= now + 2 * 60_000));
+        super::super::usage_windows::set_clock_override_ms(None);
+    }
+
+    #[test]
+    fn m301_live_shape_has_one_plain_language_summary_without_internal_codes() {
+        let _serial = super::super::usage_windows::clock_test_lock();
+        let now = chrono::DateTime::parse_from_rfc3339("2026-11-27T12:47:00+08:00").unwrap().timestamp_millis();
+        super::super::usage_windows::set_clock_override_ms(Some(now));
+        let mut plan = RouteCandidatePlan::new(route("deepseek", "deepseek-v4"));
+        plan.push_fallback(route("openai", "gpt-synthetic"));
+        plan.push_fallback(route("openrouter", "router-synthetic"));
+        plan.push_fallback(route("chatgpt", "codex-synthetic"));
+        let state = ActiveRouteState::from_plan_with_health(plan, EndpointHealthRegistry::new(Duration::from_secs(120)));
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.failures = vec![
+                ("deepseek".into(), "deepseek-v4".into(), "HTTP 402: Insufficient Balance".into()),
+                ("openai".into(), "gpt-synthetic".into(), format!("DAILY_BUDGET_EXHAUSTED:{{\"resets_at_ms\":{}}}", now + 20 * 60_000)),
+                ("openrouter".into(), "router-synthetic".into(), "CREDENTIAL_UNAVAILABLE".into()),
+                ("chatgpt".into(), "codex-synthetic".into(), format!("subscription_quota_cap:{{\"resets_at_ms\":{}}}", now + 60 * 60_000)),
+            ];
+            inner.current_index = 3;
+        }
+        let unavailable = ModelUnavailable::parse(&state.exhausted_error("subscription_quota_cap"))
+            .expect("live exhaustion shape must produce one durable wait");
+        for wording in ["余额不足（需要充值）", "今日预算已用完", "未配置", "订阅额度已达上限", "充值或配置可用端点"] {
+            assert!(unavailable.notice.contains(wording), "missing {wording}: {}", unavailable.notice);
+        }
+        for internal in ["QUOTA_EXCEEDED", "DAILY_BUDGET_EXHAUSTED", "CREDENTIAL_UNAVAILABLE", "subscription_quota_cap", "resets_at_ms"] {
+            assert!(!unavailable.notice.contains(internal), "leaked {internal}: {}", unavailable.notice);
+        }
+        assert!(!unavailable.notice.contains("连接出错"), "{}", unavailable.notice);
+        super::super::usage_windows::set_clock_override_ms(None);
     }
 
     #[test]
