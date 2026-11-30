@@ -2,9 +2,31 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useChatStore } from "../../stores/chat";
 
+function comparableProjectPath(path: string): string {
+  let normalized = path.trim().replace(/\\/g, "/");
+  if (normalized.toLowerCase().startsWith("//?/unc/")) normalized = `//${normalized.slice(8)}`;
+  else if (normalized.toLowerCase().startsWith("//?/")) normalized = normalized.slice(4);
+  return /^[a-z]:\//i.test(normalized) || normalized.startsWith("//")
+    ? normalized.toLowerCase()
+    : normalized;
+}
+
+export type ProjectPmRuntimeCapabilities = {
+  canChat: boolean;
+  canScheduleWork: boolean;
+};
+
 /** Workspace owns this navigation surface; a cwd is a display scope, not a PM
  * identity, grant, executable conversation or central project mapping. */
-export function ProjectPmEntry({ sessionId }: { sessionId: string }) {
+export function ProjectPmEntry({
+  sessionId,
+  runtimeCapabilities,
+}: {
+  sessionId: string;
+  runtimeCapabilities?: ProjectPmRuntimeCapabilities;
+}) {
+  const runtimeAvailable = runtimeCapabilities?.canChat === true
+    && runtimeCapabilities.canScheduleWork === true;
   const cwd = useChatStore((state) => {
     const draft = state.draftSession;
     if (draft?.id === sessionId) {
@@ -20,9 +42,11 @@ export function ProjectPmEntry({ sessionId }: { sessionId: string }) {
     }
     const current = matches[0];
     // Conflicting snapshots must not expose either project's context.
-    return matches.every((session) => session.cwd === current.cwd) ? current.cwd : null;
+    return matches.every((session) => comparableProjectPath(session.cwd) === comparableProjectPath(current.cwd))
+      ? current.cwd
+      : null;
   });
-  return cwd ? <ScopedEntry key={cwd} cwd={cwd} /> : null;
+  return runtimeAvailable && cwd ? <ScopedEntry key={cwd} cwd={cwd} /> : null;
 }
 
 function ScopedEntry({ cwd }: { cwd: string }) {
@@ -50,7 +74,7 @@ function ScopedEntry({ cwd }: { cwd: string }) {
           className="max-h-[40vh] space-y-2 overflow-y-auto rounded-lg bg-surface-2 p-3 text-note text-gray-300">
           <h2 ref={heading} tabIndex={-1} className="font-medium outline-none">当前项目 PM Bot</h2>
           <p className="break-all">{cwd}</p>
-          <p role="status">此项目的 PM Bot 运行时尚未接入，当前无法开始对话或安排工作。</p>
+          <p>PM 运行时已就绪。</p>
         </section>
       )}
     </div>
