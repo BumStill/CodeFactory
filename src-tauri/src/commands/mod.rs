@@ -34,6 +34,7 @@ pub mod objective_health;
 // 后台审批列表与前端会话缓存解耦。
 pub mod pending_approvals;
 pub mod preferences;
+pub mod pm_runtime;
 pub mod session;
 pub mod session_liveness;
 #[cfg(test)]
