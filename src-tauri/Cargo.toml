@@ -7,7 +7,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace]
-members = [".", "crates/agent-core", "crates/agent-loop", "crates/agent-headless"]
+members = [".", "crates/agent-core", "crates/agent-loop", "crates/agent-headless", "crates/cloud-node"]
 resolver = "2"
 
 [lib]
