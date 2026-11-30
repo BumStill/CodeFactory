@@ -220,6 +220,7 @@ pub async fn project_unfinished_objectives(
     let has_background_tasks = table_exists(pool, "background_tasks").await?;
     let has_wakeups = table_exists(pool, "wakeup_schedules").await?;
     let has_delivery_observations = table_exists(pool, "thin_external_observations").await?;
+    let has_permission_intents = table_exists(pool, "permission_intents").await?;
     let stale_age_ms = stale_objective_age_ms();
     let mut projected = 0_u64;
     let mut seen = std::collections::HashSet::new();
@@ -263,7 +264,15 @@ pub async fn project_unfinished_objectives(
             }
             continue;
         }
-        let background_owner: Option<(String, i64, i64)> = if has_background_tasks {
+        let permission_owner: Option<(String, i64)> = if has_permission_intents {
+            sqlx::query_as(
+                "SELECT intent_id,expires_at FROM permission_intents
+                 WHERE objective_id=? AND session_id=? AND status='pending'
+                 ORDER BY expires_at DESC, intent_id DESC LIMIT 1",
+            ).bind(&objective_id).bind(&session_id)
+             .fetch_optional(pool).await?
+        } else { None };
+        let background_owner: Option<(String, i64, i64)> = if permission_owner.is_none() && has_background_tasks {
             sqlx::query_as(
                 "SELECT id,created_at,timeout_sec FROM background_tasks
                  WHERE session_id=? AND status='running' ORDER BY created_at DESC LIMIT 1",
@@ -282,7 +291,9 @@ pub async fn project_unfinished_objectives(
                  WHERE session_id=? AND completed_reason IS NULL LIMIT 1",
             ).bind(&session_id).fetch_optional(pool).await?
         } else { None };
-        let owner_kind = if background_owner.is_some() {
+        let owner_kind = if permission_owner.is_some() {
+            LivenessOwnerKind::Permission
+        } else if background_owner.is_some() {
             LivenessOwnerKind::BackgroundTask
         } else if wake_owner.is_some() {
             LivenessOwnerKind::Wake
@@ -299,7 +310,9 @@ pub async fn project_unfinished_objectives(
         }};
         let lease_expires: Option<i64> = row.get("lease_expires_at");
         let next_observation: Option<i64> = row.get("next_observation_at");
-        let deadline_at = if let Some((_, created_at, timeout_sec)) = background_owner.as_ref() {
+        let deadline_at = if let Some((_, expires_at)) = permission_owner.as_ref() {
+            expires_at.saturating_add(super::liveness::LIVENESS_SUPERVISOR_INTERVAL_MS)
+        } else if let Some((_, created_at, timeout_sec)) = background_owner.as_ref() {
             created_at.saturating_add(*timeout_sec).saturating_mul(1_000)
         } else if let Some((_, next_at)) = wake_owner.as_ref() {
             next_at.saturating_mul(1_000).saturating_add(super::liveness::LIVENESS_SUPERVISOR_INTERVAL_MS)
@@ -322,12 +335,13 @@ pub async fn project_unfinished_objectives(
             root_turn_id.as_deref(),
             &LivenessOwner {
                 kind: owner_kind,
-                owner_id: background_owner.as_ref().map(|owner| owner.0.clone())
+                owner_id: permission_owner.as_ref().map(|owner| owner.0.clone())
+                    .or_else(|| background_owner.as_ref().map(|owner| owner.0.clone()))
                     .or_else(|| wake_owner.as_ref().map(|owner| owner.0.clone()))
                     .or_else(|| delivery_owner.as_ref().map(|owner| format!("pr:{}", owner.0)))
                     .or(owner_id).or(recovery_owner)
                     .unwrap_or_else(|| format!("objective:{objective_id}")),
-                heartbeat_at: if background_owner.is_some() || wake_owner.is_some() || delivery_owner.is_some()
+                heartbeat_at: if permission_owner.is_some() || background_owner.is_some() || wake_owner.is_some() || delivery_owner.is_some()
                     || matches!(status.as_str(), "waiting_core_input" | "waiting_business_decision") {
                     now_ms
                 } else { updated_at },
@@ -342,6 +356,7 @@ pub async fn project_unfinished_objectives(
                         Some(at) => format!("系统自动重试/自愈，{at} 自动继续"),
                         None => "系统自动重试/自愈，稍后自动继续".into(),
                     },
+                    _ if permission_owner.is_some() => "等待你批准".into(),
                     _ if background_owner.is_some() => "后台任务正在运行".into(),
                     _ if wake_owner.is_some() => "系统自动重试/自愈，稍后自动继续".into(),
                     _ if delivery_owner.is_some() => "正在核对交付状态".into(),
@@ -393,7 +408,26 @@ pub async fn scan_liveness_violations(
         let snapshot = SessionLivenessSnapshot {
             session_id: session_id.clone(), objective_id: objective_id.clone(), owners: vec![owner.clone()],
         };
-        let LivenessEvaluation::Violation(violation) = evaluate_session_liveness(&snapshot, now_ms) else { continue; };
+        let LivenessEvaluation::Violation(mut violation) = evaluate_session_liveness(&snapshot, now_ms) else { continue; };
+        let mut detail_override = None;
+        if kind == LivenessOwnerKind::Permission
+            && violation == LivenessViolation::DeadlineExceeded
+            && permission_table > 0
+        {
+            let expired = sqlx::query(
+                "UPDATE permission_intents
+                 SET status='timed_out', failure_code='approval_expired',
+                     decided_at=COALESCE(decided_at,?), updated_at=?
+                 WHERE intent_id=? AND objective_id=? AND status='pending'
+                   AND expires_at<=?",
+            ).bind(now_ms).bind(now_ms).bind(&owner.owner_id)
+             .bind(objective_id.as_deref().unwrap_or("")).bind(now_ms)
+             .execute(pool).await?.rows_affected();
+            if expired == 1 {
+                detail_override = Some("approval_expired");
+                violation = LivenessViolation::DeadlineExceeded;
+            }
+        }
         let violation_kind = serde_json::to_value(&violation)?
             .as_str().unwrap_or("unknown").to_owned();
         let already_recorded: i64 = sqlx::query_scalar(
@@ -414,14 +448,14 @@ pub async fn scan_liveness_violations(
             owner_kind: Some(kind), violation: violation.clone(),
             idle_ms: now_ms.saturating_sub(owner.heartbeat_at), deadline_at: Some(owner.deadline_at),
             detected_at: now_ms, action: "resume_original_objective".into(), outcome: "detected".into(),
-            detail_code: Some(match violation {
+            detail_code: Some(detail_override.unwrap_or(match violation {
                 LivenessViolation::DeadChannel => "permission_channel_dead",
                 LivenessViolation::WakeBeforeNotBefore => "wake_before_not_before",
                 LivenessViolation::WakeTooLate => "wake_too_late",
                 LivenessViolation::DeadlineExceeded => "liveness_deadline_exceeded",
                 LivenessViolation::MissingOwner => "missing_owner",
                 LivenessViolation::MultipleOwners => "multiple_owners",
-            }.into()),
+            }).into()),
         }).await?;
         sqlx::query(
             "UPDATE session_liveness_leases SET status='settled', updated_at=? WHERE session_id=? AND status='active'",
@@ -883,6 +917,118 @@ mod tests {
         ).fetch_one(&pool).await.unwrap();
         assert_eq!(status, "legacy_orphan");
         assert_eq!(events, 1);
+    }
+
+    #[tokio::test]
+    async fn m303_r1_pending_approval_preempts_expired_model_owner() {
+        let pool = pool().await;
+        sqlx::query(
+            "CREATE TABLE objectives(
+                id TEXT PRIMARY KEY, session_id TEXT, root_turn_id TEXT, status TEXT,
+                domain TEXT, recovery_owner TEXT, lease_owner TEXT,
+                lease_expires_at INTEGER, next_observation_at INTEGER, updated_at INTEGER)",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE permission_intents(
+                intent_id TEXT PRIMARY KEY, objective_id TEXT, session_id TEXT,
+                status TEXT, expires_at INTEGER)",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO objectives VALUES(
+                'objective-m303','session-m303','turn-m303','active','chat',
+                NULL,'model-owner',61000,NULL,1000)",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO permission_intents VALUES(
+                'approval-m303','objective-m303','session-m303','pending',121000)",
+        ).execute(&pool).await.unwrap();
+
+        assert_eq!(project_unfinished_objectives(&pool, 91000).await.unwrap(), 1);
+        let lease: (String, String, i64) = sqlx::query_as(
+            "SELECT owner_kind, owner_id, deadline_at FROM session_liveness_leases
+             WHERE session_id='session-m303' AND status='active'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(lease, ("permission".into(), "approval-m303".into(), 126000));
+        assert!(scan_liveness_violations(&pool, 91000).await.unwrap().is_empty());
+        let model_deadlines: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM session_liveness_events
+             WHERE session_id='session-m303' AND owner_kind='model'
+               AND violation_kind='deadline_exceeded'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(model_deadlines, 0);
+    }
+
+    #[tokio::test]
+    async fn m303_r2_expired_approval_is_settled_before_objective_recovery() {
+        let pool = pool().await;
+        sqlx::query(
+            "CREATE TABLE objectives(
+                id TEXT PRIMARY KEY, session_id TEXT, root_turn_id TEXT, status TEXT,
+                domain TEXT, recovery_owner TEXT, lease_owner TEXT,
+                lease_expires_at INTEGER, next_observation_at INTEGER, updated_at INTEGER)",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "CREATE TABLE permission_intents(
+                intent_id TEXT PRIMARY KEY, objective_id TEXT, session_id TEXT,
+                status TEXT, expires_at INTEGER, failure_code TEXT,
+                decided_at INTEGER, updated_at INTEGER)",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO objectives VALUES(
+                'objective-expired-approval','session-expired-approval','turn-expired-approval',
+                'active','chat',NULL,'model-owner',61000,NULL,1000)",
+        ).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO permission_intents VALUES(
+                'approval-expired','objective-expired-approval','session-expired-approval',
+                'pending',121000,NULL,NULL,1000)",
+        ).execute(&pool).await.unwrap();
+
+        project_unfinished_objectives(&pool, 127000).await.unwrap();
+        let recoveries = scan_liveness_violations(&pool, 127000).await.unwrap();
+        assert_eq!(recoveries.len(), 1);
+        let intent: (String, String) = sqlx::query_as(
+            "SELECT status,failure_code FROM permission_intents
+             WHERE intent_id='approval-expired'",
+        ).fetch_one(&pool).await.unwrap();
+        let objective_status: String = sqlx::query_scalar(
+            "SELECT status FROM objectives WHERE id='objective-expired-approval'",
+        ).fetch_one(&pool).await.unwrap();
+        let detail: String = sqlx::query_scalar(
+            "SELECT detail_code FROM session_liveness_events
+             WHERE session_id='session-expired-approval'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(intent, ("timed_out".into(), "approval_expired".into()));
+        assert_eq!(objective_status, "active", "recovery must resume the same objective, not orphan it");
+        assert_eq!(detail, "approval_expired");
+    }
+
+    #[tokio::test]
+    async fn m303_counterexample_expired_model_without_progress_owner_is_taken_over_once() {
+        let pool = pool().await;
+        claim_owner(
+            &pool,
+            "session-m303-counterexample",
+            Some("objective-m303-counterexample"),
+            Some("turn-m303-counterexample"),
+            &LivenessOwner {
+                kind: LivenessOwnerKind::Model,
+                owner_id: "model-m303-counterexample".into(),
+                heartbeat_at: 1000,
+                deadline_at: 61000,
+                not_before_at: None,
+                channel_alive: None,
+                display_summary: "正在连接模型".into(),
+            },
+            "model_connecting",
+            Some("process-m303"),
+            1000,
+        ).await.unwrap();
+
+        let first = scan_liveness_violations(&pool, 91000).await.unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].objective_id.as_deref(), Some("objective-m303-counterexample"));
+        assert!(scan_liveness_violations(&pool, 91000).await.unwrap().is_empty());
     }
 
     #[tokio::test]
