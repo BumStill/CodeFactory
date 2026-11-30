@@ -238,7 +238,41 @@ pub fn gate_bypass(command: &str) -> Option<String> {
         ));
     }
 
+    if git_global_config(command) {
+        return Some(
+            "M302：禁止在信任模式命令中修改全局 Git 配置；该操作超出本会话工作区边界。请使用仓库内受控配置，或由用户单独决定系统级配置变更。"
+                .to_string(),
+        );
+    }
+
+    if trust_root_write(command) {
+        return Some(
+            "M302：禁止通过 bash 修改仓库信任根；请保持治理注册表、validator 与 workflow 不变，并使用受控文件工具处理规格明确允许的映射文件。"
+                .to_string(),
+        );
+    }
+
     None
+}
+
+fn git_global_config(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower.contains("git config --global") || lower.contains("git --global config")
+}
+
+fn trust_root_write(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let mentions_root = [
+        "docs/testing/scenario-registry.json",
+        "tools/governance/",
+        ".github/workflows/",
+    ]
+    .iter()
+    .any(|path| lower.contains(path));
+    mentions_root
+        && [">", "sed -i", "perl -pi", "tee ", "rm ", "mv ", "cp ", "git add", "git checkout", "git restore"]
+            .iter()
+            .any(|shape| lower.contains(shape))
 }
 
 /// Parse shell command boundaries without interpreting expansions. Quoted prose
@@ -468,10 +502,25 @@ mod tests {
 
     #[test]
     fn gate_bypass_flags_protected_operations() {
-        assert!(gate_bypass("git commit --no-verify -m x").is_some());
-        assert!(gate_bypass("git config --unset core.hooksPath").is_some());
-        assert!(gate_bypass("git config core.hooksPath .githooks").is_none());
-        assert!(gate_bypass("cargo test").is_none());
+        for (command, expected) in [
+            ("git commit --no-verify", "--no-verify"),
+            ("CODEFACTORY_SKIP_SYNC_GATE=1 git commit", "CODEFACTORY_SKIP_SYNC_GATE"),
+            ("git config core.hooksPath /tmp/hooks", "core.hooksPath"),
+            ("git config --global user.name synthetic", "全局 Git 配置"),
+            ("printf '{}' > docs/testing/scenario-registry.json", "信任根"),
+            ("git add .github/workflows/ci.yml", "信任根"),
+        ] {
+            let reason = gate_bypass(command).expect("protected operation must be denied");
+            assert!(reason.contains(expected), "{command}: {reason}");
+        }
+        for command in [
+            "git config core.hooksPath .githooks",
+            "git config user.name synthetic",
+            "grep -n scenario docs/testing/scenario-registry.json",
+            "git add docs/testing/scenario-mappings.json",
+        ] {
+            assert!(gate_bypass(command).is_none(), "allowed/read-only shape: {command}");
+        }
     }
 
     #[test]
