@@ -105,3 +105,36 @@ Spec、AI Collaboration、Compatibility（权限行为变化）；治理改动�
 ### Applicable Harnesses 与验收分工
 
 Spec Harness、Compatibility Harness、Payload Harness、Observation Harness、AI Collaboration Harness；这是权限安全边界变更，不涉及 Viewport。会话内运行真实权限入口、SQLite `gate_events` 字段断言和 macOS Seatbelt 进程测试。发版后由编排方在真实安装版派发下一单，从开工到开 PR 核对本地 Git 零审批，并确认 `gate_events` 的放行依据为 `sandbox`；本 PR 合并不等于已发布或已完成真机验收。
+
+## M302b：沙箱提前放行路径跳过了用户配置的禁止规则（合并后审计逃逸，PR #1110）
+
+### 现场（main，PR #1110 合并提交，只读核实）
+- `src-tauri/src/agent/permission_gateway.rs` 约 179–196 行（M302-R2/R4 新增）：`policy.full_access && bash && !remote && classify_command==Allow && is_enforced` → 直接 `Allow`，记 basis=sandbox。
+- 该路径没有检查 `policy.deny`（用户/项目配置的禁止规则，glob 形如 `bash(...)`）。同文件约 328 行另一条沙箱放行路径在放行前检查了 `policy.deny`，own_remote 路径（约 205 行）也检查了。结果：用户写了禁止规则的命令，在信任模式 + 沙箱生效时会被提前放行。
+- M302 规格 R3 要求不放宽既有边界；用户禁止规则属于既有边界。
+
+### 规格（追加到 M224 规格的 M302 小节，记为 M302b）
+- R1：所有放行路径（sandbox、text-proof、own-remote、heredoc、receipt replay）在返回 Allow 前统一经过同一个用户禁止规则判定函数；不得各自内联判定。
+- R2：命中禁止规则 → Deny（PolicyDenied，中文可读原因），gate_events basis=denylist。
+- R3：家族审查：列出 authorize() 中所有返回 Allow 的分支，表格写明每条分支前置的禁止规则检查，写进规格。
+
+### 测试（先红后绿）
+- 沙箱生效 + 用户禁止规则 `bash(git stash*)` → `git stash push -- a.txt` 被拒（当前会被放行：先看到失败）。
+- 未命中禁止规则的同类命令仍按 sandbox 放行。
+- 每条 Allow 分支各一条命中禁止规则的反例。
+
+### authorize() Allow 分支家族审查
+
+| Allow 分支 | 位置/判定依据 | 放行前的统一禁止规则检查 |
+| --- | --- | --- |
+| receipt replay | `authorize_permission_recovery` 返回已预留的 exact receipt | `deny_by_user_policy` 在 receipt reserve 前执行；命中即 `PolicyDenied`，不消费 receipt |
+| sandbox（shell-policy Allow 快速路径） | `classify_command == Allow` 且本会话工作区 Seatbelt 生效 | `deny_by_user_policy` 在 sandbox 探测前执行 |
+| own-remote | 远端动作属于本会话 | `deny_by_user_policy` 在 ownership 判定前执行 |
+| heredoc | 登记工作区内 heredoc proof 成功 | `deny_by_user_policy` 在 heredoc proof 前执行 |
+| sandbox（sensitive Git） | `covers_local_command` | `deny_by_user_policy` 在 sensitive Git 分支前执行 |
+| text-proof | `registered_rewrite` 且备份成功 | `deny_by_user_policy` 在 text proof 前执行 |
+| 已授权 remote | session delivery authority 有效 | `deny_by_user_policy` 在 remote authority 判定前执行 |
+| prompt/持久决策 Allow | 用户对当前 exact action 明确允许 | `deny_by_user_policy` 在任何 prompt 创建前执行；禁止规则不可由单次允许覆盖 |
+| 最终 policy Allow | `decide_permission_for_call` 返回 Allow | 同一 `deny_by_user_policy` 已先执行；最终判定保留防御性 deny |
+
+所有分支共用 `deny_by_user_policy`，禁止在各放行分支内联 glob 判定。`gate_bypass` 属于系统级门禁 denylist，继续在用户禁止规则之前独立拒绝，不属于本表的 Allow 前置判定替代品。

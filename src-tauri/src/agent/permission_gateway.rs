@@ -105,6 +105,7 @@ pub(super) async fn registered_git_roots(
 async fn resolve_session_permission_policy(
     db: &SqlitePool,
     session_id: &str,
+    configured: &crate::config::settings::PermissionPolicy,
 ) -> crate::config::settings::PermissionPolicy {
     let mode = sqlx::query_scalar::<_, Option<String>>(
         "SELECT permission_mode FROM sessions WHERE id = ?",
@@ -116,7 +117,41 @@ async fn resolve_session_permission_policy(
     .flatten()
     .flatten()
     .unwrap_or_else(|| "standard".to_string());
-    permission_policy_for_mode(&mode)
+    let mut policy = permission_policy_for_mode(&mode);
+    for pattern in &configured.deny {
+        if !policy.deny.contains(pattern) {
+            policy.deny.push(pattern.clone());
+        }
+    }
+    policy
+}
+
+/// M302b R1/R2: one user-configured deny check precedes every route that can
+/// return Allow, including durable receipt replay. Route-specific code must not
+/// inline this glob decision because a newly added early Allow would then be
+/// able to skip an older user boundary again.
+fn user_policy_denial(
+    policy: &crate::config::settings::PermissionPolicy,
+    tool_name: &str,
+    args: &serde_json::Value,
+    bash_command: Option<&str>,
+) -> Option<String> {
+    let key = match (tool_name, bash_command) {
+        ("browser_session", _) => args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .map(|action| format!("browser_session({action})"))
+            .unwrap_or_else(|| tool_name.to_string()),
+        (_, Some(command)) => format!("{tool_name}({command})"),
+        (_, None) => tool_name.to_string(),
+    };
+    policy
+        .deny
+        .iter()
+        .find(|pattern| super::glob_match(pattern, tool_name) || super::glob_match(pattern, &key))
+        .map(|pattern| {
+            format!("此操作命中用户配置的禁止规则「{pattern}」，已拒绝执行。请改用不违反该规则的操作。")
+        })
 }
 
 /// M266 R1: the approval reason for a `sensitive` command must name the real
@@ -159,6 +194,26 @@ impl PermissionGateway for DesktopPermissionGateway {
                 });
             }
         }
+        let configured_policy = self.settings.read().await.permissions.clone();
+        let policy = resolve_session_permission_policy(
+            &self.db,
+            &self.session_id,
+            &configured_policy,
+        )
+        .await;
+        if let Some(reason) = user_policy_denial(
+            &policy,
+            &tool_call.function.name,
+            args,
+            bash_command,
+        ) {
+            self.record_gate_basis("denylist", "deny", bash_command).await;
+            return PermissionOutcome::Deny(PermissionDenial {
+                content: reason,
+                reason: PermissionDenialReason::PolicyDenied,
+                duration_ms: 0,
+            });
+        }
         // M130: never infer remote authority from model/user wording or the
         // loop's cached capability. Shell and structured delivery share this gate.
         let remote = (tool_call.function.name == "deliver_changes" && args["ceiling"] != "off")
@@ -175,7 +230,6 @@ impl PermissionGateway for DesktopPermissionGateway {
             }
             return outcome;
         }
-        let policy = resolve_session_permission_policy(&self.db, &self.session_id).await;
         // M302-R2/R4: once the live runtime probe proves that this exact registered
         // workspace will launch under Seatbelt, local command text no longer has
         // to be unfolded. Keep the explicit shell deny/ask list and remote authority
@@ -199,13 +253,7 @@ impl PermissionGateway for DesktopPermissionGateway {
         }
         if policy.full_access && tool_call.function.name == "bash" {
             if let Some(actions) = bash_command.and_then(super::trusted_git::own_remote_actions) {
-                let command = bash_command.unwrap_or_default();
-                let key = format!("bash({command})");
-                let denied = policy
-                    .deny
-                    .iter()
-                    .any(|p| super::glob_match(p, "bash") || super::glob_match(p, &key));
-                if !denied && self.own_remote_actions_owned(&actions).await {
+                if self.own_remote_actions_owned(&actions).await {
                     return PermissionOutcome::Allow;
                 }
                 // Not owned. A metadata write keeps the plain confirmation that
@@ -233,16 +281,10 @@ impl PermissionGateway for DesktopPermissionGateway {
             && bash_command.is_some_and(super::trusted_git::has_unquoted_heredoc)
         {
             let command = bash_command.unwrap_or_default();
-            let key = format!("bash({command})");
-            if policy
-                .deny
-                .iter()
-                .any(|p| super::glob_match(p, "bash") || super::glob_match(p, &key))
-                || matches!(
-                    crate::tools::shell_policy::classify_command(command),
-                    crate::tools::shell_policy::ShellCommandPolicy::Deny { .. }
-                )
-            {
+            if matches!(
+                crate::tools::shell_policy::classify_command(command),
+                crate::tools::shell_policy::ShellCommandPolicy::Deny { .. }
+            ) {
                 return permission_recovery_rejected();
             }
             // M271: the field incident (session 38c27637, v1.113.0) shows the
@@ -324,10 +366,7 @@ impl PermissionGateway for DesktopPermissionGateway {
             && tool_call.function.name == "bash"
             && bash_command.is_some_and(super::trusted_git::sensitive)
         {
-            let key = format!("bash({})", bash_command.unwrap_or_default());
-            if policy.deny.iter().any(|pattern| {
-                super::glob_match(pattern, "bash") || super::glob_match(pattern, &key)
-            }) || matches!(
+            if matches!(
                 crate::tools::shell_policy::classify_command(bash_command.unwrap_or_default()),
                 crate::tools::shell_policy::ShellCommandPolicy::Deny { .. }
             ) {
@@ -1244,6 +1283,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m302b_every_allow_family_respects_user_deny_before_routing() {
+        let cases = [
+            ("sandbox", "git stash push -- a.txt"),
+            ("text-proof", "git reset --soft HEAD~1"),
+            ("own-remote", "gh pr edit 1110 --body-file .codefactory-cache/body.md"),
+            (
+                "heredoc",
+                "git commit --allow-empty -F - <<'MSG'\nsynthetic\nMSG",
+            ),
+            ("receipt-replay", "printf receipt-replay"),
+            ("final-policy", "printf ordinary-allow"),
+        ];
+        for (family, command) in cases {
+            let gateway = test_gateway("trusted").await;
+            gateway.settings.write().await.permissions.deny = if family == "sandbox" {
+                vec!["bash(git stash*)".to_string()]
+            } else {
+                vec![format!("bash({command})")]
+            };
+            let args = serde_json::json!({"command": command});
+            let call = ToolCall {
+                id: format!("m302b-{family}"),
+                r#type: "function".into(),
+                function: FunctionCall {
+                    name: "bash".into(),
+                    arguments: args.to_string(),
+                },
+            };
+            match gateway.authorize(&call, &args, Some(command)).await {
+                PermissionOutcome::Deny(denial) => {
+                    assert_eq!(denial.reason, PermissionDenialReason::PolicyDenied, "{family}");
+                    assert!(
+                        denial.content.contains("用户配置的禁止规则"),
+                        "{family}: {}",
+                        denial.content
+                    );
+                }
+                other => panic!("M302b/R1 {family} bypassed the user deny rule: {other:?}"),
+            }
+            assert!(gateway.pending_permissions.lock().await.is_empty(), "{family}");
+        }
+    }
+
+    #[tokio::test]
     async fn m139_readonly_compositions_skip_approval() {
         let command = "git status --short; git log -1 --oneline; gh pr view --json number,state,title; ps -eo pid,etime,args | grep '[s]leep 60'";
         for mode in ["trusted", "standard"] {
@@ -1438,6 +1521,8 @@ mod tests {
             "git stash push -- tracked.txt && git merge --ff-only origin/main && git stash pop",
             "set -e\nfor f in tracked.txt; do git add \"$f\"; done\ngit commit -F - <<'MSG'\nsynthetic\nMSG",
         ];
+        gateway.settings.write().await.permissions.deny =
+            vec!["bash(git stash*)".to_string()];
         for command in local_commands {
             let args = serde_json::json!({"command": command});
             let call = ToolCall {
@@ -1445,7 +1530,22 @@ mod tests {
                 r#type: "function".into(),
                 function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
             };
-            assert_eq!(gateway.authorize(&call, &args, Some(command)).await, PermissionOutcome::Allow, "{command}");
+            let outcome = gateway.authorize(&call, &args, Some(command)).await;
+            if command.starts_with("git stash") {
+                match outcome {
+                    PermissionOutcome::Deny(denial) => {
+                        assert_eq!(denial.reason, PermissionDenialReason::PolicyDenied);
+                        assert!(
+                            denial.content.contains("用户配置的禁止规则"),
+                            "R2 requires a readable user-policy reason: {}",
+                            denial.content
+                        );
+                    }
+                    other => panic!("M302b/R1: sandbox must not bypass bash(git stash*): {other:?}"),
+                }
+            } else {
+                assert_eq!(outcome, PermissionOutcome::Allow, "{command}");
+            }
         }
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT content FROM gate_events WHERE kind='permission_gate_basis' ORDER BY created_at",
@@ -1454,10 +1554,15 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(rows.len(), local_commands.len());
-        for content in rows {
+        for (content, command) in rows.into_iter().zip(local_commands) {
             let event: serde_json::Value = serde_json::from_str(&content).unwrap();
-            assert_eq!(event["basis"], "sandbox");
-            assert_eq!(event["decision"], "allow");
+            if command.starts_with("git stash") {
+                assert_eq!(event["basis"], "denylist");
+                assert_eq!(event["decision"], "deny");
+            } else {
+                assert_eq!(event["basis"], "sandbox");
+                assert_eq!(event["decision"], "allow");
+            }
             assert_eq!(event["command_sha256"].as_str().unwrap().len(), 64);
         }
 
@@ -3257,19 +3362,50 @@ mod tests {
             .await
             .unwrap();
 
-        let safe = resolve_session_permission_policy(&db, "safe-session").await;
+        let safe = resolve_session_permission_policy(
+            &db,
+            "safe-session",
+            &crate::config::settings::PermissionPolicy {
+                allow: vec![],
+                ask: vec![],
+                deny: vec![],
+                full_access: false,
+            },
+        )
+        .await;
         assert_eq!(
             decide_permission(&safe, "write_file", None),
             PermissionDecision::Ask
         );
 
-        let trusted = resolve_session_permission_policy(&db, "trusted-session").await;
+        let configured = crate::config::settings::PermissionPolicy {
+            allow: vec![],
+            ask: vec![],
+            deny: vec!["bash(git stash*)".into()],
+            full_access: false,
+        };
+        let trusted = resolve_session_permission_policy(&db, "trusted-session", &configured).await;
         assert_eq!(
             decide_permission(&trusted, "bash", Some("pnpm test")),
             PermissionDecision::Allow
         );
 
-        let missing = resolve_session_permission_policy(&db, "missing").await;
+        assert_eq!(
+            decide_permission(&trusted, "bash", Some("git stash push -- a.txt")),
+            PermissionDecision::Deny("Denied by policy: matches 'bash(git stash*)'".into())
+        );
+
+        let missing = resolve_session_permission_policy(
+            &db,
+            "missing",
+            &crate::config::settings::PermissionPolicy {
+                allow: vec![],
+                ask: vec![],
+                deny: vec![],
+                full_access: false,
+            },
+        )
+        .await;
         assert_eq!(
             decide_permission(&missing, "bash", Some("pnpm test")),
             PermissionDecision::Allow
