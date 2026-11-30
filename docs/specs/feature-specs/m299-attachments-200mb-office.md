@@ -54,6 +54,15 @@
 ### 实现边界
 - 知识库索引继续使用完整 `extract_document` 路径，保持现有索引行为；`read_file` 使用独立的有界提取路径。
 
+## 约束
+改文件只用 edit_file / write_file。不改信任根；场景缺口只追加 `docs/testing/scenario-mappings.json`。不碰凭据、settings.json、其他会话 PR，不动任何 merge-queue: hold 标签。规格文件在工作区外，用 bash cat 只读查看。新增依赖须在 PR 正文说明用途与风险。
+
+## 交付
+PR 正文 `R | 是否完成 | 证据` 列 R1–R6；`Release-Urgency: immediate`（用户日常工作文件加不进来）。
+
+## 验收（发版后）
+用户在 Windows 上：选择并拖入约 80MB 的 Office 文件，均成功加入附件，app 不卡死；发送后模型能读到指定页/表内容。
+
 ## M299c：80MB 以上的 Excel 被直接拒绝——改为流式按需读取（合并后审计逃逸，PR #1108）
 
 ### 现场（只读核实，main 8281183）

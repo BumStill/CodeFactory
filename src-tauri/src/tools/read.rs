@@ -198,7 +198,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
         let size = std::fs::metadata(&path).map(|metadata| metadata.len()).unwrap_or(0);
         if size >= XLSX_SAFE_BYTES {
             return Ok(ToolOutput::err(format!(
-                "Large XLSX files are not loaded by read_file: {} bytes exceeds the 80 MiB memory limit. Use read_xlsx with sheet/start_row/row_limit on a smaller or split workbook.",
+                "大型 XLSX 不通过 read_file 展开：文件为 {} 字节。请改用 read_xlsx，并通过 sheet、start_row、row_limit 按范围读取。",
                 size
             )));
         }
@@ -459,7 +459,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
         assert!(output.is_error);
         assert!(output.content.contains("read_xlsx"), "{}", output.content);
-        assert!(output.content.contains("memory limit"), "{}", output.content);
+        assert!(output.content.contains("大型 XLSX 不通过 read_file 展开"), "{}", output.content);
+        assert!(!output.content.contains("memory limit"), "{}", output.content);
     }
 
     #[tokio::test]
