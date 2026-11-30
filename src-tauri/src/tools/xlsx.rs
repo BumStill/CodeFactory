@@ -56,6 +56,8 @@ fn col_letter(col0: u32) -> String {
 
 // ── read_xlsx ─────────────────────────────────────────────────────────────────
 
+const XLSX_READ_MAX_BYTES: u64 = 80 * 1024 * 1024;
+
 pub fn read_definition() -> ToolDefinition {
     ToolDefinition {
         r#type: "function".into(),
@@ -98,6 +100,15 @@ pub async fn execute_read(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     };
     if !path.to_string_lossy().to_lowercase().ends_with(".xlsx") {
         return Ok(ToolOutput::err("read_xlsx 的 path 必须以 .xlsx 结尾"));
+    }
+    let file_size = match std::fs::metadata(&path) {
+        Ok(metadata) => metadata.len(),
+        Err(e) => return Ok(ToolOutput::err(format!("无法读取 {} 的文件信息: {e}", path.display()))),
+    };
+    if file_size >= XLSX_READ_MAX_BYTES {
+        return Ok(ToolOutput::err(format!(
+            "工作簿大小为 {file_size} 字节，达到 read_xlsx 的 80 MiB memory limit；为避免 calamine 整表加载导致内存峰值，请先拆分或压缩工作簿后再读取"
+        )));
     }
 
     let mut wb = match open_workbook_auto(&path) {
@@ -319,7 +330,28 @@ pub async fn execute_edit(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
 
 #[cfg(test)]
 mod tests {
-    use super::{col_letter, parse_a1};
+    use super::{col_letter, execute_read, parse_a1};
+    use crate::tools::ExecCtx;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn m299b_read_xlsx_rejects_80mb_before_calamine_load() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("large.xlsx");
+        let file = std::fs::File::create(&path).expect("create 80 MiB sample");
+        file.set_len(80 * 1024 * 1024).expect("size 80 MiB sample");
+        drop(file);
+        let started = std::time::Instant::now();
+        let output = execute_read(
+            json!({"path": "large.xlsx"}),
+            &ExecCtx::new(dir.path().to_path_buf(), None),
+        )
+        .await
+        .expect("tool output");
+        assert!(output.is_error);
+        assert!(output.content.contains("80 MiB memory limit"), "{}", output.content);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "elapsed: {:?}", started.elapsed());
+    }
 
     #[test]
     fn a1_parses() {

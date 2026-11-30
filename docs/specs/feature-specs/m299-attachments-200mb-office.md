@@ -22,6 +22,38 @@
 - 前端 headless 真浏览器：进度条、取消、错误提示；不得只用 jsdom。
 - Windows 场景纳入 M296 的 windows-latest 真实 app 验收（若 M296 已合并，则在该作业加用例；否则在 PR 写明需 Windows 回填：80MB Office 文件选择与拖入）。
 
+## M299b：大型 Word/PPT/PDF 的 `read_file` 有界读取
+
+### 背景
+- M299 R5 要求 `docx`/`pptx`/`xlsx`/`read` 均流式或分段读取，并有输出上限与分页；此前只给 `read_pptx` 和 `read_xlsx` 增加了范围参数。
+- 当前 `read_file` 对 `.docx`/`.pptx`/`.pdf` 调用 `knowledge::extract_plain_text` 后一次返回全文，`offset`/`limit` 对文档无效；docx 会把完整 `word/document.xml` 读进 String，pdf 会用 `std::fs::read` 读完整文件。
+
+### 规格
+- R1：当 `read_file` 读取文档（`.docx`/`.pptx`/`.pdf`）时：
+  - 支持分页：按页/幻灯片范围，或按字符 offset；
+  - 单次返回有上限（例如 40k 字符或几千行）；
+  - 输出被截断时说明总页数/总字符数、已返回区间，以及继续读取所用参数；
+  - `offset`/`limit` 对文档生效，或增加文档专用参数并写入工具描述。
+- R2：内存有界：
+  - docx：流式解析 `document.xml`（例如 quick-xml event stream），读够即停；
+  - pdf：不再对整个文件使用 `fs::read`，或至少设置大小阈值并逐页提取；
+  - xlsx：80MB 样本的内存峰值必须有固定上限；若 calamine 无法做到，改用流式 reader 或清晰拒绝；
+  - 单次工具调用有时间上限，超时返回可读错误。
+- R3：知识库索引（`extract_document` 的其他调用者）保持原行为，或改用相同有界路径；PR 中说明采用哪一种。
+
+### 测试
+- 测试时合成约 80MB 的 docx、pdf、xlsx 大样本，不提交仓库。对每个 `read_file`/`read_xlsx` 验证：
+  - 返回字符数不超过限制；
+  - 包含继续读取提示；
+  - 按提示参数正确读取下一段；
+  - 耗时低于固定上限；
+  - macOS/Linux 测进程内存增量低于固定上限；Windows CI 至少断言输出大小和耗时。
+- 小文档行为与此前一致（回归）。
+- 损坏文件返回可读错误。
+
+### 实现边界
+- 知识库索引继续使用完整 `extract_document` 路径，保持现有索引行为；`read_file` 使用独立的有界提取路径。
+
 ## 约束
 改文件只用 edit_file / write_file。不改信任根；场景缺口只追加 `docs/testing/scenario-mappings.json`。不碰凭据、settings.json、其他会话 PR，不动任何 merge-queue: hold 标签。规格文件在工作区外，用 bash cat 只读查看。新增依赖须在 PR 正文说明用途与风险。
 
