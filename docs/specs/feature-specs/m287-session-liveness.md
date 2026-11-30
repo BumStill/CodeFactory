@@ -250,3 +250,53 @@ PR 正文 `R | 是否完成 | 证据` 列 R1–R5；`Release-Urgency: immediate`
 安装后 10 分钟内 `session_liveness_events` 新增行数 ≤ 违例会话数；运行后台任务的会话不出现违例；遗留 objective 被一次性结算。
 
 Release-Urgency: immediate
+
+## 10. M303：活性监督不得抢占待审批
+
+## 现场（v1.134.0 真机，2026-11-30，只读核实，会话 104cebc9 / M302）
+- 12:00:41 会话发起一条 bash 审批（`trusted.git.unproved`，同步主分支）。
+- 12:01:03 `session_liveness_events`：`owner_kind=model, violation_kind=deadline_exceeded`（lease deadline 12:01:01，比审批发起晚约 20 秒），`action=resume_original_objective, outcome=recovered`。
+- 12:01:16 编排方 `resolve_approval approve=true`。
+- 12:01:19 工具结果写入：「Permission request was interrupted because its response channel closed. No user decision was recorded and the requested action was not executed.」
+- 12:03:34 会话结束：thin_session_state `ended`「会话没有未结算的 objective；迟到系统唤醒已取消，未启动新回合」；objective 状态 `legacy_orphan`。工作区留有未提交的改动，需编排方手工续接。
+- 同一会话今天上午还有 3 次 `owner_kind=model deadline_exceeded`（09:5x–10:05），需核实是否同样打断了正在进行的工具调用或审批。
+
+## 判断
+M287c R1 已要求「待审批」是合法推进者、存在合法推进者时不得投影成过期的 model owner。本现场说明审批进行中 lease 仍是 model owner（约 60 秒期限），审批一旦超过期限就被「恢复」打断。这是 M287 家族又一次复发（见 recovery loop family 记录），按家族审查处理，而不是只加一个特判。
+
+## 规格
+- R1：工具审批发起时，lease 必须原子地切换为 `owner=approval`（deadline = 审批过期时间 + 余量）；审批结算（批准/拒绝/过期）后再切回 model。审批等待期间不得判 model 超时。
+- R2：活性处置不得关闭正在等待的审批通道；若确需接手（审批过期且无推进者），必须先把审批结算为明确的「已过期」并写入可见结果，再开新回合。
+- R3：迟到的批准（通道已关闭后到达）不得静默丢失：dispatch `resolve_approval` 返回明确错误（如 approval_no_longer_pending），并在会话中可见；不得出现编排方得到 approved=true 而操作未执行。
+- R4：处置后不得把仍有未完成工作的会话结束为 `legacy_orphan`/ended：当 objective 未结算（工作区有未提交改动、PR 未合并）时，恢复路径必须续接原 objective。
+- R5：家族审查：列出所有会修改 lease owner 的入口（工具调用、审批、后台任务、唤醒、PR 监视），确认每个入口都写 owner；用表格写进规格。
+
+## 测试（先红后绿，真实入口）
+- 以本现场时间线写集成测试：审批挂起 90 秒 → 不出现 model deadline_exceeded；批准后命令被执行一次。
+- 审批过期 → 结果可见「审批已过期」，会话续接，objective 不变成 legacy_orphan。
+- 通道关闭后到达的批准 → dispatch 返回明确错误。
+- 反例：真正无推进者的过期会话仍被接手一次。
+
+## Lease owner 写入入口审查
+
+| 入口 | 进入时 owner | 结算/转交后的 owner | 写入责任 |
+|---|---|---|---|
+| 模型调用 | `model` | 工具、审批、唤醒或下一次 model attempt | model transport / chat runner |
+| 工具调用 | `tool` | `model` 或 `background_task` | tool runtime |
+| 工具审批 | `permission`，deadline 为 durable intent 过期时间加监督余量 | 批准、拒绝、过期后转回 `model`；通道中断但 intent 未过期时保持 `permission` | permission gateway / permission intent adapter |
+| 后台任务 | `background_task` | 完成后 `wake` 或 `model` | background task supervisor |
+| 排定唤醒 | `wake` | 到点后 `model` / `delivery` | wake scheduler |
+| PR / CI 监视 | `delivery` | 新观察仍为 `delivery`，结算后回到 objective 的下一 owner | delivery adapter |
+| 启动恢复 | `startup` | receipt 对账后转给 permission / model / tool / delivery | startup reconciliation |
+| Supervisor 接手 | `supervisor` | 完成旧 owner 结算后转给原 objective 的合法下一 owner | liveness supervisor |
+
+## 约束
+改文件只用 edit_file / write_file。不改信任根；场景缺口只追加 `docs/testing/scenario-mappings.json`。不碰凭据、settings.json、其他会话 PR，不动任何 merge-queue: hold 标签。
+
+## 交付
+PR 正文 `R | 是否完成 | 证据` 列 R1–R5；`Release-Urgency: immediate`（批准的操作静默丢失并结束在办会话，破坏无人值守交付）。
+
+## 验收（发版后编排方真机）
+下一张单的审批等待 >2 分钟后批准，命令正常执行；`session_liveness_events` 中审批期间无 model 违例。
+
+Release-Urgency: immediate
