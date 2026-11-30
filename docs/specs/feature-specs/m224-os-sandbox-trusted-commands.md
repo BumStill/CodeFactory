@@ -79,3 +79,29 @@ Spec、AI Collaboration、Compatibility（权限行为变化）；治理改动�
   沙箱内跑项目测试与真实工作流；两层都要绿，矩阵报告保留每项耗时。
 - 本地验证（最后一次修改之后）：`trusted_sandbox` 16/16、`m224_command_sandbox` 7/7、`permission_gateway` 23/23、
   R10 矩阵 13/13（真实 linked worktree）。逐条证据见 `docs/acceptance/m224.md`。
+
+## M302：信任模式本地 Git 由系统沙箱兜底，停止扩充文字证明
+
+### 现场与家族审查
+
+- v1.133.1 的 M299b 会话在 30 分钟内四次被 `trusted.git.unproved` 拦截：`git fetch && merge-base --is-ancestor && git add && git -c core.hooksPath=.githooks commit`、`git stash push -- <自己的文件> && git merge --ff-only origin/main && git stash pop`，以及两次 `git add + commit`。M298 同日的多行 `set -e` 测试命令被 `trusted.shell.unproved` 拦截；这些命令都只作用于会话自己登记的工作区。
+- 同族九次修复分别为 M159、M166、M204、M207、M248、M248b、M260、M266、M271。它们依次扩充本地改写、复合命令、同步后缀、单段/整串一致性、现场命令表、循环/子命令展开、Git/Shell 原因分流和失效工作区过滤；判定入口仍集中在 `permission_gateway.rs` 的 heredoc 证明、`trusted_git::sensitive`、`registered_rewrite`、`destructive_intent`、`outside_write_sandbox_scope` 及最终 shell policy。每次扩充只能覆盖已见过的命令形状，循环、子命令、解释器、管道、`-c` 与新组合会继续产生新语法，因此“从文字证明实际写入范围”的路线不收敛。
+- 新边界：文字解析只识别远端动作与明确 denylist；本地文件写入范围由运行时真实探测已生效的系统沙箱保证。沙箱写入范围仅为本会话身份验证后登记的工作区及已登记缓存/Git 元数据目录。探测失败或沙箱不可用时退回既有审批，绝不裸跑。
+
+### 需求
+
+- **M302-R1 家族审查**：列出 `trusted.git.unproved` / `trusted.shell.unproved` 的全部判定入口与九次修复的改动点，说明文字证明路线不收敛，并记录上述新边界。
+- **M302-R2 沙箱放行**：以运行时真实探测为准，沙箱生效时，信任模式下本地 Git 操作（`add`、`commit`、`stash`、`merge`、`rebase`、`checkout`、`reset`、`fetch`，包括 `-c` 参数、多行 `set -e`、循环、子命令、heredoc 与管道）不再要求文字证明；由“本会话登记工作区 + 已登记缓存目录”的系统写入边界兜底。
+- **M302-R3 不放宽边界**：远端写（非本会话分支 push、`gh pr merge`、移除他人施加的 `merge-queue: hold`）、修改信任根、沙箱写入范围之外路径、`git config --global`、沙箱不可用或探测失败仍审批或拒绝。本会话自己的 PR 远端动作继续遵循 M130 两级授权。
+- **M302-R4 收敛入口**：删除或降级已被 M302-R2 覆盖的文字证明分支；保留的文字入口仅用于远端/denylist/沙箱失败回退，并逐一说明原因。
+- **M302-R5 可观测性**：每次相关放行或拦截在 `gate_events` 记录判定依据 `sandbox`、`text-proof` 或 `denylist`，供编排方统计审批次数。
+
+### 测试矩阵
+
+- 用 M302 现场四条命令原文与 backlog 历史漏网样本作为回归表：沙箱生效时放行；沙箱探测失败时审批。
+- M302-R3 的远端写、信任根、范围外写、全局 Git 配置和沙箱失败反例保持拦截。
+- 在真实系统沙箱中对工作区外合成仓库执行 `git commit`，由系统拒绝，证明边界来自内核而不是权限判定文字。
+
+### Applicable Harnesses 与验收分工
+
+Spec Harness、Compatibility Harness、Payload Harness、Observation Harness、AI Collaboration Harness；这是权限安全边界变更，不涉及 Viewport。会话内运行真实权限入口、SQLite `gate_events` 字段断言和 macOS Seatbelt 进程测试。发版后由编排方在真实安装版派发下一单，从开工到开 PR 核对本地 Git 零审批，并确认 `gate_events` 的放行依据为 `sandbox`；本 PR 合并不等于已发布或已完成真机验收。
