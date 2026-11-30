@@ -62,3 +62,31 @@ PR 正文 `R | 是否完成 | 证据` 列 R1–R6；`Release-Urgency: immediate`
 
 ## 验收（发版后）
 用户在 Windows 上：选择并拖入约 80MB 的 Office 文件，均成功加入附件，app 不卡死；发送后模型能读到指定页/表内容。
+
+## M299c：80MB 以上的 Excel 被直接拒绝——改为流式按需读取（合并后审计逃逸，PR #1108）
+
+### 现场（只读核实，main 8281183）
+- `src-tauri/src/tools/xlsx.rs:59` `XLSX_READ_MAX_BYTES = 80 MiB`，108 行起：工作簿 ≥80MiB 直接返回「达到 read_xlsx 的 80 MiB memory limit…请先拆分或压缩工作簿后再读取」。
+- M299 规格要求 200MB 级 Office 文件「不崩溃、模型可按需读取」，M299b R2 要求「xlsx 峰值有界」，不是拒绝。用户的日常 Excel 文件正是 80MB 级；让用户自己拆表等于功能没交付。提示里还混了英文「memory limit」。
+- 根因：calamine `open_workbook_auto` 整表加载。
+
+### 规格（追加到 `docs/specs/feature-specs/m299-attachments-200mb-office.md` 的 M299c 小节）
+- R1：read_xlsx 在 ≤200MB（与附件上限常量一致）的工作簿上不拒绝：按工作表 + 行范围（及可选列范围）流式读取 sheet XML（quick-xml 事件流，zip 内只解压所需部件），只解析到请求范围为止；共享字符串表按需或有界缓存（超大 sharedStrings 不得整体常驻，写明策略）。
+- R2：输出上限与续读提示沿用现有 row_limit/MAX_ROWS 语义：返回工作表列表、总行数（可廉价得到时）、本次区间、「还有 N 行，可用参数继续读」。
+- R3：单次调用内存与时间有界：200MB 合成样本 peak RSS 增量 < 300MB、耗时上限写明并断言；超时给出可读中文原因与续读建议。
+- R4：所有用户/模型可见文案为中文业务说法，不出现「memory limit」「calamine」等内部词。
+- R5：小文件行为与现有测试保持一致（可继续用 calamine 或统一流式路径，写明取舍）；.xls（老格式）若无法流式，给出明确可读说明与替代（例如提示另存为 xlsx），不崩溃。
+
+### 测试（先红后绿）
+- 合成 ~80MB 与 ~190MB xlsx（大量行 + 大 sharedStrings）：读取首段、中段、末段行范围成功；隔离进程 peak RSS 断言；耗时断言。
+- 损坏 xlsx、空表、多表、.xls 反例。
+- 删除或改写 `m299b_read_xlsx_rejects_80mb_before_calamine_load`（它固化的是逃逸行为）。
+
+### 约束
+改文件只用 edit_file / write_file。不改信任根；场景缺口只追加 `docs/testing/scenario-mappings.json`。不碰凭据、settings.json、其他会话 PR，不动任何 merge-queue: hold 标签。规格文件在工作区外，用 bash cat 只读查看。新增依赖须在 PR 正文说明用途与风险。
+
+### 交付
+PR 正文 `R | 是否完成 | 证据` 列 R1–R5；`Release-Urgency: immediate`（用户日常 80MB Excel 读不了）。
+
+### 验收（发版后）
+编排方真机：会话附加一个 ~80MB 合成 xlsx，让模型读取指定工作表第 100000–100050 行，返回正确内容；Windows 由用户回填。
