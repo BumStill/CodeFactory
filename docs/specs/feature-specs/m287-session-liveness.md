@@ -250,3 +250,39 @@ PR 正文 `R | 是否完成 | 证据` 列 R1–R5；`Release-Urgency: immediate`
 安装后 10 分钟内 `session_liveness_events` 新增行数 ≤ 违例会话数；运行后台任务的会话不出现违例；遗留 objective 被一次性结算。
 
 Release-Urgency: immediate
+
+## 10. M303：审批等待必须抢占 model 活性租约
+
+## 现场与判断
+v1.134.0 真机会话 104cebc9 / M302 在审批等待期间仍持有即将过期的 `model` lease；监督于审批响应前记录 `deadline_exceeded` 并恢复回合，关闭响应通道，随后批准未执行且会话落入 `legacy_orphan`。这属于 M287 家族复发，必须由合法推进者投影修复，而不是按现场加特判。
+
+## 规格
+- R1：工具审批发起时，lease 必须原子地切换为 `owner=approval`（deadline = 审批过期时间 + 余量）；审批结算（批准/拒绝/过期）后再切回 model。审批等待期间不得判 model 超时。
+- R2：活性处置不得关闭正在等待的审批通道；若确需接手（审批过期且无推进者），必须先把审批结算为明确的「已过期」并写入可见结果，再开新回合。
+- R3：迟到的批准（通道已关闭后到达）不得静默丢失：dispatch `resolve_approval` 返回明确错误（如 `approval_no_longer_pending`），并在会话中可见；不得出现编排方得到 `approved=true` 而操作未执行。
+- R4：处置后不得把仍有未完成工作的会话结束为 `legacy_orphan` / `ended`：当 objective 未结算（工作区有未提交改动、PR 未合并）时，恢复路径必须续接原 objective。
+- R5：家族审查：列出所有会修改 lease owner 的入口（工具调用、审批、后台任务、唤醒、PR 监视），确认每个入口都写 owner。
+
+## 活性 owner 家族审查（R5）
+
+| 入口 | owner | 截止时间来源 | 写入位置 |
+|---|---|---|---|
+| 模型调用 | `model` | Objective lease / next observation | `liveness_store::project_unfinished_objectives` |
+| 前台工具 | `tool` | 工具具名硬超时 | `liveness_store::project_unfinished_objectives` |
+| 工具审批 | `permission` | `permission_intents.expires_at` + supervisor 余量 | `permission_intent::create_pending` 与 liveness projection |
+| 后台任务 | `background_task` | `created_at + timeout_sec` | `liveness_store::project_unfinished_objectives` |
+| 排定唤醒 | `wake` | `wakeup_schedules.next_at` + supervisor 余量 | `liveness_store::project_unfinished_objectives` |
+| PR / CI 监视 | `delivery` | `thin_external_observations.next_check_at` | `liveness_store::project_unfinished_objectives` |
+| 用户输入 | `user_input` | 可见性续租 | `liveness_store::project_unfinished_objectives` |
+| 活性接手 | `supervisor` / domain recovery | supervisor lease | `objective_supervisor` + `liveness_store::scan_liveness_violations` |
+
+## 测试
+- 审批挂起 90 秒：不出现 model `deadline_exceeded`；批准后命令只执行一次。
+- 审批过期：结果可见「审批已过期」，会话续接，objective 不变成 `legacy_orphan`。
+- 通道关闭后到达的批准：dispatch 返回明确错误。
+- 反例：真正无推进者的过期会话仍被接手一次。
+
+## 验收（发版后编排方真机）
+下一张单的审批等待 >2 分钟后批准，命令正常执行；`session_liveness_events` 中审批期间无 model 违例。
+
+Release-Urgency: immediate
