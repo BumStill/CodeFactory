@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: Apache-2.0
+//! PM1: durable, project-scoped PM runtime and work ledger.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{Row, SqlitePool};
+use tauri::{command, State};
+
+use crate::{errors::AppError, AppState};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectPm {
+    pub session_id: String,
+    pub project_identity: String,
+    pub project_path: String,
+    pub concurrency_limit: i64,
+    pub permission_mode: String,
+    pub runtime_available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkItem {
+    pub id: String,
+    pub client_key: String,
+    pub title: String,
+    pub specification: Option<String>,
+    pub specification_path: Option<String>,
+    pub priority: i64,
+    pub status: String,
+    pub worker_session_id: Option<String>,
+    pub pull_request: Option<String>,
+    pub acceptance_evidence: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PmDecision {
+    pub id: String,
+    pub work_item_id: Option<String>,
+    pub summary: String,
+    pub status: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PmEvent {
+    pub id: String,
+    pub work_item_id: Option<String>,
+    pub worker_session_id: Option<String>,
+    pub kind: String,
+    pub detail: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkerStart {
+    pub work_item_id: String,
+    pub worker_session_id: String,
+    pub permission_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PmSnapshot {
+    pub pm: ProjectPm,
+    pub items: Vec<WorkItem>,
+    pub decisions: Vec<PmDecision>,
+    pub events: Vec<PmEvent>,
+}
+
+fn now_ms() -> i64 { chrono::Utc::now().timestamp_millis() }
+fn stable_id(namespace: &str, value: &str) -> String {
+    let digest = Sha256::digest(format!("codefactory-pm1:{namespace}:{value}").as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}-{}-4{}-8{}-{}", &hex[..8], &hex[8..12], &hex[13..16], &hex[17..20], &hex[20..32])
+}
+
+/// Lexical identity is intentional: it survives a temporarily unavailable project,
+/// and Windows spellings compare case-insensitively without treating cwd text as ownership.
+pub fn project_identity(path: &str) -> Result<String, AppError> {
+    let mut value = path.trim().replace('\\', "/");
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("//?/unc/") { value = format!("//{}", &value[8..]); }
+    else if lower.starts_with("//?/") { value = value[4..].to_string(); }
+    while value.len() > 1 && value.ends_with('/') { value.pop(); }
+    if value.is_empty() { return Err(AppError::Other("project must not be empty".into())); }
+    if value.as_bytes().get(1) == Some(&b':') || value.starts_with("//") {
+        value = value.to_ascii_lowercase();
+    }
+    Ok(value)
+}
+
+pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS sessions (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'manual',
+            cwd TEXT NOT NULL, endpoint_id TEXT, model_id TEXT NOT NULL, model_policy TEXT NOT NULL DEFAULT 'fixed',
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, total_input_tokens INTEGER NOT NULL DEFAULT 0,
+            total_output_tokens INTEGER NOT NULL DEFAULT 0, parent_session_id TEXT, kind TEXT NOT NULL DEFAULT 'project',
+            permission_mode TEXT NOT NULL DEFAULT 'standard', reasoning_effort TEXT, delivery_authorized INTEGER NOT NULL DEFAULT 0,
+            delivery_mode TEXT NOT NULL DEFAULT 'thin');
+         CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
+            endpoint_id TEXT, model_id TEXT, input_tokens INTEGER, output_tokens INTEGER, tool_calls TEXT,
+            reasoning_content TEXT, completion_state TEXT, created_at INTEGER NOT NULL, seq INTEGER, revision INTEGER NOT NULL DEFAULT 1);
+         CREATE TABLE IF NOT EXISTS project_pm_sessions (
+            project_identity TEXT PRIMARY KEY, project_path TEXT NOT NULL, session_id TEXT NOT NULL UNIQUE,
+            concurrency_limit INTEGER NOT NULL DEFAULT 2, permission_mode TEXT NOT NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS pm_work_items (
+            id TEXT PRIMARY KEY, pm_session_id TEXT NOT NULL, client_key TEXT NOT NULL, title TEXT NOT NULL,
+            specification TEXT, specification_path TEXT, priority INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL CHECK(status IN ('queued','running','blocked','review','done','failed')),
+            worker_session_id TEXT, pull_request TEXT, acceptance_evidence TEXT,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, UNIQUE(pm_session_id, client_key));
+         CREATE TABLE IF NOT EXISTS pm_decisions (
+            id TEXT PRIMARY KEY, pm_session_id TEXT NOT NULL, work_item_id TEXT, summary TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, resolved_at INTEGER);
+         CREATE TABLE IF NOT EXISTS pm_events (
+            id TEXT PRIMARY KEY, pm_session_id TEXT NOT NULL, work_item_id TEXT, worker_session_id TEXT,
+            kind TEXT NOT NULL, detail TEXT NOT NULL, created_at INTEGER NOT NULL);
+         CREATE TABLE IF NOT EXISTS pm_idempotency (
+            pm_session_id TEXT NOT NULL, operation TEXT NOT NULL, client_key TEXT NOT NULL,
+            result_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(pm_session_id, operation, client_key));"
+    ).execute(db).await?;
+    crate::commands::queued_delivery::ensure_schema(db).await?;
+    Ok(())
+}
+
+fn row_pm(row: &sqlx::sqlite::SqliteRow) -> ProjectPm {
+    ProjectPm { session_id: row.get("session_id"), project_identity: row.get("project_identity"),
+        project_path: row.get("project_path"), concurrency_limit: row.get("concurrency_limit"),
+        permission_mode: row.get("permission_mode"), runtime_available: true }
+}
+fn row_item(row: &sqlx::sqlite::SqliteRow) -> WorkItem {
+    WorkItem { id: row.get("id"), client_key: row.get("client_key"), title: row.get("title"),
+        specification: row.get("specification"), specification_path: row.get("specification_path"),
+        priority: row.get("priority"), status: row.get("status"), worker_session_id: row.get("worker_session_id"),
+        pull_request: row.get("pull_request"), acceptance_evidence: row.get("acceptance_evidence"),
+        created_at: row.get("created_at"), updated_at: row.get("updated_at") }
+}
+
+pub async fn ensure_project_pm(db: &SqlitePool, project: &str, model: &str, permission: &str, limit: i64) -> Result<ProjectPm, AppError> {
+    ensure_schema(db).await?;
+    let identity = project_identity(project)?;
+    if let Some(row) = sqlx::query("SELECT * FROM project_pm_sessions WHERE project_identity=?").bind(&identity).fetch_optional(db).await? {
+        return Ok(row_pm(&row));
+    }
+    let session_id = stable_id("pm-session", &identity);
+    let now = now_ms();
+    let mode = if matches!(permission, "safe" | "standard" | "trusted") { permission } else { "standard" };
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode) VALUES(?, '项目管理 Bot', ?, ?, ?, ?, 'project_pm', ?)")
+        .bind(&session_id).bind(project).bind(model).bind(now).bind(now).bind(mode).execute(&mut *tx).await?;
+    sqlx::query("INSERT OR IGNORE INTO project_pm_sessions(project_identity,project_path,session_id,concurrency_limit,permission_mode,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
+        .bind(&identity).bind(project).bind(&session_id).bind(limit.clamp(1, 8)).bind(mode).bind(now).bind(now).execute(&mut *tx).await?;
+    tx.commit().await?;
+    let row = sqlx::query("SELECT * FROM project_pm_sessions WHERE project_identity=?").bind(identity).fetch_one(db).await?;
+    Ok(row_pm(&row))
+}
+
+pub async fn create_work_item(db: &SqlitePool, pm: &str, key: &str, title: &str, spec: Option<&str>, spec_path: Option<&str>, priority: i64) -> Result<WorkItem, AppError> {
+    ensure_schema(db).await?;
+    if title.trim().is_empty() || key.trim().is_empty() { return Err(AppError::Other("title and client_key must not be empty".into())); }
+    let id = stable_id("work-item", &format!("{pm}:{key}")); let now = now_ms();
+    sqlx::query("INSERT OR IGNORE INTO pm_work_items(id,pm_session_id,client_key,title,specification,specification_path,priority,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'queued',?,?)")
+        .bind(&id).bind(pm).bind(key).bind(title).bind(spec).bind(spec_path).bind(priority).bind(now).bind(now).execute(db).await?;
+    let row = sqlx::query("SELECT * FROM pm_work_items WHERE pm_session_id=? AND client_key=?").bind(pm).bind(key).fetch_one(db).await?;
+    Ok(row_item(&row))
+}
+
+fn bounded_permission(pm: &str, requested: Option<&str>) -> String {
+    let rank = |value: &str| match value { "trusted" => 2, "standard" => 1, _ => 0 };
+    let requested = requested.unwrap_or(pm);
+    if rank(requested) <= rank(pm) { requested.to_string() } else { pm.to_string() }
+}
+
+pub async fn start_worker(db: &SqlitePool, pm: &str, item_id: &str, key: &str, requested_permission: Option<&str>) -> Result<WorkerStart, AppError> {
+    ensure_schema(db).await?;
+    if let Some(row) = sqlx::query("SELECT worker_session_id FROM pm_work_items WHERE id=? AND pm_session_id=? AND worker_session_id IS NOT NULL").bind(item_id).bind(pm).fetch_optional(db).await? {
+        let worker: String = row.get("worker_session_id");
+        let permission: String = sqlx::query_scalar("SELECT permission_mode FROM sessions WHERE id=?").bind(&worker).fetch_one(db).await?;
+        return Ok(WorkerStart { work_item_id: item_id.into(), worker_session_id: worker, permission_mode: permission });
+    }
+    let pm_row = sqlx::query("SELECT p.project_path,p.permission_mode,s.model_id FROM project_pm_sessions p JOIN sessions s ON s.id=p.session_id WHERE p.session_id=?").bind(pm).fetch_one(db).await?;
+    let project: String = pm_row.get("project_path"); let pm_permission: String = pm_row.get("permission_mode"); let model: String = pm_row.get("model_id");
+    let item_row = sqlx::query("SELECT title,specification,specification_path FROM pm_work_items WHERE id=? AND pm_session_id=?").bind(item_id).bind(pm).fetch_one(db).await?;
+    let title: String = item_row.get("title"); let spec: Option<String> = item_row.get("specification"); let spec_path: Option<String> = item_row.get("specification_path");
+    let worker = stable_id("worker-session", &format!("{pm}:{item_id}:{key}")); let permission = bounded_permission(&pm_permission, requested_permission); let now = now_ms();
+    let first = format!("工作项：{title}\n\n规格全文：\n{}{}", spec.unwrap_or_default(), spec_path.map(|p| format!("\n规格文件：{p}")).unwrap_or_default());
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at,parent_session_id,kind,permission_mode) VALUES(?,?,?,?,?,?,?,'pm_worker',?)")
+        .bind(&worker).bind(&title).bind(project).bind(model).bind(now).bind(now).bind(pm).bind(&permission).execute(&mut *tx).await?;
+    sqlx::query("UPDATE pm_work_items SET worker_session_id=?,status='running',updated_at=? WHERE id=? AND pm_session_id=? AND worker_session_id IS NULL")
+        .bind(&worker).bind(now).bind(item_id).bind(pm).execute(&mut *tx).await?;
+    sqlx::query("INSERT OR IGNORE INTO pm_idempotency VALUES(?, 'start_worker', ?, ?, ?)").bind(pm).bind(key).bind(&worker).bind(now).execute(&mut *tx).await?;
+    tx.commit().await?;
+    crate::commands::queued_delivery::enqueue(db, &worker, &first, &format!("pm-start:{key}"), None).await?;
+    record_event(db, pm, Some(item_id), Some(&worker), "worker_started", "工作会话已开始").await?;
+    Ok(WorkerStart { work_item_id: item_id.into(), worker_session_id: worker, permission_mode: permission })
+}
+
+async fn record_event(db: &SqlitePool, pm: &str, item: Option<&str>, worker: Option<&str>, kind: &str, detail: &str) -> Result<(), AppError> {
+    let now = now_ms(); let id = uuid::Uuid::new_v4().to_string();
+    sqlx::query("INSERT INTO pm_events VALUES(?,?,?,?,?,?,?)").bind(id).bind(pm).bind(item).bind(worker).bind(kind).bind(detail).bind(now).execute(db).await?; Ok(())
+}
+
+pub async fn schedule_next(db: &SqlitePool, pm: &str) -> Result<Vec<WorkerStart>, AppError> {
+    ensure_schema(db).await?;
+    let limit: i64 = sqlx::query_scalar("SELECT concurrency_limit FROM project_pm_sessions WHERE session_id=?").bind(pm).fetch_one(db).await?;
+    let running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pm_work_items WHERE pm_session_id=? AND status='running'").bind(pm).fetch_one(db).await?;
+    let rows = sqlx::query("SELECT id,client_key FROM pm_work_items WHERE pm_session_id=? AND status='queued' ORDER BY priority DESC,created_at,id LIMIT ?")
+        .bind(pm).bind((limit-running).max(0)).fetch_all(db).await?;
+    let mut started = Vec::new();
+    for row in rows { let id: String=row.get("id"); let key: String=row.get("client_key"); started.push(start_worker(db,pm,&id,&format!("auto:{key}"),None).await?); }
+    Ok(started)
+}
+
+pub async fn message_worker(db: &SqlitePool, pm: &str, item: &str, key: &str, content: &str) -> Result<String, AppError> {
+    let worker: String = sqlx::query_scalar("SELECT worker_session_id FROM pm_work_items WHERE id=? AND pm_session_id=?").bind(item).bind(pm).fetch_one(db).await?;
+    let message = crate::commands::queued_delivery::enqueue(db, &worker, content, &format!("pm-message:{key}"), None).await?;
+    record_event(db,pm,Some(item),Some(&worker),"worker_message_queued","后续消息已排队").await?;
+    Ok(message.id)
+}
+
+pub async fn worker_transition(db: &SqlitePool, worker: &str, status: &str, detail: Option<&str>) -> Result<(), AppError> {
+    if !matches!(status, "blocked"|"review"|"done"|"failed") { return Err(AppError::Other("unsupported worker status".into())); }
+    let row = sqlx::query("SELECT pm_session_id,id FROM pm_work_items WHERE worker_session_id=?").bind(worker).fetch_one(db).await?;
+    let pm: String=row.get("pm_session_id"); let item: String=row.get("id"); let now=now_ms();
+    sqlx::query("UPDATE pm_work_items SET status=?,acceptance_evidence=COALESCE(?,acceptance_evidence),updated_at=? WHERE id=?").bind(status).bind(detail).bind(now).bind(&item).execute(db).await?;
+    record_event(db,&pm,Some(&item),Some(worker),"worker_wakeup",&format!("工作会话状态变为{status}")).await?;
+    if matches!(status,"failed"|"blocked") {
+        let id=stable_id("decision",&format!("{pm}:{item}:{status}"));
+        sqlx::query("INSERT OR IGNORE INTO pm_decisions(id,pm_session_id,work_item_id,summary,status,created_at) VALUES(?,?,?,?,'pending',?)")
+            .bind(id).bind(&pm).bind(&item).bind(detail.unwrap_or("需要决定下一步处理方式")).bind(now).execute(db).await?;
+    }
+    schedule_next(db,&pm).await?; Ok(())
+}
+
+pub async fn snapshot(db: &SqlitePool, pm: &str) -> Result<PmSnapshot, AppError> {
+    ensure_schema(db).await?;
+    let pm_row=sqlx::query("SELECT * FROM project_pm_sessions WHERE session_id=?").bind(pm).fetch_one(db).await?;
+    let items=sqlx::query("SELECT * FROM pm_work_items WHERE pm_session_id=? ORDER BY priority DESC,created_at,id").bind(pm).fetch_all(db).await?.iter().map(row_item).collect();
+    let decisions=sqlx::query("SELECT * FROM pm_decisions WHERE pm_session_id=? ORDER BY created_at,id").bind(pm).fetch_all(db).await?.iter().map(|r| PmDecision{id:r.get("id"),work_item_id:r.get("work_item_id"),summary:r.get("summary"),status:r.get("status"),created_at:r.get("created_at")}).collect();
+    let events=sqlx::query("SELECT * FROM pm_events WHERE pm_session_id=? ORDER BY created_at,id").bind(pm).fetch_all(db).await?.iter().map(|r| PmEvent{id:r.get("id"),work_item_id:r.get("work_item_id"),worker_session_id:r.get("worker_session_id"),kind:r.get("kind"),detail:r.get("detail"),created_at:r.get("created_at")}).collect();
+    Ok(PmSnapshot{pm:row_pm(&pm_row),items,decisions,events})
+}
+
+#[command] pub async fn pm_ensure(project:String, model:String, permission_mode:String, concurrency_limit:Option<i64>, state:State<'_,AppState>)->Result<ProjectPm,AppError>{ let db=state.db.read().await.clone(); ensure_project_pm(&db,&project,&model,&permission_mode,concurrency_limit.unwrap_or(2)).await }
+#[command] pub async fn pm_status(project:String,state:State<'_,AppState>)->Result<PmSnapshot,AppError>{ let db=state.db.read().await.clone(); let identity=project_identity(&project)?; let pm:String=sqlx::query_scalar("SELECT session_id FROM project_pm_sessions WHERE project_identity=?").bind(identity).fetch_one(&db).await?; snapshot(&db,&pm).await }
+#[command] pub async fn pm_send(project:String,request_id:String,message:String,state:State<'_,AppState>)->Result<String,AppError>{ let db=state.db.read().await.clone(); let identity=project_identity(&project)?; let pm:String=sqlx::query_scalar("SELECT session_id FROM project_pm_sessions WHERE project_identity=?").bind(identity).fetch_one(&db).await?; let queued=crate::commands::queued_delivery::enqueue(&db,&pm,&message,&format!("pm-send:{request_id}"),None).await?; Ok(queued.id) }
+#[command] pub async fn pm_list_decisions(project:String,state:State<'_,AppState>)->Result<Vec<PmDecision>,AppError>{ Ok(pm_status(project,state).await?.decisions.into_iter().filter(|d|d.status=="pending").collect()) }
+
+#[cfg(test)]
+mod tests {
+    use super::*; use sqlx::sqlite::SqlitePoolOptions;
+    #[tokio::test] async fn pm_runtime_schedules_recovers_and_deduplicates(){ let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap(); let pm=ensure_project_pm(&db,"C:\\Work\\Product","model-a","standard",2).await.unwrap(); let same=ensure_project_pm(&db,"c:/work/product","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,same.session_id); for(key,p)in[("one",30),("two",20),("three",10)]{create_work_item(&db,&pm.session_id,key,key,Some("Synthetic requirement"),None,p).await.unwrap();} let started=schedule_next(&db,&pm.session_id).await.unwrap(); assert_eq!(started.len(),2); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.iter().filter(|i|i.status=="running").count(),2); worker_transition(&db,&started[0].worker_session_id,"done",Some("accepted")).await.unwrap(); let after=snapshot(&db,&pm.session_id).await.unwrap(); assert_eq!(after.items.iter().filter(|i|i.status=="running").count(),2); assert!(after.events.iter().any(|e|e.kind=="worker_wakeup")); worker_transition(&db,&started[1].worker_session_id,"failed",Some("synthetic failure")).await.unwrap(); assert!(snapshot(&db,&pm.session_id).await.unwrap().decisions.iter().any(|d|d.status=="pending")); let restored=ensure_project_pm(&db,"C:/WORK/PRODUCT","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,restored.session_id); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.len(),3); }
+    #[tokio::test] async fn pm_messages_and_workers_are_idempotent_and_permission_bounded(){ let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap(); let pm=ensure_project_pm(&db,"/synthetic/project","model-a","safe",2).await.unwrap(); let item=create_work_item(&db,&pm.session_id,"work-key","Work",Some("Full spec"),None,1).await.unwrap(); let worker=start_worker(&db,&pm.session_id,&item.id,"worker-key",Some("trusted")).await.unwrap(); let duplicate=start_worker(&db,&pm.session_id,&item.id,"worker-key",Some("trusted")).await.unwrap(); assert_eq!(worker.worker_session_id,duplicate.worker_session_id); assert_eq!(worker.permission_mode,"safe"); let first=message_worker(&db,&pm.session_id,&item.id,"message-key","continue").await.unwrap(); let second=message_worker(&db,&pm.session_id,&item.id,"message-key","continue").await.unwrap(); assert_eq!(first,second); let queued:i64=sqlx::query_scalar("SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id=?").bind(&worker.worker_session_id).fetch_one(&db).await.unwrap(); assert_eq!(queued,2); }
+}

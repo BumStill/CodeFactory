@@ -134,6 +134,10 @@ pub enum Request {
         #[serde(default)]
         session_id: Option<String>,
     },
+    /// PM1-R5: persistent project-PM background entry points.
+    PmSend { project: String, request_id: String, message: String },
+    PmStatus { project: String },
+    PmListDecisions { project: String },
     /// CF-HDE-R6: approve/deny one pending request. Approving still goes
     /// through the same permission rules — this is not a blanket grant.
     ///
@@ -370,6 +374,12 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
                 require_non_empty("session_id", session_id)?;
             }
         }
+        Request::PmSend { project, request_id, message } => {
+            require_non_empty("project", project)?;
+            require_non_empty("request_id", request_id)?;
+            require_non_empty("message", message)?;
+        }
+        Request::PmStatus { project } | Request::PmListDecisions { project } => require_non_empty("project", project)?,
         Request::ResolveApproval { approval_id, note, .. } => {
             require_non_empty("approval_id", approval_id)?;
             crate::agent::permission_intent::normalize_permission_note(note.clone())
@@ -527,6 +537,8 @@ impl AuditEntry {
                 entry.message = Some(format!("endpoint={endpoint}; five_hour_percent={five_hour_percent:?}; weekly_percent={weekly_percent:?}"));
             }
             Request::ListApprovals {} | Request::FocusMainDisplay {} | Request::CleanBuildCache {} => {}
+            Request::PmSend { project, message, .. } => { entry.project = Some(project.clone()); entry.message = Some(message.clone()); }
+            Request::PmStatus { project } | Request::PmListDecisions { project } => entry.project = Some(project.clone()),
             Request::ResolveApproval { approval_id, note, .. } => {
                 // The note's text is the user's words, not audit metadata: the
                 // audit line records only that an explanation came with the
@@ -554,6 +566,9 @@ pub fn operation_of(request: &Request) -> &'static str {
         Request::Stop { .. } => "stop",
         Request::ListApprovals {} => "list_approvals",
         Request::ListQueuedMessages { .. } => "list_queued_messages",
+        Request::PmSend { .. } => "pm_send",
+        Request::PmStatus { .. } => "pm_status",
+        Request::PmListDecisions { .. } => "pm_list_decisions",
         Request::ResolveApproval { .. } => "resolve_approval",
         Request::FocusMainDisplay {} => "focus_main_display",
         Request::CleanBuildCache {} => "clean_build_cache",

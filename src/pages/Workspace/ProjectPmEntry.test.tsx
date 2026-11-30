@@ -24,11 +24,11 @@ describe("Workspace-owned ProjectPmEntry", () => {
     rerenderAvailable(view, "a");
     expect(screen.getByRole("button", { name: "打开当前项目 PM Bot" })).toBeInTheDocument();
   });
-  it("shows only the current project when the runtime is available, without creating work", () => {
+  it("shows the current project conversation without creating work just by opening", () => {
     state.sessions = [project("a", "/project/A")];
     renderAvailable("a"); open();
     expect(screen.getByRole("region", { name: "当前项目 PM Bot" })).toHaveTextContent("/project/A");
-    expect(screen.queryByRole("textbox")).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "与项目 PM 对话" })).toBeInTheDocument();
     expect(state.sendMessage).not.toHaveBeenCalled(); expect(state.createSession).not.toHaveBeenCalled();
   });
   it("ignores a stale active session and unrelated draft when selecting the current session", () => {
