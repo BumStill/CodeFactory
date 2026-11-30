@@ -57,7 +57,7 @@ export interface DispatchRequestEvent {
 
 /** 结构化失败，`code` 与原生侧稳定取值一致。 */
 export interface DispatchError {
-  code: "invalid_request" | "denied" | "not_found" | "delivery_failed" | "internal";
+  code: "invalid_request" | "denied" | "not_found" | "delivery_failed" | "approval_no_longer_pending" | "internal";
   message: string;
 }
 
@@ -338,13 +338,26 @@ export async function applyDispatchRequest(
         result = await handlers.cleanBuildCache();
         break;
       case "resolve_approval": {
+        const approvalId = requiredString(body.approval_id, "approval_id");
+        const approve = requiredDeliveryBoolean(body.approve, "approve");
+        const note = optionalPermissionNote(body.note);
+        const pending = await handlers.listApprovals();
+        if (!pending.some((approval) => approval.approvalId === approvalId)) {
+          return {
+            ok: false,
+            error: {
+              code: "approval_no_longer_pending",
+              message: "该审批已不再等待处理；迟到的决定未被接受，操作没有执行。",
+            },
+          };
+        }
         result = await handlers.resolveApproval({
-          approvalId: requiredString(body.approval_id, "approval_id"),
+          approvalId,
           // 审批永远是一条一条来的：这里只是把"批"或"拒"原样转达，
           // 从不做批量放行，也不把高危操作变成默认通过。
-          approve: requiredDeliveryBoolean(body.approve, "approve"),
+          approve,
           // M265：拒绝时附的那句理由跟判定一起走；空白等于没写。
-          note: optionalPermissionNote(body.note),
+          note,
         });
         break;
       }

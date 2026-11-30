@@ -243,10 +243,31 @@ describe("本地派单入口的前端路由", () => {
     const resolve = vi.fn(async () => ({}));
     const outcome = await applyDispatchRequest(
       request("resolve_approval", { approval_id: "a-1", approve: false }),
-      { ...handlers, resolveApproval: resolve },
+      {
+        ...handlers,
+        listApprovals: vi.fn(async () => [{ approvalId: "a-1", toolName: "bash", sessionId: "s-1" }]),
+        resolveApproval: resolve,
+      },
     );
     expect(outcome.ok).toBe(true);
     expect(resolve).toHaveBeenCalledWith({ approvalId: "a-1", approve: false });
+  });
+
+  it("M303：通道关闭后的迟到批准返回明确错误且不调用审批处理器", async () => {
+    const handlers = stubHandlers();
+    const resolve = vi.fn(async () => ({}));
+    const outcome = await applyDispatchRequest(
+      request("resolve_approval", { approval_id: "expired-a-1", approve: true }),
+      { ...handlers, listApprovals: vi.fn(async () => []), resolveApproval: resolve },
+    );
+    expect(outcome).toEqual({
+      ok: false,
+      error: {
+        code: "approval_no_longer_pending",
+        message: "该审批已不再等待处理；迟到的决定未被接受，操作没有执行。",
+      },
+    });
+    expect(resolve).not.toHaveBeenCalled();
   });
 
   it("未知动作被拒绝而不是猜一个最接近的动作", async () => {

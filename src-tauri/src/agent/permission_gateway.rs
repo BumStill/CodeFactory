@@ -770,6 +770,41 @@ impl DesktopPermissionGateway {
             .as_ref()
             .map(|intent| intent.intent_id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+        if let Some(intent) = durable_intent.as_ref() {
+            let process_instance = crate::agent::objective::current_process_instance();
+            let liveness_deadline = expires_at
+                .saturating_add(
+                    (PERMISSION_LATE_WAIT.as_millis() as i64).max(90_000),
+                )
+                .saturating_add(crate::commands::liveness::LIVENESS_SUPERVISOR_INTERVAL_MS);
+            if let Err(error) = crate::commands::liveness_store::claim_owner(
+                &self.db,
+                &intent.session_id,
+                Some(&intent.scope.objective_id),
+                self.root_turn_id.as_deref(),
+                &crate::commands::liveness::LivenessOwner {
+                    kind: crate::commands::liveness::LivenessOwnerKind::Permission,
+                    owner_id: intent_id.clone(),
+                    heartbeat_at: now,
+                    deadline_at: liveness_deadline,
+                    not_before_at: None,
+                    channel_alive: Some(true),
+                    display_summary: format!("等待你批准：{}", tc.function.name),
+                },
+                "permission_waiting",
+                Some(process_instance.as_str()),
+                now,
+            )
+            .await
+            {
+                tracing::error!(%error, intent_id, "permission liveness handoff failed");
+                return PermissionOutcome::Deny(PermissionDenial {
+                    content: "审批等待无法登记为当前推进者；操作未执行，系统自动重试/自愈。".into(),
+                    reason: PermissionDenialReason::ChannelClosed,
+                    duration_ms: 0,
+                });
+            }
+        }
         let (sender, mut receiver) = tokio::sync::oneshot::channel();
         // M281 R1: a slot whose receiver is already gone belongs to a wait that
         // was torn down (app restart, cancelled run, recovery takeover). It can
@@ -923,7 +958,7 @@ impl DesktopPermissionGateway {
                 )
                 .await;
                 PermissionOutcome::Deny(PermissionDenial {
-                content: "No one answered this permission request before it expired, so it was recorded as not answered — that is not a user denial. The requested action was not executed; do not substitute another source as equivalent evidence.".to_string(),
+                content: "审批已过期：在有效期内没有收到答复。这不是用户拒绝；请求的操作未执行，原任务将由系统自动重试/自愈继续。".to_string(),
                 reason: PermissionDenialReason::TimedOut,
                 duration_ms,
             })
@@ -1386,6 +1421,10 @@ mod tests {
         .await
         .unwrap();
         sqlx::raw_sql(include_str!("../../migrations/0010_permission_intents.sql"))
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0027_session_liveness.sql"))
             .execute(&db)
             .await
             .unwrap();
@@ -4262,5 +4301,68 @@ mod tests {
             PermissionOutcome::Allow,
             "M281 R1: a retry must adopt the dead slot and ask again instead of denying with ChannelClosed"
         );
+    }
+
+    /// M303 R1/R2: the exact field timeline waits longer than the old model
+    /// lease. Admission must hand liveness ownership to the durable approval
+    /// before the prompt is answerable, so a supervisor pass at +90 seconds
+    /// cannot take over the model or close the response channel. The same
+    /// approval remains consumable exactly once.
+    #[tokio::test]
+    async fn m303_pending_approval_preempts_model_liveness_until_decided() {
+        let gateway = durable_test_gateway().await;
+        let (tool_call, args) = browser_call("m303-long-approval", "click");
+        let waiting_gateway = gateway.clone();
+        let waiting = tokio::spawn(async move {
+            waiting_gateway.authorize(&tool_call, &args, None).await
+        });
+        let intent = wait_for_durable_intent(&gateway).await;
+
+        let (owner_kind, owner_id, deadline_at): (String, String, i64) = sqlx::query_as(
+            "SELECT owner_kind,owner_id,deadline_at FROM session_liveness_leases WHERE session_id=? AND status='active'",
+        )
+        .bind(&intent.session_id)
+        .fetch_one(&gateway.db)
+        .await
+        .expect("M303 R1: approval admission must atomically publish a liveness owner");
+        assert_eq!(owner_kind, "permission");
+        assert_eq!(owner_id, intent.intent_id);
+        assert!(
+            deadline_at >= intent.expires_at + 30_000,
+            "M303 R1: approval lease must cover a 90 second wait plus supervision margin"
+        );
+
+        let recoveries = crate::commands::liveness_store::scan_liveness_violations(
+            &gateway.db,
+            intent.expires_at + 30_000,
+        )
+        .await
+        .unwrap();
+        assert!(recoveries.is_empty(), "a live approval is a legal owner");
+        let model_deadlines: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM session_liveness_events WHERE session_id=? AND owner_kind='model' AND violation_kind='deadline_exceeded'",
+        )
+        .bind(&intent.session_id)
+        .fetch_one(&gateway.db)
+        .await
+        .unwrap();
+        assert_eq!(model_deadlines, 0);
+
+        let sender = gateway
+            .pending_permissions
+            .lock()
+            .await
+            .remove(&intent.intent_id)
+            .expect("the liveness pass must not close the approval channel");
+        PermissionIntentStore::new(gateway.db.clone())
+            .record_user_response(
+                &intent.prompt_key(),
+                PermissionPromptResponse::Allow,
+                chrono::Utc::now().timestamp_millis(),
+            )
+            .await
+            .unwrap();
+        sender.send(allow()).unwrap();
+        assert_eq!(waiting.await.unwrap(), PermissionOutcome::Allow);
     }
 }

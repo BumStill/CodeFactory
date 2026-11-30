@@ -19,7 +19,9 @@ function handlers(
     setModel: vi.fn(),
     switchSession: vi.fn(),
     stop: vi.fn(),
-    listApprovals: vi.fn(async () => []),
+    listApprovals: vi.fn(async () => [
+      { approvalId: "intent-1", toolName: "bash", sessionId: "session-1" },
+    ]),
     resolveApproval,
   } as unknown as DispatchHandlers;
 }
