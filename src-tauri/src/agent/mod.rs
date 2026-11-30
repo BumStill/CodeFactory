@@ -1640,7 +1640,15 @@ impl AgentLoop {
         // `Done` only settles the transport turn. The caller must feed this
         // typed outcome into the Objective control plane before it may project
         // a business completion or a durable system-owned continuation.
-        Ok(codefactory_agent_loop::run::run_agent_loop(inputs, config, svc).await?)
+        // M286/M298 Windows: the unattended worker starts on a 1 MiB main
+        // thread. Heap-allocate the entire shared loop future at the desktop
+        // adapter boundary; boxing only its nested provider call is too late,
+        // because constructing this outer future already embeds the routed
+        // retry state machine and can overflow before phase one is observable.
+        Ok(Box::pin(codefactory_agent_loop::run::run_agent_loop(
+            inputs, config, svc,
+        ))
+        .await?)
     }
 
     /// OpenAI/ChatGPT: compress history, recover transient overloads, expandable window.
