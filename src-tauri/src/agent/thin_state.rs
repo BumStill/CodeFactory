@@ -101,6 +101,23 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// PM-1c R1/R3: derive the PM ledger outcome from the durable thin-state
+/// fields. Cancellation is an explicit protocol prefix; technical failures
+/// carry a signature/streak. A plain ended state is the successful case.
+pub(crate) fn worker_outcome_status(
+    reason: Option<&str>,
+    failure_signature: Option<&str>,
+    consecutive_failures: i64,
+) -> &'static str {
+    if reason.is_some_and(|value| value.starts_with("cancelled")) {
+        "blocked"
+    } else if failure_signature.is_some() || consecutive_failures > 0 {
+        "failed"
+    } else {
+        "done"
+    }
+}
+
 /// R2/R3: one completion rule. External work with a wake source waits; external
 /// work without one, or a wait on someone who is not the user, asks the user.
 pub fn after_final(need: WaitNeed, outcome_location: &str) -> ThinState {
@@ -254,7 +271,11 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
         crate::commands::pm_runtime::worker_transition(
             db,
             session_id,
-            "done",
+            worker_outcome_status(
+                state.reason.as_deref(),
+                state.failure_signature.as_deref(),
+                state.consecutive_failures,
+            ),
             state.reason.as_deref(),
         )
         .await

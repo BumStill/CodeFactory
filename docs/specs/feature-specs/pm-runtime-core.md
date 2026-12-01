@@ -68,3 +68,21 @@ PR #1122 合并后的独立审计发现：PM 台账与工具骨架已经存在�
 
 ### 后续边界
 本修复不扩展 PM-2 审批代理、PM-3 交付把关或 PM-4 风险决策/非软件项目能力。发版安装后的真实应用验收由编排方按任务流程 §8 分工完成。
+
+## PM-1c：工作会话终态按真实结果结算（PR #1126 审计遗留）
+
+### 背景
+PR #1126 在 `thin_state::save` 里对所有 `state==Ended` 一律调用 `worker_transition(.., "done", reason)`。
+但 Ended 的原因包含失败与取消：`ThinState` 中「同一个技术失败连续 N 次」、`cancelled*`（用户/PM 停止）、恢复耗尽等。
+结果：失败的工作项被记成 done，不产生待决事项，PM 直接补位下一项——PM 以为做完了，用户看不到失败。
+规格 PM-1b R1 要求「结束 / 失败 / 阻塞」三种都结算，本次只实现了结束。
+
+### 需求
+- R1：Ended 写入时按结果映射：正常完成 → done；`cancelled*` → blocked（保留 pm_stop_worker 已写的 blocked，不覆盖）；技术失败/恢复耗尽/其它非成功终态 → failed。判定依据用 ThinState 已有的结构化字段（failure_signature、consecutive_failures、outcome_location 等）优先，不得靠中文原因文案的关键词匹配；若现有字段不足以区分，新增结构化 outcome 字段并在各 Ended 构造处写入。
+- R2：failed/blocked 必须产生 pending decision 并唤醒 PM（现有 worker_transition 逻辑已有，确保走到）。
+- R3：启动 reconcile_runtime 使用同一映射，不再硬编码 "done"。
+- R4：测试：三种终态各一条，用真实 `thin_state::save` 入口写入，断言台账状态、decision、PM 唤醒消息内容中的 status。先红后绿。
+- R5：非 PM 工作会话（无 pm_work_items 行）行为不变。
+
+### 不做
+- 不改 PM 入口 UI；不改调度策略。
