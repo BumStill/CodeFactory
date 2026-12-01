@@ -242,6 +242,24 @@ pub fn definitions_for_capability(
         .collect()
 }
 
+pub async fn definitions_for_session(
+    db: &sqlx::SqlitePool,
+    session_id: &str,
+    model_has_vision: bool,
+) -> crate::errors::Result<Vec<crate::openrouter::types::ToolDefinition>> {
+    let is_pm = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sessions WHERE id=? AND kind='project_pm'",
+    )
+    .bind(session_id)
+    .fetch_one(db)
+    .await?
+        == 1;
+    Ok(definitions_for_capability(model_has_vision)
+        .into_iter()
+        .filter(|definition| is_pm || !definition.function.name.starts_with("pm_"))
+        .collect())
+}
+
 pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     match name {
         "read_file" => read::execute(args, ctx).await,

@@ -2068,6 +2068,12 @@ pub fn run() {
             startup_recovery::record(&data_dir, "merged-settlement", "started", std::time::Duration::ZERO);
             tauri::async_runtime::block_on(agent::thin_derive::settle_merged_sessions(&objective_pool))?;
             startup_recovery::record(&data_dir, "merged-settlement", "completed", stage_started.elapsed());
+            let reconciled_pm_workers = tauri::async_runtime::block_on(
+                commands::pm_runtime::reconcile_runtime(&objective_pool),
+            )?;
+            if reconciled_pm_workers > 0 {
+                tracing::info!(count = reconciled_pm_workers, "startup: terminal PM workers settled and their PM sessions were woken");
+            }
             crate::agent::background_tasks::start_runtime(app.clone());
             // 阶段 2 P0/R2: thin sessions are heartbeat-only, so a row left
             // `running` by a prior process (install restart) has no executor
