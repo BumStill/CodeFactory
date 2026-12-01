@@ -289,9 +289,17 @@ pub async fn worker_status(db:&SqlitePool,pm:&str,item_id:&str)->Result<WorkerSt
 
 pub async fn reconcile_runtime(db:&SqlitePool)->Result<usize,AppError>{
     ensure_schema(db).await?; crate::agent::thin_state::ensure(db).await?;
-    let rows=sqlx::query("SELECT item.worker_session_id,state.state,state.reason FROM pm_work_items item JOIN thin_session_state state ON state.session_id=item.worker_session_id WHERE item.status='running' AND state.state='ended'").fetch_all(db).await?;
+    let rows=sqlx::query("SELECT item.worker_session_id,state.reason,state.failure_signature,state.consecutive_failures FROM pm_work_items item JOIN thin_session_state state ON state.session_id=item.worker_session_id WHERE item.status='running' AND state.state='ended'").fetch_all(db).await?;
     let mut count=0;
-    for row in rows { let worker:String=row.get("worker_session_id"); let reason:Option<String>=row.get("reason"); worker_transition(db,&worker,"done",reason.as_deref()).await?; count+=1; }
+    for row in rows {
+        let worker:String=row.get("worker_session_id");
+        let reason:Option<String>=row.get("reason");
+        let failure_signature:Option<String>=row.get("failure_signature");
+        let consecutive_failures:i64=row.get("consecutive_failures");
+        let status=crate::agent::thin_state::worker_outcome_status(reason.as_deref(),failure_signature.as_deref(),consecutive_failures);
+        worker_transition(db,&worker,status,reason.as_deref()).await?;
+        count+=1;
+    }
     Ok(count)
 }
 
@@ -340,6 +348,55 @@ mod tests {
         assert_eq!(status.ci_summary,None);
         let queued:i64=sqlx::query_scalar("SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id=? AND status='queued'").bind(&pm.session_id).fetch_one(&db).await.unwrap();
         assert_eq!(queued,1,"terminal worker must wake its PM with one durable message");
+    }
+    #[tokio::test] async fn pm1c_thin_state_save_maps_terminal_outcomes_and_wakes_pm(){
+        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let pm=ensure_project_pm(&db,"/synthetic/pm1c","model-a","standard",3).await.unwrap();
+        let cases=[
+            ("completed",crate::agent::thin_state::ThinState::ended("synthetic completed","fixture"),"done",false),
+            ("cancelled",crate::agent::thin_state::ThinState::ended("cancelled: synthetic stop","fixture"),"blocked",true),
+            ("failed",crate::agent::thin_state::after_failure(crate::agent::thin_state::FAILURE_LIMIT,"synthetic_failure_signature"),"failed",true),
+        ];
+        for (key,state,expected_status,expects_decision) in cases {
+            let item=create_work_item(&db,&pm.session_id,key,key,Some("Synthetic requirement"),None,1).await.unwrap();
+            let worker=start_worker(&db,&pm.session_id,&item.id,&format!("worker-{key}"),None).await.unwrap();
+            crate::agent::thin_state::save(&db,&worker.worker_session_id,&state).await.unwrap();
+            let ledger:String=sqlx::query_scalar("SELECT status FROM pm_work_items WHERE id=?").bind(&item.id).fetch_one(&db).await.unwrap();
+            assert_eq!(ledger,expected_status,"{key} terminal state must preserve its real outcome");
+            let decisions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pm_decisions WHERE work_item_id=? AND status='pending'").bind(&item.id).fetch_one(&db).await.unwrap();
+            assert_eq!(decisions,i64::from(expects_decision),"{key} decision count");
+            let wake:String=sqlx::query_scalar("SELECT content FROM queued_dispatch_messages WHERE session_id=? AND content LIKE '%pm_worker_transition%' AND content LIKE ? ORDER BY created_at DESC,id DESC LIMIT 1")
+                .bind(&pm.session_id).bind(format!("%\"status\":\"{expected_status}\"%"))
+                .fetch_one(&db).await.unwrap();
+            let payload:serde_json::Value=serde_json::from_str(&wake).unwrap();
+            assert_eq!(payload["status"],expected_status,"{key} PM wake payload status");
+        }
+    }
+    #[tokio::test] async fn pm1c_reconcile_runtime_reuses_terminal_outcome_mapping(){
+        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let pm=ensure_project_pm(&db,"/synthetic/pm1c-reconcile","model-a","standard",1).await.unwrap();
+        let item=create_work_item(&db,&pm.session_id,"reconcile-failed","reconcile-failed",Some("Synthetic requirement"),None,1).await.unwrap();
+        let worker=start_worker(&db,&pm.session_id,&item.id,"reconcile-worker",None).await.unwrap();
+        crate::agent::thin_state::ensure(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,outcome_location,failure_signature,consecutive_failures,updated_at) VALUES(?,'ended','synthetic exhausted recovery','fixture','synthetic_failure_signature',3,?)")
+            .bind(&worker.worker_session_id).bind(now_ms()).execute(&db).await.unwrap();
+        assert_eq!(reconcile_runtime(&db).await.unwrap(),1);
+        let ledger:String=sqlx::query_scalar("SELECT status FROM pm_work_items WHERE id=?").bind(&item.id).fetch_one(&db).await.unwrap();
+        let decisions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pm_decisions WHERE work_item_id=? AND status='pending'").bind(&item.id).fetch_one(&db).await.unwrap();
+        let wake:String=sqlx::query_scalar("SELECT content FROM queued_dispatch_messages WHERE session_id=? AND content LIKE '%\"status\":\"failed\"%' ORDER BY created_at DESC,id DESC LIMIT 1").bind(&pm.session_id).fetch_one(&db).await.unwrap();
+        let payload:serde_json::Value=serde_json::from_str(&wake).unwrap();
+        assert_eq!(ledger,"failed");
+        assert_eq!(decisions,1);
+        assert_eq!(payload["status"],"failed");
+    }
+    #[tokio::test] async fn pm1c_non_pm_terminal_save_remains_a_noop_for_the_pm_ledger(){
+        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        ensure_schema(&db).await.unwrap();
+        crate::agent::thin_state::save(&db,"ordinary-session",&crate::agent::thin_state::after_failure(crate::agent::thin_state::FAILURE_LIMIT,"synthetic_failure_signature")).await.unwrap();
+        let items:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pm_work_items").fetch_one(&db).await.unwrap();
+        let decisions:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pm_decisions").fetch_one(&db).await.unwrap();
+        let wakes:i64=sqlx::query_scalar("SELECT COUNT(*) FROM queued_dispatch_messages").fetch_one(&db).await.unwrap();
+        assert_eq!((items,decisions,wakes),(0,0,0));
     }
     #[tokio::test] async fn pm_stop_worker_sets_a_durable_stop_and_preserves_blocked_ledger_state(){
         let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
