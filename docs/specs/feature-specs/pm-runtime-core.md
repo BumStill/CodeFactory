@@ -32,3 +32,39 @@
 
 ## 验收（发版后编排方真机）
 在 CodeFactory 项目上：编排方用 `pm_send` 给 PM 两个工作项 → PM 自己开 2 个工作会话并推进；编排方用 `pm_status` 看到台账与会话状态；重启 app 后恢复；侧栏出现可用的 PM 入口与页面。
+
+## PM-1b：运行时接线与真实入口修复
+
+### 背景
+PR #1122 合并后的独立审计发现：PM 台账与工具骨架已经存在，但工作会话终态没有从产品运行时接入 `worker_transition`，PM 工具对所有会话可见，停止工具只改台账而不停止会话，状态快照缺少运行监督字段，重启恢复也没有结算已结束工作会话。因此 PM 入口必须继续按 M300 隐藏，直到以下要求全部具备可执行证据。
+
+### Requirements Traceability
+| Req ID | 要求 | 最低证据 |
+| --- | --- | --- |
+| PM1B-R1 | 工作会话终态或阻塞（`thin_session_state` ended/failed、Objective 结算、等待审批超过阈值、PR 合并）由产品代码自动调用 `worker_transition`；PM 会话作为 M287 推进者收到结构化系统消息，并自动 `schedule_next`。 | synthetic 真实入口走完工作会话结束、PM 唤醒和第 3 项启动；字段级断言台账与队列。 |
+| PM1B-R2 | 六个 PM 工具只在 `kind='project_pm'` 的会话中注册到模型可见工具列表；其他会话看不到。 | 通过真实工具定义选择入口分别断言 PM 与普通会话。 |
+| PM1B-R3 | `pm_stop_worker` 复用现有停止路径真正停止工作会话，同时把台账标为 blocked 并写待决事项。 | 运行中的 synthetic 工作会话收到 durable stop，Objective/会话状态终止，台账与待决事项一致。 |
+| PM1B-R4 | `pm_worker_status` 返回工作会话状态、最近一条助手消息摘要、待审批数、关联 PR 与 CI 摘要；复用现有 PR 状态，不新增轮询。 | 工具真实执行结果的字段级断言，覆盖无 PR 与有缓存 PR 状态。 |
+| PM1B-R5 | 重启恢复时，PM 与运行中工作会话进入 M287/M291 恢复；台账 running 但工作会话已 ended 的工作项会结算并唤醒 PM，不重复创建会话。 | 同一 synthetic DB 重建 runtime 后的幂等断言。 |
+| PM1B-R6 | 真实入口测试从 dispatch `pm_send` 开始，经 PM 回合、PM 工具调用、真实工作会话回合开始、工作会话结束、PM 被唤醒并启动第 3 项；`pm_status` 做字段级断言。 | synthetic 项目与 synthetic/mock 模型传输的集成测试，不以手动调用 `worker_transition` 代替入口。 |
+| PM1B-R7 | PM 入口继续遵循 M300 隐藏规则，运行时可用判断读取 R1–R6 接线后的真实能力，不使用常量。 | 前端 headless 真浏览器验收：能力未就绪时隐藏，完整能力就绪时显示。 |
+
+### Primary User Path
+编排方通过 `pm_send` 给项目 PM 交付工作 → PM 用仅自己可见的工具创建并调度工作会话 → 工作会话真实开始执行 → 工作会话结束或阻塞后系统自动结算并唤醒 PM → PM 自动补位下一项 → `pm_status` 返回台账、会话、审批、PR 与 CI 的一致快照 → 重启后继续推进且不重复创建。
+
+### Applicable Harnesses
+- Spec Harness：本节 PM1B-R1..R7 与测试逐条映射。
+- Compatibility Harness：覆盖既有 PM DB、M287/M291 恢复、M293 终态一致性。
+- Observation Harness：结构化 PM 唤醒事件、工作会话状态、待审批与 PR/CI 摘要。
+- AI Collaboration Harness：synthetic 模型运输证明真实 agent/tool route，不把手工函数调用当入口。
+
+### 测试矩阵
+- 正常路径：3 项、并发 2；先开 2 项，一项结束后 PM 被唤醒并开第 3 项。
+- 失败路径：工作会话 failed/blocked、审批超时或紧急停止；台账结算并产生待决事项。
+- 权限路径：普通会话不可见 PM 工具；PM 会话可见且工作会话权限不越权。
+- 状态路径：`pm_worker_status` 返回会话状态、最近助手消息、待审批、PR 与 CI 摘要。
+- 恢复路径：重启结算 running/ended 漂移，恢复队列且不重复建 PM 或工作会话。
+- UI 路径：真实能力未完整接线时入口隐藏；完整接线后显示，且不暴露内部机制词汇。
+
+### 后续边界
+本修复不扩展 PM-2 审批代理、PM-3 交付把关或 PM-4 风险决策/非软件项目能力。发版安装后的真实应用验收由编排方按任务流程 §8 分工完成。
