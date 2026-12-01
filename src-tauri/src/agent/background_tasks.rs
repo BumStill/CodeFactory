@@ -2896,6 +2896,21 @@ mod tests {
         pool
     }
 
+    async fn remove_dir_all_eventually(dir: &Path) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match std::fs::remove_dir_all(dir) {
+                Ok(()) => return,
+                Err(error) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if !dir.exists() { return; }
+                    let _ = error;
+                }
+                Err(error) => panic!("failed to remove {} after bounded retries: {error}", dir.display()),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn m304_process_restart_restores_lost_background_wait_and_active_objective() {
         const CHILD: &str = "CODEFACTORY_M304_RESTART_FIXTURE";
@@ -2957,7 +2972,7 @@ mod tests {
         assert_eq!(super::super::thin_state::load(&pool, "m304").await.unwrap().unwrap().state, super::super::thin_state::SessionState::WaitingWake);
         assert_eq!(get(&pool, &task.id).await.unwrap().unwrap().wake_state, "enqueued");
         pool.close().await;
-        std::fs::remove_dir_all(dir).unwrap();
+        remove_dir_all_eventually(&dir).await;
     }
 
     #[tokio::test]
