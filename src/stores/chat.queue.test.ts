@@ -227,6 +227,69 @@ describe("chat message queue (per-session)", () => {
     );
   });
 
+  it("PM-1d: refreshes a backend-created PM session before deciding its queued target is unavailable", async () => {
+    seed({ streaming: true });
+    await useChatStore.getState().sendOrQueue("backend-created PM task");
+    const backendSession = useChatStore.getState().activeSession!;
+    useChatStore.setState({ sessions: [], activeSession: null, runtime: {} });
+
+    const installed = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((async (command: string, args?: Record<string, unknown>) => {
+      if (command === "list_sessions") return [backendSession];
+      return (installed as (c: string, a?: Record<string, unknown>) => unknown)(command, args);
+    }) as never);
+
+    await superviseQueuedDeliveryCycle();
+
+    expect(invokeMock).toHaveBeenCalledWith("list_sessions");
+    expect(invokeMock).toHaveBeenCalledWith(
+      "send_message",
+      expect.objectContaining({ sessionId: SID, content: "backend-created PM task" }),
+    );
+    expect(queuedRows()[0]).toMatchObject({ status: "delivered", failureReason: null });
+  });
+
+  it("PM-1d: loads a backend-created worker by id when the sidebar list excludes child sessions", async () => {
+    seed({ streaming: true });
+    await useChatStore.getState().sendOrQueue("backend-created worker task");
+    const backendSession = useChatStore.getState().activeSession!;
+    useChatStore.setState({ sessions: [], activeSession: null, runtime: {} });
+
+    const installed = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((async (command: string, args?: Record<string, unknown>) => {
+      if (command === "list_sessions") return [];
+      if (command === "find_session") return backendSession;
+      return (installed as (c: string, a?: Record<string, unknown>) => unknown)(command, args);
+    }) as never);
+
+    await superviseQueuedDeliveryCycle();
+
+    expect(invokeMock).toHaveBeenCalledWith("find_session", { sessionId: SID });
+    expect(invokeMock).toHaveBeenCalledWith(
+      "send_message",
+      expect.objectContaining({ sessionId: SID, content: "backend-created worker task" }),
+    );
+    expect(queuedRows()[0]).toMatchObject({ status: "delivered", failureReason: null });
+  });
+
+  it("PM-1d: keeps queued backend delivery when the session refresh bridge fails", async () => {
+    seed({ streaming: true });
+    await useChatStore.getState().sendOrQueue("retry backend PM task");
+    useChatStore.setState({ sessions: [], activeSession: null, runtime: {} });
+    const installed = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((async (command: string, args?: Record<string, unknown>) => {
+      if (command === "list_sessions") throw new Error("session bridge unavailable");
+      return (installed as (c: string, a?: Record<string, unknown>) => unknown)(command, args);
+    }) as never);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    await superviseQueuedDeliveryCycle();
+
+    expect(queuedRows()[0]).toMatchObject({ status: "queued", failureReason: null });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("rows kept"), expect.any(Error));
+    warn.mockRestore();
+  });
+
   it("M291: a deleted session keeps a visible failed queue record", async () => {
     seed({ streaming: true });
     await useChatStore.getState().sendOrQueue("cannot disappear");
