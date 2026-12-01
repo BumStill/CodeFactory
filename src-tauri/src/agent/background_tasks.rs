@@ -168,6 +168,17 @@ pub async fn ensure_schema(pool: &SqlitePool) -> sqlx::Result<()> {
     sqlx::query("CREATE INDEX IF NOT EXISTS idx_background_tasks_wake ON background_tasks(wake_state)")
         .execute(pool)
         .await?;
+    // M304/R4：后台任务时间与应用其余持久状态统一使用 epoch milliseconds。
+    // 旧版本曾写入秒值，启动时幂等归一化，避免 UI 显示到 1970 年并修复
+    // liveness deadline 的单位比较。
+    sqlx::query(
+        "UPDATE background_tasks
+            SET created_at=created_at*1000,
+                finished_at=CASE WHEN finished_at IS NULL THEN NULL ELSE finished_at*1000 END
+          WHERE created_at>0 AND created_at<100000000000",
+    )
+    .execute(pool)
+    .await?;
     // R2：定时唤醒表同属本模块 schema，旧库启动时一并补齐（Compatibility）。
     ensure_wakeup_schema(pool).await?;
     Ok(())
@@ -275,7 +286,7 @@ async fn settle(
     exit_code: Option<i32>,
     notify: bool,
 ) -> bool {
-    let now = now_secs();
+    let now = now_millis();
     let wake_state = if notify { "pending" } else { "none" };
     let result = sqlx::query(
         "UPDATE background_tasks
@@ -326,7 +337,7 @@ fn status_sentence(task: &BackgroundTask) -> String {
         },
         TaskStatus::TimedOut => format!("超时（{} 秒上限已到，进程树已结束）", task.timeout_sec),
         TaskStatus::Stopped => "被停止".to_string(),
-        TaskStatus::Lost => "无法确认结果（重启后找不到对应进程）".to_string(),
+        TaskStatus::Lost => "后台任务因应用重启中断，请核对事实后继续（原进程已丢失，无法确认结果）".to_string(),
         TaskStatus::Running => "仍在运行".to_string(),
     }
 }
@@ -358,6 +369,13 @@ fn now_secs() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as i64)
         .unwrap_or(0)
 }
 
@@ -528,7 +546,7 @@ pub async fn start(pool: &SqlitePool, request: StartRequest) -> Result<Started, 
     let output_path = request.output_dir.join(format!("{id}.log"));
     let output_file = std::fs::File::create(&output_path).map_err(|error| error.to_string())?;
     let cwd_text = request.cwd.to_string_lossy().to_string();
-    let created_at = now_secs();
+    let created_at = now_millis();
 
     // 先落库再 spawn：进程存在时一定有记录。
     sqlx::query(
@@ -703,6 +721,82 @@ fn verdict_for(task: &BackgroundTask) -> Verdict {
     }
 }
 
+async fn settle_restart_lost(pool: &SqlitePool, task: &BackgroundTask) -> Result<bool, String> {
+    let now = now_millis();
+    let mut tx = crate::storage::db::begin_write(pool).await.map_err(|error| error.to_string())?;
+    let done = sqlx::query(
+        "UPDATE background_tasks SET status='lost',exit_code=NULL,finished_at=?,wake_state='pending'
+          WHERE id=? AND status='running'",
+    )
+    .bind(now)
+    .bind(&task.id)
+    .execute(&mut *tx)
+    .await
+    .map_err(|error| error.to_string())?;
+    if done.rows_affected() != 1 {
+        tx.rollback().await.map_err(|error| error.to_string())?;
+        return Ok(false);
+    }
+    if task.wake_state != "none" {
+        let detail = serde_json::json!({
+            "actor": "startup_recovery",
+            "reason": "application_restart",
+            "background_task_id": task.id,
+            "prior_wake_state": task.wake_state,
+        }).to_string();
+        if let Some(root_turn_id) = task.root_turn_id.as_deref() {
+            let objective_id: Option<String> = sqlx::query_scalar(
+                "SELECT objective_id FROM chat_turn_state WHERE root_turn_id=? AND session_id=?",
+            )
+            .bind(root_turn_id)
+            .bind(&task.session_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| error.to_string())?
+            .flatten();
+            if let Some(objective_id) = objective_id {
+                sqlx::query(
+                    "UPDATE objectives SET status='active',revision=revision+1,completed_at=NULL,updated_at=?
+                      WHERE id=? AND status NOT IN ('completed','cancelled','failed')",
+                )
+                .bind(now)
+                .bind(&objective_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+                sqlx::query(
+                    "INSERT INTO objective_events
+                     (id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
+                     SELECT ?,id,revision,'background_restart_recovery',status,decision_type,domain,NULL,?,?
+                       FROM objectives WHERE id=? AND status='active'",
+                )
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(&detail)
+                .bind(now)
+                .bind(&objective_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|error| error.to_string())?;
+            }
+        }
+        sqlx::query(
+            "UPDATE thin_session_state
+                SET state='waiting_wake',reason=?,waiting_for=?,wake_source=?,question=NULL,updated_at=?
+              WHERE session_id=? AND state='ended'",
+        )
+        .bind("后台任务因应用重启中断；系统自动重试/自愈，将核对事实后继续")
+        .bind("核对中断的后台任务及外部条件")
+        .bind(format!("pending background recovery：{}", task.id))
+        .bind(now)
+        .bind(&task.session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|error| error.to_string())?;
+    }
+    tx.commit().await.map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
 /// D4：启动对账。幂等——重复执行只做"running → 终态"的单向转换。
 pub async fn reconcile(pool: &SqlitePool) -> Result<ReconcileReport, String> {
     ensure_schema(pool).await.map_err(|error| error.to_string())?;
@@ -715,12 +809,12 @@ pub async fn reconcile(pool: &SqlitePool) -> Result<ReconcileReport, String> {
             }
             Verdict::Dead => {
                 // M168/R1：输出文件不是退出收据，重启后已死进程按 lost 结算。
-                if settle(pool, &task.id, TaskStatus::Lost, None, true).await {
+                if settle_restart_lost(pool, &task).await? {
                     report.lost += 1;
                 }
             }
             Verdict::Unknown => {
-                if settle(pool, &task.id, TaskStatus::Lost, None, true).await {
+                if settle_restart_lost(pool, &task).await? {
                     report.lost += 1;
                 }
             }
@@ -821,8 +915,8 @@ pub trait WakeSink: Send + Sync {
 /// D2：把待投递的唤醒交给会话入队，投递成功才标记 `enqueued`，因此重启后不会重复补发。
 /// M168：统一持久投递边界。单会话准入阻塞不能永久挂起整个投递器。
 async fn deliver_wake(sink: &dyn WakeSink, session: String, text: String, due_at: i64) -> bool {
-    if now_secs().saturating_sub(due_at) >= 300 {
-        tracing::warn!(session, pending_seconds = now_secs().saturating_sub(due_at),
+    if now_millis().saturating_sub(due_at) >= 300_000 {
+        tracing::warn!(session, pending_seconds = now_millis().saturating_sub(due_at) / 1_000,
             "wake pending over five minutes; retrying immediately");
     }
     match tokio::time::timeout(Duration::from_secs(5), sink.enqueue(session.clone(), text)).await {
@@ -2790,6 +2884,93 @@ mod tests {
             .unwrap();
         ensure_schema(&pool).await.unwrap();
         pool
+    }
+
+    async fn m304_pool(dir: &Path) -> SqlitePool {
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.join("db.sqlite").to_string_lossy()
+        );
+        let pool = crate::storage::db::connect(&url).await.unwrap();
+        ensure_schema(&pool).await.unwrap();
+        pool
+    }
+
+    #[tokio::test]
+    async fn m304_process_restart_restores_lost_background_wait_and_active_objective() {
+        const CHILD: &str = "CODEFACTORY_M304_RESTART_FIXTURE";
+        if let Ok(path) = std::env::var(CHILD) {
+            let pool = m304_pool(Path::new(&path)).await;
+            super::super::thin_state::ensure(&pool).await.unwrap();
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m304','synthetic','/synthetic','model',1,1,'thin')")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('m304-root','m304','waiting','waiting',1,1)")
+                .execute(&pool).await.unwrap();
+            let objective = super::super::objective::ObjectiveStore::new(pool.clone())
+                .ensure_chat_objective("m304", "m304-root", super::super::objective::ObjectiveKind::Delivery, "delivery_receipt")
+                .await.unwrap();
+            let waiting = super::super::thin_state::ThinState {
+                state: super::super::thin_state::SessionState::WaitingWake,
+                waiting_for: Some("外部依赖".into()),
+                wake_source: Some("后台任务".into()),
+                ..super::super::thin_state::ThinState::running()
+            };
+            sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,updated_at) VALUES ('m304','waiting_wake','外部依赖','后台任务',1)")
+                .execute(&pool).await.unwrap();
+            let started = start(&pool, request("m304", Path::new(&path), "sleep 60", Some(120))).await.unwrap();
+            sqlx::query("UPDATE background_tasks SET root_turn_id='m304-root',wake_state='enqueued' WHERE id=?")
+                .bind(&started.id).execute(&pool).await.unwrap();
+            super::super::thin_state::close_objective(&pool, &objective.id, &super::super::thin_state::ThinState::ended("旧进程回合结束", "本会话记录"))
+                .await.unwrap();
+            assert_eq!(waiting.state, super::super::thin_state::SessionState::WaitingWake);
+            pool.close().await;
+            std::process::exit(0);
+        }
+
+        let dir = scratch_dir("m304-process-restart");
+        let child = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["m304_process_restart_restores_lost_background_wait_and_active_objective", "--nocapture"])
+            .env(CHILD, &dir).output();
+        let output = tokio::time::timeout(Duration::from_secs(30), child).await.unwrap().unwrap();
+        assert!(output.status.success(), "fixture process failed: {} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+
+        let pool = m304_pool(&dir).await;
+        let task = list_session(&pool, "m304").await.unwrap().pop().unwrap();
+        terminate_tree(task.pid.unwrap()).await;
+        let report = reconcile(&pool).await.unwrap();
+        assert_eq!(report.lost, 1);
+
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_pending_wakes(&pool, sink(&recorder)).await, 1);
+        let delivered = recorder.take();
+        assert_eq!(delivered.len(), 1);
+        assert!(delivered[0].1.contains("后台任务因应用重启中断，请核对事实后继续"), "{}", delivered[0].1);
+        let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE session_id='m304'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "active", "restart recovery must preserve unfinished work");
+        let event: (String, String, String) = sqlx::query_as(
+            "SELECT event_type,status,detail_json FROM objective_events WHERE objective_id=(SELECT id FROM objectives WHERE session_id='m304') ORDER BY created_at DESC LIMIT 1")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(event.0, "background_restart_recovery");
+        assert_eq!(event.1, "active");
+        assert!(event.2.contains("startup_recovery") && event.2.contains("application_restart"), "{}", event.2);
+        assert_eq!(super::super::thin_state::load(&pool, "m304").await.unwrap().unwrap().state, super::super::thin_state::SessionState::WaitingWake);
+        assert_eq!(get(&pool, &task.id).await.unwrap().unwrap().wake_state, "enqueued");
+        pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn m304_background_timestamps_are_epoch_milliseconds() {
+        let pool = memory_pool().await;
+        let dir = scratch_dir("m304-timestamps");
+        let before = chrono::Utc::now().timestamp_millis();
+        let started = start(&pool, request("m304-time", &dir, "echo done", Some(30))).await.unwrap();
+        let task = wait_terminal(&pool, &started.id, 30).await;
+        let after = chrono::Utc::now().timestamp_millis();
+        assert!((before..=after).contains(&task.created_at), "created_at={} is not epoch milliseconds", task.created_at);
+        assert!((before..=after).contains(&task.finished_at.unwrap()), "finished_at is not epoch milliseconds");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

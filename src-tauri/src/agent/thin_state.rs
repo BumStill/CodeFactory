@@ -686,14 +686,63 @@ pub(crate) async fn project_turn(db: &SqlitePool, root_turn_id: &str, state: &Th
 
 pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinState) -> sqlx::Result<()> {
     if state.state != SessionState::Ended { return Ok(()); }
-    sqlx::query(
+    // M304/R3：回合结束不等于后台等待结束。仍有可唤醒后台任务时，objective
+    // 保持 active，由启动对账或任务收据继续；不得借 legacy_orphan 静默吞掉工作。
+    let has_background_tasks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='background_tasks'",
+    ).fetch_one(db).await?;
+    if has_background_tasks > 0 {
+        let has_objective_binding: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('chat_turn_state') WHERE name='objective_id'",
+        ).fetch_one(db).await?;
+        if has_objective_binding > 0 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM background_tasks task
+                  JOIN chat_turn_state turn ON turn.session_id=task.session_id
+                 WHERE turn.objective_id=? AND task.status='running' AND task.wake_state<>'none'",
+            ).bind(objective_id).fetch_one(db).await?;
+            if waiting > 0 { return Ok(()); }
+        }
+    }
+    let at = now();
+    let has_revision: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('objectives') WHERE name='revision'",
+    ).fetch_one(db).await?;
+    let has_events: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='objective_events'",
+    ).fetch_one(db).await?;
+    if has_revision == 0 || has_events == 0 {
+        sqlx::query(
+            "UPDATE objectives SET status='legacy_orphan',
+               failure_code=NULL,failure_signature=NULL,remediation_id=NULL,
+               next_observation_at=NULL,completed_at=?,updated_at=?
+             WHERE id=? AND status NOT IN ('completed','cancelled','legacy_orphan')",
+        ).bind(at).bind(at).bind(objective_id).execute(db).await?;
+        return Ok(());
+    }
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    let changed = sqlx::query(
         // `legacy_orphan` is the only terminal status that claims no legacy
         // completion evidence. The four-state row above is the actual outcome.
-        "UPDATE objectives SET status='legacy_orphan',
+        "UPDATE objectives SET status='legacy_orphan', revision=revision+1,
            failure_code=NULL, failure_signature=NULL, remediation_id=NULL,
            next_observation_at=NULL, completed_at=?, updated_at=?
          WHERE id=? AND status NOT IN ('completed','cancelled','legacy_orphan')",
-    ).bind(now()).bind(now()).bind(objective_id).execute(db).await?;
+    ).bind(at).bind(at).bind(objective_id).execute(&mut *tx).await?;
+    if changed.rows_affected() == 1 {
+        let detail = serde_json::json!({
+            "actor": "thin_state",
+            "reason": state.reason.as_deref().unwrap_or("thin_session_ended"),
+        }).to_string();
+        sqlx::query(
+            "INSERT INTO objective_events
+             (id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
+             SELECT ?,id,revision,'status_transition',status,decision_type,domain,NULL,?,?
+               FROM objectives WHERE id=?",
+        ).bind(uuid::Uuid::new_v4().to_string()).bind(detail).bind(at).bind(objective_id)
+         .execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 
