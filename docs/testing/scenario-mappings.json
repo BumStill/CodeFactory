@@ -40,6 +40,8 @@
     { "pattern": "src-tauri/src/agent/thin.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/tools/update_plan.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/commands/queued_delivery.rs", "scenario_id": "CXD-002" },
+    { "pattern": "src-tauri/src/commands/pm_runtime.rs", "scenario_id": "CXD-002" },
+    { "pattern": "src-tauri/src/tools/pm_runtime.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/commands/mod.rs", "scenario_id": "CXD-002" },
     { "pattern": "src/lib/queuedSend.ts", "scenario_id": "CXD-002" },
     { "pattern": "src/lib/queuedDispatchTestBackend.ts", "scenario_id": "CXD-002" },
@@ -75,6 +77,7 @@
     { "pattern": "src-tauri/src/clipboard_attachments.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/tools/pptx_edit.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/tools/xlsx.rs", "scenario_id": "UI-007" },
+    { "pattern": "src-tauri/src/tools/read.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/migrations/0027_session_liveness.sql", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/liveness.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/liveness_store.rs", "scenario_id": "HLT-001" },
@@ -83,6 +86,8 @@
     { "pattern": "src-tauri/src/agent/anthropic_client.rs", "scenario_id": "HLT-001" },
     { "pattern": "src/lib/waitingReason.ts", "scenario_id": "UI-008" },
     { "pattern": "src/pages/ControlPlane/ControlPlanePage.tsx", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/src/agent/attachments.rs", "scenario_id": "UI-007" }
+    { "pattern": "src-tauri/src/agent/attachments.rs", "scenario_id": "UI-007" },
+    { "pattern": "src-tauri/src/agent/model_transport.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/agent/objective.rs", "scenario_id": "HLT-001" }
   ]
 }

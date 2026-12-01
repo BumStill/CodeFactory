@@ -1640,7 +1640,15 @@ impl AgentLoop {
         // `Done` only settles the transport turn. The caller must feed this
         // typed outcome into the Objective control plane before it may project
         // a business completion or a durable system-owned continuation.
-        Ok(codefactory_agent_loop::run::run_agent_loop(inputs, config, svc).await?)
+        // M286/M298 Windows: the unattended worker starts on a 1 MiB main
+        // thread. Heap-allocate the entire shared loop future at the desktop
+        // adapter boundary; boxing only its nested provider call is too late,
+        // because constructing this outer future already embeds the routed
+        // retry state machine and can overflow before phase one is observable.
+        Ok(Box::pin(codefactory_agent_loop::run::run_agent_loop(
+            inputs, config, svc,
+        ))
+        .await?)
     }
 
     /// OpenAI/ChatGPT: compress history, recover transient overloads, expandable window.
@@ -3186,19 +3194,51 @@ fn decide_permission(
     PermissionDecision::Ask
 }
 
-/// Simple glob matcher: supports `*` (any chars) and exact prefix matching like `bash(git *)`.
+/// Simple glob matcher: supports `*` as any sequence anywhere in the pattern,
+/// including configured command rules such as `bash(git stash*)`.
 fn glob_match(pattern: &str, input: &str) -> bool {
-    if pattern == input {
+    if pattern == "*" {
         return true;
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return input.starts_with(prefix);
+    let mut parts = pattern.split('*').peekable();
+    let mut rest = input;
+    let mut first = true;
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            first = false;
+            continue;
+        }
+        if first && !pattern.starts_with('*') {
+            let Some(stripped) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = stripped;
+        } else if let Some(index) = rest.find(part) {
+            rest = &rest[index + part.len()..];
+        } else {
+            return false;
+        }
+        first = false;
+        if parts.peek().is_none() && !pattern.ends_with('*') && !rest.is_empty() {
+            return false;
+        }
     }
-    false
+    pattern.ends_with('*') || rest.is_empty()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_glob_matches_wildcards_inside_tool_parentheses() {
+        assert!(glob_match(
+            "bash(git stash*)",
+            "bash(git stash push -- a.txt)"
+        ));
+        assert!(glob_match("bash(*stash*)", "bash(git stash list)"));
+        assert!(!glob_match("bash(git stash*)", "bash(git status)"));
+        assert!(!glob_match("bash(git stash*)", "edit_file(git stash push)"));
+    }
+
     fn durable_context_authorization(
         objective: &super::objective::ObjectiveSnapshot,
         permit: &codefactory_agent_loop::tool::MutationPermit,

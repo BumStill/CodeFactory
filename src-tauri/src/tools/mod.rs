@@ -20,6 +20,7 @@ pub mod glob;
 pub mod grep;
 pub mod knowledge;
 pub mod parallel;
+pub mod pm_runtime;
 pub mod path_sanity;
 pub mod pptx;
 pub mod pptx_edit;
@@ -185,7 +186,7 @@ impl ExecCtx {
 }
 
 pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
-    vec![
+    let mut definitions = vec![
         read::definition(),
         write::definition(),
         edit::definition(),
@@ -223,7 +224,9 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         parallel::definition(),
         update_plan::definition(),
         view_image::definition(),
-    ]
+    ];
+    definitions.extend(pm_runtime::definitions());
+    definitions
 }
 
 /// 按"当前模型是否自带视觉"裁剪工具清单。
@@ -274,6 +277,7 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "read_xlsx" => xlsx::execute_read(args, ctx).await,
         "edit_xlsx" => xlsx::execute_edit(args, ctx).await,
         "delegate_tasks" => delegate_tasks::execute(args, ctx).await,
+        "pm_create_work_item" | "pm_update_work_item" | "pm_start_worker" | "pm_message_worker" | "pm_worker_status" | "pm_stop_worker" => pm_runtime::execute(name, args, ctx).await,
         "deliver_changes" => delivery::execute(args, ctx).await,
         "sync_remote" => sync_remote::execute(args, ctx).await,
         "dispatch_parallel_tasks" => parallel::execute(args, ctx).await,

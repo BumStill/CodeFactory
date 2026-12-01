@@ -469,15 +469,10 @@ pub fn is_enforced(workspace: &Path, settings: Option<&Settings>) -> bool {
     matches!(resolve(workspace, settings), SandboxGate::Enforced(_))
 }
 
-/// R5：沙箱生效时，本地普通命令不再因为「无法用命令文字证明访问范围」
-/// 进入审批——范围由内核保证。破坏性改写与远端动作不在豁免范围内。
-pub fn covers_local_command(
-    enforced: bool,
-    destructive_rewrite: bool,
-    remote: bool,
-    outside_scope: bool,
-) -> bool {
-    enforced && !destructive_rewrite && !remote && !outside_scope
+/// M302-R2：运行时真实沙箱生效后，本地命令的文件写入范围由内核保证。
+/// destructive/text shape 不再参与准入；这里只保留沙箱状态与远端边界。
+pub fn covers_local_command(enforced: bool, remote: bool) -> bool {
+    enforced && !remote
 }
 
 /// R7：沙箱不可用时，命令仍按既有审批路径执行，但结果里必须写明这次没有沙箱，
@@ -716,26 +711,12 @@ mod tests {
         assert!(!outside_file.exists());
     }
 
-    /// R5：只有"沙箱生效 + 非破坏性改写 + 非远端"的本地命令才免审批。
+    /// M302-R2：只有真实生效的沙箱可免除本地文字证明；远端动作仍走交付裁决。
     #[test]
-    fn local_command_exemption_requires_a_live_sandbox_and_no_destructive_intent() {
-        assert!(covers_local_command(true, false, false, false));
-        assert!(
-            !covers_local_command(false, false, false, false),
-            "无沙箱必须退回审批"
-        );
-        assert!(
-            !covers_local_command(true, true, false, false),
-            "破坏性改写仍要审批"
-        );
-        assert!(
-            !covers_local_command(true, false, true, false),
-            "远端动作仍走交付裁决"
-        );
-        assert!(
-            !covers_local_command(true, false, false, true),
-            "凭据/远端写/跨 checkout 不在沙箱覆盖范围内"
-        );
+    fn local_command_exemption_requires_a_live_sandbox_and_local_action() {
+        assert!(covers_local_command(true, false));
+        assert!(!covers_local_command(false, false), "无沙箱必须退回审批");
+        assert!(!covers_local_command(true, true), "远端动作仍走交付裁决");
     }
 
     /// 沙箱覆盖不到的风险必须仍然被识别出来（否则 R5 会变成凭据外带的白名单）。
@@ -764,6 +745,25 @@ mod tests {
                 "{command} is local-write scope"
             );
         }
+    }
+
+    #[test]
+    fn m302_live_sandbox_covers_local_git_family_without_text_proof() {
+        let local_commands = [
+            "git fetch --prune origin main && git merge-base --is-ancestor origin/main HEAD && git add -A && git -c core.hooksPath=.githooks commit -m synthetic",
+            "git stash push -- tracked.txt && git merge --ff-only origin/main && git stash pop",
+            "git add tracked.txt && git commit -m synthetic",
+            "set -e\nfor f in tracked.txt; do git add \"$f\"; done\ngit commit -F - <<'MSG'\nsynthetic\nMSG",
+            "git rebase origin/main && git checkout -- tracked.txt && git reset --hard HEAD",
+        ];
+        for command in local_commands {
+            assert!(
+                covers_local_command(true, false),
+                "live sandbox must cover local command regardless of text shape: {command}"
+            );
+        }
+        assert!(!covers_local_command(false, false));
+        assert!(!covers_local_command(true, true));
     }
 
     /// R7：沙箱不可用时必须有明确、非静默的说明；生效时不产生噪音。
