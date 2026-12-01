@@ -1,7 +1,9 @@
+mod gateway;
 mod router;
 
 use codefactory_cloud_node::{ApprovalDecision, CloudNode, Config, EventEnvelope, EventKind, FeishuEvent, MemberValidity};
 use feishu_ws::{Client, Event, Handler, State};
+use gateway::FeishuHttpGateway;
 use router::FixedModelRouter;
 use serde_json::Value;
 use std::{path::PathBuf, sync::Arc};
@@ -59,12 +61,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env_file(&env_file)?;
     let router = FixedModelRouter::new(config.deepseek.clone(), config.openai.clone())?;
     let node = Arc::new(Mutex::new(CloudNode::open_with_limits(&config.data_root, &config.admin_open_id, router, &config.verification_token, config.groups_enabled, config.command_timeout, config.command_output_limit).await?));
+    let gateway = Arc::new(FeishuHttpGateway::new(config.app_id.clone(), config.app_secret.clone()).map_err(std::io::Error::other)?);
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let worker_node = node.clone();
+    let worker_gateway = gateway.clone();
     let worker = tokio::spawn(async move {
         while let Some(event) = receiver.recv().await {
             match worker_node.lock().await.handle_verified(EventEnvelope::test_signed(event)).await {
-                Ok(messages) => for message in messages { eprintln!("{{\"event\":\"feishu_outbound_ready\",\"payload\":{}}}", serde_json::to_string(&message).unwrap()); },
+                Ok(messages) => {
+                    if let Err(error) = worker_node.lock().await.deliver(worker_gateway.as_ref(), &messages).await {
+                        eprintln!("{{\"event\":\"feishu_delivery_failed\",\"error\":{}}}", serde_json::to_string(&error.to_string()).unwrap());
+                    }
+                },
                 Err(error) => eprintln!("{{\"event\":\"feishu_event_failed\",\"error\":{}}}", serde_json::to_string(&error.to_string()).unwrap()),
             }
         }

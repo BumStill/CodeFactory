@@ -90,6 +90,8 @@
     { "pattern": "src-tauri/src/agent/model_transport.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/objective.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/cloud-node/Cargo.toml", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/cloud-node/src/executor.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/cloud-node/src/gateway.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/cloud-node/src/lib.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/cloud-node/src/main.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/cloud-node/src/router.rs", "scenario_id": "HLT-001" }

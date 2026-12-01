@@ -1,10 +1,12 @@
+mod executor;
+
 use async_trait::async_trait;
 use chrono::{Duration as ChronoDuration, Utc};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Row, SqlitePool};
-use std::{path::{Path, PathBuf}, process::Stdio, time::Duration};
+use std::{path::{Path, PathBuf}, process::Stdio, sync::Arc, time::Duration};
 use thiserror::Error;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -17,6 +19,10 @@ pub enum CloudError {
     InvalidSignature,
     #[error("permission denied: {0}")]
     Permission(String),
+    #[error("gateway error: {0}")]
+    Gateway(String),
+    #[error("invalid attachment name")]
+    InvalidAttachmentName,
     #[error("provider error: {0}")]
     Provider(String),
     #[error("model quota exhausted; expected recovery {recovery}")]
@@ -126,6 +132,30 @@ impl OutboundMessage { pub fn text_to(to: &str, text: &str) -> Self { Self::Text
 #[derive(Clone, Debug)]
 pub enum ToolAction { ReadFile(PathBuf), WriteFile(PathBuf, Vec<u8>), RunCode { program: String, args: Vec<String> }, GitPush, OutboundMessage, DeleteOutside(PathBuf) }
 
+#[async_trait]
+pub trait FeishuGateway: Send + Sync {
+    async fn send(&self, message: &OutboundMessage) -> Result<(), String>;
+    async fn download_attachment(
+        &self,
+        message_id: &str,
+        file_key: &str,
+        destination: &Path,
+    ) -> Result<(), String>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedTask {
+    pub event_id: String,
+    pub open_id: String,
+    pub prompt: String,
+}
+
+/// Compile-time/runtime receipt that cloud execution is built on the shared loop crate.
+pub fn shared_loop_contract() -> &'static str {
+    let _ = std::any::TypeId::of::<codefactory_agent_loop::run::RunOutcome>();
+    "codefactory-agent-loop"
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelReply { pub text: String, pub input_tokens: u64, pub output_tokens: u64 }
 #[async_trait]
@@ -142,20 +172,20 @@ impl ModelRouter for FakeModelRouter {
     }
 }
 
-pub struct CloudNode<R: ModelRouter> { data_root: PathBuf, admin: String, db: SqlitePool, router: R, verification_secret: String, groups_enabled: bool, paused: bool, command_timeout: Duration, command_output_limit: usize }
-impl<R: ModelRouter> CloudNode<R> {
+pub struct CloudNode<R: ModelRouter + 'static> { data_root: PathBuf, admin: String, db: SqlitePool, router: Arc<tokio::sync::Mutex<R>>, verification_secret: String, groups_enabled: bool, paused: bool, command_timeout: Duration, command_output_limit: usize }
+impl<R: ModelRouter + 'static> CloudNode<R> {
     pub async fn open_with_limits(data_root: &Path, admin: &str, router: R, verification_secret: &str, groups_enabled: bool, command_timeout: Duration, command_output_limit: usize) -> Result<Self, CloudError> {
         tokio::fs::create_dir_all(data_root.join("users")).await?;
         let db_url = format!("sqlite://{}?mode=rwc", data_root.join("cloud-node.sqlite").display());
         let db = SqlitePool::connect(&db_url).await?;
         for statement in SCHEMA.split(";\n").filter(|s| !s.trim().is_empty()) { sqlx::query(statement).execute(&db).await?; }
         sqlx::query("UPDATE tasks SET state='interrupted', ended_at=CURRENT_TIMESTAMP WHERE state='running'").execute(&db).await?;
-        Ok(Self { data_root: data_root.to_path_buf(), admin: admin.into(), db, router, verification_secret: verification_secret.into(), groups_enabled, paused: false, command_timeout, command_output_limit })
+        Ok(Self { data_root: data_root.to_path_buf(), admin: admin.into(), db, router: Arc::new(tokio::sync::Mutex::new(router)), verification_secret: verification_secret.into(), groups_enabled, paused: false, command_timeout, command_output_limit })
     }
     pub async fn open(data_root: &Path, admin: &str, router: R, verification_secret: &str, groups_enabled: bool) -> Result<Self, CloudError> { Self::open_with_limits(data_root, admin, router, verification_secret, groups_enabled, Duration::from_secs(120), 1_000_000).await }
     pub async fn open_for_test(data_root: &Path, admin: &str, router: R) -> Result<Self, CloudError> { Self::open(data_root, admin, router, "test-secret", false).await }
     pub fn data_root(&self) -> &Path { &self.data_root }
-    pub fn model_mut(&mut self) -> &mut R { &mut self.router }
+    pub async fn set_model_exhausted_for_test(&self, exhausted: bool) where R: std::any::Any { if let Some(router) = (&mut *self.router.lock().await as &mut dyn std::any::Any).downcast_mut::<FakeModelRouter>() { router.exhausted = exhausted; } }
     pub async fn handle_verified(&mut self, envelope: EventEnvelope) -> Result<Vec<OutboundMessage>, CloudError> {
         let event = envelope.verify(&self.verification_secret)?;
         if sqlx::query("INSERT OR IGNORE INTO processed_events(event_id) VALUES(?)").bind(&event.event_id).execute(&self.db).await?.rows_affected() == 0 { return Ok(vec![]); }
@@ -206,10 +236,11 @@ impl<R: ModelRouter> CloudNode<R> {
         sqlx::query("INSERT INTO tasks(event_id, open_id, state) VALUES(?,?,'running')").bind(id).bind(user).execute(&self.db).await?;
         sqlx::query("INSERT INTO sessions(open_id, conversation_key) VALUES(?,?) ON CONFLICT(open_id,conversation_key) DO NOTHING").bind(user).bind(user).execute(&self.db).await?;
         self.audit("task_start", user, id).await?;
-        let result = self.router.complete(text).await;
+        let workspace = self.workspace_for(user).await?;
+        let result = executor::execute(self.router.clone(), user, workspace, text).await;
         sqlx::query("INSERT INTO usage_daily(open_id,day,requests) VALUES(?,date('now'),1) ON CONFLICT(open_id,day) DO UPDATE SET requests=requests+1").bind(user).execute(&self.db).await?;
         match result {
-            Ok(reply) => { sqlx::query("UPDATE tasks SET state='completed', ended_at=CURRENT_TIMESTAMP WHERE event_id=?").bind(id).execute(&self.db).await?; self.audit("task_end", user, id).await?; Ok(vec![OutboundMessage::text_to(user, &reply.text)]) }
+            Ok(reply) => { sqlx::query("UPDATE tasks SET state='completed', ended_at=CURRENT_TIMESTAMP WHERE event_id=?").bind(id).execute(&self.db).await?; self.audit("task_end", user, id).await?; Ok(vec![OutboundMessage::text_to(user, &reply)]) }
             Err(CloudError::QuotaExhausted { recovery }) => { sqlx::query("UPDATE tasks SET state='quota_exhausted', ended_at=CURRENT_TIMESTAMP WHERE event_id=?").bind(id).execute(&self.db).await?; Ok(vec![OutboundMessage::text_to(user, &format!("The shared service allowance is used up and is expected to recover at {recovery}. This task has ended."))]) }
             Err(error) => { sqlx::query("UPDATE tasks SET state='failed', ended_at=CURRENT_TIMESTAMP WHERE event_id=?").bind(id).execute(&self.db).await?; Err(error) }
         }
@@ -237,6 +268,36 @@ impl<R: ModelRouter> CloudNode<R> {
     }
     async fn refuse(&self,user:&str,detail:&str)->Result<(),CloudError>{self.audit("action_refused",user,detail).await}
     async fn audit(&self,kind:&str,actor:&str,detail:&str)->Result<(),CloudError>{sqlx::query("INSERT INTO audit_events(kind,actor,detail) VALUES(?,?,?)").bind(kind).bind(actor).bind(detail).execute(&self.db).await?;Ok(())}
+    pub async fn deliver<G: FeishuGateway>(&self, gateway: &G, messages: &[OutboundMessage]) -> Result<(), CloudError> {
+        for message in messages {
+            gateway.send(message).await.map_err(CloudError::Gateway)?;
+        }
+        Ok(())
+    }
+    pub async fn download_attachment<G: FeishuGateway>(&self, gateway: &G, user: &str, message_id: &str, file_key: &str, file_name: &str) -> Result<PathBuf, CloudError> {
+        let file_name = Path::new(file_name).file_name().and_then(|name| name.to_str()).filter(|name| !name.is_empty()).ok_or(CloudError::InvalidAttachmentName)?;
+        let attachments = self.workspace_for(user).await?.join("attachments");
+        tokio::fs::create_dir_all(&attachments).await?;
+        let destination = attachments.join(file_name);
+        gateway.download_attachment(message_id, file_key, &destination).await.map_err(CloudError::Gateway)?;
+        self.audit("attachment_downloaded", user, file_name).await?;
+        Ok(destination)
+    }
+    pub async fn enqueue(&self, event_id: &str, user: &str, prompt: &str) -> Result<i64, CloudError> {
+        sqlx::query("INSERT INTO task_queue(event_id,open_id,prompt,state) VALUES(?,?,?,'queued')").bind(event_id).bind(user).bind(prompt).execute(&self.db).await?;
+        let position: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM task_queue WHERE state='queued' AND id <= (SELECT id FROM task_queue WHERE event_id=?)").bind(event_id).fetch_one(&self.db).await?;
+        self.audit("task_queued", user, &format!("{event_id}:{position}")).await?;
+        Ok(position)
+    }
+    pub async fn dequeue(&self) -> Result<Option<QueuedTask>, CloudError> {
+        let mut transaction = self.db.begin().await?;
+        let row = sqlx::query("SELECT id,event_id,open_id,prompt FROM task_queue WHERE state='queued' ORDER BY id LIMIT 1").fetch_optional(&mut *transaction).await?;
+        let Some(row) = row else { transaction.commit().await?; return Ok(None); };
+        let id: i64 = row.get("id");
+        sqlx::query("UPDATE task_queue SET state='running' WHERE id=? AND state='queued'").bind(id).execute(&mut *transaction).await?;
+        transaction.commit().await?;
+        Ok(Some(QueuedTask { event_id: row.get("event_id"), open_id: row.get("open_id"), prompt: row.get("prompt") }))
+    }
     pub async fn session_count(&self,user:&str)->Result<i64,CloudError>{Ok(sqlx::query_scalar("SELECT COUNT(*) FROM sessions WHERE open_id=?").bind(user).fetch_one(&self.db).await?)}
     pub async fn today_usage(&self,user:&str)->Result<i64,CloudError>{Ok(sqlx::query_scalar("SELECT COALESCE(SUM(requests),0) FROM usage_daily WHERE open_id=? AND day=date('now')").bind(user).fetch_one(&self.db).await?)}
     pub async fn task_state(&self,id:&str)->Result<Option<String>,CloudError>{Ok(sqlx::query_scalar("SELECT state FROM tasks WHERE event_id=?").bind(id).fetch_optional(&self.db).await?)}
@@ -246,4 +307,5 @@ impl<R: ModelRouter> CloudNode<R> {
     pub async fn audit_kinds(&self)->Result<Vec<String>,CloudError>{Ok(sqlx::query_scalar("SELECT kind FROM audit_events ORDER BY id").fetch_all(&self.db).await?)}
 }
 
-const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS processed_events(event_id TEXT PRIMARY KEY);\nCREATE TABLE IF NOT EXISTS members(open_id TEXT PRIMARY KEY, active INTEGER NOT NULL, expires_at TEXT);\nCREATE TABLE IF NOT EXISTS visitor_notices(open_id TEXT NOT NULL, notified_at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY, open_id TEXT NOT NULL, conversation_key TEXT NOT NULL, UNIQUE(open_id, conversation_key));\nCREATE TABLE IF NOT EXISTS tasks(event_id TEXT PRIMARY KEY, open_id TEXT NOT NULL, state TEXT NOT NULL, ended_at TEXT);\nCREATE TABLE IF NOT EXISTS usage_daily(open_id TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL, PRIMARY KEY(open_id, day));\nCREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);\n";
+const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS processed_events(event_id TEXT PRIMARY KEY);\nCREATE TABLE IF NOT EXISTS members(open_id TEXT PRIMARY KEY, active INTEGER NOT NULL, expires_at TEXT);\nCREATE TABLE IF NOT EXISTS visitor_notices(open_id TEXT NOT NULL, notified_at TEXT NOT NULL);\nCREATE TABLE IF NOT EXISTS sessions(id INTEGER PRIMARY KEY, open_id TEXT NOT NULL, conversation_key TEXT NOT NULL, UNIQUE(open_id, conversation_key));\nCREATE TABLE IF NOT EXISTS tasks(event_id TEXT PRIMARY KEY, open_id TEXT NOT NULL, state TEXT NOT NULL, ended_at TEXT);\nCREATE TABLE IF NOT EXISTS task_queue(id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE NOT NULL, open_id TEXT NOT NULL, prompt TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+CREATE TABLE IF NOT EXISTS usage_daily(open_id TEXT NOT NULL, day TEXT NOT NULL, requests INTEGER NOT NULL, PRIMARY KEY(open_id, day));\nCREATE TABLE IF NOT EXISTS audit_events(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, actor TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);\n";
