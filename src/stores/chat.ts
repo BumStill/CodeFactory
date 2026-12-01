@@ -249,10 +249,15 @@ export function activeRuntime(s: ChatStore): SessionRuntime {
   return (id ? s.runtime[id] : undefined) ?? EMPTY_RUNTIME;
 }
 
+/** Backend-created PM workers are intentionally absent from the user sidebar.
+ * Keep an exact session only for the duration of its queued-delivery cycle so
+ * sendMessage can address it without making the child visible in `sessions`. */
+const queuedDeliverySessions = new Map<string, Session>();
+
 /** Resolve a session object by id across the active session and the list. */
 function findSession(s: ChatStore, id: string): Session | undefined {
   if (s.activeSession?.id === id) return s.activeSession;
-  return s.sessions.find((x) => x.id === id);
+  return s.sessions.find((x) => x.id === id) ?? queuedDeliverySessions.get(id);
 }
 
 function isChatRunBusyError(error: unknown): boolean {
@@ -1609,7 +1614,30 @@ export async function superviseQueuedDeliveryCycle(): Promise<void> {
   const sessionIds = await sessionsOwingDelivery(tauriQueuedSendPort);
   if (!Array.isArray(sessionIds)) return;
   for (const sessionId of sessionIds) {
-    const session = findSession(useChatStore.getState(), sessionId);
+    let session = findSession(useChatStore.getState(), sessionId);
+    if (!session) {
+      try {
+        await useChatStore.getState().loadSessions();
+      } catch (error) {
+        // A failed refresh does not prove the durable backend session is gone.
+        // Keep the queued row for the next supervision cycle instead of
+        // converting a transient bridge failure into permanent message loss.
+        reportQueuedRecoveryFailure(sessionId, error);
+        continue;
+      }
+      session = findSession(useChatStore.getState(), sessionId);
+    }
+    if (!session) {
+      try {
+        session = (await invoke<Session | null>("find_session", { sessionId })) ?? undefined;
+      } catch (error) {
+        // `list_sessions` intentionally excludes PM worker children. The
+        // optional backend lookup returns null only for a truly absent row;
+        // bridge/database errors keep the durable message queued for retry.
+        reportQueuedRecoveryFailure(sessionId, error);
+        continue;
+      }
+    }
     if (!session) {
       await tauriQueuedSendPort.failPending(
         sessionId,
@@ -1617,10 +1645,15 @@ export async function superviseQueuedDeliveryCycle(): Promise<void> {
       );
       continue;
     }
-    await resumeQueuedDelivery(sessionId);
-    const runtime = useChatStore.getState().runtime[sessionId];
-    if (!turnInFlight(session, runtime)) {
-      await drainNextQueuedMessage(sessionId);
+    queuedDeliverySessions.set(sessionId, session);
+    try {
+      await resumeQueuedDelivery(sessionId);
+      const runtime = useChatStore.getState().runtime[sessionId];
+      if (!turnInFlight(session, runtime)) {
+        await drainNextQueuedMessage(sessionId);
+      }
+    } finally {
+      queuedDeliverySessions.delete(sessionId);
     }
   }
 }

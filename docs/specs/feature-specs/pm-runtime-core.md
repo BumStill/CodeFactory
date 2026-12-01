@@ -86,3 +86,22 @@ PR #1126 在 `thin_state::save` 里对所有 `state==Ended` 一律调用 `worker
 
 ### 不做
 - 不改 PM 入口 UI；不改调度策略。
+
+## PM-1d：后端创建的会话收不到排队消息（PM-1b 真机验收失败）
+
+### 说明
+本单原写在 PM-1c 规格里，但 PM-1c 会话开工时规格尚未补入，PR #1128 只完成了终态映射。本单单独修送达。
+
+### 问题
+真机证据（12-01 16:22，合成项目 `~/.codefactory/agent-tools/pm-accept-proj`）：
+- `pm_send` 成功返回队列 id 79c68591，PM 会话 8e41853a（`sessions.kind='project_pm'`）已建。
+- 但该队列消息 `status=failed`，`failure_reason=「session is unavailable; queued message was not delivered」`，`attempts=0`；PM 会话没有 `thin_session_state`、没有任何 messages；未产生任何工作项。
+- 写入方：`src/stores/chat.ts` `superviseQueuedDeliveryCycle` —— 队列由前端排空，`findSession` 在前端 store 找不到会话就直接 `failPending`。后端新建的 PM 会话（以及 `start_worker` 建的工作会话、`worker_transition` 发给 PM 的唤醒消息）都走这条路，因此 PM-1b 整条运行时在真实应用里不工作。PR #1126 的测试全是 `sqlite::memory:` 只断言「队列里有一行」，没断言送达。
+
+### 要求
+- R0a：后端建的会话（project_pm、PM 工作会话）发给它的排队消息必须真正送达并启动回合，不依赖该会话是否已在前端列表里；找不到会话时先刷新/加载，确实不存在才 fail。不得靠删掉 failPending 了事。
+- R0b：同族排查：所有「后端建会话 + 入队」的入口（pm_send、start_worker、message_worker、worker_transition 唤醒、headless create_and_send 若相关）列表，逐个说明送达路径。
+- R0c：验收必须在真实应用（tauri dev 或安装包）里走：pm_send 两项 → 两个工作会话真的开回合 → 一项结束后 PM 收到唤醒消息（messages 表可见）→ 台账结算。PR 写明实地走过的步骤与 DB 证据。jsdom/内存库不算。
+
+### 不做
+- 不改 PM-1c 已合并的终态映射；不改 PM 入口 UI。

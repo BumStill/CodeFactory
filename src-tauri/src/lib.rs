@@ -2383,6 +2383,7 @@ pub fn run() {
             commands::session::update_session_delivery_authorized,
             commands::session::update_session_reasoning_effort,
             commands::session::get_session,
+            commands::session::find_session,
             commands::session::delete_session,
             commands::session::update_session_model,
             commands::session::update_session_model_config,

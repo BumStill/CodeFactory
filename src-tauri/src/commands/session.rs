@@ -460,6 +460,19 @@ pub async fn get_session(
 }
 
 #[tauri::command]
+pub async fn find_session(
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<Option<Session>, AppError> {
+    let pool = state.db.read().await;
+    let session = sqlx::query_as::<_, Session>("SELECT * FROM sessions WHERE id = ?")
+        .bind(&session_id)
+        .fetch_optional(&*pool)
+        .await?;
+    Ok(session)
+}
+
+#[tauri::command]
 pub async fn delete_session(
     session_id: String,
     state: State<'_, AppState>,
