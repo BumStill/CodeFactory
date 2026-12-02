@@ -3030,7 +3030,7 @@ mod tests {
         let workspace = dir.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
         let git = |args: &[&str]| {
-            let output = std::process::Command::new("git").current_dir(&workspace).args(args).output().unwrap();
+            let output = std::process::Command::new("git").no_window().current_dir(&workspace).args(args).output().unwrap();
             assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         };
         git(&["init"]);
