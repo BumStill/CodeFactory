@@ -16,6 +16,8 @@ test("M296 runs an isolated Windows real-app WebDriver acceptance matrix", async
   assert.match(text, /msedgedriver/);
   assert.match(text, /WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS/);
   assert.match(text, /scale: \[1, 1\.25, 1\.5\]/);
+  assert.match(text, /WEBVIEW2_USER_DATA_FOLDER/);
+  assert.match(text, /WebView2 Runtime \$webviewVersion/);
   assert.match(text, /CODEFACTORY_M296_ACCEPTANCE: "1"/);
   assert.match(text, /CODEFACTORY_ACCEPTANCE_HOME/);
   assert.match(text, /scripts\/verify-windows-real-app-gui\.mjs/);

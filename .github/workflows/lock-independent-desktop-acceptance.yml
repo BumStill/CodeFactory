@@ -142,6 +142,7 @@ jobs:
         run: |
           "CODEFACTORY_ACCEPTANCE_HOME=$env:RUNNER_TEMP\codefactory-m296-home-${{ matrix.scale }}" >> $env:GITHUB_ENV
           "EVIDENCE_DIR=$env:RUNNER_TEMP\codefactory-m296-evidence-${{ matrix.scale }}" >> $env:GITHUB_ENV
+          "WEBVIEW2_USER_DATA_FOLDER=$env:RUNNER_TEMP\codefactory-m296-webview-${{ matrix.scale }}" >> $env:GITHUB_ENV
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -150,13 +151,17 @@ jobs:
         shell: pwsh
         run: |
           cargo install tauri-driver --locked
-          $edge = (Get-Item "$env:ProgramFiles (x86)\Microsoft\Edge\Application\msedge.exe").VersionInfo.ProductVersion
+          $clientRoots = @("HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients")
+          $runtime = $clientRoots | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ } | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.name -like "*WebView2 Runtime*" } | Select-Object -First 1
+          $webviewVersion = $runtime.pv
+          if (-not $webviewVersion) { throw "Installed Microsoft Edge WebView2 Runtime version was not found" }
           $driverDir = Join-Path $env:RUNNER_TEMP "msedgedriver"
           New-Item -ItemType Directory -Force $driverDir | Out-Null
-          Invoke-WebRequest "https://msedgedriver.microsoft.com/$edge/edgedriver_win64.zip" -OutFile "$driverDir\driver.zip"
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$webviewVersion/edgedriver_win64.zip" -OutFile "$driverDir\driver.zip"
           Expand-Archive "$driverDir\driver.zip" -DestinationPath $driverDir -Force
           $driverVersion = (& "$driverDir\msedgedriver.exe" --version)
-          if ($driverVersion -notmatch [regex]::Escape($edge)) { throw "msedgedriver $driverVersion does not match Edge $edge" }
+          if ($driverVersion -notmatch [regex]::Escape($webviewVersion)) { throw "msedgedriver $driverVersion does not match WebView2 Runtime $webviewVersion" }
+          "WebView2 Runtime $webviewVersion; $driverVersion" | Set-Content (Join-Path $env:EVIDENCE_DIR "driver-version.log")
           "TAURI_NATIVE_DRIVER=$driverDir\msedgedriver.exe" >> $env:GITHUB_ENV
 
       - name: Build release-equivalent isolated acceptance app
@@ -172,7 +177,7 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
-          New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR | Out-Null
+          New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR, $env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
           "scale=${{ matrix.scale }} build-start" | Set-Content (Join-Path $env:EVIDENCE_DIR "build.log")
           pnpm tauri build --no-bundle --config src-tauri/tauri.m296-acceptance.conf.json
           $exe = Get-ChildItem "src-tauri/target/release" -Filter "codefactory.exe" -File | Select-Object -First 1
