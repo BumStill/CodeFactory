@@ -234,7 +234,7 @@ pub(crate) async fn mark_interrupted_tool_calls(
     let marked = sqlx::query(
         "UPDATE tool_calls SET status='error', error=?
          WHERE message_id IN (SELECT id FROM messages WHERE session_id=?)
-           AND status IN ('pending','approved')
+           AND status IN ('pending','approved','running','waiting')
            AND (result IS NULL OR TRIM(result)='')",
     )
     .bind(INTERRUPTED_TOOL_NOTE)
@@ -242,6 +242,55 @@ pub(crate) async fn mark_interrupted_tool_calls(
     .execute(db)
     .await?;
     Ok(marked.rows_affected())
+}
+
+pub(crate) async fn reconcile_interrupted_tool_calls_on_startup(
+    db: &SqlitePool,
+) -> anyhow::Result<usize> {
+    let has_tools: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tool_calls'",
+    )
+    .fetch_one(db)
+    .await?;
+    if has_tools == 0 {
+        return Ok(0);
+    }
+    let sessions: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT message.session_id
+         FROM tool_calls tool JOIN messages message ON message.id=tool.message_id
+         WHERE tool.status IN ('pending','approved','running','waiting')
+           AND (tool.result IS NULL OR TRIM(tool.result)='')
+         ORDER BY message.session_id",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut reconciled = 0usize;
+    for session_id in sessions {
+        let tool_name: Option<String> = sqlx::query_scalar(
+            "SELECT tool.tool_name FROM tool_calls tool
+             JOIN messages message ON message.id=tool.message_id
+             WHERE message.session_id=?
+               AND tool.status IN ('pending','approved','running','waiting')
+               AND (tool.result IS NULL OR TRIM(tool.result)='')
+             ORDER BY tool.created_at DESC, tool.id DESC LIMIT 1",
+        )
+        .bind(&session_id)
+        .fetch_optional(db)
+        .await?;
+        let marked = mark_interrupted_tool_calls(db, &session_id).await?;
+        if marked == 0 {
+            continue;
+        }
+        crate::storage::persist_turn_notice_once(
+            db,
+            &session_id,
+            "startup-interrupted-tools",
+            &crate::commands::chat::interrupt_notice_text(tool_name.as_deref()),
+        )
+        .await?;
+        reconciled += marked as usize;
+    }
+    Ok(reconciled)
 }
 
 /// 扫描来源决定「没有活执行者」的时间口径：启动不设宽限，心跳必须守宽限。
@@ -790,6 +839,42 @@ mod tests {
         assert!(selected.is_empty(), "不该接管：{selected:?}");
     }
 
+    #[tokio::test]
+    async fn m293_startup_settles_interrupted_tools_even_when_session_already_ended() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+               VALUES ('ended','ended','/synthetic','m',1,1,'thin');
+             INSERT INTO messages(id,session_id,role,content,created_at)
+               VALUES ('m','ended','assistant','',1);
+             INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at)
+               VALUES ('tool','m','bash','{\"command\":\"sleep 120\"}','running',1);
+             INSERT INTO thin_session_state(session_id,state,reason,updated_at)
+               VALUES ('ended','ended','cancelled：用户已停止会话',2);",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        assert_eq!(reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 1);
+        assert_eq!(reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 0);
+        let (status, error): (String, Option<String>) =
+            sqlx::query_as("SELECT status,error FROM tool_calls WHERE id='tool'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(status, "error");
+        assert!(error.unwrap_or_default().contains("中断，结果未知"));
+        let notices: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE session_id='ended'
+             AND role='system' AND completion_state='turn_notice'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(notices, 1, "startup interruption notice must be visible and idempotent");
+    }
+
     /// R2：重启后不可能再拿到真实结果的工具调用必须写成「中断，结果未知」，
     /// 而不是一直挂在 `pending` 上让界面显示“正在执行”。
     #[tokio::test]
@@ -802,22 +887,28 @@ mod tests {
                VALUES ('m','s','assistant','准备执行',1);
              INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES
                ('pending','m','bash','{\"command\":\"sleep 60; echo LIVENESS-DONE\"}','pending',1),
-               ('done','m','bash','{\"command\":\"pwd\"}','done',2);",
+               ('running','m','bash','{\"command\":\"sleep 60\"}','running',2),
+               ('waiting','m','bash','{\"command\":\"sleep 60\"}','waiting',3),
+               ('done','m','bash','{\"command\":\"pwd\"}','done',4);",
         )
         .execute(&db)
         .await
         .unwrap();
-        assert_eq!(mark_interrupted_tool_calls(&db, "s").await.unwrap(), 1);
-        let (status, error): (String, Option<String>) =
-            sqlx::query_as("SELECT status, error FROM tool_calls WHERE id='pending'")
-                .fetch_one(&db)
-                .await
-                .unwrap();
-        assert_eq!(status, "error");
-        assert!(
-            error.unwrap_or_default().contains("中断，结果未知"),
-            "pending 工具必须显式标成中断、结果未知"
-        );
+        assert_eq!(mark_interrupted_tool_calls(&db, "s").await.unwrap(), 3);
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT id, status, error FROM tool_calls WHERE id IN ('pending','running','waiting') ORDER BY id",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), 3);
+        for (id, status, error) in rows {
+            assert_eq!(status, "error", "{id} 工具必须进入明确终态");
+            assert!(
+                error.unwrap_or_default().contains("中断，结果未知"),
+                "{id} 工具必须显式标成中断、结果未知"
+            );
+        }
         let done: String = sqlx::query_scalar("SELECT status FROM tool_calls WHERE id='done'")
             .fetch_one(&db)
             .await

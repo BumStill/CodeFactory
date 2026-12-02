@@ -1275,7 +1275,15 @@ impl AgentLoop {
             .find(|message| message.role == "user" && message.completion_state.is_none())
             .map(|message| message.id.clone());
         self.events.bind_root_turn(root_turn_id.as_deref());
-        let mut tool_defs = tools::all_definitions();
+        let mut tool_defs = tools::definitions_for_session(&self.db, &self.session_id, false)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, session_id = %self.session_id, "session tool visibility lookup failed closed for PM tools");
+                tools::all_definitions()
+                    .into_iter()
+                    .filter(|definition| !definition.function.name.starts_with("pm_"))
+                    .collect()
+            });
         // Append MCP tools as additional tool definitions
         let mcp_tools = self.mcp_manager.list_all_tools().await;
         for mcp_tool in &mcp_tools {

@@ -409,7 +409,7 @@ fn desktop_command_and_kind(tool_name: &str, args: &serde_json::Value) -> (Strin
         // defaults to Mutation until it receives an audited typed classifier.
         "read_file" | "glob" | "grep" | "kb_search" | "kb_get_chunk" | "read_pptx"
         | "skill_list" | "skill_search" | "read_xlsx" | "background_task_list"
-        | "background_task_output" | "wakeup_list" | "web_fetch" => ToolKind::ReadOnly,
+        | "background_task_output" | "wakeup_list" | "web_fetch" | "pm_worker_status" => ToolKind::ReadOnly,
         _ => ToolKind::Mutation,
     };
     (command, kind)
@@ -3612,6 +3612,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m305_observation_failure_is_recorded_without_overriding_a_real_tool_result() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let args = serde_json::json!({"path":"m305.txt","content":"landed"});
+        let call = call_with_args("m305-landed", "write_file", &args);
+        register_tool_call(&backend, &call, &args).await;
+        let ctx = objective_ctx(dir.path());
+        let result = backend.execute(&call, &args, &ctx).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(std::fs::read_to_string(dir.path().join("m305.txt")).unwrap(), "landed");
+    }
+
+    #[tokio::test]
+    async fn pm1e_real_tool_backend_allows_pm_ledger_write_and_rejects_ordinary_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pm1e.sqlite");
+        let db = crate::storage::db::connect(db_path.to_str().unwrap()).await.unwrap();
+        let pm = crate::commands::pm_runtime::ensure_project_pm(
+            &db,
+            dir.path().to_str().unwrap(),
+            "synthetic-model",
+            "standard",
+            2,
+        )
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode) VALUES('ordinary-pm1e','ordinary',?,'synthetic-model',?,?,'project','standard')")
+            .bind(dir.path().to_str().unwrap()).bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('pm1e-root',?,'user','create item',?)")
+            .bind(&pm.session_id).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,revision,kind,session_id,root_turn_id,status,decision_type,domain,autonomous_completion,requested_acceptance,requires_user_action,recovery_owner,created_surface,created_at,updated_at) VALUES('pm1e-objective',1,'local_mutation',?,'pm1e-root','active','continue','tool',1,'validated_change',0,'objective-supervisor','test',?,?)")
+            .bind(&pm.session_id).bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,resource_generation,identity_digest,created_at,updated_at) VALUES('pm1e-binding','pm1e-objective','chat','chat_root_turn','pm1e-root',1,'sha256:pm1e',?,?)")
+            .bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,revision,phase,status,started_at,updated_at) VALUES('pm1e-root',?,'pm1e-objective',1,'running','running',?,?)")
+            .bind(&pm.session_id).bind(now).bind(now).execute(&db).await.unwrap();
+        let backend = DesktopToolBackend {
+            db: db.clone(),
+            mcp_manager: std::sync::Arc::new(crate::mcp::McpManager::new()),
+            settings: std::sync::Arc::new(tokio::sync::RwLock::new(crate::config::settings::Settings::default())),
+            mcp_tool_names: std::sync::Arc::new(std::sync::RwLock::new(HashSet::new())),
+        };
+        let args = serde_json::json!({"client_key":"pm1e-item","title":"Observed item","specification":"Synthetic","priority":10});
+        let pm_call = call_with_args("pm1e-pm-call", "pm_create_work_item", &args);
+        sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES(?, 'pm1e-root','pm_create_work_item',?,'pending',?)")
+            .bind(crate::trajectory::trace_record_id(&pm.session_id, &pm_call.id)).bind(args.to_string()).bind(now).execute(&db).await.unwrap();
+        let pm_ctx = ToolCtx { working_directory: dir.path().to_path_buf(), session_id: Some(pm.session_id.clone()), root_turn_id: Some("pm1e-root".into()), trajectory_session_id: Some(pm.session_id.clone()), ..Default::default() };
+
+        let pm_result = backend.execute(&pm_call, &args, &pm_ctx).await.unwrap();
+        assert!(!pm_result.is_error, "{}", pm_result.content);
+        let ledger: (String, Option<String>) = sqlx::query_as("SELECT status,worker_session_id FROM pm_work_items WHERE pm_session_id=? AND client_key='pm1e-item'")
+            .bind(&pm.session_id).fetch_one(&db).await.unwrap();
+        assert_eq!(ledger.0, "running");
+        assert!(ledger.1.is_some(), "schedule_next must start the worker");
+
+        let ordinary_ctx = ToolCtx { working_directory: dir.path().to_path_buf(), session_id: Some("ordinary-pm1e".into()), root_turn_id: Some("ordinary-root".into()), trajectory_session_id: Some("ordinary-pm1e".into()), ..Default::default() };
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('ordinary-root','ordinary-pm1e','user','forbidden',?)")
+            .bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,revision,kind,session_id,root_turn_id,status,decision_type,domain,autonomous_completion,requested_acceptance,requires_user_action,recovery_owner,created_surface,created_at,updated_at) VALUES('ordinary-objective',1,'local_mutation','ordinary-pm1e','ordinary-root','active','continue','tool',1,'validated_change',0,'objective-supervisor','test',?,?)")
+            .bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,resource_generation,identity_digest,created_at,updated_at) VALUES('ordinary-binding','ordinary-objective','chat','chat_root_turn','ordinary-root',1,'sha256:ordinary',?,?)")
+            .bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,revision,phase,status,started_at,updated_at) VALUES('ordinary-root','ordinary-pm1e','ordinary-objective',1,'running','running',?,?)")
+            .bind(now).bind(now).execute(&db).await.unwrap();
+        let ordinary_args = serde_json::json!({"client_key":"forbidden","title":"Forbidden"});
+        let ordinary_call = call_with_args("pm1e-ordinary", "pm_create_work_item", &ordinary_args);
+        sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES(?, 'ordinary-root','pm_create_work_item',?,'pending',?)")
+            .bind(crate::trajectory::trace_record_id("ordinary-pm1e", &ordinary_call.id)).bind(ordinary_args.to_string()).bind(now).execute(&db).await.unwrap();
+        let ordinary_result = backend.execute(&ordinary_call, &ordinary_args, &ordinary_ctx).await.unwrap();
+        assert!(ordinary_result.is_error);
+        assert!(ordinary_result.content.contains("only in the project's PM conversation"));
+        let forbidden: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pm_work_items WHERE client_key='forbidden'").fetch_one(&db).await.unwrap();
+        assert_eq!(forbidden, 0);
+    }
+
+    #[tokio::test]
     async fn desktop_backend_runs_the_native_surface_headless() {
         let dir = tempfile::tempdir().unwrap();
         let backend = objective_backend(false).await;
@@ -3979,6 +4056,8 @@ mod tests {
             // the operator opts in, and the body is returned labelled untrusted.
             // Same class as a `browser_session` read probe.
             "web_fetch",
+            // PM-1e R1: this command only reads the durable PM ledger/status.
+            "pm_worker_status",
         ];
         for definition in crate::tools::all_definitions() {
             let name = definition.function.name;

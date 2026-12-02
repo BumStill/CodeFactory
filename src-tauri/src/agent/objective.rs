@@ -2133,6 +2133,103 @@ pub(crate) async fn open_delivery_objective_id_in_tx(
         .await?)
 }
 
+async fn settle_session_terminal_residue_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    session_id: &str,
+    completion_state: &str,
+    tool_note: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    let has_messages: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let has_tools: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tool_calls'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let has_completion_state: i64 = if has_messages == 1 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='completion_state'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        0
+    };
+    let has_tool_error: i64 = if has_tools == 1 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name='error'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        0
+    };
+    let has_tool_message_id: i64 = if has_tools == 1 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name='message_id'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        0
+    };
+    if has_messages == 1 && has_tools == 1 && has_tool_message_id == 1 {
+        if has_tool_error == 1 {
+            sqlx::query(
+                "UPDATE tool_calls SET status='error', error=?
+                 WHERE message_id IN (SELECT id FROM messages WHERE session_id=?)
+                   AND status IN ('pending','approved','running','waiting')
+                   AND (result IS NULL OR TRIM(result)='')",
+            )
+            .bind(tool_note)
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE tool_calls SET status='error'
+                 WHERE message_id IN (SELECT id FROM messages WHERE session_id=?)
+                   AND status IN ('pending','approved','running','waiting')
+                   AND (result IS NULL OR TRIM(result)='')",
+            )
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    if has_messages == 1 && has_completion_state == 1 && completion_state != "completed" {
+        sqlx::query(
+            "UPDATE messages SET completion_state=?
+             WHERE session_id=? AND role='assistant'
+               AND (completion_state IS NULL OR completion_state='')",
+        )
+        .bind(completion_state)
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    let has_liveness: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_liveness_leases'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if has_liveness == 1 {
+        sqlx::query(
+            "UPDATE session_liveness_leases SET status='settled', updated_at=?
+             WHERE session_id=? AND status='active'",
+        )
+        .bind(now)
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
 impl ObjectiveStore {
     pub fn new(pool: SqlitePool) -> Self {
         Self { pool }
@@ -3559,6 +3656,16 @@ impl ObjectiveStore {
                consecutive_failures=0,updated_at=excluded.updated_at",
         ).bind(now).bind(session_id).execute(&mut *tx).await?;
         }
+        // M293 R2：停止栅栏、thin 终态、未完成工具/回合和活性 lease 必须在
+        // 同一事务内结算。否则 UI 会从任一残留投影继续显示「正在做/等待中」。
+        settle_session_terminal_residue_in_tx(
+            &mut tx,
+            session_id,
+            "cancelled",
+            "已停止：会话结束，工具调用未完成",
+            now,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -6839,6 +6946,20 @@ impl ObjectiveStore {
         .await?;
         if result.rows_affected() != 1 {
             bail!("objective revision changed while applying decision");
+        }
+        if decision.status.is_terminal() {
+            if let Some(session_id) = current.session_id.as_deref() {
+                let completion_state = decision.status.as_str();
+                let tool_note = format!("会话已进入终态 {completion_state}：工具调用未完成");
+                settle_session_terminal_residue_in_tx(
+                    &mut tx,
+                    session_id,
+                    completion_state,
+                    &tool_note,
+                    now,
+                )
+                .await?;
+            }
         }
         if matches!(
             decision.status,
@@ -13650,6 +13771,109 @@ CREATE TABLE objectives (
             resumed.failure_code.as_deref(),
             Some("browser_pairing_restored")
         );
+    }
+
+    #[tokio::test]
+    async fn m293_session_stop_atomically_settles_inflight_tool_turn_and_liveness() {
+        let pool = pool().await;
+        sqlx::query(
+            "CREATE TABLE sessions (
+               id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL,
+               model_id TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+               delivery_mode TEXT NOT NULL DEFAULT 'thin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE messages (
+               id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+               content TEXT NOT NULL, completion_state TEXT, created_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE tool_calls (
+               id TEXT PRIMARY KEY, message_id TEXT NOT NULL, tool_name TEXT NOT NULL,
+               arguments TEXT NOT NULL, result TEXT, status TEXT NOT NULL, error TEXT,
+               duration_ms INTEGER, created_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0027_session_liveness.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+             VALUES ('m293-session','Synthetic','/synthetic','synthetic',1,1,'thin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,completion_state,created_at)
+             VALUES ('m293-assistant','m293-session','assistant','',NULL,2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at)
+             VALUES ('m293-tool','m293-assistant','bash','{\"command\":\"sleep 120\"}','pending',3)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_liveness_leases(
+               session_id,owner_kind,owner_id,started_at,heartbeat_at,deadline_at,
+               display_kind,display_summary,status,updated_at)
+             VALUES ('m293-session','wake','m293-wake',1,1,9999999999999,
+                     'waiting','正在做','active',1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let store = ObjectiveStore::new(pool.clone());
+        store
+            .request_chat_session_cancel("m293-session")
+            .await
+            .expect("the real session-stop entry succeeds");
+
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM thin_session_state WHERE session_id='m293-session'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let tool: (String, Option<String>) = sqlx::query_as(
+            "SELECT status,error FROM tool_calls WHERE id='m293-tool'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let completion: Option<String> = sqlx::query_scalar(
+            "SELECT completion_state FROM messages WHERE id='m293-assistant'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let lease: String = sqlx::query_scalar(
+            "SELECT status FROM session_liveness_leases WHERE session_id='m293-session'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(state, "ended");
+        assert_eq!(tool.0, "error", "a stopped in-flight tool must be terminal");
+        assert!(tool.1.as_deref().is_some_and(|note| note.contains("已停止")));
+        assert_eq!(completion.as_deref(), Some("cancelled"));
+        assert_eq!(lease, "settled");
     }
 
     #[tokio::test]
