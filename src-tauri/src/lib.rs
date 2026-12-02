@@ -48,7 +48,13 @@ mod build_cache;
 mod codex_auth;
 mod commands;
 #[doc(hidden)]
-pub use commands::{liveness, liveness_store};
+pub mod liveness_test_support {
+    pub use crate::commands::liveness::{
+        evaluate_session_liveness, normalize_wake_at, LivenessEvaluation, LivenessOwner,
+        LivenessOwnerKind, LivenessViolation, SessionLivenessSnapshot,
+    };
+    pub use crate::commands::liveness_store::{claim_owner, metrics, record_event, LivenessEventInput};
+}
 mod config;
 mod credential_broker;
 mod desktop_context;

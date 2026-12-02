@@ -3938,8 +3938,8 @@ mod tests {
     #[tokio::test]
     async fn future_wakes_and_unanswered_questions_follow_fact_precedence() {
         let db = fixture().await;
-        sqlx::raw_sql("CREATE TABLE wakeup_schedules(id TEXT PRIMARY KEY,session_id TEXT,status TEXT,next_at INTEGER);
-            INSERT INTO wakeup_schedules VALUES ('future','derive','pending',9223372036854775807);
+        sqlx::raw_sql("INSERT INTO wakeup_schedules(id,session_id,status,next_at,prompt,source,created_at)
+            VALUES ('future','derive','pending',9223372036854775807,'synthetic wake','agent_decided',1);
             CREATE TABLE IF NOT EXISTS thin_wait_notes(session_id TEXT PRIMARY KEY,root_turn_id TEXT,waiting_for TEXT,hinted INTEGER);
             INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('question','derive','user','选择目录',100);
             INSERT INTO thin_wait_notes VALUES ('derive','question','等你确认目录',1);")
@@ -4061,8 +4061,8 @@ mod tests {
             INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('old-question','derive','user','选择目录',100);
             INSERT INTO thin_wait_notes VALUES ('derive','old-question','等你确认目录',1);
             INSERT INTO chat_session_cancel_intents(session_id,status,requested_at,updated_at,settled_at) VALUES ('derive','settled',200,200,200);
-            CREATE TABLE wakeup_schedules(id TEXT PRIMARY KEY,session_id TEXT,status TEXT,next_at INTEGER);
-            INSERT INTO wakeup_schedules VALUES ('old-wake','derive','pending',9223372036854775807);")
+            INSERT INTO wakeup_schedules(id,session_id,status,next_at,prompt,source,created_at)
+            VALUES ('old-wake','derive','pending',9223372036854775807,'synthetic wake','agent_decided',1);")
             .execute(&db).await.unwrap();
         for _ in 0..3 {
             assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::Ended);
