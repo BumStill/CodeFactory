@@ -180,7 +180,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR, $env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
           "scale=${{ matrix.scale }} build-start" | Set-Content (Join-Path $env:EVIDENCE_DIR "build.log")
-          pnpm tauri build --no-bundle --config src-tauri/tauri.m296-acceptance.conf.json
+          pnpm tauri build --no-bundle --features m296-webdriver --config src-tauri/tauri.m296-acceptance.conf.json
           $exe = Get-ChildItem "src-tauri/target/release" -Filter "codefactory.exe" -File | Select-Object -First 1
           if (-not $exe) { throw "Windows release acceptance executable was not produced" }
           "CODEFACTORY_ACCEPTANCE_APP=$($exe.FullName)" >> $env:GITHUB_ENV
