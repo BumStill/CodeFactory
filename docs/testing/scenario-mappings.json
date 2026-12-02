@@ -89,6 +89,7 @@
     { "pattern": "src/pages/ControlPlane/ControlPlanePage.tsx", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/attachments.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/agent/model_transport.rs", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/src/agent/objective.rs", "scenario_id": "HLT-001" }
+    { "pattern": "src-tauri/src/agent/objective.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/migrations/0028_objective_continuation_wakes.sql", "scenario_id": "HLT-001" }
   ]
 }

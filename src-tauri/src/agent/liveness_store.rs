@@ -1,7 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::{Deserialize, Serialize};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+
+trait LivenessNoWindow {
+    fn no_window(self) -> Self;
+}
+
+#[cfg(windows)]
+impl LivenessNoWindow for std::process::Command {
+    fn no_window(mut self) -> Self {
+        use std::os::windows::process::CommandExt;
+        self.creation_flags(0x0800_0000);
+        self
+    }
+}
+
+#[cfg(not(windows))]
+impl LivenessNoWindow for std::process::Command {
+    fn no_window(self) -> Self { self }
+}
 
 use std::sync::{Mutex, OnceLock};
 
@@ -195,6 +213,110 @@ async fn table_exists(pool: &SqlitePool, table: &str) -> anyhow::Result<bool> {
     ).bind(table).fetch_one(pool).await? > 0)
 }
 
+async fn ensure_continuation_wake_schema(pool: &SqlitePool) -> anyhow::Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS wakeup_schedules(
+           id TEXT PRIMARY KEY,session_id TEXT NOT NULL,root_turn_id TEXT,prompt TEXT NOT NULL,
+           source TEXT NOT NULL,after_sec INTEGER,every_sec INTEGER,next_at INTEGER NOT NULL,
+           status TEXT NOT NULL,fire_count INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,
+           last_fired_at INTEGER)",
+    ).execute(pool).await?;
+    Ok(())
+}
+
+async fn unfinished_work_reason(
+    pool: &SqlitePool,
+    objective_id: &str,
+) -> anyhow::Result<Option<&'static str>> {
+    if table_exists(pool, "execution_workspaces").await? {
+        let workspace: Option<(String, String)> = sqlx::query_as(
+            "SELECT worktree_path,state FROM execution_workspaces WHERE objective_id=?",
+        ).bind(objective_id).fetch_optional(pool).await?;
+        if let Some((path, state)) = workspace {
+            if matches!(state.as_str(), "allocating" | "active" | "delivering" | "cleanup_pending") {
+                let output = std::process::Command::new("git")
+                    .no_window()
+                    .current_dir(&path).args(["status", "--porcelain=v1", "--untracked-files=all"])
+                    .output();
+                match output {
+                    Ok(output) if output.status.success() && !output.stdout.is_empty() => return Ok(Some("dirty_workspace")),
+                    Ok(output) if output.status.success() => {}
+                    _ => return Ok(Some("workspace_state_unknown")),
+                }
+            }
+        }
+    }
+    if table_exists(pool, "delivery_runs").await? {
+        let open: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM delivery_runs WHERE objective_id=? AND status NOT IN ('completed','failed','cancelled','rejected')",
+        ).bind(objective_id).fetch_one(pool).await?;
+        if open > 0 { return Ok(Some("unfinished_delivery")); }
+    }
+    Ok(None)
+}
+
+async fn preserve_for_continuation(
+    tx: &mut Transaction<'_, Sqlite>,
+    objective_id: &str,
+    session_id: &str,
+    root_turn_id: Option<&str>,
+    reason: &str,
+    now_ms: i64,
+) -> anyhow::Result<()> {
+    sqlx::query("UPDATE objectives SET status='active',revision=revision+1,completed_at=NULL,updated_at=? WHERE id=?")
+        .bind(now_ms).bind(objective_id).execute(&mut **tx).await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,after_sec,next_at,status,fire_count,created_at)
+         VALUES (?,?,?,'检测到未完成的工作，系统自动重试/自愈：继续原任务并完成交付。','agent_decided',60,?,'pending',0,?)",
+    ).bind(format!("objective-continuation-{objective_id}"))
+     .bind(session_id).bind(root_turn_id).bind(now_ms.div_euclid(1000).saturating_add(60))
+     .bind(now_ms.div_euclid(1000)).execute(&mut **tx).await?;
+    let detail = serde_json::json!({"actor":"liveness_supervisor","reason":reason,"previous_status":"active"}).to_string();
+    sqlx::query(
+        "INSERT INTO objective_events(id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
+         SELECT ?,id,revision,'continuation_preserved',status,decision_type,domain,failure_code,?,? FROM objectives WHERE id=?",
+    ).bind(uuid::Uuid::new_v4().to_string()).bind(detail).bind(now_ms).bind(objective_id)
+     .execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn transition_legacy_orphan(
+    pool: &SqlitePool,
+    objective_id: &str,
+    expected_updated_at: i64,
+    actor: &str,
+    reason: &str,
+    now_ms: i64,
+) -> anyhow::Result<bool> {
+    let has_revision: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('objectives') WHERE name='revision'",
+    ).fetch_one(pool).await?;
+    let has_events = table_exists(pool, "objective_events").await?;
+    if has_revision == 0 || !has_events {
+        let changed = sqlx::query(
+            "UPDATE objectives SET status='legacy_orphan',requires_user_action=0,completed_at=COALESCE(completed_at,?),updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan') AND updated_at=?",
+        ).bind(now_ms).bind(now_ms).bind(objective_id).bind(expected_updated_at).execute(pool).await?;
+        return Ok(changed.rows_affected() == 1);
+    }
+    let mut tx = pool.begin().await?;
+    let previous_status: Option<String> = sqlx::query_scalar(
+        "SELECT status FROM objectives WHERE id=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan') AND updated_at=?",
+    ).bind(objective_id).bind(expected_updated_at).fetch_optional(&mut *tx).await?;
+    let Some(previous_status) = previous_status else { tx.rollback().await?; return Ok(false); };
+    let changed = sqlx::query(
+        "UPDATE objectives SET status='legacy_orphan',revision=revision+1,requires_user_action=0,completed_at=COALESCE(completed_at,?),updated_at=? WHERE id=? AND updated_at=?",
+    ).bind(now_ms).bind(now_ms).bind(objective_id).bind(expected_updated_at).execute(&mut *tx).await?;
+    if changed.rows_affected() != 1 { tx.rollback().await?; return Ok(false); }
+    let detail = serde_json::json!({"actor":actor,"reason":reason,"previous_status":previous_status}).to_string();
+    sqlx::query(
+        "INSERT INTO objective_events(id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
+         SELECT ?,id,revision,'status_transition',status,decision_type,domain,failure_code,?,? FROM objectives WHERE id=?",
+    ).bind(uuid::Uuid::new_v4().to_string()).bind(detail).bind(now_ms).bind(objective_id)
+     .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(true)
+}
+
 fn stale_objective_age_ms() -> i64 {
     std::env::var("CODEFACTORY_LIVENESS_STALE_DAYS")
         .ok().and_then(|value| value.parse::<i64>().ok())
@@ -246,14 +368,18 @@ pub async fn project_unfinished_objectives(
             continue;
         }
         if now_ms.saturating_sub(updated_at) > stale_age_ms {
-            let settled = sqlx::query(
-                "UPDATE objectives SET status='legacy_orphan', requires_user_action=0,
-                        completed_at=COALESCE(completed_at,?), updated_at=?
-                 WHERE id=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan')
-                   AND updated_at=?",
-            ).bind(now_ms).bind(now_ms).bind(&objective_id).bind(updated_at)
-             .execute(pool).await?.rows_affected();
-            if settled > 0 {
+            if let Some(reason) = unfinished_work_reason(pool, &objective_id).await? {
+                let mut tx = pool.begin().await?;
+                preserve_for_continuation(
+                    &mut tx, &objective_id, &session_id, row.get::<Option<String>, _>("root_turn_id").as_deref(), reason, now_ms,
+                ).await?;
+                tx.commit().await?;
+                continue;
+            }
+            let settled = transition_legacy_orphan(
+                pool, &objective_id, updated_at, "liveness_supervisor", "stale_objective", now_ms,
+            ).await?;
+            if settled {
                 record_event(pool, &LivenessEventInput {
                     session_id, objective_id: Some(objective_id), owner_kind: None,
                     violation: LivenessViolation::DeadlineExceeded,
@@ -523,6 +649,7 @@ pub async fn run_supervision_cycle(
     pool: &SqlitePool,
     now_ms: i64,
 ) -> anyhow::Result<Vec<LivenessRecovery>> {
+    ensure_continuation_wake_schema(pool).await?;
     project_unfinished_objectives(pool, now_ms).await?;
     scan_liveness_violations(pool, now_ms).await
 }
@@ -896,6 +1023,65 @@ mod tests {
             "SELECT COUNT(*),MAX(outcome) FROM session_liveness_events WHERE session_id='session-expired'",
         ).fetch_one(&pool).await.unwrap();
         assert_eq!(event, (1, "detected".into()));
+    }
+
+    #[tokio::test]
+    async fn m306_rejected_delivery_with_dirty_workspace_stays_active_and_gets_one_wake() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("m306.db");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let pool = SqlitePool::connect(&url).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        ensure_continuation_wake_schema(&pool).await.unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [
+            vec!["init"],
+            vec!["config", "user.name", "Synthetic"],
+            vec!["config", "user.email", "synthetic@invalid"],
+        ] {
+            assert!(std::process::Command::new("git").no_window().current_dir(&repo).args(args).status().unwrap().success());
+        }
+        std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
+        assert!(std::process::Command::new("git").no_window().current_dir(&repo).args(["add", "."]).status().unwrap().success());
+        assert!(std::process::Command::new("git").no_window().current_dir(&repo).args(["commit", "-m", "base"]).status().unwrap().success());
+        std::fs::write(repo.join("uncommitted.txt"), "deliver_changes rejected before delivery\n").unwrap();
+
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m306','synthetic',?,'model',1,1,'thin')")
+            .bind(repo.to_string_lossy().as_ref()).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES ('m306-objective','delivery','m306','m306-root','active','continue','chat','merged',1,1)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('m306-workspace','m306-objective','m306','synthetic-repo',?,?,?,?,'main','main','base','head','active',1,1)")
+            .bind(repo.to_string_lossy().as_ref()).bind(repo.join(".git").to_string_lossy().as_ref())
+            .bind(repo.to_string_lossy().as_ref()).bind(repo.to_string_lossy().as_ref())
+            .execute(&pool).await.unwrap();
+
+        run_supervision_cycle(&pool, STALE_OBJECTIVE_AGE_MS + 2).await.unwrap();
+        let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE id='m306-objective'").fetch_one(&pool).await.unwrap();
+        let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m306' AND status='pending'").fetch_one(&pool).await.unwrap();
+        let orphan_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_events WHERE objective_id='m306-objective' AND status='legacy_orphan'").fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "active");
+        assert_eq!(wakes, 1, "unfinished delivery must receive exactly one continuation wake");
+        assert_eq!(orphan_events, 0);
+    }
+
+    #[tokio::test]
+    async fn m306_true_orphan_is_terminal_and_audited_by_real_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("m306-orphan.db").display());
+        let pool = SqlitePool::connect(&url).await.unwrap();
+        sqlx::migrate!("./migrations").run(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m306-orphan','synthetic','/synthetic','model',1,1,'thin')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES ('m306-true-orphan','informational','m306-orphan','m306-orphan-root','active','continue','chat','informational_answer',1,1)").execute(&pool).await.unwrap();
+
+        run_supervision_cycle(&pool, STALE_OBJECTIVE_AGE_MS + 2).await.unwrap();
+        let event: (String, String, String) = sqlx::query_as("SELECT event_type,status,detail_json FROM objective_events WHERE objective_id='m306-true-orphan' ORDER BY created_at DESC LIMIT 1").fetch_one(&pool).await.unwrap();
+        assert_eq!(event.0, "status_transition");
+        assert_eq!(event.1, "legacy_orphan");
+        let detail: serde_json::Value = serde_json::from_str(&event.2).unwrap();
+        assert_eq!(detail["actor"], "liveness_supervisor");
+        assert_eq!(detail["reason"], "stale_objective");
+        assert_eq!(detail["previous_status"], "active");
     }
 
     #[tokio::test]
