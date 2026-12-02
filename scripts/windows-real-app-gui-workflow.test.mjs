@@ -18,6 +18,7 @@ test("M296 runs an isolated Windows real-app WebDriver acceptance matrix", async
   assert.match(text, /scale: \[1, 1\.25, 1\.5\]/);
   const acceptanceConfig = JSON.parse(await readFile(new URL("../src-tauri/tauri.m296-acceptance.conf.json", import.meta.url), "utf8"));
   assert.equal(acceptanceConfig.app.windows[0].devtools, true);
+  assert.match(text, /DevToolsActivePort/);
   assert.match(text, /--features m296-webdriver/);
   assert.match(text, /New-Item -ItemType Directory -Force \$env:EVIDENCE_DIR/);
   assert.match(text, /WEBVIEW2_USER_DATA_FOLDER/);
@@ -37,5 +38,6 @@ test("M296 always publishes screenshots, logs, and a per-case summary", async ()
   assert.match(vite, /CODEFACTORY_M296_ACCEPTANCE/);
   assert.match(vite, /windows-real-app-gui-acceptance\.html/);
   const driver = await readFile(new URL("./verify-windows-real-app-gui.mjs", import.meta.url), "utf8");
+  assert.match(driver, /webviewOptions: \{ userDataFolder: webviewUserDataFolder \}/);
   assert.match(driver, /route === "\/session" \? 120_000 : 30_000/);
 });

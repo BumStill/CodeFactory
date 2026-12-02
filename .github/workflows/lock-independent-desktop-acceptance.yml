@@ -179,6 +179,7 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
           New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR, $env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
+          "0" | Set-Content (Join-Path $env:WEBVIEW2_USER_DATA_FOLDER "DevToolsActivePort")
           "scale=${{ matrix.scale }} build-start" | Set-Content (Join-Path $env:EVIDENCE_DIR "build.log")
           pnpm tauri build --no-bundle --features m296-webdriver --config src-tauri/tauri.m296-acceptance.conf.json
           $exe = Get-ChildItem "src-tauri/target/release" -Filter "codefactory.exe" -File | Select-Object -First 1
