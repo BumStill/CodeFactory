@@ -14,7 +14,7 @@ test("M296 runs an isolated Windows real-app WebDriver acceptance matrix", async
   assert.match(text, /windows-real-app-gui:\n[\s\S]*?runs-on: windows-latest/);
   assert.match(text, /cargo install tauri-driver --locked/);
   assert.match(text, /msedgedriver/);
-  assert.match(text, /WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS/);
+  assert.match(text, /WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=0 --force-device-scale-factor=\$\{\{ matrix\.scale \}\}/);
   assert.match(text, /scale: \[1, 1\.25, 1\.5\]/);
   assert.match(text, /--features m296-webdriver/);
   assert.match(text, /New-Item -ItemType Directory -Force \$env:EVIDENCE_DIR/);

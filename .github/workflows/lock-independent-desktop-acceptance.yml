@@ -107,7 +107,7 @@ jobs:
     env:
       MAX_ATTEMPTS: 2
       CODEFACTORY_ACCEPTANCE_SCALE: ${{ matrix.scale }}
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --force-device-scale-factor=${{ matrix.scale }}
+      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=0 --force-device-scale-factor=${{ matrix.scale }}
     steps:
       - uses: actions/checkout@v4
 
