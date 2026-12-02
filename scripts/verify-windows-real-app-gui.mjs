@@ -112,7 +112,9 @@ for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     process.exit(0);
   } catch (error) {
     lastError = error;
-    console.error(JSON.stringify({ status: "failed-attempt", scale, attempt, failureKind: error instanceof DriverFailure ? "driver" : "assertion", message: String(error) }));
+    const failure = { status: "failed-attempt", scale, attempt, failureKind: error instanceof DriverFailure ? "driver" : "assertion", message: String(error) };
+    await writeFile(path.join(evidenceDir, `receipt-scale-${scale.replace(".", "_")}.json`), JSON.stringify(failure, null, 2));
+    console.error(JSON.stringify(failure));
   }
 }
 throw lastError;

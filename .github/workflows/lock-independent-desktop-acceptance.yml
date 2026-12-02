@@ -178,25 +178,28 @@ jobs:
           if (-not $exe) { throw "Windows release acceptance executable was not produced" }
           "CODEFACTORY_ACCEPTANCE_APP=$($exe.FullName)" >> $env:GITHUB_ENV
 
-      - name: Start Tauri official WebDriver
-        shell: pwsh
-        run: |
-          $stdout = Join-Path $env:EVIDENCE_DIR "tauri-driver.stdout.log"
-          $stderr = Join-Path $env:EVIDENCE_DIR "tauri-driver.stderr.log"
-          $process = Start-Process "$env:USERPROFILE\.cargo\bin\tauri-driver.exe" -ArgumentList @("--native-driver", $env:TAURI_NATIVE_DRIVER) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-          "TAURI_DRIVER_PID=$($process.Id)" >> $env:GITHUB_ENV
-          for ($i = 0; $i -lt 60; $i++) {
-            try { Invoke-WebRequest "http://127.0.0.1:4444/status" -UseBasicParsing | Out-Null; exit 0 } catch { Start-Sleep -Milliseconds 500 }
-          }
-          throw "tauri-driver failed to become ready; see $stderr"
-
-      - name: Run Windows real-app GUI acceptance
+      - name: Run Windows real-app GUI acceptance with Tauri WebDriver
         shell: pwsh
         env:
           HOME: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}
           APPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Roaming
           LOCALAPPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Local
-        run: node scripts/verify-windows-real-app-gui.mjs
+        run: |
+          $stdout = Join-Path $env:EVIDENCE_DIR "tauri-driver.stdout.log"
+          $stderr = Join-Path $env:EVIDENCE_DIR "tauri-driver.stderr.log"
+          $process = Start-Process "$env:USERPROFILE\.cargo\bin\tauri-driver.exe" -ArgumentList @("--native-driver", $env:TAURI_NATIVE_DRIVER) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($process.HasExited) { throw "tauri-driver exited $($process.ExitCode); see $stderr" }
+              try { Invoke-WebRequest "http://127.0.0.1:4444/status" -UseBasicParsing | Out-Null; $ready = $true; break } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $ready) { throw "tauri-driver failed to become ready; see $stderr" }
+            node scripts/verify-windows-real-app-gui.mjs
+            if ($LASTEXITCODE -ne 0) { throw "Windows real-app GUI acceptance exited $LASTEXITCODE" }
+          } finally {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Write Windows acceptance summary
         if: always()
@@ -212,11 +215,6 @@ jobs:
           } else {
             "- **app/driver failure or assertion failure** — inspect uploaded logs and failure screenshot." >> $env:GITHUB_STEP_SUMMARY
           }
-
-      - name: Stop Tauri WebDriver
-        if: always()
-        shell: pwsh
-        run: if ($env:TAURI_DRIVER_PID) { Stop-Process -Id $env:TAURI_DRIVER_PID -Force -ErrorAction SilentlyContinue }
 
       - name: Upload Windows GUI screenshots and logs
         if: always()
