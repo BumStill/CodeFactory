@@ -3612,6 +3612,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m305_observation_failure_is_recorded_without_overriding_a_real_tool_result() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let args = serde_json::json!({"path":"m305.txt","content":"landed"});
+        let call = call_with_args("m305-landed", "write_file", &args);
+        register_tool_call(&backend, &call, &args).await;
+        let ctx = objective_ctx(dir.path());
+        let result = backend.execute(&call, &args, &ctx).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(std::fs::read_to_string(dir.path().join("m305.txt")).unwrap(), "landed");
+    }
+
+    #[tokio::test]
     async fn pm1e_real_tool_backend_allows_pm_ledger_write_and_rejects_ordinary_session() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("pm1e.sqlite");
