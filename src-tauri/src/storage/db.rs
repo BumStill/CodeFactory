@@ -3851,6 +3851,28 @@ CREATE INDEX idx_messages_session ON messages(session_id,created_at);
 "#;
 
     #[tokio::test]
+    async fn m310_dispatch_authorization_survives_startup_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", root.path().join("m310.db").display());
+        let pool = super::connect_startup(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_authorized) VALUES ('m310','Synthetic','.','synthetic',0,0,0)")
+            .execute(&pool).await.unwrap();
+        crate::agent::set_session_delivery_authorized(&pool, "m310", true).await;
+        assert!(crate::agent::fetch_session_delivery_authorized(&pool, "m310").await);
+        pool.close().await;
+
+        let reopened = super::connect_startup(&url).await.unwrap();
+        assert!(crate::agent::fetch_session_delivery_authorized(&reopened, "m310").await,
+            "create_and_send 的结构化授权必须跨重启、恢复和续接保留");
+        let contract = crate::agent::with_persisted_delivery_authorization(
+            crate::agent::decide_chat_contract(None, "继续原任务"),
+            crate::agent::fetch_session_delivery_authorized(&reopened, "m310").await,
+        );
+        assert_eq!(contract.capability, crate::agent::TurnCapability::Deliver);
+        reopened.close().await;
+    }
+
+    #[tokio::test]
     async fn m185_empty_database_can_admit_and_replay_new_turn() {
         let root = tempfile::tempdir().unwrap();
         let url = format!("sqlite:{}", root.path().join("fresh.db").display());
