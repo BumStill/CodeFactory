@@ -7808,9 +7808,26 @@ impl ObjectiveStore {
         .await?;
         tx.commit().await?;
 
-        self.get(&decision.objective_id)
+        let settled = self.get(&decision.objective_id)
             .await?
-            .ok_or_else(|| anyhow!("updated objective disappeared"))
+            .ok_or_else(|| anyhow!("updated objective disappeared"))?;
+        if let Some(session) = settled.session_id.as_deref() {
+            let outcome = match settled.status {
+                ObjectiveStatus::Completed => Some("done"),
+                ObjectiveStatus::Cancelled => Some("blocked"),
+                ObjectiveStatus::Failed => Some("failed"),
+                _ => None,
+            };
+            if let Some(outcome) = outcome {
+                crate::commands::pm_runtime::worker_transition(
+                    &self.pool,
+                    session,
+                    outcome,
+                    settled.failure_code.as_deref(),
+                ).await?;
+            }
+        }
+        Ok(settled)
     }
 }
 

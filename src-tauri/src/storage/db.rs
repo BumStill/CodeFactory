@@ -372,6 +372,7 @@ async fn ensure_schema_inner(pool: &SqlitePool, startup: bool) -> crate::errors:
         .execute(pool)
         .await?;
     ensure_column(pool, "sessions", "delivery_mode", "TEXT NOT NULL DEFAULT 'legacy' CHECK (delivery_mode IN ('thin', 'legacy'))").await?;
+    ensure_column(pool, "sessions", "parent_session_id", "TEXT").await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_refs (session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, ceiling TEXT NOT NULL)")
         .execute(pool).await?;
     // Session → PR is durable product intent: the workspace may return to main
