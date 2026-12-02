@@ -108,6 +108,12 @@ pub fn project_identity(path: &str) -> Result<String, AppError> {
 }
 
 pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
+    async fn ensure_column(db: &SqlitePool, table: &str, column: &str, ddl: &str) -> Result<(), AppError> {
+        let exists: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name=?"))
+            .bind(column).fetch_one(db).await?;
+        if exists == 0 { sqlx::query(ddl).execute(db).await?; }
+        Ok(())
+    }
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS sessions (
             id TEXT PRIMARY KEY, title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'manual',
@@ -140,6 +146,7 @@ pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
             pm_session_id TEXT NOT NULL, operation TEXT NOT NULL, client_key TEXT NOT NULL,
             result_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(pm_session_id, operation, client_key));"
     ).execute(db).await?;
+    ensure_column(db, "sessions", "parent_session_id", "ALTER TABLE sessions ADD COLUMN parent_session_id TEXT").await?;
     crate::commands::queued_delivery::ensure_schema(db).await?;
     Ok(())
 }

@@ -118,12 +118,27 @@ impl ToolRecoveryStore {
                     },
                 })
             }
+            "schedule_wakeup" | "wakeup_cancel" | "background_task_start"
+            | "background_task_stop" | "memory_save" => {
+                let Some(session_id) = session_id else {
+                    return Ok(None);
+                };
+                Some(ToolRecoveryPlan {
+                    resource_kind: "session_tasks",
+                    replay_policy: "exact_if_unchanged",
+                    safe_locator_json: serde_json::json!({"session_id": session_id}).to_string(),
+                    precondition_digest: {
+                        let mut conn = self.pool.acquire().await?;
+                        session_system_state_digest(&mut conn, session_id).await?
+                    },
+                })
+            }
             name if name.starts_with("pm_") && name != "pm_worker_status" => {
                 let Some(session_id) = session_id else {
                     return Ok(None);
                 };
                 Some(ToolRecoveryPlan {
-                    resource_kind: "pm_runtime",
+                    resource_kind: "session_tasks",
                     replay_policy: "exact_if_unchanged",
                     safe_locator_json: serde_json::json!({"session_id": session_id}).to_string(),
                     precondition_digest: {
@@ -935,6 +950,49 @@ async fn session_tasks_digest(conn: &mut SqliteConnection, session: &str) -> Res
     })))
 }
 
+async fn session_system_state_digest(
+    conn: &mut SqliteConnection,
+    session: &str,
+) -> Result<String> {
+    let mut records = Vec::new();
+    for (table, query) in [
+        (
+            "wakeup_schedules",
+            "SELECT id,status,COALESCE(prompt,''),COALESCE(next_at,0) FROM wakeup_schedules WHERE session_id=? ORDER BY id",
+        ),
+        (
+            "background_tasks",
+            "SELECT id,status,COALESCE(command,''),COALESCE(updated_at,0) FROM background_tasks WHERE session_id=? ORDER BY id",
+        ),
+        (
+            "memories",
+            "SELECT id,status,kind,updated_at FROM memories WHERE source_session_id=? ORDER BY id",
+        ),
+    ] {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+        )
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await?;
+        if exists == 0 {
+            records.push(format!("{table}\0absent"));
+            continue;
+        }
+        let rows = sqlx::query(query).bind(session).fetch_all(&mut *conn).await?;
+        records.extend(rows.iter().map(|row| {
+            format!(
+                "{table}\0{}\0{}\0{}\0{}",
+                row.get::<String, _>(0),
+                row.get::<String, _>(1),
+                row.get::<String, _>(2),
+                row.get::<i64, _>(3)
+            )
+        }));
+    }
+    Ok(digest(records))
+}
+
 async fn pm_runtime_digest(conn: &mut SqliteConnection, session: &str) -> Result<String> {
     let tables: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('pm_work_items','pm_events','pm_decisions','queued_dispatch_messages','chat_session_cancel_intents')",
@@ -1116,13 +1174,10 @@ pub(crate) async fn snapshot_digest_on(
             let Some(session) = locator.get("session_id").and_then(|v| v.as_str()) else {
                 return Ok(None);
             };
-            session_tasks_digest(&mut *conn, session).await?
-        }
-        "pm_runtime" => {
-            let Some(session) = locator.get("session_id").and_then(|v| v.as_str()) else {
-                return Ok(None);
-            };
-            pm_runtime_digest(&mut *conn, session).await?
+            let tasks = session_tasks_digest(&mut *conn, session).await?;
+            let system = session_system_state_digest(&mut *conn, session).await?;
+            let pm = pm_runtime_digest(&mut *conn, session).await?;
+            digest([tasks.as_bytes(), system.as_bytes(), pm.as_bytes()])
         }
         _ => return Ok(None),
     };

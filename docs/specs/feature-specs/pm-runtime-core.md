@@ -124,3 +124,17 @@ PR #1126 在 `thin_state::save` 里对所有 `state==Ended` 一律调用 `worker
 
 ### 不做
 - 不放宽 bash 或 MCP 不可核对改动的拒绝。
+
+### 非文件系统状态工具观察契约表（R3）
+
+| 工具家族 | 写入状态 | 观察契约 | 失败边界 |
+| --- | --- | --- | --- |
+| `pm_create_work_item` / `pm_update_work_item` / `pm_start_worker` / `pm_message_worker` / `pm_stop_worker` | PM 台账、事件、decision、queue、cancel intent | `session_tasks` 统一会话摘要包含 PM runtime 表 | 非 PM 会话拒绝且不落台账；未知状态 fail-closed |
+| `pm_worker_status` | 无 | 显式 `ReadOnly` | 不创建 mutation receipt |
+| `update_plan` | `chat_plan_events` | `session_plan` | 缺 session/root turn 时 fail-closed |
+| `delegate_tasks` / `dispatch_parallel_tasks` | `task_runs` | `session_tasks` | 缺 session 时 fail-closed |
+| `schedule_wakeup` / `wakeup_cancel` | `wakeup_schedules` | `session_tasks` 统一会话摘要 | 表不可读时 fail-closed |
+| `background_task_start` / `background_task_stop` | `background_tasks` | `session_tasks` 统一会话摘要 | 生命周期仍由持久任务记录负责 |
+| `memory_save` | `memories` | `session_tasks` 统一会话摘要 | 缺用户明确来源时拒绝 |
+| skill 管理 | 用户 skills 配置树 | `user_skills` 文件树摘要 | 不可读取时 fail-closed |
+| 未知 native / MCP mutation | 未声明或外部状态 | 无 | 执行前拒绝，不放宽 |

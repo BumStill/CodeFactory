@@ -22,9 +22,9 @@
 
 | 需求 | 状态 | 证据 |
 | --- | --- | --- |
-| R1 PM 工具持久观察契约 | deferred | 原因：真实网关测试与回读断言尚未完成 | 后续：PM-1e 当前 PR 补齐后转 done，完成前保持 Draft |
-| R2 PM 工具权限分级 | deferred | 原因：PM 写工具免审批、worker 权限上限和 stop 路径尚未完成网关验证 | 后续：PM-1e 当前 PR 补齐后转 done |
-| R3 非文件系统状态工具家族审计 | deferred | 原因：wakeup、background、memory 等家族尚未逐项记录 | 后续：PM-1e 当前 PR 完成家族审计后转 done |
-| R4 TEST_FILE_MODIFIED 误报 | deferred | 原因：`tools/test_path.rs` 规则和正反例测试尚未修改 | 后续：PM-1e 当前 PR 修复误报后转 done |
-| R5 真实工具网关测试 | deferred | 原因：agent loop tool backend 入口测试尚未完成 | 后续：PM-1e 当前 PR 补齐 PM 成功与普通会话拒绝测试后转 done |
+| R1 PM 工具持久观察契约 | done | `src-tauri/src/agent/tool_backend.rs::pm1e_real_tool_backend_allows_pm_ledger_write_and_rejects_ordinary_session` 通过真实 `DesktopToolBackend::execute`，写后回读 work item/worker；`ToolRecoveryStore` 统一会话摘要包含 PM 表 |
+| R2 PM 工具权限分级 | done | `src-tauri/src/agent/tool_backend.rs::pm1e_real_tool_backend_allows_pm_ledger_write_and_rejects_ordinary_session` 同时证明 PM 成功、普通会话拒绝；`every_native_tool_outside_the_read_only_whitelist_defaults_to_mutation` 验证 `pm_worker_status` 只读 |
+| R3 非文件系统状态工具家族审计 | done | `docs/specs/feature-specs/pm-runtime-core.md` 的 PM-1e R3 表逐项列出 PM、plan、delegate/parallel、wakeup、background、memory、skill、未知 native 与 MCP 的观察和失败边界；tool backend 测试通过 |
+| R4 TEST_FILE_MODIFIED 误报 | done | `src-tauri/src/tools/test_path.rs::rejects_non_test_paths` 覆盖 `docs/specs/*.md`、`docs/spec/*.md` 反例；`detects_filename_conventions` 保留真实 `.spec.*` 与 `*_spec.rb` 正例 |
+| R5 真实工具网关测试 | done | `src-tauri/src/agent/tool_backend.rs::pm1e_real_tool_backend_allows_pm_ledger_write_and_rejects_ordinary_session` 使用生产 schema、objective/binding/tool_call 与 `DesktopToolBackend::execute`，断言 PM 落台账并启动 worker、普通会话拒绝且零落库 |
 | R6 真实应用验收 | deferred | 原因：任务规格明确由编排方在发版后执行 | 后续：PM-1e 发版后验收任务核对两工作项、worker 开工、PM 唤醒与台账结算 |
