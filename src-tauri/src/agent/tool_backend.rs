@@ -409,7 +409,7 @@ fn desktop_command_and_kind(tool_name: &str, args: &serde_json::Value) -> (Strin
         // defaults to Mutation until it receives an audited typed classifier.
         "read_file" | "glob" | "grep" | "kb_search" | "kb_get_chunk" | "read_pptx"
         | "skill_list" | "skill_search" | "read_xlsx" | "background_task_list"
-        | "background_task_output" | "wakeup_list" | "web_fetch" => ToolKind::ReadOnly,
+        | "background_task_output" | "wakeup_list" | "web_fetch" | "pm_worker_status" => ToolKind::ReadOnly,
         _ => ToolKind::Mutation,
     };
     (command, kind)

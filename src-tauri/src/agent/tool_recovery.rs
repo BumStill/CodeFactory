@@ -118,6 +118,20 @@ impl ToolRecoveryStore {
                     },
                 })
             }
+            name if name.starts_with("pm_") && name != "pm_worker_status" => {
+                let Some(session_id) = session_id else {
+                    return Ok(None);
+                };
+                Some(ToolRecoveryPlan {
+                    resource_kind: "pm_runtime",
+                    replay_policy: "exact_if_unchanged",
+                    safe_locator_json: serde_json::json!({"session_id": session_id}).to_string(),
+                    precondition_digest: {
+                        let mut conn = self.pool.acquire().await?;
+                        pm_runtime_digest(&mut conn, session_id).await?
+                    },
+                })
+            }
             "bash" => {
                 let command = args
                     .get("command")
@@ -921,6 +935,43 @@ async fn session_tasks_digest(conn: &mut SqliteConnection, session: &str) -> Res
     })))
 }
 
+async fn pm_runtime_digest(conn: &mut SqliteConnection, session: &str) -> Result<String> {
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('pm_work_items','pm_events','pm_decisions','queued_dispatch_messages','chat_session_cancel_intents')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if tables != 5 {
+        return Ok(digest([b"pm_runtime_uninitialized".as_slice()]));
+    }
+    let rows = sqlx::query(
+        "SELECT 'item',id,status,COALESCE(worker_session_id,''),updated_at FROM pm_work_items WHERE pm_session_id=?
+         UNION ALL SELECT 'event',id,kind,COALESCE(worker_session_id,''),created_at FROM pm_events WHERE pm_session_id=?
+         UNION ALL SELECT 'decision',id,status,COALESCE(work_item_id,''),created_at FROM pm_decisions WHERE pm_session_id=?
+         UNION ALL SELECT 'queue',id,status,session_id,updated_at FROM queued_dispatch_messages WHERE session_id=? OR session_id IN (SELECT worker_session_id FROM pm_work_items WHERE pm_session_id=?)
+         UNION ALL SELECT 'cancel',session_id,status,session_id,updated_at FROM chat_session_cancel_intents WHERE session_id IN (SELECT worker_session_id FROM pm_work_items WHERE pm_session_id=?)
+         ORDER BY 1,2",
+    )
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(digest(rows.iter().map(|row| {
+        format!(
+            "{}\0{}\0{}\0{}\0{}",
+            row.get::<String, _>(0),
+            row.get::<String, _>(1),
+            row.get::<String, _>(2),
+            row.get::<String, _>(3),
+            row.get::<i64, _>(4)
+        )
+    })))
+}
+
 /// `Some(digest)` only when the guarded resource is readable *and* still
 /// byte-identical to the state the receipt was opened against. Reads run on the
 /// caller's connection, so the mutation fence can use its own write transaction
@@ -1066,6 +1117,12 @@ pub(crate) async fn snapshot_digest_on(
                 return Ok(None);
             };
             session_tasks_digest(&mut *conn, session).await?
+        }
+        "pm_runtime" => {
+            let Some(session) = locator.get("session_id").and_then(|v| v.as_str()) else {
+                return Ok(None);
+            };
+            pm_runtime_digest(&mut *conn, session).await?
         }
         _ => return Ok(None),
     };
