@@ -313,10 +313,13 @@ pub async fn project_unfinished_objectives(
         let deadline_at = if let Some((_, expires_at)) = permission_owner.as_ref() {
             expires_at.saturating_add(super::liveness::LIVENESS_SUPERVISOR_INTERVAL_MS)
         } else if let Some((_, created_at, timeout_sec)) = background_owner.as_ref() {
-            created_at.saturating_add(*timeout_sec).saturating_mul(1_000)
+            // background_tasks.created_at is epoch milliseconds; timeout_sec is seconds.
+            created_at.saturating_add(timeout_sec.saturating_mul(1_000))
         } else if let Some((_, next_at)) = wake_owner.as_ref() {
+            // wakeup_schedules.next_at is epoch seconds.
             next_at.saturating_mul(1_000).saturating_add(super::liveness::LIVENESS_SUPERVISOR_INTERVAL_MS)
         } else if let Some((_, next_check_at)) = delivery_owner.as_ref() {
+            // thin_external_observations.next_check_at is epoch milliseconds.
             *next_check_at
         } else { match status.as_str() {
             "waiting_core_input" | "waiting_business_decision" => now_ms.saturating_add(60_000),
@@ -864,7 +867,7 @@ mod tests {
         ).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO objectives VALUES('objective-bg','session-bg','turn-bg','active','chat',NULL,NULL,NULL,NULL,1000)")
             .execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO background_tasks VALUES('task-bg','session-bg','running',10,120)")
+        sqlx::query("INSERT INTO background_tasks VALUES('task-bg','session-bg','running',10000,120)")
             .execute(&pool).await.unwrap();
 
         project_unfinished_objectives(&pool, 61_000).await.unwrap();
