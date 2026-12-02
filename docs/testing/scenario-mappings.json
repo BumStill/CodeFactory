@@ -95,6 +95,7 @@
     { "pattern": "src-tauri/crates/cloud-node/src/gateway.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/cloud-node/src/lib.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/cloud-node/src/main.rs", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/crates/cloud-node/src/router.rs", "scenario_id": "HLT-001" }
+    { "pattern": "src-tauri/crates/cloud-node/src/router.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/migrations/0028_objective_continuation_wakes.sql", "scenario_id": "HLT-001" }
   ]
 }
