@@ -1,0 +1,3 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Reserved migration number. Continuation wake schema remains owned by the
+-- existing background-task schema initializer for historical compatibility.
