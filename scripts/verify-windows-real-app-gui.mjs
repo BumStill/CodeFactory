@@ -17,12 +17,13 @@ class AssertionFailure extends Error {}
 
 async function command(method, route, body) {
   let response;
+  const timeoutMs = method === "POST" && route === "/session" ? 120_000 : 30_000;
   try {
     response = await fetch(`${endpoint}${route}`, {
       method,
       headers: { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
-      signal: AbortSignal.timeout(30_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (error) {
     throw new DriverFailure(`WebDriver transport failed for ${method} ${route}: ${error}`);

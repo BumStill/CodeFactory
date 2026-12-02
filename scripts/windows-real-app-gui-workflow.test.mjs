@@ -26,4 +26,6 @@ test("M296 always publishes screenshots, logs, and a per-case summary", async ()
   assert.match(text, /windows-real-app-gui-.*\$\{\{ matrix\.scale/);
   assert.match(text, /GITHUB_STEP_SUMMARY/);
   assert.match(text, /MAX_ATTEMPTS: 2/);
+  const driver = await readFile(new URL("./verify-windows-real-app-gui.mjs", import.meta.url), "utf8");
+  assert.match(driver, /route === "\/session" \? 120_000 : 30_000/);
 });
