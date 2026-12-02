@@ -3,6 +3,24 @@
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 
+trait LivenessNoWindow {
+    fn no_window(self) -> Self;
+}
+
+#[cfg(windows)]
+impl LivenessNoWindow for std::process::Command {
+    fn no_window(mut self) -> Self {
+        use std::os::windows::process::CommandExt;
+        self.creation_flags(0x0800_0000);
+        self
+    }
+}
+
+#[cfg(not(windows))]
+impl LivenessNoWindow for std::process::Command {
+    fn no_window(self) -> Self { self }
+}
+
 use std::sync::{Mutex, OnceLock};
 
 const DEFAULT_STALE_OBJECTIVE_DAYS: i64 = 7;
@@ -217,6 +235,7 @@ async fn unfinished_work_reason(
         if let Some((path, state)) = workspace {
             if matches!(state.as_str(), "allocating" | "active" | "delivering" | "cleanup_pending") {
                 let output = std::process::Command::new("git")
+                    .no_window()
                     .current_dir(&path).args(["status", "--porcelain=v1", "--untracked-files=all"])
                     .output();
                 match output {
@@ -1021,11 +1040,11 @@ mod tests {
             vec!["config", "user.name", "Synthetic"],
             vec!["config", "user.email", "synthetic@invalid"],
         ] {
-            assert!(std::process::Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+            assert!(std::process::Command::new("git").no_window().current_dir(&repo).args(args).status().unwrap().success());
         }
         std::fs::write(repo.join("tracked.txt"), "base\n").unwrap();
-        assert!(std::process::Command::new("git").current_dir(&repo).args(["add", "."]).status().unwrap().success());
-        assert!(std::process::Command::new("git").current_dir(&repo).args(["commit", "-m", "base"]).status().unwrap().success());
+        assert!(std::process::Command::new("git").no_window().current_dir(&repo).args(["add", "."]).status().unwrap().success());
+        assert!(std::process::Command::new("git").no_window().current_dir(&repo).args(["commit", "-m", "base"]).status().unwrap().success());
         std::fs::write(repo.join("uncommitted.txt"), "deliver_changes rejected before delivery\n").unwrap();
 
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m306','synthetic',?,'model',1,1,'thin')")
