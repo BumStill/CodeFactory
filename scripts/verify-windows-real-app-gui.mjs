@@ -42,7 +42,11 @@ async function waitFor(session, script, label) {
     if (value) return value;
     await new Promise((resolve) => setTimeout(resolve, 200));
   }
-  throw new AssertionFailure(`Timed out waiting for ${label}`);
+  const diagnostic = await command("POST", `/session/${session}/execute/sync`, {
+    script: "return {href:location.href,title:document.title,readyState:document.readyState,body:(document.body?.innerText||'').slice(0,500),html:(document.documentElement?.outerHTML||'').slice(0,500)}",
+    args: [],
+  }).catch((error) => ({ diagnosticError: String(error) }));
+  throw new AssertionFailure(`Timed out waiting for ${label}: ${JSON.stringify(diagnostic)}`);
 }
 
 async function execute(session, script, args = []) {
