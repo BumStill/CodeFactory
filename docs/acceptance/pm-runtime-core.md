@@ -22,9 +22,9 @@
 
 | 需求 | 状态 | 证据 |
 | --- | --- | --- |
-| R1 PM 工具持久观察契约 | pending | 已实现 `pm_runtime` 数据库快照候选，覆盖 work items、events、decisions、queued messages 与 cancel intents；真实网关测试与回读断言待完成 |
-| R2 PM 工具权限分级 | pending | `pm_worker_status` 已分类只读；PM 写工具免审批、worker 权限上限和 stop 路径待真实网关验证 |
-| R3 非文件系统状态工具家族审计 | pending | 已确认 skill、update_plan、delegate/parallel 具有现有观察器；wakeup/background/memory 等待逐项核对并记录 |
-| R4 TEST_FILE_MODIFIED 误报 | pending | 待修正 `tools/test_path.rs` 规则并覆盖 `docs/specs/*.md` 反例与真实测试路径正例 |
-| R5 真实工具网关测试 | pending | 待从 agent loop tool backend 入口验证 PM 成功落台账并启动 worker，普通会话被拒 |
-| R6 真实应用验收 | handed-off | 按任务规格由编排方发版后执行 PM 两工作项、worker 开工、PM 唤醒与台账结算 |
+| R1 PM 工具持久观察契约 | deferred | 同一 PR 继续补齐：已实现 `pm_runtime` 数据库快照候选，真实网关测试与回读断言尚未完成，完成前 PR 保持 Draft |
+| R2 PM 工具权限分级 | deferred | 同一 PR 继续补齐：`pm_worker_status` 已分类只读；PM 写工具免审批、worker 权限上限和 stop 路径待真实网关验证 |
+| R3 非文件系统状态工具家族审计 | deferred | 同一 PR 继续补齐：已确认 skill、update_plan、delegate/parallel 有观察器；其余家族待逐项记录，完成前不合并 |
+| R4 TEST_FILE_MODIFIED 误报 | deferred | 同一 PR 继续补齐：待修正 `tools/test_path.rs` 并覆盖 docs/specs 反例与真实测试路径正例 |
+| R5 真实工具网关测试 | deferred | 同一 PR 继续补齐：待从 agent loop tool backend 入口验证 PM 落台账、启动 worker及普通会话拒绝 |
+| R6 真实应用验收 | deferred | 按规格由编排方发版后执行 PM 两工作项、worker 开工、PM 唤醒与台账结算；不作为本地伪证据 |
