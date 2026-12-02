@@ -28,3 +28,14 @@
 | R4 TEST_FILE_MODIFIED 误报 | done | `src-tauri/src/tools/test_path.rs::rejects_non_test_paths` 覆盖 `docs/specs/*.md`、`docs/spec/*.md` 反例；`detects_filename_conventions` 保留真实 `.spec.*` 与 `*_spec.rb` 正例 |
 | R5 真实工具网关测试 | done | `src-tauri/src/agent/tool_backend.rs::pm1e_real_tool_backend_allows_pm_ledger_write_and_rejects_ordinary_session` 使用生产 schema、objective/binding/tool_call 与 `DesktopToolBackend::execute`，断言 PM 落台账并启动 worker、普通会话拒绝且零落库 |
 | R6 真实应用验收 | deferred | 原因：任务规格明确由编排方在发版后执行 | 后续：PM-1e 发版后验收任务核对两工作项、worker 开工、PM 唤醒与台账结算 |
+
+## PM-1g worker 会话模式与终态结算
+
+| 需求 | 状态 | 证据 |
+| --- | --- | --- |
+| R1 PM/worker 显式主路径模式 | done | `commands::pm_runtime::tests::pm1g_real_startup_db_uses_explicit_thin_mode_and_reconciles_legacy_objective` 使用生产 startup DB 断言 PM 与 worker 均显式为 `thin` |
+| R2 objective 终态统一结算 | done | `ObjectiveStore::apply_decision_inner` 的共同收敛点按 completed/failed/cancelled 映射到 done/failed/blocked；同一 PM-1g 测试将 worker 切为 legacy 后走生产 completion 并断言实时 done |
+| R3 历史 running 漂移修复 | done | `src-tauri/src/commands/pm_runtime.rs::pm1g_real_startup_db_uses_explicit_thin_mode_and_reconciles_legacy_objective` 恢复台账为 running、保留 completed objective 且无 thin 终态，再断言 `reconcile_runtime` 结算、PM 唤醒和下一项补位 |
+| R4 PM schema ownership | done | `commands::pm_runtime::tests::pm1g_pm_runtime_never_owns_the_sessions_schema` 禁止源码创建 sessions；`storage::db` 统一 repair `parent_session_id` |
+| R5 真实入口集成 | done | `cargo test --manifest-path src-tauri/Cargo.toml pm1g_` 通过生产 startup DB、真实 ObjectiveStore completion、台账、queue 与 schedule_next 断言 |
+| R6 真实应用验收 | deferred | 原因：任务规格明确由编排方发版后执行 | 后续：PM-1g 发版后核对 completed worker 的台账结算、PM 唤醒和补位 |
