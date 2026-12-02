@@ -15,7 +15,7 @@ test("M296 runs an isolated Windows real-app WebDriver acceptance matrix", async
   assert.match(text, /cargo install tauri-driver --locked/);
   assert.match(text, /msedgedriver/);
   assert.match(text, /additionalBrowserArgs/);
-  assert.match(text, /--remote-debugging-port=9222 --force-device-scale-factor=\$\{\{ matrix\.scale \}\}/);
+  assert.match(text, /--remote-debugging-port=0 --force-device-scale-factor=\$\{\{ matrix\.scale \}\}/);
   assert.match(text, /dataDirectory/);
   assert.match(text, /scale: \[1, 1\.25, 1\.5\]/);
   const acceptanceConfig = JSON.parse(await readFile(new URL("../src-tauri/tauri.m296-acceptance.conf.json", import.meta.url), "utf8"));
@@ -39,6 +39,6 @@ test("M296 always publishes screenshots, logs, and a per-case summary", async ()
   assert.match(vite, /CODEFACTORY_M296_ACCEPTANCE/);
   assert.match(vite, /windows-real-app-gui-acceptance\.html/);
   const driver = await readFile(new URL("./verify-windows-real-app-gui.mjs", import.meta.url), "utf8");
-  assert.match(driver, /webviewOptions: \{ debuggerAddress: webviewDebuggerAddress \}/);
+  assert.match(driver, /webviewOptions: \{ userDataFolder: webviewUserDataFolder \}/);
   assert.match(driver, /route === "\/session" \? 120_000 : 30_000/);
 });

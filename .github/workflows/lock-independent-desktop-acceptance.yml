@@ -179,7 +179,7 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR, $env:WEBVIEW2_USER_DATA_FOLDER, ".codefactory-cache" | Out-Null
           $acceptanceConfig = Get-Content "src-tauri/tauri.m296-acceptance.conf.json" -Raw | ConvertFrom-Json
-          $acceptanceConfig.app.windows[0] | Add-Member -NotePropertyName additionalBrowserArgs -NotePropertyValue "--remote-debugging-port=9222 --force-device-scale-factor=${{ matrix.scale }} --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection" -Force
+          $acceptanceConfig.app.windows[0] | Add-Member -NotePropertyName additionalBrowserArgs -NotePropertyValue "--remote-debugging-port=0 --force-device-scale-factor=${{ matrix.scale }} --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection" -Force
           $acceptanceConfig.app.windows[0] | Add-Member -NotePropertyName dataDirectory -NotePropertyValue "m296-webview-${{ matrix.scale }}" -Force
           $matrixConfig = ".codefactory-cache/tauri-m296-${{ matrix.scale }}.json"
           $acceptanceConfig | ConvertTo-Json -Depth 20 | Set-Content $matrixConfig
@@ -198,16 +198,6 @@ jobs:
         run: |
           $stdout = Join-Path $env:EVIDENCE_DIR "tauri-driver.stdout.log"
           $stderr = Join-Path $env:EVIDENCE_DIR "tauri-driver.stderr.log"
-          $appStdout = Join-Path $env:EVIDENCE_DIR "app.stdout.log"
-          $appStderr = Join-Path $env:EVIDENCE_DIR "app.stderr.log"
-          $appProcess = Start-Process $env:CODEFACTORY_ACCEPTANCE_APP -RedirectStandardOutput $appStdout -RedirectStandardError $appStderr -PassThru
-          "APP_PID=$($appProcess.Id)" | Set-Content (Join-Path $env:EVIDENCE_DIR "app-process.log")
-          $debugReady = $false
-          for ($i = 0; $i -lt 120; $i++) {
-            if ($appProcess.HasExited) { throw "acceptance app exited $($appProcess.ExitCode); see $appStderr" }
-            try { Invoke-WebRequest "http://127.0.0.1:9222/json/version" -UseBasicParsing | Out-Null; $debugReady = $true; break } catch { Start-Sleep -Milliseconds 500 }
-          }
-          if (-not $debugReady) { throw "acceptance app did not expose WebView2 debug port 9222" }
           $process = Start-Process "$env:USERPROFILE\.cargo\bin\tauri-driver.exe" -ArgumentList @("--native-driver", $env:TAURI_NATIVE_DRIVER) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
           try {
             $ready = $false
@@ -220,7 +210,6 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "Windows real-app GUI acceptance exited $LASTEXITCODE" }
           } finally {
             Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
-            Stop-Process -Id $appProcess.Id -Force -ErrorAction SilentlyContinue
           }
 
       - name: Write Windows acceptance summary
