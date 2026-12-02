@@ -6,12 +6,12 @@ import path from "node:path";
 
 const endpoint = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
 const application = process.env.CODEFACTORY_ACCEPTANCE_APP;
-const webviewUserDataFolder = process.env.WEBVIEW2_USER_DATA_FOLDER;
+const webviewDebuggerAddress = process.env.WEBVIEW2_DEBUGGER_ADDRESS ?? "127.0.0.1:9222";
 const evidenceDir = process.env.EVIDENCE_DIR ?? path.resolve(".codefactory-cache/m296-windows-real-app-gui");
 const scale = process.env.CODEFACTORY_ACCEPTANCE_SCALE ?? "1";
 const maxAttempts = Number(process.env.MAX_ATTEMPTS ?? "2");
 assert(application, "CODEFACTORY_ACCEPTANCE_APP is required");
-assert(webviewUserDataFolder, "WEBVIEW2_USER_DATA_FOLDER is required");
+assert(webviewDebuggerAddress, "WEBVIEW2_DEBUGGER_ADDRESS is required");
 await mkdir(evidenceDir, { recursive: true });
 
 class DriverFailure extends Error {}
@@ -58,7 +58,7 @@ async function screenshot(session, name) {
 
 async function runAcceptance() {
   const created = await command("POST", "/session", {
-    capabilities: { alwaysMatch: { browserName: "wry", "tauri:options": { application, webviewOptions: { userDataFolder: webviewUserDataFolder } } } },
+    capabilities: { alwaysMatch: { browserName: "wry", "tauri:options": { application, webviewOptions: { debuggerAddress: webviewDebuggerAddress } } } },
   });
   const session = created.sessionId;
   if (!session) throw new DriverFailure(`tauri-driver returned no session id: ${JSON.stringify(created)}`);
