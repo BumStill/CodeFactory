@@ -978,7 +978,12 @@ mod settle_tests {
 
     #[tokio::test]
     async fn thin_final_settlement_writes_only_the_four_state_authority() {
-        let db = db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("thin-final.sqlite").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('s-1','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES ('o-1','informational','s-1','root-1','active','continue','chat','informational_answer',1,1)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,status,phase,revision,started_at,updated_at) VALUES ('root-1','s-1','o-1','working','working',1,1,1)").execute(&db).await.unwrap();
         let state = settle_final(&db, "s-1", "root-1", None).await.unwrap();
         assert_eq!(state.state, SessionState::Ended);
         close_objective(&db, "o-1", &state).await.unwrap();
