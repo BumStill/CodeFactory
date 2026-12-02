@@ -17,6 +17,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
+[features]
+default = []
+# CI-only: release-profile Windows GUI acceptance needs DevTools for tauri-driver.
+m296-webdriver = ["tauri/devtools"]
+
 [dependencies]
 tauri        = { version = "2", features = ["protocol-asset", "unstable"] }
 tauri-plugin-shell   = "2"

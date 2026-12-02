@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>M296 Windows 真实应用验收</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      const showAcceptanceBootError = (message) => {
+        const root = document.getElementById("root");
+        if (root && !root.hasChildNodes()) {
+          root.innerHTML = `<pre data-testid="m296-boot-error" style="white-space:pre-wrap;color:#fecaca;background:#450a0a;padding:16px">${String(message).replaceAll("&", "&amp;").replaceAll("<", "&lt;")}</pre>`;
+        }
+      };
+      window.addEventListener("error", (event) => showAcceptanceBootError(event.error?.stack || event.message));
+      window.addEventListener("unhandledrejection", (event) => showAcceptanceBootError(event.reason?.stack || event.reason));
+    </script>
+    <script type="module" src="/src/acceptance/windowsRealAppGui.tsx"></script>
+  </body>
+</html>

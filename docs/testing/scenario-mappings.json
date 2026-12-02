@@ -90,6 +90,10 @@
     { "pattern": "src-tauri/src/agent/attachments.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/agent/model_transport.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/objective.rs", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/migrations/0028_objective_continuation_wakes.sql", "scenario_id": "HLT-001" }
+    { "pattern": "src-tauri/migrations/0028_objective_continuation_wakes.sql", "scenario_id": "HLT-001" },
+    { "pattern": "scripts/verify-windows-real-app-gui.mjs", "scenario_id": "UI-007" },
+    { "pattern": "scripts/verify-windows-real-app-gui.mjs", "scenario_id": "HLT-001" },
+    { "pattern": "src/acceptance/windowsRealAppGui.tsx", "scenario_id": "UI-007" },
+    { "pattern": "src/acceptance/windowsRealAppGui.tsx", "scenario_id": "HLT-001" }
   ]
 }
