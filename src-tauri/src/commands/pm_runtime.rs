@@ -115,18 +115,7 @@ pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
         Ok(())
     }
     sqlx::raw_sql(
-        "CREATE TABLE IF NOT EXISTS sessions (
-            id TEXT PRIMARY KEY, title TEXT NOT NULL, title_source TEXT NOT NULL DEFAULT 'manual',
-            cwd TEXT NOT NULL, endpoint_id TEXT, model_id TEXT NOT NULL, model_policy TEXT NOT NULL DEFAULT 'fixed',
-            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, total_input_tokens INTEGER NOT NULL DEFAULT 0,
-            total_output_tokens INTEGER NOT NULL DEFAULT 0, parent_session_id TEXT, kind TEXT NOT NULL DEFAULT 'project',
-            permission_mode TEXT NOT NULL DEFAULT 'standard', reasoning_effort TEXT, delivery_authorized INTEGER NOT NULL DEFAULT 0,
-            delivery_mode TEXT NOT NULL DEFAULT 'thin');
-         CREATE TABLE IF NOT EXISTS messages (
-            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL,
-            endpoint_id TEXT, model_id TEXT, input_tokens INTEGER, output_tokens INTEGER, tool_calls TEXT,
-            reasoning_content TEXT, completion_state TEXT, created_at INTEGER NOT NULL, seq INTEGER, revision INTEGER NOT NULL DEFAULT 1);
-         CREATE TABLE IF NOT EXISTS project_pm_sessions (
+        "CREATE TABLE IF NOT EXISTS project_pm_sessions (
             project_identity TEXT PRIMARY KEY, project_path TEXT NOT NULL, session_id TEXT NOT NULL UNIQUE,
             concurrency_limit INTEGER NOT NULL DEFAULT 2, permission_mode TEXT NOT NULL,
             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
@@ -146,7 +135,6 @@ pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
             pm_session_id TEXT NOT NULL, operation TEXT NOT NULL, client_key TEXT NOT NULL,
             result_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(pm_session_id, operation, client_key));"
     ).execute(db).await?;
-    ensure_column(db, "sessions", "parent_session_id", "ALTER TABLE sessions ADD COLUMN parent_session_id TEXT").await?;
     crate::commands::queued_delivery::ensure_schema(db).await?;
     Ok(())
 }
@@ -188,7 +176,7 @@ pub async fn ensure_project_pm(db: &SqlitePool, project: &str, model: &str, perm
     let now = now_ms();
     let mode = if matches!(permission, "safe" | "standard" | "trusted") { permission } else { "standard" };
     let mut tx = crate::storage::db::begin_write(db).await?;
-    sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode) VALUES(?, '项目管理 Bot', ?, ?, ?, ?, 'project_pm', ?)")
+    sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode,delivery_mode) VALUES(?, '项目管理 Bot', ?, ?, ?, ?, 'project_pm', ?, 'thin')")
         .bind(&session_id).bind(project).bind(model).bind(now).bind(now).bind(mode).execute(&mut *tx).await?;
     sqlx::query("INSERT OR IGNORE INTO project_pm_sessions(project_identity,project_path,session_id,concurrency_limit,permission_mode,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
         .bind(&identity).bind(project).bind(&session_id).bind(limit.clamp(1, 8)).bind(mode).bind(now).bind(now).execute(&mut *tx).await?;
@@ -227,7 +215,7 @@ pub async fn start_worker(db: &SqlitePool, pm: &str, item_id: &str, key: &str, r
     let worker = stable_id("worker-session", &format!("{pm}:{item_id}:{key}")); let permission = bounded_permission(&pm_permission, requested_permission); let now = now_ms();
     let first = format!("工作项：{title}\n\n规格全文：\n{}{}", spec.unwrap_or_default(), spec_path.map(|p| format!("\n规格文件：{p}")).unwrap_or_default());
     let mut tx = crate::storage::db::begin_write(db).await?;
-    sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at,parent_session_id,kind,permission_mode) VALUES(?,?,?,?,?,?,?,'pm_worker',?)")
+    sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at,parent_session_id,kind,permission_mode,delivery_mode) VALUES(?,?,?,?,?,?,?,'pm_worker',?,'thin')")
         .bind(&worker).bind(&title).bind(project).bind(model).bind(now).bind(now).bind(pm).bind(&permission).execute(&mut *tx).await?;
     sqlx::query("UPDATE pm_work_items SET worker_session_id=?,status='running',updated_at=? WHERE id=? AND pm_session_id=? AND worker_session_id IS NULL")
         .bind(&worker).bind(now).bind(item_id).bind(pm).execute(&mut *tx).await?;
@@ -296,15 +284,27 @@ pub async fn worker_status(db:&SqlitePool,pm:&str,item_id:&str)->Result<WorkerSt
 
 pub async fn reconcile_runtime(db:&SqlitePool)->Result<usize,AppError>{
     ensure_schema(db).await?; crate::agent::thin_state::ensure(db).await?;
-    let rows=sqlx::query("SELECT item.worker_session_id,state.reason,state.failure_signature,state.consecutive_failures FROM pm_work_items item JOIN thin_session_state state ON state.session_id=item.worker_session_id WHERE item.status='running' AND state.state='ended'").fetch_all(db).await?;
+    let rows=sqlx::query(
+        "SELECT item.worker_session_id,
+                thin.reason,thin.failure_signature,COALESCE(thin.consecutive_failures,0) AS consecutive_failures,
+                (SELECT objective.status FROM objectives objective WHERE objective.session_id=item.worker_session_id AND objective.status IN ('completed','failed','cancelled') ORDER BY objective.updated_at DESC,objective.rowid DESC LIMIT 1) AS objective_status
+         FROM pm_work_items item
+         LEFT JOIN thin_session_state thin ON thin.session_id=item.worker_session_id AND thin.state='ended'
+         WHERE item.status='running' AND (thin.session_id IS NOT NULL OR EXISTS(SELECT 1 FROM objectives objective WHERE objective.session_id=item.worker_session_id AND objective.status IN ('completed','failed','cancelled')))"
+    ).fetch_all(db).await?;
     let mut count=0;
     for row in rows {
         let worker:String=row.get("worker_session_id");
         let reason:Option<String>=row.get("reason");
         let failure_signature:Option<String>=row.get("failure_signature");
         let consecutive_failures:i64=row.get("consecutive_failures");
-        let status=crate::agent::thin_state::worker_outcome_status(reason.as_deref(),failure_signature.as_deref(),consecutive_failures);
-        worker_transition(db,&worker,status,reason.as_deref()).await?;
+        let objective_status:Option<String>=row.get("objective_status");
+        let status=if reason.is_some() || failure_signature.is_some() || consecutive_failures>0 {
+            crate::agent::thin_state::worker_outcome_status(reason.as_deref(),failure_signature.as_deref(),consecutive_failures)
+        } else {
+            match objective_status.as_deref() { Some("completed")=>"done",Some("cancelled")=>"blocked",_=>"failed" }
+        };
+        worker_transition(db,&worker,status,reason.as_deref().or(objective_status.as_deref())).await?;
         count+=1;
     }
     Ok(count)
@@ -327,11 +327,64 @@ pub async fn snapshot(db: &SqlitePool, pm: &str) -> Result<PmSnapshot, AppError>
 
 #[cfg(test)]
 mod tests {
-    use super::*; use sqlx::sqlite::SqlitePoolOptions;
-    #[tokio::test] async fn pm_runtime_schedules_recovers_and_deduplicates(){ let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap(); let pm=ensure_project_pm(&db,"C:\\Work\\Product","model-a","standard",2).await.unwrap(); let same=ensure_project_pm(&db,"c:/work/product","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,same.session_id); for(key,p)in[("one",30),("two",20),("three",10)]{create_work_item(&db,&pm.session_id,key,key,Some("Synthetic requirement"),None,p).await.unwrap();} let started=schedule_next(&db,&pm.session_id).await.unwrap(); assert_eq!(started.len(),2); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.iter().filter(|i|i.status=="running").count(),2); worker_transition(&db,&started[0].worker_session_id,"done",Some("accepted")).await.unwrap(); let after=snapshot(&db,&pm.session_id).await.unwrap(); assert_eq!(after.items.iter().filter(|i|i.status=="running").count(),2); assert!(after.events.iter().any(|e|e.kind=="worker_wakeup")); worker_transition(&db,&started[1].worker_session_id,"failed",Some("synthetic failure")).await.unwrap(); assert!(snapshot(&db,&pm.session_id).await.unwrap().decisions.iter().any(|d|d.status=="pending")); let restored=ensure_project_pm(&db,"C:/WORK/PRODUCT","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,restored.session_id); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.len(),3); }
-    #[tokio::test] async fn pm_messages_and_workers_are_idempotent_and_permission_bounded(){ let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap(); let pm=ensure_project_pm(&db,"/synthetic/project","model-a","safe",2).await.unwrap(); let item=create_work_item(&db,&pm.session_id,"work-key","Work",Some("Full spec"),None,1).await.unwrap(); let worker=start_worker(&db,&pm.session_id,&item.id,"worker-key",Some("trusted")).await.unwrap(); let duplicate=start_worker(&db,&pm.session_id,&item.id,"worker-key",Some("trusted")).await.unwrap(); assert_eq!(worker.worker_session_id,duplicate.worker_session_id); assert_eq!(worker.permission_mode,"safe"); let first=message_worker(&db,&pm.session_id,&item.id,"message-key","continue").await.unwrap(); let second=message_worker(&db,&pm.session_id,&item.id,"message-key","continue").await.unwrap(); assert_eq!(first,second); let queued:i64=sqlx::query_scalar("SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id=?").bind(&worker.worker_session_id).fetch_one(&db).await.unwrap(); assert_eq!(queued,2); }
+    use super::*;
+    async fn real_db() -> (tempfile::TempDir, SqlitePool) {
+        let dir=tempfile::tempdir().unwrap();
+        let path=dir.path().join("pm-runtime.sqlite");
+        let db=crate::storage::db::connect_startup(path.to_str().unwrap()).await.unwrap();
+        (dir,db)
+    }
+    #[test]
+    fn pm1g_pm_runtime_never_owns_the_sessions_schema() {
+        let source = include_str!("pm_runtime.rs");
+        let forbidden = ["CREATE TABLE IF NOT EXISTS ", "sessions"].concat();
+        assert!(!source.contains(&forbidden));
+    }
+
+    #[tokio::test]
+    async fn pm1g_real_startup_db_uses_explicit_thin_mode_and_reconciles_legacy_objective(){
+        let dir=tempfile::tempdir().unwrap();
+        let db_path=dir.path().join("pm1g.sqlite");
+        let db=crate::storage::db::connect_startup(db_path.to_str().unwrap()).await.unwrap();
+        let pm=ensure_project_pm(&db,dir.path().to_str().unwrap(),"model-a","standard",1).await.unwrap();
+        for (key,priority) in [("legacy-done",20),("next",10)] {
+            create_work_item(&db,&pm.session_id,key,key,Some("Synthetic"),None,priority).await.unwrap();
+        }
+        let started=schedule_next(&db,&pm.session_id).await.unwrap();
+        assert_eq!(started.len(),1);
+        let worker=&started[0].worker_session_id;
+        let modes:Vec<String>=sqlx::query_scalar("SELECT delivery_mode FROM sessions WHERE id IN (?,?) ORDER BY id")
+            .bind(&pm.session_id).bind(worker).fetch_all(&db).await.unwrap();
+        assert_eq!(modes,vec!["thin".to_string(),"thin".to_string()]);
+        sqlx::query("UPDATE sessions SET delivery_mode='legacy' WHERE id=?").bind(worker).execute(&db).await.unwrap();
+        let now=now_ms();
+        let objective=crate::agent::objective::ObjectiveStore::new(db.clone())
+            .create(crate::agent::objective::CreateObjective {
+                id:"pm1g-terminal".into(),kind:crate::agent::objective::ObjectiveKind::Informational,
+                session_id:Some(worker.clone()),root_turn_id:Some("pm1g-root".into()),domain:crate::agent::objective::RecoveryDomain::Chat,
+                requested_acceptance:"informational_answer".into(),created_surface:"test".into(),
+            }).await.unwrap();
+        let evidence=crate::agent::objective::ObjectiveEvidence{id:"pm1g-evidence".into(),kind:crate::agent::objective::EvidenceKind::InformationalAnswer,scope:worker.clone(),digest:"sha256:pm1g".into(),evidence_ref:"db:test/pm1g".into(),observed_at:now,reached_acceptance:"informational_answer".into()};
+        let completed=crate::agent::objective::CompletionArbiter::decide(&objective,&[evidence]).unwrap();
+        crate::agent::objective::ObjectiveStore::new(db.clone()).apply_decision(objective.revision,completed).await.unwrap();
+        let objective_status:String=sqlx::query_scalar("SELECT status FROM objectives WHERE id='pm1g-terminal'").fetch_one(&db).await.unwrap();
+        assert_eq!(objective_status,"completed");
+        let before_reconcile:String=sqlx::query_scalar("SELECT status FROM pm_work_items WHERE worker_session_id=?").bind(worker).fetch_one(&db).await.unwrap();
+        assert_eq!(before_reconcile,"done","legacy objective completion must settle live");
+        sqlx::query("UPDATE pm_work_items SET status='running' WHERE worker_session_id=?").bind(worker).execute(&db).await.unwrap();
+        assert_eq!(reconcile_runtime(&db).await.unwrap(),1);
+        let done:String=sqlx::query_scalar("SELECT status FROM pm_work_items WHERE worker_session_id=?").bind(worker).fetch_one(&db).await.unwrap();
+        assert_eq!(done,"done");
+        let wake:i64=sqlx::query_scalar("SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id=? AND content LIKE '%pm_worker_transition%'").bind(&pm.session_id).fetch_one(&db).await.unwrap();
+        assert_eq!(wake,1);
+        let next_running:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pm_work_items WHERE pm_session_id=? AND status='running'").bind(&pm.session_id).fetch_one(&db).await.unwrap();
+        assert_eq!(next_running,1);
+    }
+
+    #[tokio::test] async fn pm_runtime_schedules_recovers_and_deduplicates(){ let (_dir,db)=real_db().await; let pm=ensure_project_pm(&db,"C:\\Work\\Product","model-a","standard",2).await.unwrap(); let same=ensure_project_pm(&db,"c:/work/product","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,same.session_id); for(key,p)in[("one",30),("two",20),("three",10)]{create_work_item(&db,&pm.session_id,key,key,Some("Synthetic requirement"),None,p).await.unwrap();} let started=schedule_next(&db,&pm.session_id).await.unwrap(); assert_eq!(started.len(),2); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.iter().filter(|i|i.status=="running").count(),2); worker_transition(&db,&started[0].worker_session_id,"done",Some("accepted")).await.unwrap(); let after=snapshot(&db,&pm.session_id).await.unwrap(); assert_eq!(after.items.iter().filter(|i|i.status=="running").count(),2); assert!(after.events.iter().any(|e|e.kind=="worker_wakeup")); worker_transition(&db,&started[1].worker_session_id,"failed",Some("synthetic failure")).await.unwrap(); assert!(snapshot(&db,&pm.session_id).await.unwrap().decisions.iter().any(|d|d.status=="pending")); let restored=ensure_project_pm(&db,"C:/WORK/PRODUCT","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,restored.session_id); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.len(),3); }
+    #[tokio::test] async fn pm_messages_and_workers_are_idempotent_and_permission_bounded(){ let (_dir,db)=real_db().await; let pm=ensure_project_pm(&db,"/synthetic/project","model-a","safe",2).await.unwrap(); let item=create_work_item(&db,&pm.session_id,"work-key","Work",Some("Full spec"),None,1).await.unwrap(); let worker=start_worker(&db,&pm.session_id,&item.id,"worker-key",Some("trusted")).await.unwrap(); let duplicate=start_worker(&db,&pm.session_id,&item.id,"worker-key",Some("trusted")).await.unwrap(); assert_eq!(worker.worker_session_id,duplicate.worker_session_id); assert_eq!(worker.permission_mode,"safe"); let first=message_worker(&db,&pm.session_id,&item.id,"message-key","continue").await.unwrap(); let second=message_worker(&db,&pm.session_id,&item.id,"message-key","continue").await.unwrap(); assert_eq!(first,second); let queued:i64=sqlx::query_scalar("SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id=?").bind(&worker.worker_session_id).fetch_one(&db).await.unwrap(); assert_eq!(queued,2); }
     #[tokio::test] async fn pm1b_runtime_visibility_status_and_restart_reconciliation(){
-        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let (_dir,db)=real_db().await;
         let pm=ensure_project_pm(&db,"/synthetic/pm1b","model-a","standard",2).await.unwrap();
         let ordinary=stable_id("ordinary-session","pm1b"); let now=now_ms();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode) VALUES(?,'ordinary','/synthetic/pm1b','model-a',?,?,'project','standard')").bind(&ordinary).bind(now).bind(now).execute(&db).await.unwrap();
@@ -357,7 +410,7 @@ mod tests {
         assert_eq!(queued,1,"terminal worker must wake its PM with one durable message");
     }
     #[tokio::test] async fn pm1c_thin_state_save_maps_terminal_outcomes_and_wakes_pm(){
-        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let (_dir,db)=real_db().await;
         let pm=ensure_project_pm(&db,"/synthetic/pm1c","model-a","standard",3).await.unwrap();
         let cases=[
             ("completed",crate::agent::thin_state::ThinState::ended("synthetic completed","fixture"),"done",false),
@@ -380,7 +433,7 @@ mod tests {
         }
     }
     #[tokio::test] async fn pm1c_reconcile_runtime_reuses_terminal_outcome_mapping(){
-        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let (_dir,db)=real_db().await;
         let pm=ensure_project_pm(&db,"/synthetic/pm1c-reconcile","model-a","standard",1).await.unwrap();
         let item=create_work_item(&db,&pm.session_id,"reconcile-failed","reconcile-failed",Some("Synthetic requirement"),None,1).await.unwrap();
         let worker=start_worker(&db,&pm.session_id,&item.id,"reconcile-worker",None).await.unwrap();
@@ -397,7 +450,7 @@ mod tests {
         assert_eq!(payload["status"],"failed");
     }
     #[tokio::test] async fn pm1c_non_pm_terminal_save_remains_a_noop_for_the_pm_ledger(){
-        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let (_dir,db)=real_db().await;
         ensure_schema(&db).await.unwrap();
         crate::agent::thin_state::save(&db,"ordinary-session",&crate::agent::thin_state::after_failure(crate::agent::thin_state::FAILURE_LIMIT,"synthetic_failure_signature")).await.unwrap();
         let items:i64=sqlx::query_scalar("SELECT COUNT(*) FROM pm_work_items").fetch_one(&db).await.unwrap();
@@ -406,7 +459,7 @@ mod tests {
         assert_eq!((items,decisions,wakes),(0,0,0));
     }
     #[tokio::test] async fn pm_stop_worker_sets_a_durable_stop_and_preserves_blocked_ledger_state(){
-        let db=SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        let (_dir,db)=real_db().await;
         let pm=ensure_project_pm(&db,"/synthetic/stop","model-a","standard",1).await.unwrap();
         let item=create_work_item(&db,&pm.session_id,"stop-item","Stop item",Some("Synthetic requirement"),None,1).await.unwrap();
         let worker=start_worker(&db,&pm.session_id,&item.id,"stop-worker",None).await.unwrap();

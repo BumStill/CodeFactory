@@ -125,6 +125,24 @@ PR #1126 在 `thin_state::save` 里对所有 `state==Ended` 一律调用 `worker
 ### 不做
 - 不放宽 bash 或 MCP 不可核对改动的拒绝。
 
+## PM-1g：PM 工作会话模式与终态结算（v1.149.0 真机验收）
+
+### 真机证据
+- PM 工具已成功创建工作项并自动启动 worker，但已完成 worker 的台账仍保持 `running`。
+- 生产 worker 的 `sessions.delivery_mode='legacy'`，没有 `thin_session_state` 行；现有 `worker_transition` 只挂在 `thin_state::save(Ended)`，因此不结算、不补位、不唤醒 PM。
+- `pm_runtime::ensure_schema` 测试自建 sessions 表默认 `thin`，与生产默认 `legacy` 相反。
+
+### 需求
+- R1：PM 会话与 PM worker 按产品当前主路径显式写入 `delivery_mode`，不依赖列默认值，并说明模式依据。
+- R2：worker objective 进入 completed/failed/cancelled 时，无论 thin 或 legacy 都触发同一 `worker_transition`，结果映射沿用 PM-1c。
+- R3：启动 `reconcile_runtime` 结算“台账 running、worker objective 已终态、无 thin 行”的历史项，并唤醒 PM。
+- R4：移除 `pm_runtime::ensure_schema` 对 sessions 等非 PM 自有表的自建逻辑；测试使用应用真实启动建库。守卫测试禁止 PM runtime 源码出现 `CREATE TABLE IF NOT EXISTS sessions`。
+- R5：真实建库 → 经 DesktopToolBackend `pm_create_work_item` → schedule_next 起 worker → 生产路径把 objective 跑到 completed → 断言台账 done、PM 队列含 `pm_worker_transition`、下一项补位。先红后绿。
+- R6：真实应用验收由编排方发版后执行。
+
+### 不做
+- 不改 PM 权限策略。
+
 ### 非文件系统状态工具观察契约表（R3）
 
 | 工具家族 | 写入状态 | 观察契约 | 失败边界 |
