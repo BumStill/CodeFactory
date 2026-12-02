@@ -2027,6 +2027,15 @@ pub fn run() {
             tauri::async_runtime::block_on(
                 agent::thin_restart::capture_restart_interruptions(&objective_pool),
             )?;
+            let interrupted_tools = tauri::async_runtime::block_on(
+                agent::thin_restart::reconcile_interrupted_tool_calls_on_startup(&objective_pool),
+            )?;
+            if interrupted_tools > 0 {
+                tracing::info!(
+                    count = interrupted_tools,
+                    "startup: interrupted tool calls settled before recovery admission"
+                );
+            }
             let stale_chat_runs = tauri::async_runtime::block_on(
                 objective_store.reconcile_stale_chat_run_controls(&process_instance),
             )?;

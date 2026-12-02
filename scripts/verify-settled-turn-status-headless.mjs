@@ -28,7 +28,7 @@ try {
   assert(executablePath,"No installed browser found");
   browser = await chromium.launch({executablePath,headless:true,args:process.env.CI ? ["--no-sandbox"] : []});
   for (const [theme,width] of [["light",1366],["dark",1366],["light",375],["dark",375]]) {
-    for (const [scenario,expected] of [["settled",null],["waiting","waiting_wake"],["running","running"]]) {
+    for (const [scenario,expected] of [["stopped",null],["settled",null],["waiting","waiting_wake"],["running","running"]]) {
       const page = await browser.newPage({viewport:{width,height:768}});
       await page.goto(`${url}?theme=${theme}&case=${scenario}`);
       await page.getByText("合成回答").waitFor();
