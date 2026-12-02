@@ -55,6 +55,8 @@ jobs:
         env:
           EVIDENCE_DIR: ${{ runner.temp }}/codefactory-desktop-evidence
         run: |
+          mkdir -p "$EVIDENCE_DIR"
+          printf '%s\n' 'macOS build-start' > "$EVIDENCE_DIR/build.log"
           APP_PATH="src-tauri/target/debug/bundle/macos/CodeFactory.app"
           test -d "$APP_PATH"
           swift scripts/verify-macos-app-window.swift "$APP_PATH" 45 "$EVIDENCE_DIR"
@@ -175,7 +177,8 @@ jobs:
           CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
           New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR | Out-Null
-          pnpm tauri build --no-bundle --config '{"app":{"windows":[{"label":"main","title":"CodeFactory M296 Acceptance","url":"windows-real-app-gui-acceptance.html","width":1200,"height":800,"minWidth":800,"minHeight":600}]},"bundle":{"createUpdaterArtifacts":false}}'
+          "scale=${{ matrix.scale }} build-start" | Set-Content (Join-Path $env:EVIDENCE_DIR "build.log")
+          pnpm tauri build --no-bundle --config src-tauri/tauri.m296-acceptance.conf.json
           $exe = Get-ChildItem "src-tauri/target/release" -Filter "codefactory.exe" -File | Select-Object -First 1
           if (-not $exe) { throw "Windows release acceptance executable was not produced" }
           "CODEFACTORY_ACCEPTANCE_APP=$($exe.FullName)" >> $env:GITHUB_ENV
@@ -210,7 +213,7 @@ jobs:
           if (Test-Path $receipt) {
             $result = Get-Content $receipt -Raw | ConvertFrom-Json
             foreach ($case in $result.results) { "- $($case.case): **$($case.status)** $($case.reason)" >> $env:GITHUB_STEP_SUMMARY }
-            "- Screenshots/logs: artifact `windows-real-app-gui-scale-${{ matrix.scale }}`" >> $env:GITHUB_STEP_SUMMARY
+            "- Screenshots/logs: artifact windows-real-app-gui-scale-${{ matrix.scale }}" >> $env:GITHUB_STEP_SUMMARY
           } else {
             "- **app/driver failure or assertion failure** — inspect uploaded logs and failure screenshot." >> $env:GITHUB_STEP_SUMMARY
           }

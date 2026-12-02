@@ -4,7 +4,7 @@ import { useState } from "react";
 import "../styles/globals.css";
 import { ContextUsageBar } from "../components/ContextUsageBar";
 import { MessageInput } from "../components/MessageInput";
-import { useChatStore } from "../stores/chat";
+import { freshRuntime, useChatStore } from "../stores/chat";
 import { mockIPC } from "@tauri-apps/api/mocks";
 
 const summary = { input_tokens: 12000, output_tokens: 3000, reasoning_tokens: 0, cached_tokens: 0, requests: 1, actual_cost_usd: 0.01, estimated_cost_usd: null, cost_source: "provider_actual" };
@@ -21,7 +21,7 @@ mockIPC((command) => {
   ];
   return undefined;
 });
-useChatStore.setState((state) => ({ runtime: { ...state.runtime, "m296-session": { contextUsage: { used: 42000, limit: 100000, maxLimit: 100000 } } } }));
+useChatStore.setState((state) => ({ runtime: { ...state.runtime, "m296-session": { ...freshRuntime(), contextUsage: { used: 42000, limit: 100000, maxLimit: 100000 } } } }));
 
 function Acceptance() {
   const [projectOpen, setProjectOpen] = useState(false);
