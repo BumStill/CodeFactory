@@ -38,6 +38,9 @@ test("M296 always publishes screenshots, logs, and a per-case summary", async ()
   const vite = await readFile(new URL("../vite.config.ts", import.meta.url), "utf8");
   assert.match(vite, /CODEFACTORY_M296_ACCEPTANCE/);
   assert.match(vite, /windows-real-app-gui-acceptance\.html/);
+  const html = await readFile(new URL("../windows-real-app-gui-acceptance.html", import.meta.url), "utf8");
+  assert.match(html, /m296-boot-error/);
+  assert.match(html, /unhandledrejection/);
   const driver = await readFile(new URL("./verify-windows-real-app-gui.mjs", import.meta.url), "utf8");
   assert.match(driver, /webviewOptions: \{ userDataFolder: webviewUserDataFolder \}/);
   assert.match(driver, /route === "\/session" \? 120_000 : 30_000/);
