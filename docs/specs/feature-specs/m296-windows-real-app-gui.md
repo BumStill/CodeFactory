@@ -20,5 +20,10 @@
 - 改文件只用 edit_file / write_file；场景缺口只追加 `docs/testing/scenario-mappings.json`；不碰凭据、settings.json、其他会话 PR，不动任何 merge-queue: hold 标签。规格文件在工作区外，用 bash cat 只读查看。
 - 本地（macOS）无法跑 Windows 作业：在 PR 上用 workflow 实跑验证，贴出成功 run 链接与截图 artifact。
 
+## 实现说明
+
+- CI 使用 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--force-device-scale-factor=1|1.25|1.5` 模拟 WebView2 缩放，而不是修改 GitHub 托管 runner 的真实 Windows 显示缩放。它覆盖 WebView 布局、CSS 像素与设备像素换算，但不能证明 Windows 桌面合成器、系统菜单或多显示器 DPI 切换行为；这些差异由编排方在发版安装后的真机验收覆盖。
+- 整窗原生文件拖放在 GitHub 托管 Windows 会话中没有稳定、可复现的外部文件拖动源，收据明确标记 `needs-real-machine`；CI 仍通过真实 Tauri/WebView2 界面验证「添加附件」入口、合成图片和 40MB 文件。
+
 ## 交付
 PR 正文 `R | 是否完成 | 证据` 列 R1–R6，附至少一次全部用例的 Windows run 链接；默认紧急度（不写 Release-Urgency 行）。

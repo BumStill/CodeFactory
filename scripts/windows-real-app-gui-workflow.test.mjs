@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+
+const workflowPath = new URL("../.github/workflows/lock-independent-desktop-acceptance.yml", import.meta.url);
+
+async function workflow() {
+  return readFile(workflowPath, "utf8");
+}
+
+test("M296 runs an isolated Windows real-app WebDriver acceptance matrix", async () => {
+  const text = await workflow();
+  assert.match(text, /windows-real-app-gui:\n[\s\S]*?runs-on: windows-latest/);
+  assert.match(text, /cargo install tauri-driver --locked/);
+  assert.match(text, /msedgedriver/);
+  assert.match(text, /WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS/);
+  assert.match(text, /scale: \[1, 1\.25, 1\.5\]/);
+  assert.match(text, /CODEFACTORY_ACCEPTANCE_HOME/);
+  assert.match(text, /scripts\/verify-windows-real-app-gui\.mjs/);
+});
+
+test("M296 always publishes screenshots, logs, and a per-case summary", async () => {
+  const text = await workflow();
+  assert.match(text, /if: always\(\)/);
+  assert.match(text, /windows-real-app-gui-.*\$\{\{ matrix\.scale/);
+  assert.match(text, /GITHUB_STEP_SUMMARY/);
+  assert.match(text, /MAX_ATTEMPTS: 2/);
+});
