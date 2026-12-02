@@ -1538,6 +1538,43 @@ async fn record_wake_rejection(pool: &SqlitePool, session: &str, error: &str, no
 /// wake-up. Older rows stop blocking so a stuck message cannot freeze the
 /// schedule forever (it stays visible as a queue row / failure).
 pub const QUEUED_MESSAGE_PRECEDENCE_SECS: i64 = 600;
+const NO_PROGRESS_WAKE_LIMIT: i64 = 3;
+
+async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[WakeupSchedule], now: i64) -> bool {
+    if let Ok(Some(state)) = super::thin_state::load(pool, session).await {
+        if state.state == super::thin_state::SessionState::WaitingUser {
+            for wake in wakes {
+                if wake.id.starts_with("thin-source-repair-") || wake.id.starts_with("model-availability-") {
+                    let _ = sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE id=? AND status='pending'")
+                        .bind(&wake.id).execute(pool).await;
+                }
+            }
+            return true;
+        }
+    }
+    let claims: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(fire_count),0) FROM wakeup_schedules WHERE session_id=? AND (id LIKE 'thin-source-repair-%' OR id LIKE 'model-availability-%')",
+    ).bind(session).fetch_one(pool).await.unwrap_or(0);
+    if claims < NO_PROGRESS_WAKE_LIMIT { return false; }
+    let repeated: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM (SELECT content FROM messages WHERE session_id=? AND role='assistant' AND TRIM(content)<>'' ORDER BY created_at DESC LIMIT ?) GROUP BY content HAVING COUNT(*)=?",
+    ).bind(session).bind(NO_PROGRESS_WAKE_LIMIT).bind(NO_PROGRESS_WAKE_LIMIT).fetch_optional(pool).await.unwrap_or(None).unwrap_or(0);
+    let tool_progress: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE session_id=? AND role='assistant' AND created_at>=COALESCE((SELECT MIN(last_fired_at)*1000 FROM wakeup_schedules WHERE session_id=? AND fire_count>0 AND (id LIKE 'thin-source-repair-%' OR id LIKE 'model-availability-%')),0) AND tool_calls IS NOT NULL AND tool_calls<>'' AND tool_calls<>'[]'",
+    ).bind(session).bind(session).fetch_one(pool).await.unwrap_or(0);
+    if repeated == 0 || tool_progress > 0 { return false; }
+    for wake in wakes {
+        let _ = sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE id=? AND status='pending'")
+            .bind(&wake.id).execute(pool).await;
+    }
+    let _ = super::thin_state::ask_user(pool, session, "自动继续连续 3 次没有产生进展，已停止自动唤醒；任务停在这里，需要你回复后才能继续。").await;
+    let _ = sqlx::query("INSERT OR IGNORE INTO session_audit_events(id,session_id,kind,actor,detail_json,created_at) VALUES (?,?, 'automatic_wake_no_progress', 'system', ?, ?)")
+        .bind(format!("wake-no-progress-{session}-{now}"))
+        .bind(session)
+        .bind(serde_json::json!({"claims":claims,"next_action_owner":"user"}).to_string())
+        .bind(now.saturating_mul(1000)).execute(pool).await;
+    true
+}
 
 pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i64) -> usize {
     use futures_util::{stream::FuturesUnordered, StreamExt};
@@ -1574,6 +1611,7 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
                     return 0;
                 }
             }
+            if suppress_automatic_wake(pool, &session, &wakes, now).await { return 0; }
             match settle_objectiveless_wake(pool, &session, now).await {
                 Ok(true) => return 0,
                 Ok(false) => {},
@@ -2782,6 +2820,59 @@ mod tests {
             1
         );
         assert_eq!(recorder.take().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn m310_waiting_for_user_suppresses_automatic_wakes_for_ten_minutes() {
+        let pool = memory_pool().await;
+        super::super::thin_state::ask_user(&pool, "s1", "请确认是否授权交付").await.unwrap();
+        for (id, prefix) in [("repair", "thin-source-repair"), ("model", "model-availability")] {
+            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?, 's1', 'synthetic automatic wake', 'agent_decided', 1000, 'pending', 1)")
+                .bind(format!("{prefix}-s1-{id}"))
+                .execute(&pool).await.unwrap();
+        }
+
+        let recorder = Arc::new(Recorder::default());
+        for now in (1_000..=1_600).step_by(30) {
+            assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now).await, 0);
+        }
+        assert!(recorder.take().is_empty(), "等待用户期间不得产生任何自动唤醒消息");
+        let fired: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(fire_count),0) FROM wakeup_schedules WHERE session_id='s1'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(fired, 0, "等待用户期间不得 claim 自动唤醒");
+    }
+
+    #[tokio::test]
+    async fn m310_three_claimed_no_progress_wakes_stop_the_automatic_loop() {
+        let pool = memory_pool().await;
+        sqlx::query("CREATE TABLE messages(id TEXT PRIMARY KEY,session_id TEXT NOT NULL,role TEXT NOT NULL,content TEXT NOT NULL,tool_calls TEXT,created_at INTEGER NOT NULL)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('assistant-0','s1','assistant','授权状态未变化，等待用户明确回复',1)")
+            .execute(&pool).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+
+        for claim in 1..=4 {
+            let at = 1_000 + claim;
+            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?, 's1', 'synthetic automatic wake', 'agent_decided', ?, 'pending', ?)")
+                .bind(format!("thin-source-repair-s1-{claim}"))
+                .bind(at).bind(at).execute(&pool).await.unwrap();
+            let delivered = drain_due_wakeups_at(&pool, sink(&recorder), at).await;
+            if claim <= 3 {
+                assert_eq!(delivered, 1, "前三次真实 claim 应被记录");
+                sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES (?, 's1', 'assistant', '授权状态未变化，等待用户明确回复', ?)")
+                    .bind(format!("assistant-{claim}"))
+                    .bind(at * 1000).execute(&pool).await.unwrap();
+            } else {
+                assert_eq!(delivered, 0, "连续三次无进展后不得第四次唤醒");
+            }
+        }
+        assert_eq!(recorder.take().len(), 3);
+        let claims: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(fire_count),0) FROM wakeup_schedules WHERE session_id='s1'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(claims, 3, "上限必须按真实 claim 计数，不按行数计数");
+        let state = super::super::thin_state::load(&pool, "s1").await.unwrap().unwrap();
+        assert_eq!(state.state, super::super::thin_state::SessionState::WaitingUser);
+        assert!(state.question.as_deref().is_some_and(|text| text.contains("需要你")), "{state:?}");
     }
 
     #[tokio::test]
