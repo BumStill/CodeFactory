@@ -1,9 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#[path = "../src/agent/liveness.rs"]
-mod liveness;
-#[path = "../src/agent/liveness_store.rs"]
-mod liveness_store;
+use codefactory_lib::{liveness, liveness_store};
 
 use liveness::{
     evaluate_session_liveness, normalize_wake_at, LivenessEvaluation, LivenessOwner,

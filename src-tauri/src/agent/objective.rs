@@ -2133,6 +2133,48 @@ pub(crate) async fn open_delivery_objective_id_in_tx(
         .await?)
 }
 
+/// Apply an Objective write and append the canonical terminal audit event in
+/// the caller's write transaction. Callers retain their own CAS predicates and
+/// projections, and must propagate errors before committing.
+pub(crate) async fn transition_objective_in_tx<'q>(
+    tx: &mut Transaction<'_, Sqlite>,
+    objective_id: &str,
+    actor: &str,
+    reason: &str,
+    now: i64,
+    update: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+) -> sqlx::Result<u64> {
+    let previous: Option<String> = sqlx::query_scalar("SELECT status FROM objectives WHERE id=?")
+        .bind(objective_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let changed = update.execute(&mut **tx).await?.rows_affected();
+    if changed == 1 {
+        let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE id=?")
+            .bind(objective_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        if previous.as_deref() != Some(status.as_str())
+            && matches!(status.as_str(), "completed" | "cancelled" | "failed" | "legacy_orphan")
+        {
+            let detail = serde_json::json!({"actor": actor, "reason": reason, "previous_status": previous});
+            sqlx::query(
+                "INSERT INTO objective_events
+                 (id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
+                 SELECT ?,id,revision,'status_transition',status,decision_type,domain,failure_code,?,?
+                 FROM objectives WHERE id=?",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(detail.to_string())
+            .bind(now)
+            .bind(objective_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(changed)
+}
+
 async fn settle_session_terminal_residue_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     session_id: &str,
@@ -4137,8 +4179,10 @@ impl ObjectiveStore {
             let visible_final_message_id =
                 format!("system-incident-{}-{}", objective_id, next_revision);
             let mut tx = crate::storage::db::begin_write(&self.pool).await?;
-            let updated = sqlx::query(
-                "UPDATE objectives SET revision=?, status='failed',
+            let updated = transition_objective_in_tx(
+                &mut tx, &objective_id, OBJECTIVE_INCIDENT_CONTROLLER, "reclassify_technical_handback", now,
+                sqlx::query(
+                "UPDATE objectives SET revision=?, status=?,
                    decision_type='failed_internal', requires_user_action=0,
                    request_key=NULL, decision_key=NULL, attention_request_json=NULL,
                    failure_code=?, recovery_owner=?, remediation_id=NULL,
@@ -4149,16 +4193,16 @@ impl ObjectiveStore {
                    AND failure_code=?",
             )
             .bind(next_revision)
+            .bind(ObjectiveStatus::Failed.as_str())
             .bind(TECHNICAL_RECOVERY_EXHAUSTED)
             .bind(OBJECTIVE_INCIDENT_CONTROLLER)
             .bind(now)
             .bind(now)
             .bind(&objective_id)
             .bind(revision)
-            .bind(TECHNICAL_RECOVERY_EXHAUSTED)
-            .execute(&mut *tx)
-            .await?;
-            if updated.rows_affected() != 1 {
+            .bind(TECHNICAL_RECOVERY_EXHAUSTED),
+            ).await?;
+            if updated != 1 {
                 tx.rollback().await?;
                 continue;
             }
@@ -5574,20 +5618,24 @@ impl ObjectiveStore {
                         &text,
                     )
                     .await;
-                    sqlx::query(
-                        "UPDATE objectives SET status='failed', decision_type='failed_internal',
+                    let mut tx = crate::storage::db::begin_write(&self.pool).await?;
+                    let changed = transition_objective_in_tx(
+                        &mut tx, &objective_id, OBJECTIVE_INCIDENT_CONTROLLER, PROVIDER_TRANSPORT_UNREACHABLE, now,
+                        sqlx::query(
+                        "UPDATE objectives SET status=?, revision=revision+1, decision_type='failed_internal',
                                 failure_code=?, recovery_owner=?, remediation_id=NULL,
                                 next_observation_at=NULL, requires_user_action=0, updated_at=?
                          WHERE id=? AND remediation_id=? AND status='waiting_system'",
                     )
+                    .bind(ObjectiveStatus::Failed.as_str())
                     .bind(PROVIDER_TRANSPORT_UNREACHABLE)
                     .bind(OBJECTIVE_INCIDENT_CONTROLLER)
                     .bind(now)
                     .bind(&objective_id)
-                    .bind(&remediation_id)
-                    .execute(&self.pool)
-                    .await?
-                    .rows_affected()
+                    .bind(&remediation_id),
+                    ).await?;
+                    tx.commit().await?;
+                    changed
                 }
                 TransportOutageAction::Retry => {
                     sqlx::query(
@@ -6148,19 +6196,21 @@ impl ObjectiveStore {
         }
         let now = Utc::now().timestamp_millis();
         let mut tx = crate::storage::db::begin_write(&self.pool).await?;
-        sqlx::query(
-            "UPDATE objectives SET revision=revision+1, status='legacy_orphan',
-               decision_type='continue', failure_code=NULL, failure_signature=NULL,
-               remediation_id=NULL, next_observation_at=NULL,
-               requires_user_action=0, lease_owner=NULL, lease_expires_at=NULL,
-               completed_at=?, updated_at=?
-             WHERE id=? AND status NOT IN ('completed','cancelled','legacy_orphan')",
-        )
-        .bind(now)
-        .bind(now)
-        .bind(&current.id)
-        .execute(&mut *tx)
-        .await?;
+        let changed = transition_objective_in_tx(
+            &mut tx, &current.id, "objective_store", "thin_session_takeover", now,
+            sqlx::query(
+                "UPDATE objectives SET revision=revision+1, status=?,
+                   decision_type='continue', failure_code=NULL, failure_signature=NULL,
+                   remediation_id=NULL, next_observation_at=NULL,
+                   requires_user_action=0, lease_owner=NULL, lease_expires_at=NULL,
+                   completed_at=?, updated_at=?
+                 WHERE id=? AND revision=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan')",
+            ).bind(ObjectiveStatus::LegacyOrphan.as_str()).bind(now).bind(now).bind(&current.id).bind(current.revision),
+        ).await?;
+        if changed == 0 {
+            tx.rollback().await?;
+            return self.get(&current.id).await;
+        }
         sqlx::query(
             "UPDATE objective_remediations SET status='superseded',
                lease_owner=NULL, lease_expires_at=NULL, updated_at=?
@@ -6901,7 +6951,11 @@ impl ObjectiveStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let result = sqlx::query(
+        let changed = transition_objective_in_tx(
+            &mut tx, &decision.objective_id,
+            if permit.is_some() { "objective_executor" } else { "objective_store" },
+            decision.failure_code.as_deref().unwrap_or(decision.decision_type.as_str()), now,
+            sqlx::query(
             "UPDATE objectives SET
                revision=?, status=?, decision_type=?, domain=?,
                reached_acceptance=?, requires_user_action=?, request_key=?,
@@ -6941,10 +6995,9 @@ impl ObjectiveStore {
         .bind(now)
         .bind(completed_at)
         .bind(&decision.objective_id)
-        .bind(expected_revision)
-        .execute(&mut *tx)
-        .await?;
-        if result.rows_affected() != 1 {
+        .bind(expected_revision),
+        ).await?;
+        if changed != 1 {
             bail!("objective revision changed while applying decision");
         }
         if decision.status.is_terminal() {

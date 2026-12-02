@@ -1181,8 +1181,10 @@ impl PermissionIntentStore {
                 if denied != 1 {
                     bail!("permission response lost its prompt CAS");
                 }
-                let updated = sqlx::query(
-                    "UPDATE objectives SET revision=?, status='cancelled',
+                let updated = super::objective::transition_objective_in_tx(
+                    &mut tx, &intent.scope.objective_id, "user", "permission_denied_by_user", now,
+                    sqlx::query(
+                    "UPDATE objectives SET revision=?, status=?,
                        decision_type='cancelled', domain='permission',
                        requires_user_action=0, request_key=NULL, decision_key=NULL,
                        action_signature=NULL, failure_code=NULL, failure_signature=NULL,
@@ -1194,15 +1196,15 @@ impl PermissionIntentStore {
                        AND request_key=?",
                 )
                 .bind(target_revision)
+                .bind(super::objective::ObjectiveStatus::Cancelled.as_str())
                 .bind(now)
                 .bind(now)
                 .bind(now)
                 .bind(&intent.scope.objective_id)
                 .bind(intent.scope.objective_revision)
-                .bind(&request_key)
-                .execute(&mut *tx)
-                .await?;
-                if updated.rows_affected() != 1 {
+                .bind(&request_key),
+                ).await?;
+                if updated != 1 {
                     bail!("permission denial lost its Objective CAS");
                 }
                 insert_permission_objective_audit(

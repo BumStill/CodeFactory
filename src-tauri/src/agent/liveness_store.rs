@@ -224,7 +224,7 @@ async fn ensure_continuation_wake_schema(pool: &SqlitePool) -> anyhow::Result<()
     Ok(())
 }
 
-async fn unfinished_work_reason(
+pub(crate) async fn unfinished_work_reason(
     pool: &SqlitePool,
     objective_id: &str,
 ) -> anyhow::Result<Option<&'static str>> {
@@ -255,15 +255,19 @@ async fn unfinished_work_reason(
     Ok(None)
 }
 
-async fn preserve_for_continuation(
+pub(crate) async fn preserve_for_continuation(
     tx: &mut Transaction<'_, Sqlite>,
     objective_id: &str,
     session_id: &str,
     root_turn_id: Option<&str>,
+    actor: &str,
     reason: &str,
     now_ms: i64,
 ) -> anyhow::Result<()> {
-    sqlx::query("UPDATE objectives SET status='active',revision=revision+1,completed_at=NULL,updated_at=? WHERE id=?")
+    let previous: Option<String> = sqlx::query_scalar("SELECT status FROM objectives WHERE id=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan')")
+        .bind(objective_id).fetch_optional(&mut **tx).await?;
+    let Some(previous) = previous else { return Ok(()); };
+    sqlx::query("UPDATE objectives SET status='active',revision=revision+1,requires_user_action=0,completed_at=NULL,updated_at=? WHERE id=?")
         .bind(now_ms).bind(objective_id).execute(&mut **tx).await?;
     sqlx::query(
         "INSERT OR IGNORE INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,after_sec,next_at,status,fire_count,created_at)
@@ -271,50 +275,13 @@ async fn preserve_for_continuation(
     ).bind(format!("objective-continuation-{objective_id}"))
      .bind(session_id).bind(root_turn_id).bind(now_ms.div_euclid(1000).saturating_add(60))
      .bind(now_ms.div_euclid(1000)).execute(&mut **tx).await?;
-    let detail = serde_json::json!({"actor":"liveness_supervisor","reason":reason,"previous_status":"active"}).to_string();
+    let detail = serde_json::json!({"actor":actor,"reason":reason,"previous_status":previous}).to_string();
     sqlx::query(
         "INSERT INTO objective_events(id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
          SELECT ?,id,revision,'continuation_preserved',status,decision_type,domain,failure_code,?,? FROM objectives WHERE id=?",
     ).bind(uuid::Uuid::new_v4().to_string()).bind(detail).bind(now_ms).bind(objective_id)
      .execute(&mut **tx).await?;
     Ok(())
-}
-
-async fn transition_legacy_orphan(
-    pool: &SqlitePool,
-    objective_id: &str,
-    expected_updated_at: i64,
-    actor: &str,
-    reason: &str,
-    now_ms: i64,
-) -> anyhow::Result<bool> {
-    let has_revision: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pragma_table_info('objectives') WHERE name='revision'",
-    ).fetch_one(pool).await?;
-    let has_events = table_exists(pool, "objective_events").await?;
-    if has_revision == 0 || !has_events {
-        let changed = sqlx::query(
-            "UPDATE objectives SET status='legacy_orphan',requires_user_action=0,completed_at=COALESCE(completed_at,?),updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan') AND updated_at=?",
-        ).bind(now_ms).bind(now_ms).bind(objective_id).bind(expected_updated_at).execute(pool).await?;
-        return Ok(changed.rows_affected() == 1);
-    }
-    let mut tx = pool.begin().await?;
-    let previous_status: Option<String> = sqlx::query_scalar(
-        "SELECT status FROM objectives WHERE id=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan') AND updated_at=?",
-    ).bind(objective_id).bind(expected_updated_at).fetch_optional(&mut *tx).await?;
-    let Some(previous_status) = previous_status else { tx.rollback().await?; return Ok(false); };
-    let changed = sqlx::query(
-        "UPDATE objectives SET status='legacy_orphan',revision=revision+1,requires_user_action=0,completed_at=COALESCE(completed_at,?),updated_at=? WHERE id=? AND updated_at=?",
-    ).bind(now_ms).bind(now_ms).bind(objective_id).bind(expected_updated_at).execute(&mut *tx).await?;
-    if changed.rows_affected() != 1 { tx.rollback().await?; return Ok(false); }
-    let detail = serde_json::json!({"actor":actor,"reason":reason,"previous_status":previous_status}).to_string();
-    sqlx::query(
-        "INSERT INTO objective_events(id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
-         SELECT ?,id,revision,'status_transition',status,decision_type,domain,failure_code,?,? FROM objectives WHERE id=?",
-    ).bind(uuid::Uuid::new_v4().to_string()).bind(detail).bind(now_ms).bind(objective_id)
-     .execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(true)
 }
 
 fn stale_objective_age_ms() -> i64 {
@@ -371,15 +338,23 @@ pub async fn project_unfinished_objectives(
             if let Some(reason) = unfinished_work_reason(pool, &objective_id).await? {
                 let mut tx = pool.begin().await?;
                 preserve_for_continuation(
-                    &mut tx, &objective_id, &session_id, row.get::<Option<String>, _>("root_turn_id").as_deref(), reason, now_ms,
+                    &mut tx, &objective_id, &session_id, row.get::<Option<String>, _>("root_turn_id").as_deref(), "liveness_supervisor", reason, now_ms,
                 ).await?;
                 tx.commit().await?;
                 continue;
             }
-            let settled = transition_legacy_orphan(
-                pool, &objective_id, updated_at, "liveness_supervisor", "stale_objective", now_ms,
+            let mut tx = crate::storage::db::begin_write(pool).await?;
+            let settled = crate::agent::objective::transition_objective_in_tx(
+                &mut tx, &objective_id, "liveness_supervisor", "stale_objective", now_ms,
+                sqlx::query(
+                    "UPDATE objectives SET status=?,revision=revision+1,requires_user_action=0,
+                       completed_at=COALESCE(completed_at,?),updated_at=?
+                     WHERE id=? AND updated_at=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan')",
+                ).bind(crate::agent::objective::ObjectiveStatus::LegacyOrphan.as_str())
+                 .bind(now_ms).bind(now_ms).bind(&objective_id).bind(updated_at),
             ).await?;
-            if settled {
+            tx.commit().await?;
+            if settled == 1 {
                 record_event(pool, &LivenessEventInput {
                     session_id, objective_id: Some(objective_id), owner_kind: None,
                     violation: LivenessViolation::DeadlineExceeded,
@@ -1086,15 +1061,10 @@ mod tests {
 
     #[tokio::test]
     async fn m287c_r4_stale_objective_is_settled_once_without_recovery() {
-        let pool = pool().await;
-        sqlx::query(
-            "CREATE TABLE objectives(
-                id TEXT PRIMARY KEY, session_id TEXT, root_turn_id TEXT, status TEXT,
-                domain TEXT, recovery_owner TEXT, lease_owner TEXT,
-                lease_expires_at INTEGER, next_observation_at INTEGER, updated_at INTEGER,
-                requires_user_action INTEGER DEFAULT 0, completed_at INTEGER)",
-        ).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO objectives(id,session_id,root_turn_id,status,domain,updated_at) VALUES('objective-stale','session-stale','turn-stale','active','chat',1)")
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("stale.sqlite").display());
+        let pool = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES('objective-stale','informational','session-stale','turn-stale','active','continue','chat','informational_answer',1,1)")
             .execute(&pool).await.unwrap();
 
         assert_eq!(project_unfinished_objectives(&pool, STALE_OBJECTIVE_AGE_MS + 2).await.unwrap(), 0);
