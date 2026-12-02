@@ -137,9 +137,6 @@ jobs:
           key: m296-cargo-registry-${{ hashFiles('src-tauri/Cargo.lock') }}
           restore-keys: m296-cargo-registry-
 
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.6
-
       - name: Initialize isolated acceptance paths
         shell: pwsh
         run: |
@@ -168,8 +165,6 @@ jobs:
           HOME: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}
           APPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Roaming
           LOCALAPPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Local
-          RUSTC_WRAPPER: sccache
-          SCCACHE_GHA_ENABLED: "true"
           CARGO_INCREMENTAL: "0"
           CARGO_NET_RETRY: "10"
           CODEFACTORY_BUILD_GIT_SHA: ${{ github.sha }}
