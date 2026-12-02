@@ -167,6 +167,7 @@ jobs:
           LOCALAPPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Local
           CARGO_INCREMENTAL: "0"
           CARGO_NET_RETRY: "10"
+          CODEFACTORY_M296_ACCEPTANCE: "1"
           CODEFACTORY_BUILD_GIT_SHA: ${{ github.sha }}
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_LTO: "false"
