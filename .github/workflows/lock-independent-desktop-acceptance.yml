@@ -105,8 +105,6 @@ jobs:
     env:
       MAX_ATTEMPTS: 2
       CODEFACTORY_ACCEPTANCE_SCALE: ${{ matrix.scale }}
-      CODEFACTORY_ACCEPTANCE_HOME: ${{ runner.temp }}\codefactory-m296-home-${{ matrix.scale }}
-      EVIDENCE_DIR: ${{ runner.temp }}\codefactory-m296-evidence-${{ matrix.scale }}
       WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --force-device-scale-factor=${{ matrix.scale }}
     steps:
       - uses: actions/checkout@v4
@@ -139,6 +137,12 @@ jobs:
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.6
+
+      - name: Initialize isolated acceptance paths
+        shell: pwsh
+        run: |
+          "CODEFACTORY_ACCEPTANCE_HOME=$env:RUNNER_TEMP\codefactory-m296-home-${{ matrix.scale }}" >> $env:GITHUB_ENV
+          "EVIDENCE_DIR=$env:RUNNER_TEMP\codefactory-m296-evidence-${{ matrix.scale }}" >> $env:GITHUB_ENV
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
