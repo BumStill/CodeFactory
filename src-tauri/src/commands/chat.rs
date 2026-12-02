@@ -3443,7 +3443,15 @@ async fn admit_persisted_chat_turn_with_origin(
     let has_thin_state: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_session_state'",
     ).fetch_one(&mut *tx).await?;
-    if fresh_user_message && matches!(origin, crate::agent::objective::TurnOrigin::User) && control_status != "cancel_requested" && has_thin_state == 1 {
+    if fresh_user_message
+        && matches!(origin, crate::agent::objective::TurnOrigin::User | crate::agent::objective::TurnOrigin::SystemWake)
+        && control_status != "cancel_requested"
+        && has_thin_state == 1
+    {
+        // A successfully admitted system wake owns a real executor just like a
+        // human turn. Keeping the projection at waiting_wake after admission
+        // makes the durable message visible but leaves health/liveness convinced
+        // that no turn started (M304b/R5).
         sqlx::query("UPDATE thin_session_state SET state='running',reason=NULL,waiting_for=NULL,wake_source=NULL,question=NULL,updated_at=? WHERE session_id=?")
             .bind(now).bind(session_id).execute(&mut *tx).await?;
     }
@@ -5309,6 +5317,111 @@ fn select_chat_mode(
 mod tests {
     use super::*;
     use crate::agent::failover::{ActiveRouteState, EndpointHealthRegistry};
+
+    #[tokio::test]
+    async fn m304b_real_background_task_uses_millisecond_deadline_and_expires() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("m304b.db").display());
+        let pool = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m304b','synthetic',?,'model',1,1,'thin')")
+            .bind(dir.path().to_string_lossy().as_ref()).execute(&pool).await.unwrap();
+        let original = crate::ChatRunControl::pending();
+        let first = admit_persisted_chat_turn_with_origin(
+            &pool,
+            &original,
+            "m304b",
+            Some("m304b-root"),
+            "等待后台任务",
+            crate::agent::objective::TurnOrigin::User,
+        ).await.unwrap();
+        settle_chat_run_control(&pool, &original.run_instance_id).await.unwrap();
+        let objective = first.objective;
+        #[cfg(unix)]
+        let command = "sleep 60";
+        #[cfg(windows)]
+        let command = "Start-Sleep -Seconds 60";
+        let started = crate::agent::background_tasks::start(
+            &pool,
+            crate::agent::background_tasks::StartRequest {
+                session_id: "m304b".into(), root_turn_id: Some("m304b-root".into()),
+                cwd: dir.path().to_path_buf(), output_dir: dir.path().join("logs"),
+                command: command.into(), source: crate::agent::background_tasks::TaskSource::AgentDecided,
+                timeout_sec: Some(120),
+            },
+        ).await.unwrap();
+        let task = crate::agent::background_tasks::get(&pool, &started.id).await.unwrap().unwrap();
+        assert!(task.created_at > 1_000_000_000_000, "real start must persist epoch milliseconds");
+
+        crate::commands::liveness_store::project_unfinished_objectives(&pool, task.created_at).await.unwrap();
+        let deadline: i64 = sqlx::query_scalar(
+            "SELECT deadline_at FROM session_liveness_leases WHERE session_id='m304b'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(deadline, task.created_at + 120_000);
+        assert!(crate::commands::liveness_store::scan_liveness_violations(&pool, deadline).await.unwrap().is_empty());
+        let recovered = crate::commands::liveness_store::scan_liveness_violations(&pool, deadline + 1).await.unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].objective_id.as_deref(), Some(objective.id.as_str()));
+        let event: (String, String) = sqlx::query_as(
+            "SELECT violation_kind,detail_code FROM session_liveness_events WHERE session_id='m304b'",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!(event, ("deadline_exceeded".into(), "liveness_deadline_exceeded".into()));
+        crate::agent::background_tasks::stop(&pool, "m304b", &started.id).await.unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn m304b_restart_wake_admission_starts_a_new_turn() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m304b-wake','synthetic','/synthetic','model',1,1,'thin')")
+            .execute(&pool).await.unwrap();
+        let original = crate::ChatRunControl::pending();
+        let first = admit_persisted_chat_turn_with_origin(
+            &pool,
+            &original,
+            "m304b-wake",
+            None,
+            "等待外部条件",
+            crate::agent::objective::TurnOrigin::User,
+        ).await.unwrap();
+        settle_chat_run_control(&pool, &original.run_instance_id).await.unwrap();
+        sqlx::query("UPDATE chat_turn_state SET phase='waiting',status='waiting',completed_at=NULL WHERE root_turn_id=?")
+            .bind(&first.root_turn_id).execute(&pool).await.unwrap();
+        sqlx::query("CREATE TABLE IF NOT EXISTS thin_external_observations(session_id TEXT PRIMARY KEY,pr_number INTEGER NOT NULL,ceiling TEXT NOT NULL,observed_at INTEGER NOT NULL DEFAULT 0,completed_reason TEXT,closeout_queued INTEGER NOT NULL DEFAULT 0,merged_at INTEGER)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES ('m304b-wake',1133,'ThroughMerge')")
+            .execute(&pool).await.unwrap();
+        crate::agent::thin_state::save(
+            &pool,
+            "m304b-wake",
+            &crate::agent::thin_state::ThinState {
+                state: crate::agent::thin_state::SessionState::WaitingWake,
+                waiting_for: Some("后台任务".into()),
+                wake_source: Some("系统 PR 监视订阅 PR#1133".into()),
+                ..crate::agent::thin_state::ThinState::running()
+            },
+        ).await.unwrap();
+
+        let resumed = crate::ChatRunControl::pending();
+        let receipt = admit_persisted_chat_turn_with_origin(
+            &pool,
+            &resumed,
+            "m304b-wake",
+            None,
+            "后台任务因应用重启中断，请核对事实后继续",
+            crate::agent::objective::TurnOrigin::SystemWake,
+        ).await.unwrap();
+        assert_ne!(receipt.root_turn_id, first.root_turn_id);
+        let turn: (String, String, Option<i64>) = sqlx::query_as(
+            "SELECT phase,status,completed_at FROM chat_turn_state WHERE root_turn_id=?",
+        ).bind(&receipt.root_turn_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(turn, ("planning".into(), "active".into(), None));
+        let run_status: String = sqlx::query_scalar(
+            "SELECT status FROM chat_run_controls WHERE run_instance_id=? AND root_turn_id=?",
+        ).bind(&resumed.run_instance_id).bind(&receipt.root_turn_id).fetch_one(&pool).await.unwrap();
+        assert_eq!(run_status, "active");
+        assert_eq!(crate::agent::thin_state::load(&pool, "m304b-wake").await.unwrap().unwrap().state,
+            crate::agent::thin_state::SessionState::Running);
+    }
 
     #[tokio::test]
     async fn m252_busy_setup_preserves_message_and_wakes_once() {
