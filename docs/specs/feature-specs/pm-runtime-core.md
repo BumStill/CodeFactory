@@ -105,3 +105,36 @@ PR #1126 在 `thin_state::save` 里对所有 `state==Ended` 一律调用 `worker
 
 ### 不做
 - 不改 PM-1c 已合并的终态映射；不改 PM 入口 UI。
+
+## PM-1e：PM 工具观察契约（v1.146.0 真机验收失败）
+
+### 真机证据
+- PM-1d 修复生效：`pm_send` 消息已 delivered，PM 会话成功开回合。
+- PM 调用 `pm_create_work_item` 两次，均被 `tool_backend.rs` 的 `local_mutation_without_observation` 分支拒绝，PM 随后绕开台账使用 `delegate_tasks`，导致 `pm_work_items` 仍为 0 行。
+- PM 写入 `docs/specs/parallel-text-work-items.md` 时被 `TEST_FILE_MODIFIED` 误报为测试文件改动。
+- PM-1b/1c/1d 测试直接调用 `tools::pm_runtime::execute`，绕过真实 permission gateway 与 tool_backend 观察契约。
+
+### 需求
+- R1：给 `pm_*` 工具建立观察契约：效果由 PM 台账、事件、队列和取消意图的持久回执核对；`pm_worker_status` 为只读。不得使用免检白名单，写入后必须回读验证。
+- R2：`pm_create_work_item`、`pm_update_work_item`、`pm_message_worker` 在 PM 会话内按本地台账写入处理且不需审批；`pm_start_worker` 保持权限不高于 PM；`pm_stop_worker` 允许。
+- R3：排查所有非文件、非 bash 的写系统状态内置工具，逐项说明其观察路径，并修复同类误判。
+- R4：修正 `TEST_FILE_MODIFIED` 对 `docs/specs/*.md` 的误报，只匹配真正测试路径。
+- R5：测试必须走真实 agent loop 工具执行入口（包含 permission gateway 和 tool_backend），断言 PM 会话调用 `pm_create_work_item` 成功落台账并由 `schedule_next` 启动 worker；普通会话调用 `pm_*` 被拒。先红后绿。
+- R6：真实应用验收由编排方发版后执行：`pm_send` 两项 → 两个 worker 开工 → 一项结束后 PM 被唤醒 → 台账结算。
+
+### 不做
+- 不放宽 bash 或 MCP 不可核对改动的拒绝。
+
+### 非文件系统状态工具观察契约表（R3）
+
+| 工具家族 | 写入状态 | 观察契约 | 失败边界 |
+| --- | --- | --- | --- |
+| `pm_create_work_item` / `pm_update_work_item` / `pm_start_worker` / `pm_message_worker` / `pm_stop_worker` | PM 台账、事件、decision、queue、cancel intent | `session_tasks` 统一会话摘要包含 PM runtime 表 | 非 PM 会话拒绝且不落台账；未知状态 fail-closed |
+| `pm_worker_status` | 无 | 显式 `ReadOnly` | 不创建 mutation receipt |
+| `update_plan` | `chat_plan_events` | `session_plan` | 缺 session/root turn 时 fail-closed |
+| `delegate_tasks` / `dispatch_parallel_tasks` | `task_runs` | `session_tasks` | 缺 session 时 fail-closed |
+| `schedule_wakeup` / `wakeup_cancel` | `wakeup_schedules` | `session_tasks` 统一会话摘要 | 表不可读时 fail-closed |
+| `background_task_start` / `background_task_stop` | `background_tasks` | `session_tasks` 统一会话摘要 | 生命周期仍由持久任务记录负责 |
+| `memory_save` | `memories` | `session_tasks` 统一会话摘要 | 缺用户明确来源时拒绝 |
+| skill 管理 | 用户 skills 配置树 | `user_skills` 文件树摘要 | 不可读取时 fail-closed |
+| 未知 native / MCP mutation | 未声明或外部状态 | 无 | 执行前拒绝，不放宽 |
