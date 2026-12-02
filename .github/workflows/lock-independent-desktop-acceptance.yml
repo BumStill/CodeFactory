@@ -150,6 +150,7 @@ jobs:
       - name: Install Tauri WebDriver and matching Edge driver
         shell: pwsh
         run: |
+          New-Item -ItemType Directory -Force $env:EVIDENCE_DIR | Out-Null
           cargo install tauri-driver --locked
           $clientRoots = @("HKLM:\SOFTWARE\Microsoft\EdgeUpdate\Clients", "HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients")
           $runtime = $clientRoots | Where-Object { Test-Path $_ } | ForEach-Object { Get-ChildItem $_ } | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.name -like "*WebView2 Runtime*" } | Select-Object -First 1
