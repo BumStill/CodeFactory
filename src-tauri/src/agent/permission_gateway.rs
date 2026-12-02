@@ -126,6 +126,27 @@ async fn resolve_session_permission_policy(
     policy
 }
 
+async fn is_project_pm_ledger_write(
+    db: &SqlitePool,
+    session_id: &str,
+    tool_name: &str,
+) -> bool {
+    if !matches!(
+        tool_name,
+        "pm_create_work_item" | "pm_update_work_item" | "pm_message_worker"
+    ) {
+        return false;
+    }
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM project_pm_sessions WHERE session_id=?)",
+    )
+    .bind(session_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(0)
+        == 1
+}
+
 /// M302b R1/R2: one user-configured deny check precedes every route that can
 /// return Allow, including durable receipt replay. Route-specific code must not
 /// inline this glob decision because a newly added early Allow would then be
@@ -226,6 +247,9 @@ impl PermissionGateway for DesktopPermissionGateway {
                 reason: PermissionDenialReason::PolicyDenied,
                 duration_ms: 0,
             });
+        }
+        if is_project_pm_ledger_write(&self.db, &self.session_id, &tool_call.function.name).await {
+            return PermissionOutcome::Allow;
         }
         // M130: never infer remote authority from model/user wording or the
         // loop's cached capability. Shell and structured delivery share this gate.
@@ -3374,6 +3398,26 @@ mod tests {
             }
             assert!(gateway.pending_permissions.lock().await.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn m305_standard_pm_ledger_writes_do_not_prompt_but_worker_start_keeps_policy() {
+        let gateway = test_gateway("standard").await;
+        sqlx::query("CREATE TABLE project_pm_sessions(session_id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL)")
+            .execute(&gateway.db).await.unwrap();
+        sqlx::query("INSERT INTO project_pm_sessions VALUES('permission-test','standard')")
+            .execute(&gateway.db).await.unwrap();
+        for name in ["pm_create_work_item", "pm_update_work_item", "pm_message_worker"] {
+            let args = serde_json::json!({});
+            let call = ToolCall { id: format!("m305-{name}"), r#type: "function".into(), function: FunctionCall { name: name.into(), arguments: args.to_string() } };
+            assert_eq!(gateway.authorize(&call, &args, None).await, PermissionOutcome::Allow, "{name}");
+        }
+        let args = serde_json::json!({});
+        let call = ToolCall { id: "m305-worker".into(), r#type: "function".into(), function: FunctionCall { name: "pm_start_worker".into(), arguments: args.to_string() } };
+        let authorization = tokio::spawn({ let gateway = gateway.clone(); async move { gateway.authorize(&call, &args, None).await } });
+        tokio::task::yield_now().await;
+        assert!(!authorization.is_finished(), "pm_start_worker remains governed by standard policy");
+        authorization.abort();
     }
 
     #[tokio::test]

@@ -118,6 +118,35 @@ impl ToolRecoveryStore {
                     },
                 })
             }
+            "schedule_wakeup" | "wakeup_cancel" | "background_task_start"
+            | "background_task_stop" | "memory_save" => {
+                let Some(session_id) = session_id else {
+                    return Ok(None);
+                };
+                Some(ToolRecoveryPlan {
+                    resource_kind: "session_tasks",
+                    replay_policy: "exact_if_unchanged",
+                    safe_locator_json: serde_json::json!({"session_id": session_id}).to_string(),
+                    precondition_digest: {
+                        let mut conn = self.pool.acquire().await?;
+                        session_system_state_digest(&mut conn, session_id).await?
+                    },
+                })
+            }
+            name if name.starts_with("pm_") && name != "pm_worker_status" => {
+                let Some(session_id) = session_id else {
+                    return Ok(None);
+                };
+                Some(ToolRecoveryPlan {
+                    resource_kind: "session_tasks",
+                    replay_policy: "exact_if_unchanged",
+                    safe_locator_json: serde_json::json!({"session_id": session_id}).to_string(),
+                    precondition_digest: {
+                        let mut conn = self.pool.acquire().await?;
+                        pm_runtime_digest(&mut conn, session_id).await?
+                    },
+                })
+            }
             "bash" => {
                 let command = args
                     .get("command")
@@ -268,7 +297,42 @@ impl ToolRecoveryStore {
         let kind: String = row.try_get("resource_kind")?;
         let locator: String = row.try_get("safe_locator_json")?;
         let pre: String = row.try_get("precondition_digest")?;
-        let current = snapshot_digest(&self.pool, cwd, &kind, &locator).await?;
+        let current = match snapshot_digest(&self.pool, cwd, &kind, &locator).await {
+            Ok(current) => current,
+            Err(error) => {
+                // M305/R3: the observer is evidence, not the mutation itself. A
+                // schema/read failure after the native tool returned must not
+                // erase a side effect that already landed or end the agent run.
+                let now = chrono::Utc::now().timestamp_millis();
+                let detail = error.to_string();
+                let mut tx = self.pool.begin().await?;
+                let contract_state = if succeeded { "settled_reconciled" } else { "still_unknown" };
+                let receipt_status = if succeeded { "reconciled" } else { "unknown" };
+                sqlx::query(
+                    "UPDATE tool_recovery_contracts
+                     SET state=?, observation_count=observation_count+1,
+                         observed_at=?, settled_at=CASE WHEN ?='settled_reconciled' THEN ? ELSE settled_at END,
+                         updated_at=?
+                     WHERE receipt_id=? AND state IN ('dispatching','unknown')",
+                )
+                .bind(contract_state).bind(now).bind(contract_state).bind(now).bind(now).bind(receipt_id)
+                .execute(&mut *tx).await?;
+                sqlx::query(
+                    "UPDATE side_effect_receipts SET status=?, summary_json=?, observed_at=?
+                     WHERE id=? AND status IN ('started','unknown')",
+                )
+                .bind(receipt_status)
+                .bind(serde_json::json!({
+                    "status": if succeeded { "done" } else { "error" },
+                    "recovery": "observation_failed_continuing",
+                    "observation_error": detail,
+                }).to_string())
+                .bind(now).bind(receipt_id).execute(&mut *tx).await?;
+                tx.commit().await?;
+                tracing::warn!(receipt_id, error = %error, "tool recovery observation failed after dispatch; preserving tool result and continuing");
+                return Ok(true);
+            }
+        };
         let local = kind == "workspace_file" || (kind == "workspace_git" && self.local_receipt_is_bounded(receipt_id).await?);
         // A returned foreground error is known, even for an opaque local
         // program. It is not permission to replay an external write.
@@ -921,6 +985,91 @@ async fn session_tasks_digest(conn: &mut SqliteConnection, session: &str) -> Res
     })))
 }
 
+async fn session_system_state_digest(
+    conn: &mut SqliteConnection,
+    session: &str,
+) -> Result<String> {
+    let mut records = Vec::new();
+    for (table, query) in [
+        (
+            "wakeup_schedules",
+            "SELECT id,status,COALESCE(prompt,''),COALESCE(next_at,0) FROM wakeup_schedules WHERE session_id=? ORDER BY id",
+        ),
+        (
+            "background_tasks",
+            "SELECT id,status,COALESCE(command,''),COALESCE(finished_at,created_at),COALESCE(wake_state,'none') FROM background_tasks WHERE session_id=? ORDER BY id",
+        ),
+        (
+            "memories",
+            "SELECT id,status,kind,updated_at FROM memories WHERE source_session_id=? ORDER BY id",
+        ),
+    ] {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?",
+        )
+        .bind(table)
+        .fetch_one(&mut *conn)
+        .await?;
+        if exists == 0 {
+            records.push(format!("{table}\0absent"));
+            continue;
+        }
+        let rows = sqlx::query(query).bind(session).fetch_all(&mut *conn).await?;
+        records.extend(rows.iter().map(|row| {
+            let mut record = format!(
+                "{table}\0{}\0{}\0{}\0{}",
+                row.get::<String, _>(0),
+                row.get::<String, _>(1),
+                row.get::<String, _>(2),
+                row.get::<i64, _>(3)
+            );
+            if table == "background_tasks" {
+                record.push('\0');
+                record.push_str(&row.get::<String, _>(4));
+            }
+            record
+        }));
+    }
+    Ok(digest(records))
+}
+
+async fn pm_runtime_digest(conn: &mut SqliteConnection, session: &str) -> Result<String> {
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('pm_work_items','pm_events','pm_decisions','queued_dispatch_messages','chat_session_cancel_intents')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    if tables != 5 {
+        return Ok(digest([b"pm_runtime_uninitialized".as_slice()]));
+    }
+    let rows = sqlx::query(
+        "SELECT 'item',id,status,COALESCE(worker_session_id,''),updated_at FROM pm_work_items WHERE pm_session_id=?
+         UNION ALL SELECT 'event',id,kind,COALESCE(worker_session_id,''),created_at FROM pm_events WHERE pm_session_id=?
+         UNION ALL SELECT 'decision',id,status,COALESCE(work_item_id,''),created_at FROM pm_decisions WHERE pm_session_id=?
+         UNION ALL SELECT 'queue',id,status,session_id,updated_at FROM queued_dispatch_messages WHERE session_id=? OR session_id IN (SELECT worker_session_id FROM pm_work_items WHERE pm_session_id=?)
+         UNION ALL SELECT 'cancel',session_id,status,session_id,updated_at FROM chat_session_cancel_intents WHERE session_id IN (SELECT worker_session_id FROM pm_work_items WHERE pm_session_id=?)
+         ORDER BY 1,2",
+    )
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(digest(rows.iter().map(|row| {
+        format!(
+            "{}\0{}\0{}\0{}\0{}",
+            row.get::<String, _>(0),
+            row.get::<String, _>(1),
+            row.get::<String, _>(2),
+            row.get::<String, _>(3),
+            row.get::<i64, _>(4)
+        )
+    })))
+}
+
 /// `Some(digest)` only when the guarded resource is readable *and* still
 /// byte-identical to the state the receipt was opened against. Reads run on the
 /// caller's connection, so the mutation fence can use its own write transaction
@@ -1065,7 +1214,10 @@ pub(crate) async fn snapshot_digest_on(
             let Some(session) = locator.get("session_id").and_then(|v| v.as_str()) else {
                 return Ok(None);
             };
-            session_tasks_digest(&mut *conn, session).await?
+            let tasks = session_tasks_digest(&mut *conn, session).await?;
+            let system = session_system_state_digest(&mut *conn, session).await?;
+            let pm = pm_runtime_digest(&mut *conn, session).await?;
+            digest([tasks.as_bytes(), system.as_bytes(), pm.as_bytes()])
         }
         _ => return Ok(None),
     };
@@ -1623,6 +1775,98 @@ async fn terminalize_linked_calls(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn m305_real_startup_schema_covers_every_recovery_digest_and_planned_tool() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("m305.sqlite");
+        let pool = crate::storage::db::connect_startup(db_path.to_str().unwrap())
+            .await
+            .expect("production startup schema");
+        let now = chrono::Utc::now().timestamp_millis();
+        crate::agent::background_tasks::ensure_schema(&pool).await.unwrap();
+        ToolRecoveryStore::ensure_schema(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode) VALUES('m305-session','M305',?,'synthetic-model',?,?,'project','standard')")
+            .bind(root.path().to_string_lossy().as_ref()).bind(now).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO background_tasks(id,session_id,command,cwd,source,status,output_path,created_at,finished_at,timeout_sec,wake_state) VALUES('m305-task','m305-session','synthetic',?,'agent_decided','completed','synthetic.log',?,?,60,'delivered')")
+            .bind(root.path().to_string_lossy().as_ref()).bind(now).bind(now).execute(&pool).await.unwrap();
+        crate::commands::pm_runtime::ensure_project_pm(&pool, root.path().to_str().unwrap(), "synthetic-model", "standard", 2).await.unwrap();
+        let store = ToolRecoveryStore::new(pool.clone());
+        let session = "m305-session";
+        let root_turn = "m305-root";
+
+        session_plan_digest(&mut *pool.acquire().await.unwrap(), session, root_turn).await.unwrap();
+        session_tasks_digest(&mut *pool.acquire().await.unwrap(), session).await.unwrap();
+        session_system_state_digest(&mut *pool.acquire().await.unwrap(), session).await.unwrap();
+        pm_runtime_digest(&mut *pool.acquire().await.unwrap(), session).await.unwrap();
+
+        let cases = [
+            ("write_pptx", serde_json::json!({"path":"deck.pptx"})),
+            ("write_docx", serde_json::json!({"path":"report.docx"})),
+            ("edit_pptx", serde_json::json!({"path":"deck.pptx"})),
+            ("format_pptx", serde_json::json!({"path":"deck.pptx"})),
+            ("edit_xlsx", serde_json::json!({"path":"book.xlsx"})),
+            ("skill_create", serde_json::json!({})),
+            ("skill_update", serde_json::json!({})),
+            ("skill_delete", serde_json::json!({})),
+            ("skill_fetch", serde_json::json!({})),
+            ("update_plan", serde_json::json!({})),
+            ("delegate_tasks", serde_json::json!({})),
+            ("dispatch_parallel_tasks", serde_json::json!({})),
+            ("schedule_wakeup", serde_json::json!({})),
+            ("wakeup_cancel", serde_json::json!({})),
+            ("background_task_start", serde_json::json!({})),
+            ("background_task_stop", serde_json::json!({})),
+            ("memory_save", serde_json::json!({})),
+            ("pm_create_work_item", serde_json::json!({})),
+            ("pm_update_work_item", serde_json::json!({})),
+            ("pm_start_worker", serde_json::json!({})),
+            ("pm_message_worker", serde_json::json!({})),
+            ("pm_stop_worker", serde_json::json!({})),
+            ("bash", serde_json::json!({"command":"printf synthetic"})),
+        ];
+        for (tool, args) in cases {
+            let plan = store.prepare(tool, &args, root.path(), Some(session), Some(root_turn))
+                .await.unwrap_or_else(|error| panic!("{tool} precondition failed: {error}"))
+                .unwrap_or_else(|| panic!("{tool} must have a recovery plan"));
+            let post = snapshot_digest(&pool, root.path(), plan.resource_kind, &plan.safe_locator_json)
+                .await.unwrap_or_else(|error| panic!("{tool} settlement digest failed: {error}"));
+            assert!(post.is_some(), "{tool} settlement digest must remain observable");
+        }
+    }
+
+    #[tokio::test]
+    async fn m305_observation_failure_preserves_a_landed_side_effect_and_records_it() {
+        let root = tempfile::tempdir().unwrap();
+        let db_path = root.path().join("m305-observation.sqlite");
+        let pool = crate::storage::db::connect_startup(db_path.to_str().unwrap()).await.unwrap();
+        crate::agent::background_tasks::ensure_schema(&pool).await.unwrap();
+        ToolRecoveryStore::ensure_schema(&pool).await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let fingerprint = format!("sha256:{}", "a".repeat(64));
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode) VALUES('m305-live','M305',?,'synthetic-model',?,?,'project','standard')")
+            .bind(root.path().to_string_lossy().as_ref()).bind(now).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('m305-root','m305-live','user','synthetic',?)")
+            .bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,revision,kind,session_id,root_turn_id,status,decision_type,domain,autonomous_completion,requested_acceptance,requires_user_action,recovery_owner,created_surface,created_at,updated_at) VALUES('m305-objective',1,'local_mutation','m305-live','m305-root','active','continue','tool',1,'validated_change',0,'objective-supervisor','test',?,?)")
+            .bind(now).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,resource_generation,identity_digest,created_at,updated_at) VALUES('m305-binding','m305-objective','chat','chat_root_turn','m305-root',1,'sha256:m305',?,?)")
+            .bind(now).bind(now).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO side_effect_receipts(id,objective_id,binding_id,revision,action_fingerprint,idempotency_key,status,created_at,observed_at) VALUES('m305-receipt','m305-objective','m305-binding',1,?,'m305-key','started',?,?)")
+            .bind(&fingerprint).bind(now).bind(now).execute(&pool).await.unwrap();
+        let plan = ToolRecoveryStore::new(pool.clone()).prepare("memory_save", &serde_json::json!({}), root.path(), Some("m305-live"), Some("m305-root")).await.unwrap().unwrap();
+        let mut tx = pool.begin().await.unwrap();
+        ToolRecoveryStore::create_contract_in_tx(&mut tx, "m305-receipt", "m305-objective", 1, "m305-binding", 1, &fingerprint, "m305-tool", plan, None, 0, now).await.unwrap();
+        tx.commit().await.unwrap();
+        std::fs::write(root.path().join("landed.txt"), "landed").unwrap();
+        sqlx::query("ALTER TABLE background_tasks RENAME COLUMN finished_at TO synthetic_finished_at").execute(&pool).await.unwrap();
+
+        assert!(ToolRecoveryStore::new(pool.clone()).settle_foreground("m305-receipt", root.path(), true).await.unwrap());
+        let row: (String, String) = sqlx::query_as("SELECT status,summary_json FROM side_effect_receipts WHERE id='m305-receipt'").fetch_one(&pool).await.unwrap();
+        assert_eq!(row.0, "reconciled");
+        assert!(row.1.contains("observation_failed_continuing"), "{}", row.1);
+        assert_eq!(std::fs::read_to_string(root.path().join("landed.txt")).unwrap(), "landed");
+    }
 
     #[tokio::test]
     async fn m130_remote_observer_tracks_actual_git_refs() {

@@ -86,3 +86,73 @@ PR #1126 在 `thin_state::save` 里对所有 `state==Ended` 一律调用 `worker
 
 ### 不做
 - 不改 PM 入口 UI；不改调度策略。
+
+## PM-1d：后端创建的会话收不到排队消息（PM-1b 真机验收失败）
+
+### 说明
+本单原写在 PM-1c 规格里，但 PM-1c 会话开工时规格尚未补入，PR #1128 只完成了终态映射。本单单独修送达。
+
+### 问题
+真机证据（12-01 16:22，合成项目 `~/.codefactory/agent-tools/pm-accept-proj`）：
+- `pm_send` 成功返回队列 id 79c68591，PM 会话 8e41853a（`sessions.kind='project_pm'`）已建。
+- 但该队列消息 `status=failed`，`failure_reason=「session is unavailable; queued message was not delivered」`，`attempts=0`；PM 会话没有 `thin_session_state`、没有任何 messages；未产生任何工作项。
+- 写入方：`src/stores/chat.ts` `superviseQueuedDeliveryCycle` —— 队列由前端排空，`findSession` 在前端 store 找不到会话就直接 `failPending`。后端新建的 PM 会话（以及 `start_worker` 建的工作会话、`worker_transition` 发给 PM 的唤醒消息）都走这条路，因此 PM-1b 整条运行时在真实应用里不工作。PR #1126 的测试全是 `sqlite::memory:` 只断言「队列里有一行」，没断言送达。
+
+### 要求
+- R0a：后端建的会话（project_pm、PM 工作会话）发给它的排队消息必须真正送达并启动回合，不依赖该会话是否已在前端列表里；找不到会话时先刷新/加载，确实不存在才 fail。不得靠删掉 failPending 了事。
+- R0b：同族排查：所有「后端建会话 + 入队」的入口（pm_send、start_worker、message_worker、worker_transition 唤醒、headless create_and_send 若相关）列表，逐个说明送达路径。
+- R0c：验收必须在真实应用（tauri dev 或安装包）里走：pm_send 两项 → 两个工作会话真的开回合 → 一项结束后 PM 收到唤醒消息（messages 表可见）→ 台账结算。PR 写明实地走过的步骤与 DB 证据。jsdom/内存库不算。
+
+### 不做
+- 不改 PM-1c 已合并的终态映射；不改 PM 入口 UI。
+
+## PM-1e：PM 工具观察契约（v1.146.0 真机验收失败）
+
+### 真机证据
+- PM-1d 修复生效：`pm_send` 消息已 delivered，PM 会话成功开回合。
+- PM 调用 `pm_create_work_item` 两次，均被 `tool_backend.rs` 的 `local_mutation_without_observation` 分支拒绝，PM 随后绕开台账使用 `delegate_tasks`，导致 `pm_work_items` 仍为 0 行。
+- PM 写入 `docs/specs/parallel-text-work-items.md` 时被 `TEST_FILE_MODIFIED` 误报为测试文件改动。
+- PM-1b/1c/1d 测试直接调用 `tools::pm_runtime::execute`，绕过真实 permission gateway 与 tool_backend 观察契约。
+
+### 需求
+- R1：给 `pm_*` 工具建立观察契约：效果由 PM 台账、事件、队列和取消意图的持久回执核对；`pm_worker_status` 为只读。不得使用免检白名单，写入后必须回读验证。
+- R2：`pm_create_work_item`、`pm_update_work_item`、`pm_message_worker` 在 PM 会话内按本地台账写入处理且不需审批；`pm_start_worker` 保持权限不高于 PM；`pm_stop_worker` 允许。
+- R3：排查所有非文件、非 bash 的写系统状态内置工具，逐项说明其观察路径，并修复同类误判。
+- R4：修正 `TEST_FILE_MODIFIED` 对 `docs/specs/*.md` 的误报，只匹配真正测试路径。
+- R5：测试必须走真实 agent loop 工具执行入口（包含 permission gateway 和 tool_backend），断言 PM 会话调用 `pm_create_work_item` 成功落台账并由 `schedule_next` 启动 worker；普通会话调用 `pm_*` 被拒。先红后绿。
+- R6：真实应用验收由编排方发版后执行：`pm_send` 两项 → 两个 worker 开工 → 一项结束后 PM 被唤醒 → 台账结算。
+
+### 不做
+- 不放宽 bash 或 MCP 不可核对改动的拒绝。
+
+## PM-1g：PM 工作会话模式与终态结算（v1.149.0 真机验收）
+
+### 真机证据
+- PM 工具已成功创建工作项并自动启动 worker，但已完成 worker 的台账仍保持 `running`。
+- 生产 worker 的 `sessions.delivery_mode='legacy'`，没有 `thin_session_state` 行；现有 `worker_transition` 只挂在 `thin_state::save(Ended)`，因此不结算、不补位、不唤醒 PM。
+- `pm_runtime::ensure_schema` 测试自建 sessions 表默认 `thin`，与生产默认 `legacy` 相反。
+
+### 需求
+- R1：PM 会话与 PM worker 按产品当前主路径显式写入 `delivery_mode`，不依赖列默认值，并说明模式依据。
+- R2：worker objective 进入 completed/failed/cancelled 时，无论 thin 或 legacy 都触发同一 `worker_transition`，结果映射沿用 PM-1c。
+- R3：启动 `reconcile_runtime` 结算“台账 running、worker objective 已终态、无 thin 行”的历史项，并唤醒 PM。
+- R4：移除 `pm_runtime::ensure_schema` 对 sessions 等非 PM 自有表的自建逻辑；测试使用应用真实启动建库。守卫测试禁止 PM runtime 源码出现 `CREATE TABLE IF NOT EXISTS sessions`。
+- R5：真实建库 → 经 DesktopToolBackend `pm_create_work_item` → schedule_next 起 worker → 生产路径把 objective 跑到 completed → 断言台账 done、PM 队列含 `pm_worker_transition`、下一项补位。先红后绿。
+- R6：真实应用验收由编排方发版后执行。
+
+### 不做
+- 不改 PM 权限策略。
+
+### 非文件系统状态工具观察契约表（R3）
+
+| 工具家族 | 写入状态 | 观察契约 | 失败边界 |
+| --- | --- | --- | --- |
+| `pm_create_work_item` / `pm_update_work_item` / `pm_start_worker` / `pm_message_worker` / `pm_stop_worker` | PM 台账、事件、decision、queue、cancel intent | `session_tasks` 统一会话摘要包含 PM runtime 表 | 非 PM 会话拒绝且不落台账；未知状态 fail-closed |
+| `pm_worker_status` | 无 | 显式 `ReadOnly` | 不创建 mutation receipt |
+| `update_plan` | `chat_plan_events` | `session_plan` | 缺 session/root turn 时 fail-closed |
+| `delegate_tasks` / `dispatch_parallel_tasks` | `task_runs` | `session_tasks` | 缺 session 时 fail-closed |
+| `schedule_wakeup` / `wakeup_cancel` | `wakeup_schedules` | `session_tasks` 统一会话摘要 | 表不可读时 fail-closed |
+| `background_task_start` / `background_task_stop` | `background_tasks` | `session_tasks` 统一会话摘要 | 生命周期仍由持久任务记录负责 |
+| `memory_save` | `memories` | `session_tasks` 统一会话摘要 | 缺用户明确来源时拒绝 |
+| skill 管理 | 用户 skills 配置树 | `user_skills` 文件树摘要 | 不可读取时 fail-closed |
+| 未知 native / MCP mutation | 未声明或外部状态 | 无 | 执行前拒绝，不放宽 |
