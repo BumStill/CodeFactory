@@ -1,6 +1,6 @@
 [package]
 name = "codefactory"
-version = "1.151.0"
+version = "1.152.0"
 description = "AI coding assistant for Windows powered by OpenRouter"
 authors = []
 edition = "2021"
@@ -16,6 +16,11 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+
+[features]
+default = []
+# CI-only: release-profile Windows GUI acceptance needs DevTools for tauri-driver.
+m296-webdriver = ["tauri/devtools"]
 
 [dependencies]
 tauri        = { version = "2", features = ["protocol-asset", "unstable"] }
@@ -88,7 +93,7 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 # CF-BUILD (CF-BLD-R6): one full-workspace test build wrote 5.97 GB per task.
 # Almost all of it was full DWARF debug info plus the macOS `unpacked`
