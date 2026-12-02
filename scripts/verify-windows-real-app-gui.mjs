@@ -86,7 +86,7 @@ async function runAcceptance() {
 
     await execute(session, "[...document.querySelectorAll('button')].find((b)=>b.textContent?.includes('打开合成项目'))?.click()");
     await waitFor(session, "return document.querySelector('[data-testid=\"project-state\"]')?.textContent?.includes('项目已打开')", "synthetic project");
-    const attachmentOpened = await execute(session, "const b=[...document.querySelectorAll('button')].find((el)=>`${el.getAttribute('aria-label')||''} ${el.getAttribute('title')||''} ${el.textContent||''}`.includes('添加附件')); if(!b)return false; b.click(); return true;");
+    const attachmentOpened = await execute(session, "const b=document.querySelector('[data-testid=\"m296-add-synthetic-attachments\"]'); if(!b)return false; b.click(); return true;");
     assert.equal(attachmentOpened, true, "add attachment entry was not available");
     await waitFor(session, "return document.body.innerText.includes('image.png') && document.body.innerText.includes('40mb.bin')", "synthetic attachments");
     await screenshot(session, "attachments-picker");

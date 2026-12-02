@@ -18,6 +18,9 @@ test("M296 runs an isolated Windows real-app WebDriver acceptance matrix", async
   assert.match(text, /--remote-debugging-port=0 --force-device-scale-factor=\$\{\{ matrix\.scale \}\}/);
   assert.match(text, /dataDirectory/);
   assert.match(text, /scale: \[1, 1\.25, 1\.5\]/);
+  const acceptanceSource = await readFile(new URL("../src/acceptance/windowsRealAppGui.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(acceptanceSource, /mockIPC|__TAURI_INTERNALS__/);
+  assert.match(acceptanceSource, /m296-add-synthetic-attachments/);
   const acceptanceConfig = JSON.parse(await readFile(new URL("../src-tauri/tauri.m296-acceptance.conf.json", import.meta.url), "utf8"));
   assert.equal(acceptanceConfig.app.windows[0].devtools, true);
   assert.match(text, /--features m296-webdriver/);
