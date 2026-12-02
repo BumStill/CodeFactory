@@ -704,6 +704,63 @@ impl DesktopPermissionGateway {
     /// PR its own delivery record opened, or the branch its registered workspace
     /// stands on. Delivery authority is the precondition, never a substitute for
     /// ownership: another session's PR or branch still asks.
+    #[cfg(test)]
+    pub(crate) async fn m310b_ready_permission(db: SqlitePool, session: &str, root: &str) {
+        let gateway = DesktopPermissionGateway {
+            settings: Arc::new(tokio::sync::RwLock::new(Settings::default())),
+            db: db.clone(),
+            session_id: session.into(),
+            root_turn_id: Some(root.into()),
+            task_id: None,
+            mutation_permit: None,
+            anonymous: false,
+            events: Arc::new(codefactory_agent_loop::events::CollectingEventSink::new()),
+            pending_permissions: Default::default(),
+            cancel: None,
+            browser_read_granted: false,
+            browser_act_granted: AtomicBool::new(false),
+        };
+        let command = "gh pr ready 929";
+        let args = serde_json::json!({"command": command});
+        let call = ToolCall {
+            id: "synthetic-m310b-ready".into(),
+            r#type: "function".into(),
+            function: crate::openrouter::types::FunctionCall { name: "bash".into(), arguments: args.to_string() },
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), gateway.authorize(&call, &args, Some(command))).await;
+        assert_eq!(result.unwrap(), PermissionOutcome::Allow);
+        assert!(gateway.pending_permissions.lock().await.is_empty());
+        let cwd = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use codefactory_agent_loop::tool::{ToolBackend, ToolCtx};
+            use std::os::unix::fs::PermissionsExt;
+            let fake_gh = cwd.path().join("gh");
+            std::fs::write(&fake_gh, "#!/bin/sh\n[ \"$1:$2:$3\" = 'pr:ready:929' ] || exit 2\nprintf 'synthetic PR ready\\n'\n").unwrap();
+            std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let backend = super::tool_backend::DesktopToolBackend {
+                db: db.clone(),
+                mcp_manager: Arc::new(crate::mcp::McpManager::new()),
+                settings: gateway.settings.clone(),
+                mcp_tool_names: Default::default(),
+            };
+            // Restrict PATH to the isolated fixture; there is no fallback to real gh.
+            let args = serde_json::json!({"command": "PATH=. gh pr ready 929", "description": "synthetic PR ready"});
+            let ctx = ToolCtx {
+                working_directory: cwd.path().to_path_buf(),
+                session_id: Some(session.into()),
+                root_turn_id: Some(root.into()),
+                ..Default::default()
+            };
+            let out = backend.execute(&call, &args, &ctx).await.unwrap();
+            assert!(!out.is_error, "{out:?}");
+            assert!(out.stdout.contains("synthetic PR ready"), "{out:?}");
+        }
+        let prompts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM permission_intents WHERE session_id=?")
+            .bind(session).fetch_one(&db).await.unwrap();
+        assert_eq!(prompts, 0);
+    }
+
     async fn own_remote_owned(&self, command: &str) -> bool {
         match super::trusted_git::own_remote_actions(command) {
             Some(actions) => self.own_remote_actions_owned(&actions).await,
