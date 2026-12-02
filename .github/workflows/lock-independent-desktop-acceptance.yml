@@ -107,7 +107,6 @@ jobs:
     env:
       MAX_ATTEMPTS: 2
       CODEFACTORY_ACCEPTANCE_SCALE: ${{ matrix.scale }}
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=9222 --force-device-scale-factor=${{ matrix.scale }}
     steps:
       - uses: actions/checkout@v4
 
@@ -178,9 +177,14 @@ jobs:
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
           CARGO_PROFILE_RELEASE_LTO: "false"
         run: |
-          New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR, $env:WEBVIEW2_USER_DATA_FOLDER | Out-Null
+          New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR, $env:WEBVIEW2_USER_DATA_FOLDER, ".codefactory-cache" | Out-Null
+          $acceptanceConfig = Get-Content "src-tauri/tauri.m296-acceptance.conf.json" -Raw | ConvertFrom-Json
+          $acceptanceConfig.app.windows[0] | Add-Member -NotePropertyName additionalBrowserArgs -NotePropertyValue "--remote-debugging-port=9222 --force-device-scale-factor=${{ matrix.scale }} --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection" -Force
+          $acceptanceConfig.app.windows[0] | Add-Member -NotePropertyName dataDirectory -NotePropertyValue "m296-webview-${{ matrix.scale }}" -Force
+          $matrixConfig = ".codefactory-cache/tauri-m296-${{ matrix.scale }}.json"
+          $acceptanceConfig | ConvertTo-Json -Depth 20 | Set-Content $matrixConfig
           "scale=${{ matrix.scale }} build-start" | Set-Content (Join-Path $env:EVIDENCE_DIR "build.log")
-          pnpm tauri build --no-bundle --features m296-webdriver --config src-tauri/tauri.m296-acceptance.conf.json
+          pnpm tauri build --no-bundle --features m296-webdriver --config $matrixConfig
           $exe = Get-ChildItem "src-tauri/target/release" -Filter "codefactory.exe" -File | Select-Object -First 1
           if (-not $exe) { throw "Windows release acceptance executable was not produced" }
           "CODEFACTORY_ACCEPTANCE_APP=$($exe.FullName)" >> $env:GITHUB_ENV

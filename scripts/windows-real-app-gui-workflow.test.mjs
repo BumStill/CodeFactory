@@ -14,7 +14,9 @@ test("M296 runs an isolated Windows real-app WebDriver acceptance matrix", async
   assert.match(text, /windows-real-app-gui:\n[\s\S]*?runs-on: windows-latest/);
   assert.match(text, /cargo install tauri-driver --locked/);
   assert.match(text, /msedgedriver/);
-  assert.match(text, /WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: --remote-debugging-port=9222 --force-device-scale-factor=\$\{\{ matrix\.scale \}\}/);
+  assert.match(text, /additionalBrowserArgs/);
+  assert.match(text, /--remote-debugging-port=9222 --force-device-scale-factor=\$\{\{ matrix\.scale \}\}/);
+  assert.match(text, /dataDirectory/);
   assert.match(text, /scale: \[1, 1\.25, 1\.5\]/);
   const acceptanceConfig = JSON.parse(await readFile(new URL("../src-tauri/tauri.m296-acceptance.conf.json", import.meta.url), "utf8"));
   assert.equal(acceptanceConfig.app.windows[0].devtools, true);
