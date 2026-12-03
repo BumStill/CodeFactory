@@ -1172,11 +1172,16 @@ async fn ensure_closeout_storage(db: &SqlitePool) -> sqlx::Result<()> {
 }
 
 /// Explicit settlement only. Status projection consumes the durable receipt.
-pub(crate) async fn closeout_result(db: &SqlitePool, session: &str, reason: &str) -> String {
-    settle_closeout_result(db, session, reason).await.unwrap_or_else(|error| format!("{reason}；收尾未核验：{error}。"))
+#[cfg(test)]
+async fn closeout_result(db: &SqlitePool, session: &str, reason: &str) -> String {
+    settle_closeout_result(db, session, reason).await.unwrap()
 }
 
-async fn settle_closeout_result(db: &SqlitePool, session: &str, reason: &str) -> anyhow::Result<String> {
+pub(crate) async fn settle_closeout_result(db: &SqlitePool, session: &str, reason: &str) -> anyhow::Result<String> {
+    settle_closeout_result_with(db, session, reason, || crate::util::github_cli::admit("closeout", false)).await
+}
+
+async fn settle_closeout_result_with(db: &SqlitePool, session: &str, reason: &str, admit: impl FnOnce() -> Result<(), String>) -> anyhow::Result<String> {
     static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LANE.lock().await;
     ensure_closeout_storage(db).await?;
@@ -1205,6 +1210,7 @@ async fn settle_closeout_result(db: &SqlitePool, session: &str, reason: &str) ->
                         Ok(sha)
                     }
                     None => {
+                        admit().map_err(anyhow::Error::msg)?;
                         let number = target.pr_number;
                         let root = target.root.clone();
                         let repo_arg = repo.clone();
@@ -1272,7 +1278,6 @@ fn valid_merge_sha(sha: &str) -> bool {
 
 fn closeout_gh_merge_commit(root: &std::path::Path, repo: &str, number: i64) -> Result<String, String> {
     let number = number.to_string();
-    crate::util::github_cli::admit("closeout", false)?;
     let mut command = crate::agent::delivery::dev_command_in("gh", root);
     command
         .current_dir(root)
@@ -4788,6 +4793,16 @@ pub(crate) mod merged_settlement {
                 summary.skipped += 1;
                 continue;
             }
+            let verified = if self_ended {
+                match super::settle_closeout_result(pool, &session, &reason).await {
+                    Ok(verified) => Some(verified),
+                    Err(error) => {
+                        tracing::warn!(session, %error, "closeout deferred; system will retry");
+                        summary.skipped += 1;
+                        continue;
+                    }
+                }
+            } else { None };
             let workspaces = terminal_workspaces(pool, &session).await?;
             static CLOSEOUT_LANE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
             let lane = CLOSEOUT_LANE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))).clone();
@@ -4807,9 +4822,7 @@ pub(crate) mod merged_settlement {
             };
             match result {
                 Ok(note) => {
-                    let text = if self_ended {
-                        // M273/R2：自结束的会话也要逐项写明 M259 的核对结果。
-                        let verified = super::closeout_result(pool, &session, &reason).await;
+                    let text = if let Some(verified) = verified {
                         format!("{verified}系统已自动完成收尾：{note}。")
                     } else {
                         format!("{reason}。系统已自动完成收尾：{note}。任务已结束。")
@@ -6260,6 +6273,12 @@ mod m210_tests {
         for number in 100..150 {
             let session = format!("m315-{number}");
             let reason = format!("PR #{number} 已合并");
+            if number == 100 {
+                let deferred = settle_closeout_result_with(&db, &session, &reason, || Err("test quota exhausted".into())).await.unwrap_err();
+                assert!(deferred.to_string().contains("test quota exhausted"));
+                assert_eq!(stored_closeout_reason(&db, &session).await.unwrap(), None);
+                assert!(!calls.exists());
+            }
             let first = closeout_result(&db, &session, &reason).await;
             assert!(first.contains(&format!("合并提交已在 main 分支（{}）", &sha[..8])), "{first}");
             assert_eq!(closeout_result(&db, &session, &reason).await, first);
