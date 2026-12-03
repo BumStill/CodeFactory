@@ -14,7 +14,7 @@ def api(repo: str, path: str, *, paginate: bool = False):
     try:
         result = subprocess.run(
             ["gh", "api", *flags, f"repos/{repo}/{path}"],
-            check=True, stdout=subprocess.PIPE, text=True, timeout=25,
+            check=True, stdout=subprocess.PIPE, encoding="utf-8", timeout=25,
         )
         return json.loads(result.stdout)
     except (subprocess.SubprocessError, OSError, ValueError) as error:
