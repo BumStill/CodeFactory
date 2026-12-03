@@ -263,6 +263,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m314_explicit_reminder_with_both_fields_uses_after_sec_and_explains_it() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let mut ctx = ExecCtx::new(std::env::current_dir().unwrap(), Some(db.clone()));
+        ctx.session_id = Some("synthetic-reminder".into());
+        let out = execute_schedule(
+            json!({"prompt": "提醒我核对会议纪要", "source": "user_requested", "after_sec": 120, "every_sec": 300}),
+            &ctx,
+        )
+        .await
+        .unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("忽略 every_sec"), "{}", out.content);
+        let reminders = background_tasks::list_wakeups(&db, "synthetic-reminder").await.unwrap();
+        assert_eq!(reminders.len(), 1);
+        assert_eq!((reminders[0].after_sec, reminders[0].every_sec), (Some(120), None));
+    }
+
+    #[tokio::test]
     async fn scheduling_without_a_session_is_refused_with_a_readable_sentence() {
         let dir = std::env::temp_dir().join(format!("cf-bg-wakeup-nosession-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
