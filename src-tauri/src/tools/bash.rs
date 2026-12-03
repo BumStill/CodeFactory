@@ -477,10 +477,9 @@ async fn execute_inner(
     let timeout_duration = timeout_override.unwrap_or(Duration::from_secs(timeout_secs));
     let started = std::time::Instant::now();
     let activity = ctx.session_id.as_deref().map(|session| command_activity::track_command(session, &a.command));
-    if shell_policy::touches_github_api(&a.command) {
-        if let Err(reason) = crate::util::github_cli::admit("foreground_shell", false) {
-            return Ok(ToolOutput::err(reason));
-        }
+    let github_cost = shell_policy::github_invocation_cost(&a.command);
+    if let Err(reason) = crate::util::github_cli::admit_many("foreground_shell", false, github_cost) {
+        return Ok(ToolOutput::err(reason));
     }
     let result = command_activity::output_with_activity(cmd, timeout_duration, activity.as_ref()).await;
     let duration_ms = started.elapsed().as_millis() as u64;

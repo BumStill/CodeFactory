@@ -313,6 +313,33 @@ impl GithubQuota {
     }
 }
 
+/// Conservative reservation for visible CLI commands in a shell submission.
+/// This is not a runtime census of commands launched inside external scripts.
+pub(crate) fn github_invocation_cost(command: &str) -> usize {
+    let normalized = normalize(command);
+    let judged = shell_judged_statements(&normalized);
+    judged.split([';', '&', '|', '\n', '(', ')']).filter(|segment| {
+        let executable = segment.split_whitespace().find(|word| {
+            !word.contains('=') && !matches!(*word, "command" | "env" | "exec" | "sudo" | "then" | "do" | "if" | "while" | "until" | "!")
+        });
+        executable.is_some_and(|word| {
+            matches!(word.rsplit(['/', '\\']).next(), Some("gh" | "gh.exe"))
+                || segment.contains("api.github.com")
+        })
+    }).count()
+}
+
+#[test]
+fn m315_shell_budget_counts_visible_github_invocations() {
+    for (command, expected) in [
+        ("gh pr view 1 && gh pr checks 1", 2),
+        ("/opt/homebrew/bin/gh\tpr view 1\ngh.exe pr checks 1", 2),
+        ("printf '%s' 'gh pr view 1'", 0),
+    ] {
+        assert_eq!(github_invocation_cost(command), expected, "{command}");
+    }
+}
+
 /// Does this command warrant showing the quota at all?
 pub fn touches_github_api(command: &str) -> bool {
     let normalized = normalize(command);
@@ -395,6 +422,11 @@ fn is_unproved_gh_api_write(command: &str) -> bool {
 /// the span is the inline payload of an interpreter, which is code and is
 /// appended back so `bash -c "git reset --hard"` still asks.
 fn shell_judged_text(command: &str) -> String {
+    // Existing phrase checks expect one space between words.
+    shell_judged_statements(command).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn shell_judged_statements(command: &str) -> String {
     const PAYLOAD_OPTIONS: &[&str] = &[
         "-c", "/c", "-lc", "-ec", "-ic", "-e", "-command", "--eval", "-p",
     ];
@@ -468,14 +500,11 @@ fn shell_judged_text(command: &str) -> String {
             judged.push(' ');
         }
     }
-    let joined = if payload.is_empty() {
+    if payload.is_empty() {
         judged
     } else {
         format!("{judged}\n{payload}")
-    };
-    // The phrase lists assume single spaces (`git reset --hard`), so a quoted
-    // word that is re-inlined must not leave a doubled gap that hides the match.
-    joined.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
 }
 
 /// M172 regression tests: credential reads and remote writes keep confirmation.
