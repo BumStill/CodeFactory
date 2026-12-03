@@ -476,6 +476,54 @@ describe("CF-HDE-R8 · 插话与排队可选", () => {
     expect(useChatStore.getState().runtime.A.queue).toEqual([]);
   });
 
+  it.each(["queue", "steer"] as const)("M312 R8 sends the structured grant before %s delivery", async (mode) => {
+    seed({});
+    const original = invokeMock.getMockImplementation()!;
+    let authorized = false;
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "update_session_delivery_authorized") {
+        expect(args).toEqual({ sessionId: "A", authorized: true });
+        authorized = true;
+      }
+      if (command === "send_message") expect(authorized).toBe(true);
+      return original(command, args);
+    });
+    const result = await dispatchSend({ sessionId: "A", message: "synthetic renewed grant", mode, deliveryAuthorized: true });
+    expect(result.delivery).toEqual({ status: "delivered", into: "new_turn" });
+    expect(authorized).toBe(true);
+  });
+
+  it("M312 R1: a backend-owned turn queues even when the renderer has no run projection", async () => {
+    seed({});
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) =>
+      cmd === "is_chat_running" ? true : original(cmd, args));
+    const result = await dispatchSend({ sessionId: "A", message: "synthetic backend-owned turn", mode: "queue" });
+    expect(invokeMock).toHaveBeenCalledWith("is_chat_running", { sessionId: "A" });
+    expect(result.delivery).toMatchObject({ status: "queued", ahead: "current_run" });
+    expect(invokeMock).not.toHaveBeenCalledWith("send_message", expect.anything());
+  });
+
+  it("M312 R3: a renderer-only queue change cannot acknowledge an unpersisted send", async () => {
+    seed({});
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) =>
+      cmd === "is_chat_running" ? false : original(cmd, args));
+    const originalSend = useChatStore.getState().sendMessage;
+    useChatStore.setState({ sendMessage: async () => {
+      const runtime = useChatStore.getState().runtime;
+      useChatStore.setState({ runtime: { ...runtime, A: { ...runtime.A, queue: [{
+        id: "synthetic-local", content: "synthetic unrelated message", enqueuedAt: Date.now(),
+      }] } } });
+    } });
+    try {
+      await expect(dispatchSend({ sessionId: "A", message: "synthetic unpersisted send", mode: "steer" }))
+        .rejects.toMatchObject({ code: "delivery_failed" });
+    } finally {
+      useChatStore.setState({ sendMessage: originalSend });
+    }
+  });
+
   it("运行中 + queue：本轮结束后再发", async () => {
     seed({ a: runningA });
     const receipt = await dispatchSend({ sessionId: "A", message: "等这轮", mode: "queue" });

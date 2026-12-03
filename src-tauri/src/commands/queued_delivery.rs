@@ -134,22 +134,30 @@ pub async fn enqueue(
         return Err(AppError::Other("queued client message id cannot be empty".into()));
     }
     ensure_schema(db).await?;
+    let mut tx = crate::storage::db::begin_write(db).await?;
     if let Some(row) = sqlx::query(
         "SELECT * FROM queued_dispatch_messages WHERE session_id=? AND client_message_id=?",
     )
     .bind(session_id)
     .bind(client_message_id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *tx)
     .await?
     {
-        return Ok(row_to_message(&row, None));
+        let existing = row_to_message(&row, None);
+        // Internal event producers can replay a stable key with regenerated
+        // text; keep the first receipt. An explicit root binds exact input.
+        if root_turn_id.is_some_and(|root| root != existing.root_turn_id || existing.content != trimmed) {
+            return Err(AppError::Other("queued message identity/content mismatch".into()));
+        }
+        tx.commit().await?;
+        return Ok(existing);
     }
     let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM queued_dispatch_messages \
          WHERE session_id=? AND status IN ('queued','delivering')",
     )
     .bind(session_id)
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
     if pending >= QUEUED_DISPATCH_MAX {
         return Err(AppError::Other(QUEUE_FULL.to_string()));
@@ -171,8 +179,9 @@ pub async fn enqueue(
     .bind(&root_turn_id)
     .bind(at)
     .bind(at)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(QueuedDispatchMessage {
         id,
         session_id: session_id.to_string(),
@@ -196,7 +205,7 @@ pub async fn pending(
     ensure_schema(db).await?;
     let rows = sqlx::query(
         "SELECT * FROM queued_dispatch_messages \
-         WHERE session_id=? AND status IN ('queued','delivering') ORDER BY created_at, id",
+         WHERE session_id=? AND status IN ('queued','delivering') ORDER BY created_at, rowid",
     )
     .bind(session_id)
     .fetch_all(db)
@@ -215,6 +224,21 @@ pub async fn claim_next(
     db: &SqlitePool,
     session_id: &str,
 ) -> Result<Option<QueuedDispatchMessage>, AppError> {
+    claim_next_inner(db, session_id, false).await
+}
+
+pub(crate) async fn claim_next_background(
+    db: &SqlitePool,
+    session_id: &str,
+) -> Result<Option<QueuedDispatchMessage>, AppError> {
+    claim_next_inner(db, session_id, true).await
+}
+
+async fn claim_next_inner(
+    db: &SqlitePool,
+    session_id: &str,
+    exclusive: bool,
+) -> Result<Option<QueuedDispatchMessage>, AppError> {
     ensure_schema(db).await?;
     let at = now_ms();
     sqlx::query(
@@ -229,7 +253,7 @@ pub async fn claim_next(
 
     let row = sqlx::query(
         "SELECT * FROM queued_dispatch_messages \
-         WHERE session_id=? AND status='queued' ORDER BY created_at, id LIMIT 1",
+         WHERE session_id=? AND status='queued' ORDER BY created_at, rowid LIMIT 1",
     )
     .bind(session_id)
     .fetch_optional(db)
@@ -238,10 +262,13 @@ pub async fn claim_next(
     let id: String = row.get("id");
     let claimed = sqlx::query(
         "UPDATE queued_dispatch_messages \
-         SET status='delivering', attempts=attempts+1, updated_at=? WHERE id=? AND status='queued'",
+         SET status='delivering', attempts=attempts+1, updated_at=? WHERE id=? AND status='queued'\
+         AND (NOT ? OR NOT EXISTS (SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND status='delivering'))",
     )
     .bind(at)
     .bind(&id)
+    .bind(exclusive)
+    .bind(session_id)
     .execute(db)
     .await?;
     if claimed.rows_affected() != 1 {
@@ -340,10 +367,12 @@ pub async fn status_of(
         let created_at: i64 = row.get("created_at");
         let ahead: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM queued_dispatch_messages \
-             WHERE session_id=? AND status IN ('queued','delivering') AND created_at<?",
+             WHERE session_id=? AND status IN ('queued','delivering')
+               AND (created_at, rowid) < (?, (SELECT rowid FROM queued_dispatch_messages WHERE id=?))",
         )
         .bind(session_id)
         .bind(created_at)
+        .bind(id)
         .fetch_one(db)
         .await?;
         Some(ahead + 1)
@@ -391,6 +420,19 @@ pub async fn has_fresh_pending(
     fresh > 0
 }
 
+pub(crate) async fn restore_interrupted_claims(db: &SqlitePool) -> Result<(), AppError> {
+    ensure_schema(db).await?;
+    sqlx::query("UPDATE queued_dispatch_messages SET status='queued' WHERE status='delivering'")
+        .execute(db).await?;
+    Ok(())
+}
+
+pub(crate) async fn release_claim(db: &SqlitePool, row: &QueuedDispatchMessage) -> Result<(), AppError> {
+    sqlx::query("UPDATE queued_dispatch_messages SET status='queued' WHERE id=? AND status='delivering' AND attempts=?")
+        .bind(&row.id).bind(row.attempts).execute(db).await?;
+    Ok(())
+}
+
 pub const QUEUE_FULL: &str = "queue is full";
 
 #[command]
@@ -421,13 +463,13 @@ pub async fn history(
     ensure_schema(db).await?;
     let rows = if let Some(session_id) = session_id {
         sqlx::query(
-            "SELECT * FROM queued_dispatch_messages WHERE session_id=? ORDER BY created_at, id",
+            "SELECT * FROM queued_dispatch_messages WHERE session_id=? ORDER BY created_at, rowid",
         )
         .bind(session_id)
         .fetch_all(db)
         .await?
     } else {
-        sqlx::query("SELECT * FROM queued_dispatch_messages ORDER BY created_at, id")
+        sqlx::query("SELECT * FROM queued_dispatch_messages ORDER BY created_at, rowid")
             .fetch_all(db)
             .await?
     };
@@ -459,7 +501,13 @@ pub async fn mark_queued_dispatch_message_delivered(
     state: State<'_, AppState>,
 ) -> Result<QueuedDispatchMessage, AppError> {
     let db = state.db.read().await.clone();
-    mark_delivered(&db, &session_id, &id).await
+    let row = status_of(&db, &session_id, &id).await?
+        .ok_or_else(|| AppError::Other(format!("queued message {id} does not exist")))?;
+    if row.status != "delivered" {
+        release_claim(&db, &row).await?;
+        return Err(AppError::Other("queued message has no committed turn; retrying delivery".into()));
+    }
+    Ok(row)
 }
 
 #[command]

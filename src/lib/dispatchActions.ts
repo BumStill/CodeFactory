@@ -25,6 +25,7 @@ import { deliveryReferenceFromMessages } from "./deliveryReference";
 import { DispatchRequestError } from "./dispatchErrors";
 import { sessionTurnState, type SessionTurnState } from "./sessionTurnState";
 import type { DispatchSendMode } from "./desktopDispatch";
+import { tauriQueuedSendPort } from "./queuedSend";
 import type { ModelInfo, PermissionMode, Session } from "./tauri";
 
 /** 有界等待：拿不到"这一轮真的开始了"的证据就不算送达（R7）。 */
@@ -157,26 +158,18 @@ async function withDeadline<T>(work: Promise<T>, timeoutMs: number, message: str
  * 后端拒绝），或者消息确实进了**这个会话**的待发队列。其余一律是失败。
  */
 function classifyDelivery(input: {
-  before: SessionRuntime | undefined;
   after: SessionRuntime | undefined;
   message: string;
   sinceMs: number;
+  rootTurnId: string;
 }): DispatchDeliveryReceipt | null {
   const after = input.after;
   if (!after) return null;
   const text = input.message.trim();
   const appended = after.messages.filter(
     (message) =>
-      message.role === "user" && message.content.trim() === text && message.createdAt >= input.sinceMs,
+      message.role === "user" && message.id === input.rootTurnId && message.content.trim() === text && message.createdAt >= input.sinceMs,
   );
-  const queued = after.queue.length > (input.before?.queue.length ?? 0);
-  if (queued && appended.length === 0) {
-    return {
-      status: "queued",
-      queue_position: after.queue.length,
-      ahead: DISPATCH_DELIVERY_AHEAD_CURRENT_RUN,
-    };
-  }
   const user = appended[appended.length - 1];
   if (!user) return null;
   // 后端明确拒绝过这一轮：气泡还在，但带着失败证据。`presentChatInvocationError`
@@ -244,15 +237,17 @@ export async function dispatchSend(
   const timeoutMs = options.timeoutMs ?? DISPATCH_DELIVERY_TIMEOUT_MS;
   const steerAppliedTimeoutMs =
     options.steerAppliedTimeoutMs ?? DISPATCH_STEER_APPLIED_TIMEOUT_MS;
-  let before = runtimeOf(session.id);
-  let state = sessionTurnStateOf(session);
-  if (state.running || before?.streaming) {
+  const before = runtimeOf(session.id);
+  const state = sessionTurnStateOf(session);
+  let running = state.running;
+  if (input.mode === "queue" || state.running || before?.streaming) {
     const backendRunning = await withDeadline(
       invoke<boolean>("is_chat_running", { sessionId: session.id }),
       timeoutMs,
       `session ${session.id}'s run ownership could not be checked`,
     );
-    if (backendRunning === false) {
+    if (typeof backendRunning === "boolean") running = backendRunning;
+    if (backendRunning === false && (state.running || before?.streaming)) {
       // M80: do not queue behind a stopped provider or stale streaming bucket.
       useChatStore.setState((store) => ({
         runtime: {
@@ -263,12 +258,10 @@ export async function dispatchSend(
         activeSession: store.activeSession?.id === session.id
           ? { ...store.activeSession, is_running: false } : store.activeSession,
       }));
-      before = runtimeOf(session.id);
-      state = sessionTurnStateOf({ ...session, is_running: false });
     }
   }
 
-  if (state.running) {
+  if (running) {
     if (input.mode === "queue") {
       // M236: `queued` is only reported after the row is committed, so this
       // await is what makes the dispatch answer a durability promise.
@@ -331,21 +324,40 @@ export async function dispatchSend(
   const sinceMs = Date.now();
   // Exact root identity distinguishes a durable acceptance from an optimistic bubble.
   const rootTurnId = input.rootTurnId ?? crypto.randomUUID();
+  const queuedRow = input.mode === "queue"
+    ? await tauriQueuedSendPort.enqueue(session.id, input.message.trim(), rootTurnId, rootTurnId)
+    : null;
+  const queuePosition = queuedRow?.position ?? 1;
+  if (queuePosition > 1) {
+    return { session_id: session.id, delivery: { status: "queued", queue_position: queuePosition } };
+  }
+  const content = queuedRow?.content ?? input.message;
   let sendError: unknown;
   try {
     await withDeadline(
-      useChatStore.getState().sendMessage(input.message, session.id, rootTurnId),
+      useChatStore.getState().sendMessage(content, session.id, rootTurnId),
       timeoutMs,
       `session ${session.id} did not start a new turn in time`,
     );
   } catch (error) { sendError = error; }
   const durable = await withDeadline(invoke<DurableDispatchReceipt | null>("dispatch_delivery_receipt", {
-    sessionId: session.id, rootTurnId, message: input.message,
+    sessionId: session.id, rootTurnId, message: content,
   }), timeoutMs, `session ${session.id}'s durable receipt could not be checked`);
   if (durable) return receiptResult(durable);
+  if (queuedRow) {
+    const current = await tauriQueuedSendPort.status(session.id, queuedRow.id);
+    if (current?.status === "delivered") {
+      return { session_id: session.id, delivery: { status: "delivered", into: "new_turn" } };
+    }
+    if (current?.status === "queued" || current?.status === "delivering") {
+      // The claim can race the background consumer; the exact row is still owed.
+      const receipt = classifyDelivery({ rootTurnId, after: runtimeOf(session.id), message: content, sinceMs });
+      return { session_id: session.id, delivery: receipt ?? { status: "queued", queue_position: current.position ?? 1 } };
+    }
+  }
   if (sendError) throw sendError;
   const receipt = classifyDelivery({
-    before,
+    rootTurnId,
     after: runtimeOf(session.id),
     message: input.message,
     sinceMs,
