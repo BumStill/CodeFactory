@@ -2000,7 +2000,11 @@ async fn archive_orphan_workspace(
     if path.try_exists()? {
         // A moved source checkout may leave a valid worktree behind. Do not
         // discard Git state just because the recorded source path is gone.
-        if Path::new(&candidate.git_common_dir).try_exists()? || is_git_repository(path) {
+        let owns_git_root = git(path, &["rev-parse", "--show-toplevel"])
+            .ok()
+            .and_then(|root| Path::new(&root).canonicalize().ok())
+            .is_some_and(|root| root == path);
+        if Path::new(&candidate.git_common_dir).try_exists()? || owns_git_root {
             return Ok(CandidateDisposition::Incident(
                 "源仓库路径不可用，但 Git 数据仍存在；保留工作区。".into(),
             ));
@@ -3239,8 +3243,13 @@ pub(crate) async fn run_cleanup_pass_with(
             let repo_root = Path::new(&candidate.repo_root);
             let orphaned = match repo_root.canonicalize() {
                 Err(error) => error.kind() == std::io::ErrorKind::NotFound,
-                Ok(root) if root == repo_root => git(&root, &["rev-parse", "--git-common-dir"])
-                    .is_err_and(|error| error.to_string().contains("not a git repository")),
+                Ok(root) if root == repo_root => match git(&root, &["rev-parse", "--git-common-dir"]) {
+                    Ok(common) => !root.join(".git").try_exists()?
+                        && canonical_git_path(&root, &common).is_ok_and(|common| {
+                            common != Path::new(&candidate.git_common_dir) && !common.starts_with(&root)
+                        }),
+                    Err(error) => error.to_string().contains("not a git repository"),
+                },
                 Ok(_) => false,
             };
             if orphaned {
@@ -5938,7 +5947,8 @@ mod tests {
         sqlx::query("UPDATE execution_workspaces SET state='cleanup_pending', lease_owner=NULL, lease_expires_at=NULL, canonical_pr_number=42 WHERE id=?")
             .bind(&workspace.id).execute(&pool).await.unwrap();
         let outcome = run_cleanup_pass(&pool, &container, "m309c-sweep").await.unwrap();
-        assert_eq!(outcome.closed, 1, "{outcome:?}");
+        let (state, code, detail) = workspace_cleanup_cell(&pool, &workspace.objective_id).await;
+        assert_eq!(outcome.closed, 1, "{outcome:?}: {state} {code:?} {detail:?}");
         assert!(!workspace.worktree_path.exists());
         let detail: String = sqlx::query_scalar("SELECT failure_detail FROM execution_workspaces WHERE id=? AND state='closed'")
             .bind(&workspace.id).fetch_one(&pool).await.unwrap();
