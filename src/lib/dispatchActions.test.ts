@@ -476,6 +476,23 @@ describe("CF-HDE-R8 · 插话与排队可选", () => {
     expect(useChatStore.getState().runtime.A.queue).toEqual([]);
   });
 
+  it.each(["queue", "steer"] as const)("M312 R8 sends the structured grant before %s delivery", async (mode) => {
+    seed({});
+    const original = invokeMock.getMockImplementation()!;
+    let authorized = false;
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "update_session_delivery_authorized") {
+        expect(args).toEqual({ sessionId: "A", authorized: true });
+        authorized = true;
+      }
+      if (command === "send_message") expect(authorized).toBe(true);
+      return original(command, args);
+    });
+    const result = await dispatchSend({ sessionId: "A", message: "synthetic renewed grant", mode, deliveryAuthorized: true });
+    expect(result.delivery).toEqual({ status: "delivered", into: "new_turn" });
+    expect(authorized).toBe(true);
+  });
+
   it("M312 R1: a backend-owned turn queues even when the renderer has no run projection", async () => {
     seed({});
     const original = invokeMock.getMockImplementation()!;

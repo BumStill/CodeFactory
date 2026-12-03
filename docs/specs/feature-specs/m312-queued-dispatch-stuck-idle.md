@@ -20,9 +20,13 @@
 ## 验收
 - 真机：对一个 waiting_wake 会话 queue 发送，1 分钟内消息出现在会话里，`queued_dispatch_messages` 状态为 delivered。
 
+## 编排方修订：R8 验收
+- `dispatch send` 带 `delivery_authorized:true` 后，`sessions.delivery_authorized` 写回 1，历史撤权记录清除，会话不再报告撤权。
+- M257 的独立审批保持不变。直接执行 `gh pr edit --add-label 'merge-queue: armed'` 仍可走一次审批，不以免审批作为 R8 通过条件。
+
 ## 补充（12-03 11:25，同一会话 43449419 的第二个现象：授权被误撤销且无法恢复）
 - `thin_delivery_revocations` 有一行 `(43449419, 1155, 08:31:21, armed_removed)`，`sessions.delivery_authorized` 变成 0。
 - 但 GitHub 事件显示 `merge-queue: armed` 是 **会话自己** 在 03:57 加、03:59 摘的（actor 为用户的 GitHub 账号，即会话用的 gh 凭据）。对账程序 08:31 才观察到「标签不在」，就记成了用户撤权。
 - 之后编排方多次用 `send` + `delivery_authorized:true`（queue 与 steer）重新授权，`delivery_authorized` 仍为 0，撤权记录也没清。会话因此两小时空转 340 条回复「交付工具保留撤权记录」。
 - R7 撤权只能来自真实的人为动作（界面撤销、用户消息、用户在 GitHub 上手动摘标签且不是本会话工具调用造成的）。会话自己的工具调用、合并队列出队摘标签，都不得记为撤权。判定依据要可审计：对照该会话 tool_calls 里的 `gh pr edit --remove-label` 或合并队列运行记录。
-- R8 `send` 带 `delivery_authorized:true` 必须真正恢复授权：写回 `sessions.delivery_authorized=1` 并清除该会话的撤权记录，且在下一回合门禁处生效。加测试：存在 armed_removed 撤权 → dispatch 重新授权 → 下一回合 `gh pr edit --add-label 'merge-queue: armed'` 不被拦、会话不再报撤权。
+- R8 `send` 带 `delivery_authorized:true` 必须真正恢复授权：写回 `sessions.delivery_authorized=1` 并清除该会话的撤权记录，且在下一回合门禁处生效。原直接打标验收口径由上面的编排方修订替代。
