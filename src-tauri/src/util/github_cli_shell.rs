@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use super::no_window::NoWindow;
+
 const KEY: &str = "CODEFACTORY_GH_GATE_KEY";
 const ADDRESS: &str = "CODEFACTORY_GH_GATE_ADDRESS";
 const SOURCE: &str = "CODEFACTORY_GH_GATE_SOURCE";
@@ -134,7 +136,7 @@ fn launch() -> Result<i32, Box<dyn std::error::Error>> {
     if response.trim_end() != "ok" {
         return Err(if response.is_empty() { "admission unavailable" } else { response.trim_end() }.to_owned().into());
     }
-    let mut command = std::process::Command::new(real);
+    let mut command = std::process::Command::new(real).no_window();
     command.args(std::env::args_os().skip(1));
     #[cfg(unix)]
     {
