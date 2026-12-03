@@ -339,9 +339,8 @@ impl CanonicalPrObserver for RemoteCanonicalPrObserver {
         let Some(remote) = crate::agent::delivery::gh_remote_for(root) else {
             return Ok(None);
         };
-        let states = remote.observed_pr_states(&[number]).map_err(|error| anyhow!(error))?;
-        Ok(states.get(&number).filter(|state| state.state == "MERGED")
-            .map(|state| state.head_sha.clone()).filter(|sha| valid_commit_oid(sha)))
+        let head = remote.observed_merged_pr_head(number).map_err(|error| anyhow!(error))?;
+        Ok(head.filter(|sha| valid_commit_oid(sha)))
     }
     async fn merged_branch_heads(&self, root: &Path, branch: &str) -> Result<Vec<String>> {
         if crate::agent::delivery::gh_remote_for(root).is_none() {
@@ -1728,12 +1727,12 @@ async fn resolve_unrecorded_merge(
             registered_pr.is_none_or(|number| number == reference.canonical_pr_number))
         {
             if let Some(head) = observer.merged_pr_head(Path::new(&candidate.repo_root), reference.canonical_pr_number).await? {
-                return inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &[head]).await;
+                return inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &[], Some(&head)).await;
             }
         } else if let Some(number) = registered_pr.filter(|number| historical.is_none() && *number > 0) {
             // Legacy rows may carry the canonical number without a delivery run.
             if let Some(head) = observer.merged_pr_head(Path::new(&candidate.repo_root), number).await? {
-                return inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &[head]).await;
+                return inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &[], Some(&head)).await;
             }
         }
         if registered_pr.is_some() || historical.is_some() {
@@ -1749,7 +1748,7 @@ async fn resolve_unrecorded_merge(
             Ok(heads) => saved_heads.extend(heads),
             Err(error) => tracing::warn!(%error, "merged branch lookup unavailable; requiring local proof or rescue"),
         }
-        return inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &saved_heads).await;
+        return inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &saved_heads, None).await;
     };
     let pr_number = reference.canonical_pr_number;
     match observer
@@ -1762,21 +1761,29 @@ async fn resolve_unrecorded_merge(
         .await
     {
         Ok(CanonicalPrState::Merged { merge_sha }) => {
+            if let Some(head) = observer.merged_pr_head(Path::new(&candidate.repo_root), pr_number).await? {
+                if head != candidate.head_sha {
+                    return inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &[], Some(&head)).await;
+                }
+            }
             record_reconciled_merge_receipt(pool, &reference, &merge_sha, owner).await?;
             // The merge receipt now exists, so the exact same authority check
             // that guards a locally-merged workspace guards this one too: the
             // external merge is settled and cleaned in this very pass.
             match load_cleanup_authority(pool, candidate).await? {
                 Some(authority) => {
-                    inspect_and_remove_candidate(pool, owner, candidate, workspace_container, Some(authority), &[]).await
+                    inspect_and_remove_candidate(pool, owner, candidate, workspace_container, Some(authority), &[], None).await
                 }
                 None => {
-                    let heads: Vec<String> = observer
-                        .merged_pr_head(Path::new(&candidate.repo_root), pr_number)
-                        .await?
-                        .into_iter()
-                        .collect();
-                    inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &heads).await
+                    let head = observer.merged_pr_head(Path::new(&candidate.repo_root), pr_number).await?;
+                    if let Some(head) = head {
+                        inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &[], Some(&head)).await
+                    } else {
+                        Ok(CandidateDisposition::Preserved {
+                            code: "workspace_cleanup_merge_unproven",
+                            detail: plain_keep_message(pr_number, &candidate.worktree_path, "已合并，但暂时无法读取 PR head"),
+                        })
+                    }
                 }
             }
         }
@@ -1790,9 +1797,10 @@ async fn resolve_unrecorded_merge(
                 detail: plain_keep_message(pr_number, &candidate.worktree_path, "尚未合并"),
             })
         }
-        // M115/R2: a moved head proves nothing about the merge, so the cleanup
-        // pass keeps the workspace exactly as it does for an unknown state.
         Ok(CanonicalPrState::HeadAdvanced { head_sha, .. }) => {
+            if let Some(head) = observer.merged_pr_head(Path::new(&candidate.repo_root), pr_number).await? {
+                return inspect_and_remove_candidate(pool, owner, candidate, workspace_container, None, &[], Some(&head)).await;
+            }
             Ok(CandidateDisposition::Preserved {
                 code: "workspace_cleanup_merge_unproven",
                 detail: format!(
@@ -2050,6 +2058,7 @@ async fn inspect_and_remove_candidate(
     workspace_container: &Path,
     authority: Option<(i64, String)>,
     saved_heads: &[String],
+    merged_pr_head: Option<&str>,
 ) -> Result<CandidateDisposition> {
     let mut rescue = sqlx::query_scalar::<_, Option<String>>(
         "SELECT failure_detail FROM execution_workspaces WHERE id=? AND failure_detail LIKE '救援快照： refs/codefactory/rescue/%'",
@@ -2221,8 +2230,12 @@ async fn inspect_and_remove_candidate(
             let untracked = git(&workspace_path, &["ls-files", "--others", "--exclude-standard", "--", ".", ":(exclude,top).codefactory-cache", ":(exclude,top)target", ":(exclude,top)src-tauri/target", ":(exclude,top)dist", ":(exclude,top)node_modules"])?;
             let dirty = !tracked.is_empty() || !untracked.is_empty();
             discard_build_outputs = !dirty && !status.is_empty();
-            let published = saved_heads.iter().any(|head| head_is_covered(&canonical_repo_root, &identity.2, head)) || !git(&canonical_repo_root,
-                &["for-each-ref", "--format=%(refname)", "--contains", &identity.2, "refs/remotes"])?.is_empty();
+            let published = if let Some(head) = merged_pr_head {
+                head_is_covered(&canonical_repo_root, &identity.2, head)
+            } else {
+                saved_heads.iter().any(|head| head_is_covered(&canonical_repo_root, &identity.2, head)) || !git(&canonical_repo_root,
+                    &["for-each-ref", "--format=%(refname)", "--contains", &identity.2, "refs/remotes"])?.is_empty()
+            };
             if dirty || !published {
                 let reference = snapshots.first().context("缺少工作区救援快照")?;
                 rescue = Some(format!("救援快照： {reference}"));
@@ -3223,8 +3236,23 @@ pub(crate) async fn run_cleanup_pass_with(
             if let Err(error) = validate_managed_path(Path::new(&candidate.worktree_path), workspace_container) {
                 return Ok(CandidateDisposition::Incident(error.to_string()));
             }
+            let repo_root = Path::new(&candidate.repo_root);
+            let orphaned = match repo_root.canonicalize() {
+                Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+                Ok(root) if root == repo_root => git(&root, &["rev-parse", "--git-common-dir"])
+                    .is_err_and(|error| error.to_string().contains("not a git repository")),
+                Ok(_) => false,
+            };
+            if orphaned {
+                if !candidate.branch_name.starts_with("codefactory/objective-") {
+                    return Ok(CandidateDisposition::Incident(
+                        "managed workspace branch is outside the reserved CodeFactory namespace".into(),
+                    ));
+                }
+                return archive_orphan_workspace(pool, &owner, &candidate, workspace_container).await;
+            }
             match load_cleanup_authority(pool, &candidate).await? {
-                Some(authority) => inspect_and_remove_candidate(pool, &owner, &candidate, workspace_container, Some(authority), &[]).await,
+                Some(authority) => inspect_and_remove_candidate(pool, &owner, &candidate, workspace_container, Some(authority), &[], None).await,
                 None => resolve_unrecorded_merge(pool, &candidate, observer, workspace_container, &owner).await,
             }
         }.await.unwrap_or_else(|error: anyhow::Error| CandidateDisposition::Preserved {
@@ -5862,6 +5890,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m309c_moved_merged_head_requires_pr_specific_proof() {
+        struct MovedHead(String);
+        #[async_trait::async_trait]
+        impl super::CanonicalPrObserver for MovedHead {
+            async fn observe(&self, _: &Path, _: i64, _: &str, _: &str) -> anyhow::Result<super::CanonicalPrState> {
+                Ok(super::CanonicalPrState::HeadAdvanced { head_sha: self.0.clone(), queued: false })
+            }
+            async fn merged_pr_head(&self, _: &Path, _: i64) -> anyhow::Result<Option<String>> {
+                Ok(Some(self.0.clone()))
+            }
+        }
+        let (_temp, root, _, container) = init_repo();
+        let pool = pool_with_objective("objective-dirty-root").await;
+        let workspace = allocate_or_attach(&pool, request(&root, &container, "m309c-test"))
+            .await.unwrap();
+        let path = &workspace.worktree_path;
+        let base = git(path, &["rev-parse", "HEAD"]);
+        let tree = git(path, &["rev-parse", "HEAD^{tree}"]);
+        let merged_head = git(path, &["commit-tree", &tree, "-p", &base, "-m", "published PR head"]);
+        std::fs::write(path.join("local.txt"), "not in the merged PR").unwrap();
+        git(path, &["add", "local.txt"]);
+        git(path, &["commit", "-m", "diverged from PR"]);
+        record_open_canonical_pr(&pool, &workspace, 42, "through_merge").await;
+        let local = git(path, &["rev-parse", "HEAD"]);
+        git(&root, &["update-ref", "refs/remotes/origin/other", &local]);
+        let outcome = super::run_cleanup_pass_with(&pool, &container, "m309c-sweep", &MovedHead(merged_head)).await.unwrap();
+        assert_eq!(outcome.closed, 1, "{outcome:?}");
+        assert!(!path.exists());
+        let (state, _, detail) = workspace_cleanup_cell(&pool, &workspace.objective_id).await;
+        assert_eq!(state, "closed");
+        let detail = detail.unwrap();
+        let reference = detail.strip_prefix("救援快照： ").unwrap();
+        assert_eq!(git(&root, &["show", &format!("{reference}:local.txt")]), "not in the merged PR");
+    }
+
+    #[tokio::test]
     async fn m309c_archives_orphan_before_closing() {
         let (temp, root, _, container) = init_repo();
         let pool = pool_with_objective("objective-dirty-root").await;
@@ -5870,7 +5934,8 @@ mod tests {
             .await.unwrap();
         std::fs::write(workspace.worktree_path.join("recover-me.txt"), "orphan contents").unwrap();
         std::fs::rename(&root, temp.path().join("former-root")).unwrap();
-        sqlx::query("UPDATE execution_workspaces SET state='cleanup_pending', lease_owner=NULL, lease_expires_at=NULL WHERE id=?")
+        std::fs::create_dir(&root).unwrap(); // Still present, but no longer a Git repository.
+        sqlx::query("UPDATE execution_workspaces SET state='cleanup_pending', lease_owner=NULL, lease_expires_at=NULL, canonical_pr_number=42 WHERE id=?")
             .bind(&workspace.id).execute(&pool).await.unwrap();
         let outcome = run_cleanup_pass(&pool, &container, "m309c-sweep").await.unwrap();
         assert_eq!(outcome.closed, 1, "{outcome:?}");
