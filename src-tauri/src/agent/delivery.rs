@@ -12548,16 +12548,30 @@ pub(crate) mod github_api_budget {
             .and_then(|state| state.as_ref().map(|(snapshot, _)| *snapshot))
     }
 
-    /// Is a fresh `gh api rate_limit` reading due? At most one per
-    /// `RATE_LIMIT_TTL`, so quota observation cannot itself become a cost.
-    pub(crate) fn rate_limit_refresh_due() -> bool {
-        match rate_limit_state().lock() {
-            Ok(state) => match state.as_ref() {
-                Some((_, at)) => at.elapsed() >= RATE_LIMIT_TTL,
-                None => true,
-            },
-            Err(_) => false,
+    /// Reserve a probe slot before invoking the observer. A failed probe must
+    /// not cause every supervisor tick (or a concurrent tick) to invoke gh.
+    pub(crate) fn claim_rate_limit_refresh() -> bool {
+        static LAST_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
+        LAST_ATTEMPT.lock().is_ok_and(|mut last| claim_refresh(&mut last, Instant::now()))
+    }
+
+    fn claim_refresh(last: &mut Option<Instant>, now: Instant) -> bool {
+        if last.is_some_and(|at| now.saturating_duration_since(at) < RATE_LIMIT_TTL) {
+            return false;
         }
+        *last = Some(now);
+        true
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn m315_quota_refresh_reserves_attempt_even_when_probe_fails() {
+        let now = Instant::now();
+        let mut last_attempt = None;
+        assert!(claim_refresh(&mut last_attempt, now));
+        assert!(!claim_refresh(&mut last_attempt, now));
+        assert!(!claim_refresh(&mut last_attempt, now + RATE_LIMIT_TTL - Duration::from_secs(1)));
+        assert!(claim_refresh(&mut last_attempt, now + RATE_LIMIT_TTL));
     }
 
     /// Human-visible status line (R6). Logged when the policy changes and

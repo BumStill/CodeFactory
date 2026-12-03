@@ -2280,7 +2280,7 @@ pub(crate) async fn reconcile_parked_delivery_progress_at(
     // R6: one free `gh api rate_limit` reading at most every five minutes. The
     // endpoint consumes no core quota, so quota awareness cannot itself become
     // a cost.
-    if crate::agent::delivery::github_api_budget::rate_limit_refresh_due() {
+    if crate::agent::delivery::github_api_budget::claim_rate_limit_refresh() {
         if let Some(snapshot) = observer.observe_rate_limit().await {
             crate::agent::delivery::github_api_budget::record_gh_call(
                 crate::agent::delivery::github_api_budget::CALLER_RATE_LIMIT,
