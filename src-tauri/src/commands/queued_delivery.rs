@@ -144,7 +144,9 @@ pub async fn enqueue(
     .await?
     {
         let existing = row_to_message(&row, None);
-        if existing.content != trimmed || root_turn_id.is_some_and(|root| root != existing.root_turn_id) {
+        // Internal event producers can replay a stable key with regenerated
+        // text; keep the first receipt. An explicit root binds exact input.
+        if root_turn_id.is_some_and(|root| root != existing.root_turn_id || existing.content != trimmed) {
             return Err(AppError::Other("queued message identity/content mismatch".into()));
         }
         tx.commit().await?;
