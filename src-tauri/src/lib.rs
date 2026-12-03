@@ -257,6 +257,14 @@ mod storage;
 mod tools;
 mod trajectory;
 mod util;
+
+#[doc(hidden)]
+pub use util::github_cli_shell::launcher_exit_code as github_cli_launcher_exit_code;
+
+#[doc(hidden)]
+pub fn m315_test_shell_gate(app: &std::path::Path, cli: &std::path::Path) -> std::io::Result<util::github_cli_shell::ShellGate> {
+    util::github_cli_shell::ShellGate::new(app, cli)
+}
 pub mod vision;
 pub mod window_state;
 

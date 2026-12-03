@@ -460,7 +460,9 @@ async fn execute_inner(
                 .current_dir(&ctx.cwd)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            command_env::apply_developer_path(&mut cmd);
+            if let Err(reason) = crate::util::github_cli_shell::configure(&mut cmd, "foreground_shell") {
+                return Ok(ToolOutput::err(reason));
+            }
             apply_one_shot_build_env(&mut cmd, &a.command);
             cmd
         }
@@ -477,9 +479,11 @@ async fn execute_inner(
     let timeout_duration = timeout_override.unwrap_or(Duration::from_secs(timeout_secs));
     let started = std::time::Instant::now();
     let activity = ctx.session_id.as_deref().map(|session| command_activity::track_command(session, &a.command));
-    let github_cost = shell_policy::github_invocation_cost(&a.command);
-    if let Err(reason) = crate::util::github_cli::admit_many("foreground_shell", false, github_cost) {
-        return Ok(ToolOutput::err(reason));
+    if sandboxed {
+        let github_cost = shell_policy::github_invocation_cost(&a.command);
+        if let Err(reason) = crate::util::github_cli::admit_many("foreground_shell", false, github_cost) {
+            return Ok(ToolOutput::err(reason));
+        }
     }
     let result = command_activity::output_with_activity(cmd, timeout_duration, activity.as_ref()).await;
     let duration_ms = started.elapsed().as_millis() as u64;

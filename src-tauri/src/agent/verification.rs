@@ -266,14 +266,24 @@ async fn run_command_check(
     let task_result = if !shell_args.is_empty() {
         // Direct invocation: first element is the binary.
         let (prog, args) = shell_args.split_first().expect("shell_args non-empty");
+        // Explicit gh checks keep their selected binary and use the parent gate.
+        let github_cli = std::path::Path::new(prog).file_stem()
+            .is_some_and(|name| name.eq_ignore_ascii_case("gh"));
         let mut cmd = tokio::process::Command::new(prog).no_window();
         cmd.args(args)
             .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        command_env::apply_developer_path(&mut cmd);
-
         timeout(CHECK_TIMEOUT, async move {
+            let admission = if github_cli {
+                command_env::apply_developer_path(&mut cmd);
+                crate::util::github_cli::admit("verification_cli", false)
+            } else {
+                crate::util::github_cli_shell::configure(&mut cmd, "verification_shell")
+            };
+            if let Err(error) = admission {
+                return (false, error);
+            }
             match cmd.output().await {
                 Ok(out) => {
                     let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
@@ -301,7 +311,9 @@ async fn run_command_check(
                 .current_dir(&cwd_owned)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            command_env::apply_developer_path(&mut cmd);
+            if let Err(error) = crate::util::github_cli_shell::configure(&mut cmd, "verification_shell") {
+                return (false, error);
+            }
             match cmd.output().await {
                 Ok(out) => {
                     let mut combined = String::from_utf8_lossy(&out.stdout).to_string();

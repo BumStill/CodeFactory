@@ -540,9 +540,6 @@ pub async fn start(pool: &SqlitePool, request: StartRequest) -> Result<Started, 
     ensure_schema(pool).await.map_err(|error| error.to_string())?;
     let timeout_sec = preflight(&request.command, request.timeout_sec)?;
     admit(pool, &request.session_id).await?;
-    let github_cost = crate::tools::shell_policy::github_invocation_cost(&request.command);
-    crate::util::github_cli::admit_many("background_shell", false, github_cost)?;
-
     std::fs::create_dir_all(&request.output_dir).map_err(|error| error.to_string())?;
     let id = format!("bg-{}", uuid::Uuid::new_v4().simple());
     let output_path = request.output_dir.join(format!("{id}.log"));
@@ -586,7 +583,10 @@ pub async fn start(pool: &SqlitePool, request: StartRequest) -> Result<Started, 
         .stderr(std::process::Stdio::from(output_file))
         .kill_on_drop(false);
     crate::util::command_env::apply_noninteractive(&mut command);
-    crate::util::command_env::apply_developer_path(&mut command);
+    if let Err(error) = crate::util::github_cli_shell::configure(&mut command, "background_shell") {
+        let _ = settle(pool, &id, TaskStatus::Failed, None, true).await;
+        return Err(error);
+    }
     // D5：独立进程组，停止/超时才能杀整棵树。
     #[cfg(unix)]
     {

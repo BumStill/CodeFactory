@@ -2,6 +2,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() {
+    if let Some(code) = codefactory_lib::github_cli_launcher_exit_code() {
+        std::process::exit(code);
+    }
     if codefactory_lib::unattended_smoke_cli::run() {
         return;
     }
