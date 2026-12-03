@@ -51,6 +51,7 @@ on:
 permissions:
   contents: read
   actions: write
+  checks: read
 
 concurrency:
   group: auto-release
@@ -477,29 +478,14 @@ jobs:
           RETRY_COUNTS='{}'
           INFRA_RETRIES=0
           GRACE_ROUNDS=0
+          RERUN_JOBS='[]'
 
-          # Reading GitHub is an observation, not a verdict. On 2026-11-03 a
-          # `HTTP 502: Bad Gateway` while polling became "the version PR
-          # failed", and `set -e` killed the whole release (M223 R1). Retry a
-          # bounded number of times with backoff, and report every attempt.
+          # A transient read error is not a verdict; the bounded PR polling
+          # loop keeps observing rather than treating it as a failed check.
           gh_retry() {
-            local attempt
+            local attempt out
             for attempt in 1 2 3 4 5; do
-              if "$@"; then
-                return 0
-              fi
-              echo "::warning::GitHub call failed (attempt $attempt/5): $*" >&2
-              sleep $((attempt * 10))
-            done
-            return 1
-          }
-
-          observe_pr() {
-            local out
-            for attempt in 1 2 3 4 5; do
-              if out=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
-                         --json state,mergeStateStatus,mergeCommit,headRefOid,statusCheckRollup \
-                         2>/dev/null); then
+              if out=$("$@"); then
                 printf '%s' "$out"
                 return 0
               fi
@@ -515,7 +501,8 @@ jobs:
               echo "::error::Infrastructure/required-check wait exhausted the 60 minute deadline"
               exit 1
             fi
-            if ! DATA=$(observe_pr); then
+            if ! DATA=$(gh_retry gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
+                --json state,mergeStateStatus,mergeCommit,headRefOid,statusCheckRollup); then
               echo "::warning::version PR #$PR is unreadable right now ($attempt/360); keeping the release alive"
               sleep 20
               continue
@@ -550,13 +537,13 @@ jobs:
                 | {name: (.name // .context), conclusion: (.conclusion // ""),
                    startedAt: (.startedAt // ""), detailsUrl: (.detailsUrl // "")}]' <<< "$DATA")
 
-            classify_round() {   # $1 = run/job evidence, $2 = rerunnable run ids, $3 = annotations
-              jq -n --argjson checks "$ROLLUP" --argjson runs "$1" --argjson retry "$2" \
+            classify_round() {   # $1 = rollup, $2 = run/job evidence, $3 = annotations
+              jq -n --argjson checks "$1" --argjson runs "$2" \
                     --argjson annotations "$3" \
                     --argjson required "$(jq -Rc 'split(" ") | map(select(length > 0))' \
                         <<< "$REQUIRED_CHECKS")" \
                     --argjson used 0 --argjson max "$MAX_INFRA_RETRIES" \
-                '{checks: $checks, runs: $runs, retry_run_ids: $retry,
+                '{checks: $checks, runs: $runs,
                   annotations: $annotations, required: $required,
                   infra_retries_used: $used, max_infra_retries: $max}' \
                 | python3 tools/release/classify_ci_infra.py
@@ -571,7 +558,7 @@ jobs:
                 | select(.latest.name as $name | $required | split(" ") | index($name))
                 | select(.latest.conclusion == "SUCCESS")] | length' <<< "$ROLLUP")
 
-            DECISION_JSON=$(classify_round '[]' '[]' '{}')
+            DECISION_JSON=$(classify_round "$ROLLUP" '[]' '{}')
             DECISION=$(jq -r '.decision' <<< "$DECISION_JSON")
 
             if [ "$DECISION" != "merge" ] && [ "$DECISION" != "wait" ]; then
@@ -585,56 +572,21 @@ jobs:
                 continue
               fi
 
-              # Something is red. Gather what actually failed so the classifier
-              # can separate a GitHub hiccup (runner setup, action download, a
-              # cancelled run) from a real red test. A failure to collect
-              # evidence never becomes a verdict: the classifier stays
-              # fail-closed and says so.
-              RUN_JOBS="[]"
-              RETRY_RUN_IDS="[]"
-              if ! FAILING_RUNS=$(gh_retry gh run list --repo "$GITHUB_REPOSITORY" \
-                     --commit "$EXPECTED_HEAD" --limit 50 \
-                     --json databaseId,event,conclusion \
-                     --jq '[.[] | select(.event == "pull_request")
-                             | select(.conclusion == "failure" or .conclusion == "cancelled"
-                                   or .conclusion == "timed_out" or .conclusion == "startup_failure")
-                             | .databaseId] | .[]?'); then
-                echo "::warning::could not list workflow runs for $EXPECTED_HEAD; red checks stay unclassified" >&2
-                FAILING_RUNS=""
-              fi
-              for RUN_ID in $FAILING_RUNS; do
-                RETRY_RUN_IDS=$(jq -c --argjson id "$RUN_ID" '. + [$id] | unique' <<< "$RETRY_RUN_IDS")
-                if ! JOBS=$(gh_retry gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json jobs); then
-                  echo "::warning::could not read jobs of run $RUN_ID; its step evidence is missing" >&2
-                  continue
-                fi
-                RUN_JOBS=$(jq -c --argjson id "$RUN_ID" --argjson jobs "$JOBS" \
-                  '. + [{run_id: $id, jobs: $jobs}]' <<< "$RUN_JOBS")
-              done
-
-              # A job GitHub never placed has no failed step at all; its
-              # check-run annotation ("The job was not acquired by Runner ...")
-              # is the only evidence of why (M223 R2).
-              ANNOTATIONS="{}"
-              for CHECK in $(jq -r '.failed_checks[]' <<< "$DECISION_JSON"); do
-                CHECK_ID=$(jq -r --arg c "$CHECK" \
-                  '[.[] | select(.name == $c) | select(.startedAt | length > 0)]
-                   | max_by(.startedAt) | .detailsUrl // empty
-                   | try capture("jobs/(?<id>[0-9]+)").id // empty' <<< "$ROLLUP")
-                if [ -z "$CHECK_ID" ]; then
-                  continue
-                fi
-                if ! MESSAGES=$(gh_retry gh api \
-                       "repos/$GITHUB_REPOSITORY/check-runs/$CHECK_ID/annotations" \
-                       --jq '[.[].message]'); then
-                  echo "::warning::could not read annotations of $CHECK ($CHECK_ID)" >&2
-                  continue
-                fi
-                ANNOTATIONS=$(jq -c --arg check "$CHECK" --argjson messages "$MESSAGES" \
-                  '. + {($check): $messages}' <<< "$ANNOTATIONS")
-              done
-
-              DECISION_JSON=$(classify_round "$RUN_JOBS" "$RETRY_RUN_IDS" "$ANNOTATIONS")
+              # Resolve exact red jobs (shared workflows and cancelled runs
+              # are not reliably discoverable via a list of failed workflows).
+              # The observer also collects check-runs/<job-id>/annotations.
+              OBSERVATION=$(jq -n --argjson checks "$ROLLUP" --argjson decision "$DECISION_JSON" \
+                --argjson requested "$RERUN_JOBS" \
+                '{checks: $checks, failed: [$decision.checks | to_entries[]
+                  | select(.value == "infra" or .value == "real" or .value == "unknown") | .key],
+                  requested: $requested}' \
+                | python3 tools/release/observe_version_pr_checks.py "$GITHUB_REPOSITORY" "$EXPECTED_HEAD")
+              OBSERVED_ROLLUP=$(jq -c --argjson observed "$OBSERVATION" \
+                'map(if .name as $name | $observed.waiting | has($name) then .conclusion = "" else . end)' \
+                <<< "$ROLLUP")
+              jq -r '.waiting | to_entries[] | "\(.key): \(.value)"' <<< "$OBSERVATION"
+              DECISION_JSON=$(classify_round "$OBSERVED_ROLLUP" \
+                "$(jq -c '.runs' <<< "$OBSERVATION")" "$(jq -c '.annotations' <<< "$OBSERVATION")")
               DECISION=$(jq -r '.decision' <<< "$DECISION_JSON")
             fi
 
@@ -664,9 +616,21 @@ jobs:
                   echo "::warning::$CHECK infrastructure retry $((USED + 1))/$MAX_INFRA_RETRIES: $REASON"
                 done
                 INFRA_RETRIES=$((INFRA_RETRIES + 1))
-                echo "::warning::$REASON -- rerunning failed jobs instead of failing the release"
+                if jq -e '.cancelled_run_ids | length > 0' <<< "$OBSERVATION" >/dev/null; then
+                  echo "::warning::$REASON -- rerunning affected workflow runs instead of failing the release"
+                else
+                  echo "::warning::$REASON -- rerunning failed jobs instead of failing the release"
+                fi
                 for RUN_ID in $(jq -r '.retry_run_ids[]' <<< "$DECISION_JSON"); do
-                  if ! gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY" --failed; then
+                  RERUN_ARGS=(--failed)
+                  if jq -e --argjson id "$RUN_ID" '.cancelled_run_ids | index($id) != null' \
+                      <<< "$OBSERVATION" >/dev/null; then
+                    RERUN_ARGS=()
+                  fi
+                  if gh run rerun "$RUN_ID" --repo "$GITHUB_REPOSITORY" "${RERUN_ARGS[@]+${RERUN_ARGS[@]}}"; then
+                    RERUN_JOBS=$(jq -c --argjson seen "$RERUN_JOBS" --arg id "$RUN_ID" \
+                      '$seen + .retry_job_ids[$id] | unique' <<< "$OBSERVATION")
+                  else
                     echo "::warning::rerun of $RUN_ID was rejected (already rerunning?); observing the next round" >&2
                   fi
                 done
