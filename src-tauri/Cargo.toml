@@ -1,13 +1,13 @@
 [package]
 name = "codefactory"
-version = "1.153.0"
+version = "1.156.0"
 description = "AI coding assistant for Windows powered by OpenRouter"
 authors = []
 edition = "2021"
 license = "Apache-2.0"
 
 [workspace]
-members = [".", "crates/agent-core", "crates/agent-loop", "crates/agent-headless"]
+members = [".", "crates/agent-core", "crates/agent-loop", "crates/agent-headless", "crates/cloud-node"]
 resolver = "2"
 
 [lib]

@@ -85,6 +85,20 @@ if args[:2] == ["run", "list"]:
 if args[:2] == ["run", "view"]:
     sys.exit(emit(state.get("run_view", {}).get(args[2], {"jobs": []})))
 
+if args[:1] == ["api"]:
+    endpoint = args[-1].removeprefix("repos/BumStill/CodeFactory/")
+    kind, _, identifier = endpoint.rpartition("/")
+    if kind == "actions/jobs":
+        run_id = int(identifier) // 100
+        jobs = state["run_view"][str(run_id)]["jobs"]
+        sys.exit(emit({**jobs[0], "id": int(identifier), "run_id": run_id,
+                       "head_sha": "abc123", "status": "completed"}))
+    if kind == "actions/runs":
+        sys.exit(emit({"id": int(identifier), "head_sha": "abc123",
+                       "status": "completed", "conclusion": "failure"}))
+    if endpoint.startswith("check-runs/") and endpoint.endswith("/annotations"):
+        sys.exit(emit([]))
+
 if args[:2] == ["run", "rerun"]:
     with open(os.environ["GH_STUB_LOG"], "a", encoding="utf-8") as fh:
         fh.write("RERUN " + args[2] + " " + " ".join(args[3:]) + "\n")
@@ -181,6 +195,18 @@ class AutoReleaseWaitLoopTests(unittest.TestCase):
         out_path = self.tmp / "github_output"
         log_path.write_text("", encoding="utf-8")
         out_path.write_text("", encoding="utf-8")
+        # Project the synthetic Actions run and its job into the PR rollup.
+        # A successful rerun creates a new job id only after the stale rounds.
+        runs = state.get("run_list", [])
+        if runs:
+            run_id = runs[0]["databaseId"]
+            for index, view in enumerate(state["pr_view"]):
+                attempt = index // 4
+                view["statusCheckRollup"] = [
+                    {**check, "detailsUrl": f"https://github.com/BumStill/CodeFactory/actions/runs/{run_id}/job/{run_id * 100 + attempt}"}
+                    if check["name"] == "check-rust" and check["conclusion"] == "FAILURE" else check
+                    for check in view["statusCheckRollup"]
+                ]
         state_path.write_text(json.dumps(state), encoding="utf-8")
 
         harness = self.tmp / "harness.sh"
@@ -223,7 +249,7 @@ class AutoReleaseWaitLoopTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("rerunning failed jobs instead of failing the release", output)
         self.assertNotIn("::error::", output)
-        self.assertIn("RERUN 111", gh_log)
+        self.assertIn("RERUN 111 --repo BumStill/CodeFactory --failed", gh_log)
         self.assertIn("MERGE-SUBMITTED", gh_log)
         self.assertIn("merge_sha=deadbeef", (self.tmp / "github_output").read_text())
 
@@ -270,7 +296,7 @@ class AutoReleaseWaitLoopTests(unittest.TestCase):
 
     def test_automatic_retries_are_bounded(self) -> None:
         failing = pr_view("OPEN", rollup({"check-rust": "FAILURE"}))
-        # Two retries, each followed by three stale grace rounds, then the
+        # Three reruns, each followed by three stale grace rounds, then the
         # verdict: the release stops instead of rerunning forever.
         state = {
             "pr_view": [dict(failing) for _ in range(16)],
@@ -279,7 +305,7 @@ class AutoReleaseWaitLoopTests(unittest.TestCase):
         code, output, gh_log = self.run_wait_loop(state)
         self.assertEqual(code, 1, output)
         self.assertIn("persisted after 3 automatic retries", output)
-        self.assertEqual(gh_log.count("RERUN 333"), 3, gh_log)
+        self.assertEqual(gh_log.count("RERUN 333 --repo BumStill/CodeFactory --failed"), 3, gh_log)
 
 
 def subprocess_run(script: Path, cwd: Path, env: dict):

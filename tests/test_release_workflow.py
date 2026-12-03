@@ -5,7 +5,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
@@ -670,6 +672,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
             env={**os.environ, "FAKE_GH": fake.as_posix()},
         )
 
@@ -713,13 +716,14 @@ class ReleaseWorkflowTests(unittest.TestCase):
         result, calls, sleeps = self._governance_lookup(
             [
                 (0, "", ""),
+                (0, '[{"total_count":0,"check_runs":[]}]', ""),
                 (0, "in_progress||36547443796\n", ""),
                 (0, self.GOVERNANCE_GREEN, ""),
             ]
         )
 
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(len(calls), 3)
+        self.assertEqual(len(calls), 4)
         self.assertEqual(sleeps, ["10", "20"], "backoff grows between lookups")
 
     def test_governance_gate_fails_closed_after_the_retry_budget(self) -> None:
@@ -729,10 +733,11 @@ class ReleaseWorkflowTests(unittest.TestCase):
             ("never finishes", (0, "queued||36547443796\n", ""), "still queued"),
         ):
             with self.subTest(name):
-                result, calls, sleeps = self._governance_lookup([response])
+                responses = [response, (0, '[{"total_count":0,"check_runs":[]}]', "")] * 4 if name == "no run" else [response]
+                result, calls, sleeps = self._governance_lookup(responses)
 
                 self.assertEqual(result.returncode, 1, "never infer green")
-                self.assertEqual(len(calls), 4)
+                self.assertEqual(len(calls), 8 if name == "no run" else 4)
                 self.assertEqual(sleeps, ["10", "20", "30"])
                 self.assertIn("::error::", result.stderr)
                 self.assertIn("refusing to infer green", result.stderr)
@@ -755,6 +760,153 @@ class ReleaseWorkflowTests(unittest.TestCase):
                 )
                 self.assertEqual(sleeps, [])
                 self.assertIn(f"concluded '{conclusion}'", result.stderr)
+
+    def _m311_wait(self, *, newer: str | None = None, details_url: bool = True) -> subprocess.CompletedProcess[str]:
+        sha = "a" * 40
+        repo = "example/release"
+        required = ("governance-baseline", "agent-bridge-linux", "check-frontend",
+                    "check-rust", "remote-real-app-gui", "scenario-gate-pr")
+        name = "remote-real-app-gui"
+
+        def check(job_id: int, run_id: int, timestamp: str, conclusion: str | None) -> dict:
+            return {
+                "id": job_id, "name": name, "head_sha": sha, "app": {"slug": "github-actions"},
+                "check_suite": {"id": run_id + 700}, "started_at": timestamp,
+                "status": "completed" if conclusion else "queued", "conclusion": conclusion,
+                "details_url": f"https://github.com/{repo}/actions/runs/{run_id}/job/{job_id}" if details_url else None,
+            }
+
+        old = check(7011, 5011, "2026-12-02T15:09:07Z", "cancelled")
+        # Sibling jobs are not interchangeable even when the workflow run is shared.
+        sibling = {**old, "id": 7012, "name": "windows-real-app-gui (1.5)", "conclusion": "success"}
+        rest_checks = [old, sibling]
+        if newer:
+            rest_checks.insert(0, check(7021, 5021, "2026-12-02T15:28:42Z",
+                                        None if newer == "queued" else newer))
+        job = {**old, "run_id": 5011, "steps": [
+            {"name": "Build exact desktop candidate", "conclusion": "cancelled", "number": 7},
+        ]}
+        rollup = [{"name": n, "conclusion": "SUCCESS" if n != name else "CANCELLED",
+                   "startedAt": old["started_at"], "detailsUrl": old["details_url"] if n == name else None}
+                  for n in required]
+        open_pr = json.dumps({"headRefOid": sha, "state": "OPEN", "mergeStateStatus": "BLOCKED",
+                              "statusCheckRollup": rollup})
+        refreshed = check(7021, 5021, "2026-12-02T15:28:42Z", "success")
+        green_rollup = [
+            {**item, "conclusion": "SUCCESS", "startedAt": refreshed["started_at"],
+             "detailsUrl": refreshed["details_url"]} if item["name"] == name else item
+            for item in rollup
+        ]
+        green_pr = json.dumps({"headRefOid": sha, "state": "OPEN", "mergeStateStatus": "CLEAN",
+                               "statusCheckRollup": green_rollup})
+        merged = json.dumps({"headRefOid": sha, "state": "MERGED", "mergeCommit": {"oid": "b" * 40}})
+        workflow = (REPO_ROOT / ".github/workflows/auto-release.yml").read_text(encoding="utf-8")
+        step = workflow.split("- name: Wait for guarded version bump merge", 1)[1].split("\n      - name:", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "GITHUB_REPOSITORY": repo, "EXPECTED_HEAD": sha, "PR": "42",
+                   "GITHUB_OUTPUT": (Path(tmp) / "output").as_posix(), "OPEN_PR": open_pr,
+                   "GREEN_PR": green_pr, "MERGED_PR": merged,
+                   "CHECK_RUNS": json.dumps([{"total_count": len(rest_checks), "check_runs": rest_checks}]),
+                   "JOB": json.dumps(job), "MARKER": (Path(tmp) / "polled").as_posix()}
+            stub = '''
+gh() {
+  case "$*" in
+    'pr view '*)
+      if [ -e "$MARKER.merged" ]; then printf '%s' "$MERGED_PR";
+      elif [ -e "$MARKER" ]; then printf '%s' "$GREEN_PR";
+      else : > "$MARKER"; printf '%s' "$OPEN_PR"; fi ;;
+    'pr merge '*"--match-head-commit $EXPECTED_HEAD")
+      : > "$MARKER.merged"; printf 'GUARDED MERGE\\n' ;;
+    'api '*'/commits/'*'/check-runs?'*) printf '%s' "$CHECK_RUNS" ;;
+    'api '*'/actions/jobs/7011') printf '%s' "$JOB" ;;
+    'api '*'/actions/runs/5011')
+      printf '{"id":5011,"head_sha":"%s","event":"pull_request","status":"completed","conclusion":"cancelled"}' "$EXPECTED_HEAD" ;;
+    'api '*'/annotations') printf '[]' ;;
+    'run list '*) return 0 ;; # Actions list can lag behind Check Runs.
+    'run rerun '*) printf 'RERUN %s\\n' "$*" ;;
+    *) echo "unexpected gh $*" >&2; return 2 ;;
+  esac
+}
+sleep() { :; }
+'''
+            # Use Bash explicitly for the stand-in: Windows CreateProcess
+            # cannot run a shebang executable from the native Python process.
+            fake = Path(tmp) / "gh"
+            fake.write_text(stub + '\nif [ "${BASH_SOURCE[0]}" = "$0" ]; then gh "$@"; fi\n',
+                            encoding="utf-8", newline="\n")
+            env.update(MOCK_GH=fake.as_posix(), MOCK_BASH=self._workflow_bash(),
+                       TEST_PYTHON=Path(sys.executable).as_posix(), PYTHONUTF8="1")
+            observer = Path(tmp) / "observe_fixture.py"
+            observer.write_text(textwrap.dedent('''
+                import os, runpy, subprocess, sys
+                run = subprocess.run
+                def gh_run(argv, **kwargs):
+                    assert argv[0] == "gh", argv
+                    return run([os.environ["MOCK_BASH"], os.environ["MOCK_GH"], *argv[1:]], **kwargs)
+                subprocess.run = gh_run
+                sys.argv = sys.argv[1:]
+                runpy.run_path(sys.argv[0], run_name="__main__")
+            '''), encoding="utf-8", newline="\n")
+            env["MOCK_OBSERVER"] = observer.as_posix()
+            harness = '''
+source "$MOCK_GH"
+python3() {
+  if [ "$1" = tools/release/observe_version_pr_checks.py ]; then
+    "$TEST_PYTHON" "$MOCK_OBSERVER" "$@"
+  else
+    "$TEST_PYTHON" "$@"
+  fi
+}
+'''
+            script = Path(tmp) / "wait.sh"
+            script.write_text(harness + textwrap.dedent(step.split("        run: |\n", 1)[1]),
+                              encoding="utf-8", newline="\n")
+            return subprocess.run([self._workflow_bash(), script.as_posix()],
+                                  cwd=REPO_ROOT, capture_output=True, encoding="utf-8", env=env, timeout=30)
+
+    def test_m311_wait_resolves_cancelled_job_and_reruns_its_workflow(self) -> None:
+        for details_url in (True, False):
+            with self.subTest(details_url=details_url):
+                result = self._m311_wait(details_url=details_url)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout.count("RERUN run rerun 5011"), 1)
+                self.assertIn("GUARDED MERGE", result.stdout)
+                self.assertNotIn("--failed", result.stdout, "cancelled jobs need a full rerun")
+                self.assertIn("infrastructure retry 1/3", result.stdout)
+
+    def test_m311_wait_prefers_newer_same_head_same_name_job(self) -> None:
+        for state in ("queued", "success"):
+            with self.subTest(state=state):
+                result = self._m311_wait(newer=state)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn("RERUN", result.stdout)
+                self.assertIn("7021", result.stdout)
+                self.assertIn("GUARDED MERGE", result.stdout)
+
+    def test_m311_governance_accepts_only_the_exact_github_actions_check_when_push_is_missing(self) -> None:
+        check = {
+            "id": 12001, "name": "governance-baseline", "head_sha": self.GOVERNANCE_SHA,
+            "app": {"slug": "github-actions"}, "status": "completed", "conclusion": "success",
+        }
+        for changes, accepted in (
+            ({}, True), ({"name": "other-check"}, False), ({"head_sha": "b" * 40}, False),
+            ({"conclusion": "failure"}, False), ({"status": "in_progress"}, False),
+            ({"app": {"slug": "other-app"}}, False),
+        ):
+            with self.subTest(changes=changes):
+                response = json.dumps([{"total_count": 1, "check_runs": [{**check, **changes}]}])
+                result, calls, sleeps = self._governance_lookup([(0, "", ""), (0, response, "")]
+                                                               * (1 if accepted else 4))
+                self.assertEqual(result.returncode, 0 if accepted else 1, result.stderr)
+                self.assertIn("--event push", calls[0])
+                self.assertTrue(all(f"commits/{self.GOVERNANCE_SHA}/check-runs" in call
+                                    for call in calls[1::2]))
+                if accepted:
+                    self.assertIn("check-runs", result.stdout)
+                    self.assertIn("12001", result.stdout)
+                else:
+                    self.assertEqual(sleeps, ["10", "20", "30"])
+                    self.assertIn("GitHub 未投递 push 事件", result.stderr)
 
     def test_governance_gate_requires_an_exact_commit_sha(self) -> None:
         for sha in ("", "HEAD", self.GOVERNANCE_SHA[:12], 'x" or true'):

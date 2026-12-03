@@ -28,9 +28,13 @@ pub async fn update_session_delivery_authorized(
     state: State<'_, AppState>, session_id: String, authorized: bool,
 ) -> Result<(), AppError> {
     let db = state.db.read().await.clone();
+    persist_session_delivery_authorized(&db, &session_id, authorized).await
+}
+
+async fn persist_session_delivery_authorized(db: &sqlx::SqlitePool, session_id: &str, authorized: bool) -> Result<(), AppError> {
     let mut tx = db.begin().await?;
     let result = sqlx::query("UPDATE sessions SET delivery_authorized=?, delivery_ceiling=CASE WHEN ? THEN delivery_ceiling ELSE NULL END WHERE id=?")
-        .bind(authorized as i64).bind(authorized).bind(&session_id).execute(&mut *tx).await?;
+        .bind(authorized as i64).bind(authorized).bind(session_id).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         return Err(AppError::Other("Unknown session".into()));
     }
@@ -172,6 +176,14 @@ async fn materialize_session_and_first_message(
         .fetch_one(pool)
         .await?;
     Ok(session)
+}
+
+#[cfg(test)]
+pub(super) async fn m310b_materialize_authorized_dispatch(pool: &sqlx::SqlitePool, message: &str) -> (String, String) {
+    let (session, root) = dispatch_identity("synthetic-m310b-dispatch");
+    materialize_session_and_first_message(pool, &session, "project", "/synthetic", "model", "model", "fixed", &root, message, chrono::Utc::now().timestamp_millis()).await.unwrap();
+    persist_session_delivery_authorized(pool, &session, true).await.unwrap();
+    (session, root)
 }
 
 fn dispatch_identity(client_request_id: &str) -> (String, String) {

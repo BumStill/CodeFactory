@@ -784,10 +784,14 @@ fn collect_backup_files(data_dir: &std::path::Path) -> std::io::Result<Vec<std::
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if is_daily_backup(&name) || is_migration_backup(&name) {
                     paths.push(entry.path());
-                } else if (name.ends_with("-wal") || name.ends_with("-shm"))
-                    && name.starts_with("codefactory.db.backup-")
-                    && entry.metadata().is_ok_and(|metadata| metadata.len() == 0)
+                } else if let Some(base_name) = name
+                    .strip_suffix("-wal")
+                    .or_else(|| name.strip_suffix("-shm"))
+                    .filter(|base| base.starts_with("codefactory.db.backup-"))
                 {
+                    if data_dir.join(base_name).exists() {
+                        continue;
+                    }
                     if let Err(error) = remove_backup_file(&entry.path()) {
                         tracing::warn!(
                             "db backup sidecar cleanup will retry next startup for {}: {}",
@@ -912,30 +916,60 @@ async fn write_online_backup(
     Ok(())
 }
 
-async fn schema_version_changed(db_path: &std::path::Path) -> std::io::Result<bool> {
-    let source_url = format!("sqlite:{}?mode=ro", db_path.display());
-    let mut source = <sqlx::sqlite::SqliteConnection as sqlx::Connection>::connect(&source_url)
-        .await
-        .map_err(std::io::Error::other)?;
-    let installed = sqlx::query_scalar::<_, i64>(
-        "SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations WHERE success = 1",
-    )
-    .fetch_one(&mut source)
-    .await
-    .unwrap_or(0);
-    let target = sqlx::migrate!("./migrations")
-        .iter()
-        .map(|migration| migration.version)
-        .max()
-        .unwrap_or(0);
-    Ok(installed != target)
+const BACKUP_VERSION_MARKER: &str = "codefactory.db.backup-version";
+
+fn backup_version_marker(data_dir: &std::path::Path) -> std::io::Result<Option<String>> {
+    let path = data_dir.join(BACKUP_VERSION_MARKER);
+    match std::fs::read_to_string(path) {
+        Ok(version) => Ok(Some(version.trim().to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
-async fn backup_db_daily_at(
+fn record_successful_backup_version(
+    data_dir: &std::path::Path,
+    app_version: &str,
+) -> std::io::Result<()> {
+    let marker = data_dir.join(BACKUP_VERSION_MARKER);
+    let temporary = data_dir.join(format!("{BACKUP_VERSION_MARKER}.partial"));
+    std::fs::write(&temporary, app_version.as_bytes())?;
+    std::fs::rename(temporary, marker)
+}
+
+async fn backup_before_migrations_at_version(
     data_dir: &std::path::Path,
     db_path: &std::path::Path,
     today: chrono::NaiveDate,
     free_space: u64,
+    app_version: &str,
+) -> std::io::Result<()> {
+    if !db_path.exists() || free_space < MIN_BACKUP_FREE_SPACE_BYTES {
+        return Ok(());
+    }
+    let Some(previous_version) = backup_version_marker(data_dir)? else {
+        return Ok(());
+    };
+    if previous_version == app_version {
+        return Ok(());
+    }
+    let migration_path = data_dir.join(format!(
+        "codefactory.db.pre-migration-{}",
+        today.format("%Y%m%d")
+    ));
+    if !migration_path.exists() {
+        write_online_backup(db_path, &migration_path).await?;
+        tracing::info!("db pre-migration backup written: {}", migration_path.display());
+    }
+    Ok(())
+}
+
+async fn backup_db_daily_at_version(
+    data_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    today: chrono::NaiveDate,
+    free_space: u64,
+    _app_version: &str,
 ) -> std::io::Result<()> {
     if !db_path.exists() {
         return Ok(());
@@ -949,23 +983,13 @@ async fn backup_db_daily_at(
     .fold(0_u64, |sum, path| {
         sum.saturating_add(path.metadata().map(|metadata| metadata.len()).unwrap_or(0))
     });
-    prune_backup_files(data_dir, db_size, today)?;
     if free_space < MIN_BACKUP_FREE_SPACE_BYTES {
         tracing::warn!(
             "db backup skipped: available space {} bytes is below {} bytes",
             free_space,
             MIN_BACKUP_FREE_SPACE_BYTES
         );
-        return Ok(());
-    }
-
-    let migration_path = data_dir.join(format!(
-        "codefactory.db.pre-migration-{}",
-        today.format("%Y%m%d")
-    ));
-    if schema_version_changed(db_path).await? && !migration_path.exists() {
-        write_online_backup(db_path, &migration_path).await?;
-        tracing::info!("db pre-migration backup written: {}", migration_path.display());
+        return prune_backup_files(data_dir, db_size, today);
     }
 
     let backup_path = data_dir.join(format!(
@@ -986,7 +1010,14 @@ async fn backup_db_daily(
     db_path: &std::path::Path,
 ) -> std::io::Result<()> {
     let free_space = available_space(data_dir)?;
-    backup_db_daily_at(data_dir, db_path, chrono::Local::now().date_naive(), free_space).await
+    backup_db_daily_at_version(
+        data_dir,
+        db_path,
+        chrono::Local::now().date_naive(),
+        free_space,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
 }
 
 #[cfg(unix)]
@@ -1025,7 +1056,10 @@ fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
 
 #[cfg(test)]
 mod db_backup_tests {
-    use super::backup_db_daily_at;
+    use super::{
+        backup_before_migrations_at_version, backup_db_daily_at_version,
+        record_successful_backup_version,
+    };
     use chrono::NaiveDate;
     use sqlx::Row;
 
@@ -1077,11 +1111,12 @@ mod db_backup_tests {
         let dir = tempfile::tempdir().unwrap();
         let (db_path, source) = wal_database(dir.path()).await;
 
-        backup_db_daily_at(
+        backup_db_daily_at_version(
             dir.path(),
             &db_path,
             NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
             20 * 1024 * 1024 * 1024,
+            "1.152.0",
         )
         .await
         .unwrap();
@@ -1110,11 +1145,12 @@ mod db_backup_tests {
                 .execute(&_source)
                 .await
                 .unwrap();
-            backup_db_daily_at(
+            backup_db_daily_at_version(
                 dir.path(),
                 &db_path,
                 NaiveDate::from_ymd_opt(2026, 11, day).unwrap(),
                 20 * 1024 * 1024 * 1024,
+                "1.152.0",
             )
             .await
             .unwrap();
@@ -1137,39 +1173,98 @@ mod db_backup_tests {
     }
 
     #[tokio::test]
-    async fn migration_backup_is_kept_until_a_successful_day_has_elapsed() {
+    async fn stale_migration_ledger_uses_successful_version_marker_once() {
         let dir = tempfile::tempdir().unwrap();
         let (db_path, source) = wal_database(dir.path()).await;
         sqlx::query("DELETE FROM _sqlx_migrations")
             .execute(&source)
             .await
             .unwrap();
-        let first_day = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
-        backup_db_daily_at(dir.path(), &db_path, first_day, 20 * 1024 * 1024 * 1024)
-            .await
-            .unwrap();
-        let migration = dir.path().join("codefactory.db.pre-migration-20261201");
-        assert!(migration.exists());
-
-        let target = sqlx::migrate!("./migrations")
-            .iter()
-            .map(|migration| migration.version)
-            .max()
-            .unwrap_or(0);
-        sqlx::query("INSERT INTO _sqlx_migrations(version, success) VALUES (?, 1)")
-            .bind(target)
+        sqlx::query("INSERT INTO _sqlx_migrations(version, success) VALUES (5, 1)")
             .execute(&source)
             .await
             .unwrap();
-        backup_db_daily_at(
+        std::fs::write(dir.path().join("codefactory.db.backup-version"), "1.152.0").unwrap();
+
+        for day in 1..=5 {
+            backup_before_migrations_at_version(
+                dir.path(),
+                &db_path,
+                NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
+                20 * 1024 * 1024 * 1024,
+                "1.152.0",
+            )
+            .await
+            .unwrap();
+            backup_db_daily_at_version(
+                dir.path(),
+                &db_path,
+                NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
+                20 * 1024 * 1024 * 1024,
+                "1.152.0",
+            )
+            .await
+            .unwrap();
+            record_successful_backup_version(dir.path(), "1.152.0").unwrap();
+        }
+        assert_eq!(migration_backups(dir.path()), 0);
+
+        backup_before_migrations_at_version(
             dir.path(),
             &db_path,
-            NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+            NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
             20 * 1024 * 1024 * 1024,
+            "1.153.0",
         )
         .await
         .unwrap();
-        assert!(!migration.exists());
+        backup_db_daily_at_version(
+            dir.path(),
+            &db_path,
+            NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+            20 * 1024 * 1024 * 1024,
+            "1.153.0",
+        )
+        .await
+        .unwrap();
+        record_successful_backup_version(dir.path(), "1.153.0").unwrap();
+        assert_eq!(migration_backups(dir.path()), 1);
+    }
+
+    fn migration_backups(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("codefactory.db.pre-migration-")
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn orphan_sidecars_are_removed_regardless_of_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, _source) = wal_database(dir.path()).await;
+        let wal = dir.path().join("codefactory.db.backup-20260810-wal");
+        let shm = dir.path().join("codefactory.db.backup-20260810-shm");
+        std::fs::write(&wal, vec![1_u8; 4096]).unwrap();
+        std::fs::write(&shm, vec![2_u8; 32 * 1024]).unwrap();
+
+        backup_db_daily_at_version(
+            dir.path(),
+            &db_path,
+            NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+            9 * 1024 * 1024 * 1024,
+            "1.152.0",
+        )
+        .await
+        .unwrap();
+
+        assert!(!wal.exists());
+        assert!(!shm.exists());
     }
 
     #[tokio::test]
@@ -1190,11 +1285,12 @@ mod db_backup_tests {
         )
         .unwrap();
 
-        backup_db_daily_at(
+        backup_db_daily_at_version(
             dir.path(),
             &db_path,
             NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
             9 * 1024 * 1024 * 1024,
+            "1.152.0",
         )
         .await
         .unwrap();
@@ -2333,16 +2429,21 @@ pub fn run() {
                 }
             }
 
-            // Compact, consistent rolling DB backup. Best-effort failures are
-            // logged and never block startup.
+            // A version change snapshot must finish before connect_startup can
+            // begin migrations. The marker is advanced only after startup
+            // schema repair succeeds, so a failed startup retries safely.
             let db_path = data_dir.join("codefactory.db");
-            let backup_dir = data_dir.clone();
-            let backup_path = db_path.clone();
-            tauri::async_runtime::spawn(async move {
-                let started = std::time::Instant::now();
-                let status = if backup_db_daily(&backup_dir, &backup_path).await.is_ok() { "completed" } else { "failed" };
-                startup_recovery::record(&backup_dir, "daily-backup", status, started.elapsed());
-            });
+            let app_version = app.package_info().version.to_string();
+            if db_path.exists() {
+                let free_space = available_space(&data_dir)?;
+                tauri::async_runtime::block_on(backup_before_migrations_at_version(
+                    &data_dir,
+                    &db_path,
+                    chrono::Local::now().date_naive(),
+                    free_space,
+                    &app_version,
+                ))?;
+            }
 
             let db_url = format!("sqlite:{}", db_path.display());
             let settings = config::settings::load();
@@ -2352,7 +2453,18 @@ pub fn run() {
             let db_started = std::time::Instant::now();
             startup_recovery::record(&data_dir, "database", "started", std::time::Duration::ZERO);
             let pool = tauri::async_runtime::block_on(storage::db::connect_startup(&db_url))?;
+            record_successful_backup_version(&data_dir, &app_version)?;
             startup_recovery::record(&data_dir, "database", "completed", db_started.elapsed());
+
+            // The ordinary daily snapshot runs only after migrations and schema
+            // repair completed. Pruning occurs after any new snapshot is written.
+            let backup_dir = data_dir.clone();
+            let backup_path = db_path.clone();
+            tauri::async_runtime::spawn(async move {
+                let started = std::time::Instant::now();
+                let status = if backup_db_daily(&backup_dir, &backup_path).await.is_ok() { "completed" } else { "failed" };
+                startup_recovery::record(&backup_dir, "daily-backup", status, started.elapsed());
+            });
             agent::daily_spend_live::install_database(pool.clone());
 
             // Continuously claim expired identity-complete delivery runs, then
@@ -2364,7 +2476,6 @@ pub fn run() {
                 storage::db::current_process_start_token()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
             );
-            let app_version = app.package_info().version.to_string();
             let delivery_settings = settings.clone();
             let process_identity = agent::delivery_run::ProcessIdentity::new(
                 process_instance.clone(),

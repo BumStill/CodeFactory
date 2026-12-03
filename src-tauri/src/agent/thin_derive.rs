@@ -275,6 +275,16 @@ async fn apply_pr_observation(db: &SqlitePool, session: &str, number: i64, ceili
         unseen |= seen == 0;
     }
     apply_observation(db, session, number, ceiling, reason.as_deref(), merged_at_millis(pr)).await?;
+    // Poll timestamps are not progress. Compare only the observed head and business state.
+    let mut checks: Vec<_> = pr["statusCheckRollup"].as_array().into_iter().flatten().map(|check| {
+        serde_json::json!([check["name"], check["context"], check["workflowName"], check["status"], check["state"], check["conclusion"]]).to_string()
+    }).collect();
+    checks.sort_unstable();
+    let fingerprint = serde_json::json!([number, pr["headRefOid"], pr["state"], pr["mergeStateStatus"], checks, released]).to_string();
+    sqlx::query("CREATE TABLE IF NOT EXISTS thin_pr_progress(session_id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL)")
+        .execute(db).await?;
+    sqlx::query("INSERT INTO thin_pr_progress(session_id,fingerprint) VALUES (?,?) ON CONFLICT(session_id) DO UPDATE SET fingerprint=excluded.fingerprint WHERE fingerprint<>excluded.fingerprint")
+        .bind(session).bind(fingerprint).execute(db).await?;
     sqlx::query("UPDATE thin_external_observations SET failure_keys=?,closeout_queued=CASE WHEN ? THEN 0 WHEN ? THEN 1 ELSE closeout_queued END WHERE session_id=? AND pr_number=?")
         .bind(serde_json::to_string(&keys).unwrap()).bind(unseen).bind(!keys.is_empty()).bind(session).bind(number).execute(db).await?;
     Ok(())
@@ -1933,6 +1943,18 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         sqlx::query("UPDATE thin_external_observations SET completed_reason=? WHERE session_id=? AND completed_reason IS NULL")
             .bind(&reason).bind(session).execute(db).await?;
     }
+    // Keep a wake guard handoff visible across projection refreshes, but never
+    // let it swallow a newer human message or a proven merge closeout.
+    if let Some(wait) = super::thin_state::load(db, session).await?.filter(|state| state.state == SessionState::WaitingUser) {
+        if merged_closeout_fact(db, session).await?.is_none() && has_table(db, "messages").await? && has_table(db, "thin_wake_streak").await? {
+            let newer_user: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND role='user' AND created_at>? AND id NOT IN(SELECT root_turn_id FROM thin_system_wake_roots))")
+                .bind(session).bind(wait.updated_at).fetch_one(db).await?;
+            if !newer_user && (wait.question.as_deref().is_some_and(|q| q.starts_with("自动继续连续 3 次没有产生进展"))
+                || (wait.question.is_some() && super::background_tasks::final_user_request(db, session).await? == wait.question)) {
+                return Ok(wait);
+            }
+        }
+    }
     // M211/R2：回合自己说「还没做完」不能被翻译成「任务结束」；必须有真实续接唤醒。
     if let Some((at_answer, why)) = assistant_declared_unfinished(db, session).await? {
         if let Some(state) = continue_state(db, session, at_answer, &why).await? { return Ok(state); }
@@ -2791,6 +2813,23 @@ mod tests {
         assert_eq!(drain_due_wakeups_at(&db, &Sink, due).await, 1);
         assert_eq!(drain_due_wakeups_at(&db, &Sink, due).await, 0);
         db.close().await;
+    }
+
+    #[tokio::test]
+    async fn m310b_ci_change_is_progress_but_reordering_and_polling_are_not() {
+        let db = fixture().await;
+        ensure_external(&db).await.unwrap();
+        let mut pr = serde_json::json!({"state":"OPEN", "headRefOid":"synthetic", "statusCheckRollup":[{"name":"test","status":"IN_PROGRESS"},{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"}]});
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        let read = || async { sqlx::query_scalar::<_, String>("SELECT fingerprint FROM thin_pr_progress WHERE session_id='derive'").fetch_one(&db).await.unwrap() };
+        let initial = read().await;
+        pr["statusCheckRollup"].as_array_mut().unwrap().reverse();
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        assert_eq!(read().await, initial);
+        pr["statusCheckRollup"][1]["status"] = serde_json::json!("COMPLETED");
+        pr["statusCheckRollup"][1]["conclusion"] = serde_json::json!("SUCCESS");
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        assert_ne!(read().await, initial);
     }
 
     async fn m199_merged_fixture(db: &SqlitePool, cwd: &str, fires: i64) {

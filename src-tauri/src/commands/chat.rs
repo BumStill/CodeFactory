@@ -3289,9 +3289,11 @@ async fn admit_persisted_chat_turn_with_origin(
     // entry. An explicit authorization sentence outranks question/hesitation
     // cues in the same message; only a revocation or an explicit read-only
     // directive lowers it.
+    // Recovery prompts can quote old constraints but cannot change user-owned authority.
+    let authority_text = if matches!(origin, crate::agent::objective::TurnOrigin::SystemWake) { "" } else { content };
     let (mut contract, delivery_update) = crate::agent::resolve_turn_delivery_authorization(
         previous_assistant.as_deref(),
-        content,
+        authority_text,
         crate::agent::TurnIntent {
             structured_read_only,
         },
@@ -4443,9 +4445,14 @@ pub(crate) async fn resume_thin_running_session(
         .ok_or_else(|| AppError::Other("thin restart has no model route".into()))?
         .clone();
     let structured_read_only = crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
+    let system_wake: bool = if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots')")
+        .fetch_one(&db).await? {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)")
+            .bind(&root_turn_id).fetch_one(&db).await?
+    } else { false };
     let (contract, _) = crate::agent::resolve_turn_delivery_authorization(
         None,
-        &original_content,
+        if system_wake { "" } else { &original_content },
         crate::agent::TurnIntent {
             structured_read_only,
         },
@@ -6596,6 +6603,25 @@ mod tests {
         let pending:i64=sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m228-combo' AND status='pending'").fetch_one(&pool).await.unwrap();
         assert_eq!(pending,0);
         shared_quota_ledger().clear("https://synthetic.example/m228-chatgpt");
+    }
+
+    #[tokio::test]
+    async fn m310b_system_wake_text_cannot_revoke_a_persisted_delivery_grant() {
+        use crate::agent::objective::TurnOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("incident.db").display());
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let message = "核对合成交付任务。";
+        let (session, root) = super::super::session::m310b_materialize_authorized_dispatch(&pool, message).await;
+        let first = admit_persisted_chat_turn_with_origin(&pool, &crate::ChatRunControl::pending(), &session, Some(&root), message, TurnOrigin::User).await.unwrap();
+        sqlx::query("UPDATE chat_turn_state SET status='completed',terminal_reason='completed',completed_at=updated_at WHERE root_turn_id=?").bind(&first.root_turn_id).execute(&pool).await.unwrap();
+        sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=updated_at WHERE root_turn_id=?").bind(&first.root_turn_id).execute(&pool).await.unwrap();
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let wake = admit_persisted_chat_turn_with_origin(&pool, &crate::ChatRunControl::pending(), &session, None, "不要推送旧提交；系统恢复后核对当前交付。", TurnOrigin::SystemWake).await.unwrap();
+        assert_eq!(wake.contract.capability, crate::agent::TurnCapability::Deliver);
+        assert!(crate::agent::fetch_session_delivery_authorized(&pool, &session).await);
+        crate::agent::permission_gateway::DesktopPermissionGateway::m310b_ready_permission(pool, &session, &wake.root_turn_id).await;
     }
 
     #[tokio::test]
