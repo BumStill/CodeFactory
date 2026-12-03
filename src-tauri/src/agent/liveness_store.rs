@@ -234,10 +234,14 @@ async fn unfinished_work_reason(
         ).bind(objective_id).fetch_optional(pool).await?;
         if let Some((path, state)) = workspace {
             if matches!(state.as_str(), "allocating" | "active" | "delivering" | "cleanup_pending") {
-                let output = std::process::Command::new("git")
-                    .no_window()
-                    .current_dir(&path).args(["status", "--porcelain=v1", "--untracked-files=all"])
-                    .output();
+                let output = {
+                    use crate::util::no_window::NoWindow;
+                    crate::util::host_git::command()
+                        .no_window()
+                        .current_dir(&path)
+                        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+                        .output()
+                };
                 match output {
                     Ok(output) if output.status.success() && !output.stdout.is_empty() => return Ok(Some("dirty_workspace")),
                     Ok(output) if output.status.success() => {}
