@@ -203,7 +203,7 @@ pub async fn pending(
     ensure_schema(db).await?;
     let rows = sqlx::query(
         "SELECT * FROM queued_dispatch_messages \
-         WHERE session_id=? AND status IN ('queued','delivering') ORDER BY created_at, id",
+         WHERE session_id=? AND status IN ('queued','delivering') ORDER BY created_at, rowid",
     )
     .bind(session_id)
     .fetch_all(db)
@@ -251,7 +251,7 @@ async fn claim_next_inner(
 
     let row = sqlx::query(
         "SELECT * FROM queued_dispatch_messages \
-         WHERE session_id=? AND status='queued' ORDER BY created_at, id LIMIT 1",
+         WHERE session_id=? AND status='queued' ORDER BY created_at, rowid LIMIT 1",
     )
     .bind(session_id)
     .fetch_optional(db)
@@ -365,10 +365,12 @@ pub async fn status_of(
         let created_at: i64 = row.get("created_at");
         let ahead: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM queued_dispatch_messages \
-             WHERE session_id=? AND status IN ('queued','delivering') AND created_at<?",
+             WHERE session_id=? AND status IN ('queued','delivering')
+               AND (created_at, rowid) < (?, (SELECT rowid FROM queued_dispatch_messages WHERE id=?))",
         )
         .bind(session_id)
         .bind(created_at)
+        .bind(id)
         .fetch_one(db)
         .await?;
         Some(ahead + 1)
@@ -459,13 +461,13 @@ pub async fn history(
     ensure_schema(db).await?;
     let rows = if let Some(session_id) = session_id {
         sqlx::query(
-            "SELECT * FROM queued_dispatch_messages WHERE session_id=? ORDER BY created_at, id",
+            "SELECT * FROM queued_dispatch_messages WHERE session_id=? ORDER BY created_at, rowid",
         )
         .bind(session_id)
         .fetch_all(db)
         .await?
     } else {
-        sqlx::query("SELECT * FROM queued_dispatch_messages ORDER BY created_at, id")
+        sqlx::query("SELECT * FROM queued_dispatch_messages ORDER BY created_at, rowid")
             .fetch_all(db)
             .await?
     };
