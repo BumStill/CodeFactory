@@ -50,10 +50,16 @@ async fn manual_arm_removal(ctx: &ExecCtx, pr: &Value) -> crate::errors::Result<
         return Err(crate::errors::AppError::ToolArgument("无法核对 armed 标签移除记录；系统自动重试/自愈：暂不重新打标。".into()));
     };
     let pages: Vec<Vec<Value>> = serde_json::from_str(&raw)?;
-    let Some(event) = pages.iter().flatten().rev().find(|event| {
+    classify_arm_removal(db, session, number, pr, &pages).await
+}
+
+async fn classify_arm_removal(
+    db: &sqlx::SqlitePool, session: &str, number: i64, pr: &Value, pages: &[Vec<Value>],
+) -> crate::errors::Result<Option<(i64, String)>> {
+    let Some(event) = pages.iter().flatten().filter(|event| {
         matches!(event["event"].as_str(), Some("labeled" | "unlabeled"))
             && event["label"]["name"] == "merge-queue: armed"
-    }) else { return Ok(None); };
+    }).max_by_key(|event| event["id"].as_i64()) else { return Ok(None); };
     if event["event"] != "unlabeled" || event["actor"]["type"] != "User"
         || !event["performed_via_github_app"].is_null() || blocked_marker_head(pr).is_some() {
         return Ok(None);
@@ -61,7 +67,7 @@ async fn manual_arm_removal(ctx: &ExecCtx, pr: &Value) -> crate::errors::Result<
     let (Some(event_id), Some(actor), Some(at)) = (event["id"].as_i64(), event["actor"]["login"].as_str(),
         event["created_at"].as_str().and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())) else { return Ok(None); };
     let at = at.timestamp_millis();
-    let matching: Option<String> = sqlx::query_scalar("SELECT t.id FROM tool_calls t JOIN messages m ON m.id=t.message_id WHERE m.session_id=? AND t.created_at BETWEEN ? AND ? AND t.arguments LIKE '%--remove-label%' AND t.arguments LIKE '%merge-queue: armed%' ORDER BY t.created_at DESC LIMIT 1")
+    let matching: Option<String> = sqlx::query_scalar("SELECT t.id FROM tool_calls t JOIN messages m ON m.id=t.message_id WHERE m.session_id=? AND t.tool_name IN ('bash','shell') AND t.created_at BETWEEN ? AND ? AND t.arguments LIKE '%gh pr edit%' AND t.arguments LIKE '%--remove-label%' AND t.arguments LIKE '%merge-queue: armed%' ORDER BY t.created_at DESC LIMIT 1")
         .bind(session).bind(at - 300_000).bind(at + 300_000).fetch_optional(db).await?;
     if let Some(tool_call) = matching {
         tracing::info!(%session, number, event_id, %tool_call, "armed removal matched a session tool call");
@@ -85,7 +91,7 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
         Ok(raw) => raw,
         Err(_) => return Ok((guarded, false)),
     };
-    let prs: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+    let Ok(prs) = serde_json::from_str::<Vec<Value>>(&raw) else { return Ok((guarded, false)); };
     let Some(pr) = prs.first() else { return Ok((guarded, true)); };
     let is_draft = pr["isDraft"].as_bool().unwrap_or(false);
     let is_armed = pr["labels"].as_array().is_some_and(|labels| {
@@ -167,11 +173,16 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
         if let (Some(db), Some(session), Some((event_id, actor))) = (&ctx.db, &ctx.session_id, manual_removal) {
             let mut tx = crate::storage::db::begin_write(db).await?;
             let marker = format!("revoked:{}", prior_ceiling.as_deref().unwrap_or(ceiling.label()));
-            sqlx::query("UPDATE thin_delivery_refs SET ceiling=? WHERE session_id=?")
+            let changed = sqlx::query("UPDATE thin_delivery_refs SET ceiling=? WHERE session_id=? AND pr_number=? AND ceiling=?")
                 .bind(&marker)
                 .bind(session)
+                .bind(pr["number"].as_i64())
+                .bind(prior_ceiling.as_deref())
                 .execute(&mut *tx)
                 .await?;
+            if changed.rows_affected() != 1 {
+                return Err(crate::errors::AppError::ToolArgument("交付授权在核对期间已更新；系统自动重试/自愈：下次重新核对。".into()));
+            }
             // 记录撤回事实与时间戳
             sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_revocations(session_id TEXT PRIMARY KEY, pr_number INTEGER NOT NULL, revoked_at INTEGER NOT NULL, kind TEXT NOT NULL)").execute(&mut *tx).await?;
             let now = chrono::Utc::now().timestamp_millis();
@@ -251,6 +262,23 @@ mod tests {
             "comments": [{"body": "<!-- merge-queue:blocked head=head-a at=2026-11-27T00:00:00Z -->"}]
         });
         assert!(blocked_head_is_stale(&old, "head-b", false));
+    }
+
+    #[tokio::test]
+    async fn m312_same_account_tool_unlabel_is_not_a_manual_revocation() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','synthetic','/synthetic','model',1,1); INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m','s','assistant','synthetic',1);").execute(&db).await.unwrap();
+        let at = "2026-01-01T00:00:00Z";
+        let millis = chrono::DateTime::parse_from_rfc3339(at).unwrap().timestamp_millis();
+        let mut events = vec![vec![serde_json::json!({"id":7,"event":"unlabeled","label":{"name":"merge-queue: armed"},"actor":{"login":"synthetic","type":"User"},"created_at":at})]];
+        let pr = serde_json::json!({"number":42});
+        assert_eq!(classify_arm_removal(&db, "s", 42, &pr, &events).await.unwrap(), Some((7,"synthetic".into())));
+        let args = serde_json::json!({"command":"gh pr edit 42 --remove-label 'merge-queue: armed'"});
+        sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES ('tool','m','bash',?,'completed',?)")
+            .bind(args.to_string()).bind(millis).execute(&db).await.unwrap();
+        assert_eq!(classify_arm_removal(&db, "s", 42, &pr, &events).await.unwrap(), None);
+        events[0][0]["actor"]["type"] = Value::String("Bot".into());
+        assert_eq!(classify_arm_removal(&db, "other", 42, &pr, &events).await.unwrap(), None);
     }
 
     #[test]
