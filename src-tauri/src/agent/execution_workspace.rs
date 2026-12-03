@@ -5704,8 +5704,8 @@ mod tests {
             let squash_head = if kind == "squash" {
                 let seed = temp.path().join("seed");
                 let head = git(&workspace.worktree_path, &["rev-parse", "HEAD"]);
-                let path = workspace.worktree_path.to_str().unwrap();
-                git(&seed, &["fetch", path, "HEAD"]);
+                let path = external_path_str(&workspace.worktree_path).unwrap();
+                git(&seed, &["fetch", &path, "HEAD"]);
                 git(&seed, &["merge", "--squash", "FETCH_HEAD"]);
                 git(&seed, &["commit", "-m", "squashed change"]);
                 git(&seed, &["push", "origin", "main"]);
