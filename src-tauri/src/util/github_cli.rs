@@ -22,25 +22,18 @@ struct Budget {
 }
 
 impl Budget {
-    #[cfg(test)]
     fn admit(&mut self, now: Instant, caller: &'static str, critical: bool, scarce: bool) -> Result<u64, &'static str> {
-        self.admit_many(now, caller, critical, scarce, 1)
-    }
-
-    fn admit_many(&mut self, now: Instant, caller: &'static str, critical: bool, scarce: bool, cost: usize) -> Result<u64, &'static str> {
         while self.calls.front().is_some_and(|(at, _, _)| now.saturating_duration_since(*at) >= WINDOW) {
             self.calls.pop_front();
         }
         if !critical && scarce { return Err("GitHub quota reserved for delivery (remaining < 500)"); }
-        if self.calls.len().saturating_add(cost) > TOTAL_LIMIT { return Err("GitHub CLI hourly budget exhausted"); }
-        if !critical && self.calls.iter().filter(|(_, _, critical)| !critical).count().saturating_add(cost) > BACKGROUND_LIMIT {
+        if self.calls.len() >= TOTAL_LIMIT { return Err("GitHub CLI hourly budget exhausted"); }
+        if !critical && self.calls.iter().filter(|(_, _, critical)| !critical).count() >= BACKGROUND_LIMIT {
             return Err("GitHub CLI background budget exhausted");
         }
-        for _ in 0..cost {
-            self.calls.push_back((now, caller, critical));
-        }
+        self.calls.push_back((now, caller, critical));
         let count = self.totals.entry(caller).or_default();
-        *count += cost as u64;
+        *count += 1;
         Ok(*count)
     }
 }
@@ -48,18 +41,13 @@ impl Budget {
 /// Reserve immediately before executing a managed GitHub CLI invocation.
 /// Never log args: they may contain credentials or unpublished data.
 pub(crate) fn admit(caller: &'static str, critical: bool) -> Result<(), String> {
-    admit_many(caller, critical, 1)
-}
-
-pub(crate) fn admit_many(caller: &'static str, critical: bool, cost: usize) -> Result<(), String> {
-    if cost == 0 { return Ok(()); }
     static BUDGET: OnceLock<Mutex<Budget>> = OnceLock::new();
     let scarce = crate::agent::delivery::github_api_budget::rate_limit_snapshot()
         .is_some_and(|snapshot| snapshot.remaining < 500);
     let mut budget = BUDGET.get_or_init(|| Mutex::new(Budget::default())).lock()
         .map_err(|_| "GitHub CLI budget unavailable".to_owned())?;
     let now = Instant::now();
-    match budget.admit_many(now, caller, critical, scarce, cost) {
+    match budget.admit(now, caller, critical, scarce) {
         Ok(caller_total) => {
             tracing::info!(target: "github_cli_budget", caller, caller_total, hourly_total=budget.calls.len(), "GitHub CLI admitted");
             Ok(())
@@ -144,15 +132,6 @@ mod tests {
     fn m315_shell_quota_footer_does_not_probe_when_no_snapshot_exists() {
         assert_eq!(quota_for_footer(None), None);
         assert_eq!(quota_for_footer(Some(crate::agent::delivery::github_api_budget::RateLimitSnapshot { remaining: 487, limit: 5000 })), Some((487, 5000)));
-    }
-
-    #[test]
-    fn m315_batch_is_reserved_atomically() {
-        let mut budget = Budget::default();
-        let now = Instant::now();
-        assert_eq!(budget.admit_many(now, "shell", false, false, 119), Ok(119));
-        assert!(budget.admit_many(now, "shell", false, false, 2).is_err());
-        assert_eq!(budget.admit_many(now, "shell", false, false, 1), Ok(120));
     }
 
     #[test]

@@ -58,7 +58,7 @@ pub fn apply_developer_path_std(cmd: &mut StdCommand) {
     }
 }
 
-pub(super) fn developer_paths() -> Vec<PathBuf> {
+fn developer_paths() -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = EXTRA_PATHS.iter().map(PathBuf::from).collect();
     if let Some(existing) = env::var_os("PATH") {
         paths.extend(env::split_paths(&existing));

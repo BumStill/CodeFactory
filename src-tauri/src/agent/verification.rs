@@ -274,15 +274,12 @@ async fn run_command_check(
             .current_dir(cwd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        command_env::apply_developer_path(&mut cmd);
         timeout(CHECK_TIMEOUT, async move {
-            let admission = if github_cli {
-                command_env::apply_developer_path(&mut cmd);
-                crate::util::github_cli::admit("verification_cli", false)
-            } else {
-                crate::util::github_cli_shell::configure(&mut cmd, "verification_shell")
-            };
-            if let Err(error) = admission {
-                return (false, error);
+            if github_cli {
+                if let Err(error) = crate::util::github_cli::admit("verification_cli", false) {
+                    return (false, error);
+                }
             }
             match cmd.output().await {
                 Ok(out) => {
@@ -311,9 +308,7 @@ async fn run_command_check(
                 .current_dir(&cwd_owned)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
-            if let Err(error) = crate::util::github_cli_shell::configure(&mut cmd, "verification_shell") {
-                return (false, error);
-            }
+            command_env::apply_developer_path(&mut cmd);
             match cmd.output().await {
                 Ok(out) => {
                     let mut combined = String::from_utf8_lossy(&out.stdout).to_string();
