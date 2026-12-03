@@ -32,7 +32,7 @@ pub(crate) fn existing_pr_merge_refusal(
     }
     if is_draft {
         return Some(format!(
-            "PR 当前是草稿；这表示用户已撤回合并授权。当前上限为 {}，未转为 ready、未打 merge-queue: armed。需要用户新的明确合并授权。",
+            "PR 当前是草稿；当前上限为 {}，未转为 ready、未打 merge-queue: armed。草稿状态本身不能证明有人撤回授权。",
             ceiling.label()
         ));
     }
@@ -65,7 +65,7 @@ mod tests {
     #[test]
     fn draft_and_removed_arm_are_readable_revocations() {
         let draft = existing_pr_merge_refusal(true, true, false, DeliveryCeiling::ThroughMerge).unwrap();
-        assert!(draft.contains("草稿") && draft.contains("撤回"), "{draft}");
+        assert!(draft.contains("草稿") && draft.contains("未打 merge-queue: armed"), "{draft}");
         let removed = existing_pr_merge_refusal(false, true, false, DeliveryCeiling::ThroughMerge).unwrap();
         assert!(removed.contains("摘掉") && removed.contains("明确授权"), "{removed}");
         assert!(existing_pr_merge_refusal(false, false, false, DeliveryCeiling::PrOnly).is_none());
