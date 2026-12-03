@@ -37,6 +37,39 @@ fn blocked_head_is_stale(pr: &Value, local_head: &str, has_local_changes: bool) 
     })
 }
 
+async fn manual_arm_removal(ctx: &ExecCtx, pr: &Value) -> crate::errors::Result<Option<(i64, String)>> {
+    let (Some(db), Some(session), Some(number)) = (&ctx.db, &ctx.session_id, pr["number"].as_i64()) else { return Ok(None); };
+    // The label snapshot alone cannot distinguish a human from the assistant
+    // using the same gh credentials. Require a timeline event and local audit.
+    let endpoint = format!("repos/{{owner}}/{{repo}}/issues/{number}/events?per_page=100");
+    let raw = crate::agent::delivery::bounded_delivery_output(
+        crate::agent::delivery::dev_command_in("gh", &ctx.cwd).current_dir(&ctx.cwd)
+            .args(["api", "--paginate", "--slurp", &endpoint]),
+    );
+    let Ok(raw) = raw else {
+        return Err(crate::errors::AppError::ToolArgument("无法核对 armed 标签移除记录；系统自动重试/自愈：暂不重新打标。".into()));
+    };
+    let pages: Vec<Vec<Value>> = serde_json::from_str(&raw)?;
+    let Some(event) = pages.iter().flatten().rev().find(|event| {
+        matches!(event["event"].as_str(), Some("labeled" | "unlabeled"))
+            && event["label"]["name"] == "merge-queue: armed"
+    }) else { return Ok(None); };
+    if event["event"] != "unlabeled" || event["actor"]["type"] != "User"
+        || !event["performed_via_github_app"].is_null() || blocked_marker_head(pr).is_some() {
+        return Ok(None);
+    }
+    let (Some(event_id), Some(actor), Some(at)) = (event["id"].as_i64(), event["actor"]["login"].as_str(),
+        event["created_at"].as_str().and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())) else { return Ok(None); };
+    let at = at.timestamp_millis();
+    let matching: Option<String> = sqlx::query_scalar("SELECT t.id FROM tool_calls t JOIN messages m ON m.id=t.message_id WHERE m.session_id=? AND t.created_at BETWEEN ? AND ? AND t.arguments LIKE '%--remove-label%' AND t.arguments LIKE '%merge-queue: armed%' ORDER BY t.created_at DESC LIMIT 1")
+        .bind(session).bind(at - 300_000).bind(at + 300_000).fetch_optional(db).await?;
+    if let Some(tool_call) = matching {
+        tracing::info!(%session, number, event_id, %tool_call, "armed removal matched a session tool call");
+        return Ok(None);
+    }
+    Ok(Some((event_id, actor.to_owned())))
+}
+
 async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> crate::errors::Result<(Value, bool)> {
     let mut guarded = args.clone();
     let branch = match crate::agent::delivery::git(&ctx.cwd, &["branch", "--show-current"]) {
@@ -123,30 +156,33 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
     let was_merge_authorized = prior_ceiling
         .as_deref()
         .is_some_and(super::delivery_m285_policy::ceiling_was_merge_authorized);
+    let manual_removal = if was_merge_authorized && !is_armed && !is_draft && ceiling.rank() >= DeliveryCeiling::ThroughMerge.rank() {
+        manual_arm_removal(ctx, pr).await?
+    } else { None };
     if let Some(reason) = super::delivery_m285_policy::existing_pr_merge_refusal(
-        is_draft, was_merge_authorized, is_armed, ceiling,
+        is_draft, manual_removal.is_some(), is_armed, ceiling,
     ) {
-        if let (Some(db), Some(session)) = (&ctx.db, &ctx.session_id) {
+        // Draft is still a delivery gate, but a snapshot is not evidence of a
+        // human revoking authorization. Only an attributed unlabel is durable.
+        if let (Some(db), Some(session), Some((event_id, actor))) = (&ctx.db, &ctx.session_id, manual_removal) {
+            let mut tx = crate::storage::db::begin_write(db).await?;
             let marker = format!("revoked:{}", prior_ceiling.as_deref().unwrap_or(ceiling.label()));
             sqlx::query("UPDATE thin_delivery_refs SET ceiling=? WHERE session_id=?")
                 .bind(&marker)
                 .bind(session)
-                .execute(db)
+                .execute(&mut *tx)
                 .await?;
             // 记录撤回事实与时间戳
-            let _ = sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_revocations(session_id TEXT PRIMARY KEY, pr_number INTEGER NOT NULL, revoked_at INTEGER NOT NULL, kind TEXT NOT NULL)").execute(db).await;
+            sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_revocations(session_id TEXT PRIMARY KEY, pr_number INTEGER NOT NULL, revoked_at INTEGER NOT NULL, kind TEXT NOT NULL)").execute(&mut *tx).await?;
             let now = chrono::Utc::now().timestamp_millis();
             let number = pr["number"].as_i64().unwrap_or(0);
             sqlx::query("INSERT INTO thin_delivery_revocations(session_id,pr_number,revoked_at,kind) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,revoked_at=excluded.revoked_at,kind=excluded.kind")
-                .bind(session)
-                .bind(number)
-                .bind(now)
-                .bind(if is_draft {"draft"} else {"armed_removed"})
-                .execute(db).await?;
-            sqlx::query("UPDATE sessions SET delivery_authorized=0 WHERE id=?")
-                .bind(session)
-                .execute(db)
-                .await?;
+                .bind(session).bind(number).bind(now).bind("armed_removed")
+                .execute(&mut *tx).await?;
+            sqlx::query("UPDATE sessions SET delivery_authorized=0,delivery_ceiling=NULL WHERE id=?")
+                .bind(session).execute(&mut *tx).await?;
+            tx.commit().await?;
+            tracing::info!(%session, number, event_id, %actor, "recorded attributed manual armed removal");
         }
         return Err(crate::errors::AppError::ToolArgument(reason));
     }

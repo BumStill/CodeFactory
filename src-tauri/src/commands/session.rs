@@ -40,7 +40,16 @@ async fn persist_session_delivery_authorized(db: &sqlx::SqlitePool, session_id: 
     }
     if authorized {
         sqlx::query("DELETE FROM delivery_stop_fences WHERE session_id=?")
-            .bind(&session_id).execute(&mut *tx).await?;
+            .bind(session_id).execute(&mut *tx).await?;
+        let revocations_exist: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_delivery_revocations')")
+            .fetch_one(&mut *tx).await?;
+        if revocations_exist {
+            sqlx::query("DELETE FROM thin_delivery_revocations WHERE session_id=?")
+                .bind(session_id).execute(&mut *tx).await?;
+        }
+        // Do not treat the old PR label state as evidence against the new grant.
+        sqlx::query("UPDATE thin_delivery_refs SET ceiling='pr_only' WHERE session_id=? AND ceiling LIKE 'revoked:%'")
+            .bind(session_id).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -184,6 +193,27 @@ pub(super) async fn m310b_materialize_authorized_dispatch(pool: &sqlx::SqlitePoo
     materialize_session_and_first_message(pool, &session, "project", "/synthetic", "model", "model", "fixed", &root, message, chrono::Utc::now().timestamp_millis()).await.unwrap();
     persist_session_delivery_authorized(pool, &session, true).await.unwrap();
     (session, root)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn m312_structured_dispatch_authorization_clears_previous_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("m312.db").display());
+    let db = crate::storage::db::connect_startup(&url).await.unwrap();
+    let (session, _) = m310b_materialize_authorized_dispatch(&db, "synthetic original request").await;
+    sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_revocations(session_id TEXT PRIMARY KEY, pr_number INTEGER NOT NULL, revoked_at INTEGER NOT NULL, kind TEXT NOT NULL)").execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO thin_delivery_revocations VALUES (?,42,1,'armed_removed')").bind(&session).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO thin_delivery_refs VALUES (?,'synthetic',42,'revoked:through_merge')").bind(&session).execute(&db).await.unwrap();
+    persist_session_delivery_authorized(&db, &session, false).await.unwrap();
+
+    persist_session_delivery_authorized(&db, &session, true).await.unwrap();
+
+    assert!(crate::agent::fetch_session_delivery_authorized(&db, &session).await);
+    let revoked: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_delivery_revocations WHERE session_id=?").bind(&session).fetch_one(&db).await.unwrap();
+    assert_eq!(revoked, 0);
+    let ceiling: String = sqlx::query_scalar("SELECT ceiling FROM thin_delivery_refs WHERE session_id=?").bind(&session).fetch_one(&db).await.unwrap();
+    assert!(!ceiling.starts_with("revoked:"));
 }
 
 fn dispatch_identity(client_request_id: &str) -> (String, String) {

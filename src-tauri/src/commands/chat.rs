@@ -1388,8 +1388,9 @@ pub async fn is_chat_running(
     }
     let pool = state.db.read().await.clone();
     if crate::agent::thin::is_thin(&pool, &session_id).await {
-        return Ok(crate::agent::thin_derive::refresh(&pool, &session_id).await?.state
-            == crate::agent::thin_state::SessionState::Running);
+        // Waiting objectives and persisted projections are not live ownership.
+        return Ok(sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM chat_run_controls WHERE session_id=? AND created_process_instance=? AND status IN ('active','cancel_requested'))")
+            .bind(&session_id).bind(crate::agent::objective::current_process_instance()).fetch_one(&pool).await?);
     }
     has_progressing_system_chat_run(&pool, &session_id).await
 }
@@ -3040,15 +3041,26 @@ async fn admit_persisted_chat_turn_with_origin(
         );
     }
     crate::agent::workspace_recovery_budget::ensure(pool).await?;
+    super::queued_delivery::ensure_schema(pool).await?;
     // Persist wake identity before the transaction so terminal guards never
     // mistake a system continuation for a fresh human request.
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY)").execute(pool).await?;
     let mut tx = crate::storage::db::begin_write(pool).await?;
     if matches!(origin, crate::agent::objective::TurnOrigin::SystemWake) {
+        let pending: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND status IN ('queued','delivering'))")
+            .bind(session_id).fetch_one(&mut *tx).await?;
+        if pending {
+            return Err(AppError::Other("CHAT_RUN_BUSY: queued user message takes precedence".into()));
+        }
         sqlx::query("INSERT OR IGNORE INTO thin_system_wake_roots(root_turn_id) VALUES (?)").bind(&root_turn_id).execute(&mut *tx).await?;
     }
     // A new user intent supersedes a previous workspace-recovery conclusion.
     if matches!(origin, crate::agent::objective::TurnOrigin::User) {
+        let already_delivered: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND root_turn_id=? AND status='delivered')")
+            .bind(session_id).bind(&root_turn_id).fetch_one(&mut *tx).await?;
+        if already_delivered {
+            return Err(AppError::Other("CHAT_RUN_BUSY: queued user message was already delivered".into()));
+        }
         sqlx::query("DELETE FROM workspace_recovery_budget WHERE session_id=?")
             .bind(session_id).execute(&mut *tx).await?;
     }
@@ -3457,6 +3469,10 @@ async fn admit_persisted_chat_turn_with_origin(
         sqlx::query("UPDATE thin_session_state SET state='running',reason=NULL,waiting_for=NULL,wake_source=NULL,question=NULL,updated_at=? WHERE session_id=?")
             .bind(now).bind(session_id).execute(&mut *tx).await?;
     }
+    if matches!(origin, crate::agent::objective::TurnOrigin::User) {
+        sqlx::query("UPDATE queued_dispatch_messages SET status='delivered', delivered_at=?, updated_at=?, failure_reason=NULL WHERE session_id=? AND root_turn_id=? AND content=? AND status IN ('queued','delivering')")
+            .bind(now).bind(now).bind(session_id).bind(&root_turn_id).bind(content).execute(&mut *tx).await?;
+    }
     tx.commit().await?;
     Ok(ChatAdmissionReceipt {
         root_turn_id,
@@ -3614,6 +3630,34 @@ impl Drop for ChatRunningSetupGuard {
             clear_chat_running_if_current(&chat_cancels, &session_id, &control).await;
         });
     }
+}
+
+pub(crate) async fn deliver_queued_head(
+    app: AppHandle,
+    db: &sqlx::SqlitePool,
+    session_id: &str,
+) -> Result<(), AppError> {
+    use tauri::Manager;
+    use super::queued_delivery as queue;
+    let state = app.state::<AppState>();
+    if state.chat_cancels.lock().await.contains_key(session_id) {
+        return Ok(());
+    }
+    let Some(row) = queue::claim_next_background(db, session_id).await? else { return Ok(()); };
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)")
+        .bind(session_id).fetch_one(db).await?;
+    if !exists {
+        queue::mark_failed(db, session_id, &row.id, "session was deleted before delivery").await?;
+        return Ok(());
+    }
+    let result = Box::pin(send_message_with_origin(
+        app.clone(), session_id.to_owned(), row.content.clone(), Some(row.root_turn_id.clone()),
+        crate::agent::objective::TurnOrigin::User, state, app.state::<Arc<McpManager>>(),
+    )).await;
+    // Admission marks the row delivered in the same transaction as the user
+    // turn. Releasing a claim after that point is a no-op.
+    queue::release_claim(db, &row).await?;
+    result
 }
 
 #[tauri::command]
@@ -6599,6 +6643,40 @@ mod tests {
         let pending:i64=sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m228-combo' AND status='pending'").fetch_one(&pool).await.unwrap();
         assert_eq!(pending,0);
         shared_quota_ledger().clear("https://synthetic.example/m228-chatgpt");
+    }
+
+    #[tokio::test]
+    async fn m312_startup_queue_precedes_wake_and_survives_interrupted_claim() {
+        use super::super::queued_delivery as queue;
+        use crate::agent::objective::TurnOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("queue.db").display());
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let session = "synthetic-m312";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES (?,'synthetic','/synthetic','model',1,1,'thin')").bind(session).execute(&pool).await.unwrap();
+        crate::agent::background_tasks::ensure_wake_schema(&pool).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('thin-source-repair-synthetic',?,'synthetic wake','agent_decided',1,'pending',1)").bind(session).execute(&pool).await.unwrap();
+        let waiting = crate::agent::thin_state::ThinState {
+            state: crate::agent::thin_state::SessionState::WaitingWake,
+            waiting_for: Some("synthetic repair".into()),
+            wake_source: Some("pending wakeup：thin-source-repair-synthetic".into()),
+            ..crate::agent::thin_state::ThinState::running()
+        };
+        crate::agent::thin_state::save(&pool, session, &waiting).await.unwrap();
+        let row = queue::enqueue(&pool, session, "synthetic queued request", "client", Some("synthetic-root")).await.unwrap();
+        let wake = admit_persisted_chat_turn_with_origin(&pool, &crate::ChatRunControl::pending(), session, None, "synthetic wake", TurnOrigin::SystemWake).await;
+        assert!(matches!(wake, Err(error) if error.to_string().contains("queued user message takes precedence")));
+        assert_eq!(queue::claim_next(&pool, session).await.unwrap().unwrap().id, row.id);
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        queue::restore_interrupted_claims(&pool).await.unwrap();
+        let row = queue::claim_next(&pool, session).await.unwrap().unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(30), admit_persisted_chat_turn_with_origin(
+            &pool, &crate::ChatRunControl::pending(), session, Some(&row.root_turn_id), &row.content, TurnOrigin::User,
+        )).await.unwrap().unwrap();
+        assert_eq!(queue::status_of(&pool, session, &row.id).await.unwrap().unwrap().status, "delivered");
+        let messages: Vec<String> = sqlx::query_scalar("SELECT content FROM messages WHERE session_id=? AND role='user'").bind(session).fetch_all(&pool).await.unwrap();
+        assert_eq!(messages, [row.content]);
     }
 
     #[tokio::test]
