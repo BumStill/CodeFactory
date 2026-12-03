@@ -1540,40 +1540,88 @@ async fn record_wake_rejection(pool: &SqlitePool, session: &str, error: &str, no
 pub const QUEUED_MESSAGE_PRECEDENCE_SECS: i64 = 600;
 const NO_PROGRESS_WAKE_LIMIT: i64 = 3;
 
-async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[WakeupSchedule], now: i64) -> bool {
-    if let Ok(Some(state)) = super::thin_state::load(pool, session).await {
-        if state.state == super::thin_state::SessionState::WaitingUser {
-            for wake in wakes {
-                if wake.id.starts_with("thin-source-repair-") || wake.id.starts_with("model-availability-") {
-                    let _ = sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE id=? AND status='pending'")
-                        .bind(&wake.id).execute(pool).await;
-                }
-            }
-            return true;
+fn recovery_wake(wake: &WakeupSchedule) -> bool {
+    wake.id.starts_with("thin-source-repair-") || wake.id.starts_with("model-availability-")
+}
+
+async fn wake_progress(pool: &SqlitePool, session: &str) -> sqlx::Result<(String, i64)> {
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_wake_streak(session_id TEXT PRIMARY KEY, progress TEXT NOT NULL, claims INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY);").execute(pool).await?;
+    let tables: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('messages','tool_calls','execution_workspaces','thin_pr_progress')")
+        .fetch_all(pool).await?;
+    let has = |name: &str| tables.iter().any(|table| table == name);
+    let messages: Vec<String> = if has("messages") {
+        sqlx::query_scalar("SELECT id FROM messages WHERE session_id=? AND ((role='user' AND id NOT IN (SELECT root_turn_id FROM thin_system_wake_roots)) OR (role='assistant' AND TRIM(COALESCE(tool_calls,'')) NOT IN ('','[]','null'))) ORDER BY created_at DESC,id DESC LIMIT 1")
+            .bind(session).fetch_all(pool).await?
+    } else { Vec::new() };
+    let tool: Option<String> = if has("tool_calls") {
+        sqlx::query_scalar("SELECT tool.id FROM tool_calls tool JOIN messages msg ON msg.id=tool.message_id WHERE msg.session_id=? ORDER BY tool.created_at DESC,tool.id DESC LIMIT 1")
+            .bind(session).fetch_optional(pool).await?
+    } else { None };
+    let pr: Option<String> = if has("thin_pr_progress") {
+        sqlx::query_scalar("SELECT fingerprint FROM thin_pr_progress WHERE session_id=?")
+            .bind(session).fetch_optional(pool).await?
+    } else { None };
+    let worktree: Option<String> = if has("execution_workspaces") {
+        sqlx::query_scalar("SELECT worktree_path FROM execution_workspaces WHERE session_id=? AND state IN ('active','delivering') ORDER BY updated_at DESC LIMIT 1")
+            .bind(session).fetch_optional(pool).await?
+    } else { None };
+    let files = if let Some(path) = worktree {
+        tokio::task::spawn_blocking(move || {
+            use sha2::{Digest, Sha256};
+            let path = Path::new(&path);
+            let head = super::delivery::git(path, &["rev-parse", "HEAD"])?;
+            let diff = super::delivery::git(path, &["diff", "--binary", "HEAD", "--"])?;
+            let untracked = super::delivery::git(path, &["ls-files", "--others", "--exclude-standard"])?;
+            Ok::<_, String>(format!("{:x}", Sha256::digest(serde_json::json!([head,diff,untracked]).to_string())))
+        }).await.map_err(|e| sqlx::Error::Protocol(e.to_string()))?
+          .map_err(sqlx::Error::Protocol)?
+    } else { String::new() };
+    let progress = serde_json::json!([messages, tool, pr, files]).to_string();
+    let claims = sqlx::query_scalar("SELECT claims FROM thin_wake_streak WHERE session_id=? AND progress=?")
+        .bind(session).bind(&progress).fetch_optional(pool).await?.unwrap_or(0);
+    Ok((progress, claims))
+}
+
+pub(crate) async fn final_user_request(pool: &SqlitePool, session: &str) -> sqlx::Result<Option<String>> {
+    let has_transcript: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('seq','completion_state')")
+        .fetch_one(pool).await?;
+    if has_transcript != 2 { return Ok(None); }
+    let provenance: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots'").fetch_one(pool).await?;
+    if provenance == 0 { return Ok(None); }
+    let text: Option<String> = sqlx::query_scalar("SELECT reply.content FROM messages reply WHERE reply.session_id=? AND reply.role='assistant' AND COALESCE(reply.completion_state,'final') IN ('','final') AND TRIM(COALESCE(reply.tool_calls,'')) IN ('','[]','null') AND NOT EXISTS (SELECT 1 FROM messages newer WHERE newer.session_id=reply.session_id AND newer.seq>reply.seq AND (newer.role='assistant' OR (newer.role='user' AND newer.id NOT IN (SELECT root_turn_id FROM thin_system_wake_roots)))) ORDER BY reply.seq DESC LIMIT 1")
+        .bind(session).fetch_optional(pool).await?;
+    Ok(text.and_then(|text| {
+        text.lines().flat_map(|line| line.split_inclusive(['。', '！', '？']))
+            .map(str::trim)
+            .filter(|line| ["请你确认", "请确认", "请你明确确认", "等你确认", "等待用户明确回复", "请你回复", "请回复"].iter().any(|cue| line.contains(cue)))
+            .next_back().map(|line| line.chars().take(240).collect())
+    }))
+}
+
+async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[WakeupSchedule], claims: i64) -> sqlx::Result<bool> {
+    use super::thin_state::SessionState;
+    let state = super::thin_state::load(pool, session).await?;
+    let waiting_user = state.as_ref().is_some_and(|s| s.state == SessionState::WaitingUser);
+    let question = if !waiting_user && state.as_ref().is_some_and(|s| s.state == SessionState::WaitingWake) {
+        final_user_request(pool, session).await?
+    } else { None };
+    if !waiting_user && question.is_none() && claims < NO_PROGRESS_WAKE_LIMIT { return Ok(false); }
+    if !waiting_user {
+        let question = question.unwrap_or_else(|| "自动继续连续 3 次没有产生进展，已停止自动唤醒；任务停在这里，需要你回复后才能继续。".into());
+        super::thin_state::ask_user(pool, session, &question).await?;
+        if claims >= NO_PROGRESS_WAKE_LIMIT {
+            sqlx::query("INSERT OR IGNORE INTO session_audit_events(id,session_id,kind,actor,detail_json,created_at) SELECT ?,?,'automatic_wake_no_progress','system',?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?)")
+                .bind(uuid::Uuid::new_v4().to_string()).bind(session)
+                .bind(serde_json::json!({"claims": claims, "next_action_owner": "user"}).to_string())
+                .bind(chrono::Utc::now().timestamp_millis()).bind(session).execute(pool).await.ok();
         }
     }
-    let claims: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(fire_count),0) FROM wakeup_schedules WHERE session_id=? AND (id LIKE 'thin-source-repair-%' OR id LIKE 'model-availability-%')",
-    ).bind(session).fetch_one(pool).await.unwrap_or(0);
-    if claims < NO_PROGRESS_WAKE_LIMIT { return false; }
-    let repeated: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM (SELECT content FROM messages WHERE session_id=? AND role='assistant' AND TRIM(content)<>'' ORDER BY created_at DESC LIMIT ?) GROUP BY content HAVING COUNT(*)=?",
-    ).bind(session).bind(NO_PROGRESS_WAKE_LIMIT).bind(NO_PROGRESS_WAKE_LIMIT).fetch_optional(pool).await.unwrap_or(None).unwrap_or(0);
-    let tool_progress: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM messages WHERE session_id=? AND role='assistant' AND created_at>=COALESCE((SELECT MIN(last_fired_at)*1000 FROM wakeup_schedules WHERE session_id=? AND fire_count>0 AND (id LIKE 'thin-source-repair-%' OR id LIKE 'model-availability-%')),0) AND tool_calls IS NOT NULL AND tool_calls<>'' AND tool_calls<>'[]'",
-    ).bind(session).bind(session).fetch_one(pool).await.unwrap_or(0);
-    if repeated == 0 || tool_progress > 0 { return false; }
-    for wake in wakes {
-        let _ = sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE id=? AND status='pending'")
-            .bind(&wake.id).execute(pool).await;
+    for wake in wakes.iter().filter(|wake| recovery_wake(wake)) {
+        sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE id=? AND status='pending'")
+            .bind(&wake.id).execute(pool).await?;
     }
-    let _ = super::thin_state::ask_user(pool, session, "自动继续连续 3 次没有产生进展，已停止自动唤醒；任务停在这里，需要你回复后才能继续。").await;
-    let _ = sqlx::query("INSERT OR IGNORE INTO session_audit_events(id,session_id,kind,actor,detail_json,created_at) VALUES (?,?, 'automatic_wake_no_progress', 'system', ?, ?)")
-        .bind(format!("wake-no-progress-{session}-{now}"))
-        .bind(session)
-        .bind(serde_json::json!({"claims":claims,"next_action_owner":"user"}).to_string())
-        .bind(now.saturating_mul(1000)).execute(pool).await;
-    true
+    Ok(true)
 }
 
 pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i64) -> usize {
@@ -1611,7 +1659,24 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
                     return 0;
                 }
             }
-            if suppress_automatic_wake(pool, &session, &wakes, now).await { return 0; }
+            let progress = if wakes.iter().any(recovery_wake) {
+                match wake_progress(pool, &session).await {
+                    Ok((key, claims)) => {
+                        match suppress_automatic_wake(pool, &session, &wakes, claims).await {
+                            Ok(false) => Some((key, claims)),
+                            Ok(true) => return 0,
+                            Err(error) => {
+                                tracing::warn!(session, %error, "wake suppression unavailable; retry next tick");
+                                return 0;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(session, %error, "wake progress unavailable; retry next tick");
+                        return 0;
+                    }
+                }
+            } else { None };
             match settle_objectiveless_wake(pool, &session, now).await {
                 Ok(true) => return 0,
                 Ok(false) => {},
@@ -1717,6 +1782,13 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
                 match result {
                     Ok(done) => advanced |= done.rows_affected() == 1,
                     Err(error) => tracing::warn!(%error, wakeup = %wake.id, "wake receipt deferred; automatic retry"),
+                }
+            }
+            #[allow(clippy::collapsible_if)]
+            if let Some((key, claims)) = progress.filter(|_| advanced) {
+                if let Err(error) = sqlx::query("INSERT INTO thin_wake_streak(session_id,progress,claims) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET progress=excluded.progress,claims=excluded.claims")
+                    .bind(&session).bind(key).bind(claims + 1).execute(pool).await {
+                    tracing::warn!(session, %error, "could not persist successful recovery admission");
                 }
             }
             usize::from(advanced)
@@ -2873,6 +2945,113 @@ mod tests {
         let state = super::super::thin_state::load(&pool, "s1").await.unwrap().unwrap();
         assert_eq!(state.state, super::super::thin_state::SessionState::WaitingUser);
         assert!(state.question.as_deref().is_some_and(|text| text.contains("需要你")), "{state:?}");
+    }
+
+    async fn m310b_incident_database() -> (tempfile::TempDir, SqlitePool) {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("incident.db").display());
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('incident','Synthetic','.','synthetic',1,1,'thin')")
+            .execute(&pool).await.unwrap();
+        ensure_schema(&pool).await.unwrap();
+        (dir, pool)
+    }
+
+    async fn m310b_due(pool: &SqlitePool, id: &str, at: i64) {
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'incident','synthetic recovery','agent_decided',?,'pending',?)")
+            .bind(id).bind(at).bind(at).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn m310b_final_request_for_authorization_stops_a_stale_external_wait() {
+        let (_dir, pool) = m310b_incident_database().await;
+        m310b_due(&pool, "model-availability-incident", 1000).await;
+        sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,updated_at) VALUES ('incident','waiting_wake','synthetic external wait',10)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,completion_state,created_at) VALUES ('answer','incident','assistant','交付尚未开始。请你明确确认是否授权交付。','final',20)")
+            .execute(&pool).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 1000).await, 0);
+        assert!(recorder.take().is_empty());
+        let state = super::super::thin_state::load(&pool, "incident").await.unwrap().unwrap();
+        assert_eq!(state.state, super::super::thin_state::SessionState::WaitingUser);
+        assert!(state.question.unwrap().contains("授权交付"));
+        let refreshed = super::super::thin_derive::derive_state(&pool, "incident").await.unwrap();
+        assert_eq!(refreshed.state, super::super::thin_state::SessionState::WaitingUser);
+    }
+
+    #[tokio::test]
+    async fn m310b_long_history_varied_replies_stop_before_fourth_claim() {
+        let (_dir, pool) = m310b_incident_database().await;
+        for i in 0..50_i64 {
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,tool_calls,created_at) VALUES (?,'incident','assistant','synthetic tool activity','[{\"id\":\"synthetic\"}]',?)")
+                .bind(format!("historical-{i}")).bind(100_000 + i).execute(&pool).await.unwrap();
+        }
+        let recorder = Arc::new(Recorder::default());
+        for (i, reply) in ["仍在检查", "目前没有新结果", "情况没有变化", "继续等待", "未收到新结果"].into_iter().enumerate() {
+            let at = 1000 + i as i64;
+            m310b_due(&pool, &format!("thin-source-repair-incident-{i}"), at).await;
+            if i == 0 {
+                m310b_due(&pool, "model-availability-incident", at).await;
+            }
+            assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), at).await, usize::from(i < 3), "attempt {i}");
+            if i < 3 {
+                sqlx::query("INSERT INTO messages(id,session_id,role,content,completion_state,created_at) VALUES (?,'incident','assistant',?,'final',?)")
+                    .bind(format!("answer-{i}")).bind(reply).bind(at * 1000 + 1).execute(&pool).await.unwrap();
+            }
+        }
+        assert_eq!(recorder.take().len(), 3, "coalesced schedules are one admission");
+        let state = super::super::thin_state::load(&pool, "incident").await.unwrap().unwrap();
+        assert_eq!(state.state, super::super::thin_state::SessionState::WaitingUser);
+        assert!(state.question.unwrap().contains("需要你"));
+    }
+
+    #[tokio::test]
+    async fn m310b_new_user_or_tool_progress_resets_the_streak() {
+        for role in ["user", "assistant"] {
+            let (_dir, pool) = m310b_incident_database().await;
+            let recorder = Arc::new(Recorder::default());
+            for i in 0..7_i64 {
+                let at = 1000 + i;
+                if i == 3 {
+                    sqlx::query("INSERT INTO messages(id,session_id,role,content,tool_calls,created_at) VALUES ('new-progress','incident',?,'synthetic progress',?,?)")
+                        .bind(role).bind(if role == "assistant" { Some("[{\"id\":\"new-tool\"}]") } else { None })
+                        .bind(at * 1000 - 1).execute(&pool).await.unwrap();
+                }
+                m310b_due(&pool, &format!("thin-source-repair-reset-{i}"), at).await;
+                assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), at).await, usize::from(i < 6), "{role} attempt {i}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn m310b_workspace_edit_resets_the_streak() {
+        let (dir, pool) = m310b_incident_database().await;
+        let workspace = dir.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git").no_window().current_dir(&workspace).args(args).output().unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        };
+        git(&["init"]);
+        let file = workspace.join("tracked.txt");
+        std::fs::write(&file, "base").unwrap();
+        git(&["add", "tracked.txt"]);
+        git(&["-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid", "-c", "commit.gpgsign=false", "commit", "-m", "base"]);
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('synthetic-root','incident','working','active',1,1)")
+            .execute(&pool).await.unwrap();
+        let objective = super::super::objective::ObjectiveStore::new(pool.clone())
+            .ensure_chat_objective("incident", "synthetic-root", super::super::objective::ObjectiveKind::Delivery, "delivery_receipt").await.unwrap();
+        sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,branch_name,base_ref,base_sha,state,created_at,updated_at) VALUES ('synthetic-workspace',?,'incident','synthetic',? ,?,?,'synthetic','main','synthetic','active',1,1)")
+            .bind(objective.id).bind(workspace.to_str().unwrap()).bind(workspace.join(".git").to_str().unwrap())
+            .bind(workspace.to_str().unwrap()).execute(&pool).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        for i in 0..7_i64 {
+            let at = 1000 + i;
+            if i == 3 { std::fs::write(&file, "changed outside the wake turn").unwrap(); }
+            m310b_due(&pool, &format!("thin-source-repair-file-{i}"), at).await;
+            assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), at).await, usize::from(i < 6), "attempt {i}");
+        }
     }
 
     #[tokio::test]
