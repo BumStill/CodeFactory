@@ -101,6 +101,7 @@
     { "pattern": "scripts/verify-windows-real-app-gui.mjs", "scenario_id": "HLT-001" },
     { "pattern": "src/acceptance/windowsRealAppGui.tsx", "scenario_id": "UI-007" },
     { "pattern": "src/acceptance/windowsRealAppGui.tsx", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/migrations/0029_objective_continuation_wake_schema.sql", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/util/github_cli.rs", "scenario_id": "CXD-002" }
   ]
 }

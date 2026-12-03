@@ -3348,19 +3348,16 @@ async fn record_smoke_merge_receipt(
 ) -> Result<()> {
     let head_sha = git(&workspace.worktree_path, &["rev-parse", "HEAD"])?;
     let now = Utc::now().timestamp_millis();
-    let mut tx = pool.begin().await?;
-    sqlx::query(
-        "UPDATE objectives
-         SET status='cancelled', decision_type='cancelled',
-             cancellation_provenance='explicit_cancel', completed_at=?,
-             lease_owner=NULL, lease_expires_at=NULL, updated_at=?
-         WHERE id=?",
-    )
-    .bind(now)
-    .bind(now)
-    .bind(&workspace.objective_id)
-    .execute(&mut *tx)
-    .await?;
+    let mut tx = crate::storage::db::begin_write(pool).await?;
+    super::objective::transition_objective_in_tx(
+        &mut tx, &workspace.objective_id, "cleanup_smoke", "synthetic_merge_receipt", now,
+        sqlx::query(
+            "UPDATE objectives SET status=?, revision=revision+1, decision_type='cancelled',
+                 cancellation_provenance='explicit_cancel', completed_at=?,
+                 lease_owner=NULL, lease_expires_at=NULL, updated_at=?
+             WHERE id=?",
+        ).bind(super::objective::ObjectiveStatus::Cancelled.as_str()).bind(now).bind(now).bind(&workspace.objective_id),
+    ).await?;
     mark_objective_terminal_in_tx(&mut tx, &workspace.objective_id, now).await?;
     sqlx::query("UPDATE execution_workspaces SET head_sha=? WHERE objective_id=?")
         .bind(&head_sha)
@@ -4755,10 +4752,38 @@ async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result
     git(path, &["read-tree", "--reset", "-u", &snapshot])?;
     // Leave recovered edits unstaged, preserving the original branch identity.
     git(path, &["reset", "--mixed", "HEAD"])?;
-    let mut tx = pool.begin().await?;
-    for row in &rows {
+    let protected = {
+        let mut reasons = Vec::with_capacity(rows.len());
+        for row in &rows {
+            reasons.push(crate::commands::liveness_store::unfinished_work_reason(pool, &row.objective_id).await?);
+        }
+        reasons
+    };
+    if protected.iter().any(Option::is_some) {
+        crate::agent::background_tasks::ensure_wake_schema(pool).await?;
+    }
+    let mut tx = crate::storage::db::begin_write(pool).await?;
+    for (row, reason) in rows.iter().zip(protected) {
+        let now = Utc::now().timestamp_millis();
+        if let Some(reason) = reason {
+            let root_turn: Option<String> = sqlx::query_scalar("SELECT root_turn_id FROM objectives WHERE id=?")
+                .bind(&row.objective_id).fetch_one(&mut *tx).await?;
+            crate::commands::liveness_store::preserve_for_continuation(
+                &mut tx, &row.objective_id, session, root_turn.as_deref(), "workspace_supervisor", reason, now,
+            ).await?;
+            if reason != "dirty_workspace" {
+                // An in-flight delivery or unreadable workspace still owns its exact path.
+                continue;
+            }
+        } else {
+            super::objective::transition_objective_in_tx(
+                &mut tx, &row.objective_id, "workspace_supervisor", "split_workspace_folded", now,
+                sqlx::query("UPDATE objectives SET status=?, revision=revision+1, decision_type='platform_incident', requires_user_action=0, lease_owner=NULL, lease_expires_at=NULL, recovery_owner=NULL, remediation_id=NULL, next_observation_at=NULL, completed_at=?, updated_at=? WHERE id=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan')")
+                    .bind(super::objective::ObjectiveStatus::LegacyOrphan.as_str()).bind(now).bind(now).bind(&row.objective_id),
+            ).await?;
+        }
         sqlx::query("UPDATE execution_workspaces SET state='closed', lease_owner=NULL, lease_expires_at=NULL, closed_at=?, updated_at=? WHERE id=?")
-            .bind(Utc::now().timestamp_millis()).bind(Utc::now().timestamp_millis()).bind(&row.id).execute(&mut *tx).await?;
+            .bind(now).bind(now).bind(&row.id).execute(&mut *tx).await?;
         let has_turns: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='chat_turn_state'",
         )
@@ -4773,20 +4798,6 @@ async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result
             .bind(session)
             .execute(&mut *tx)
             .await?;
-        }
-        let full_objectives: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('objectives') WHERE name='requires_user_action'")
-            .fetch_one(&mut *tx).await?;
-        if full_objectives > 0 {
-            // System-owned closure: the supervisor already folded this duplicate
-            // objective into the keeper, so the record is closed automatically and
-            // never becomes a manual handoff waiting for the user.
-            sqlx::query("UPDATE objectives SET status='legacy_orphan', decision_type='platform_incident', requires_user_action=0, lease_owner=NULL, lease_expires_at=NULL, recovery_owner=NULL, remediation_id=NULL, next_observation_at=NULL WHERE id=?")
-                .bind(&row.objective_id).execute(&mut *tx).await?;
-        } else {
-            sqlx::query("UPDATE objectives SET status='legacy_orphan' WHERE id=?")
-                .bind(&row.objective_id)
-                .execute(&mut *tx)
-                .await?;
         }
     }
     tx.commit().await?;
@@ -6719,6 +6730,16 @@ mod tests {
         assert_eq!(closed, 1);
     }
 
+    async fn split_repair_database(dir: &Path, objective_ids: &[&str]) -> SqlitePool {
+        let url = format!("sqlite://{}", dir.join("split-repair.sqlite").display());
+        let pool = crate::storage::db::connect(&url).await.unwrap();
+        for id in objective_ids {
+            sqlx::query("INSERT INTO objectives(id,kind,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES (?,'delivery','active','continue','chat','merged',1,1)")
+                .bind(id).execute(&pool).await.unwrap();
+        }
+        pool
+    }
+
     async fn pool_with_objectives(objective_ids: &[&str]) -> SqlitePool {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();
         sqlx::query("PRAGMA foreign_keys=ON")
@@ -6903,7 +6924,7 @@ mod tests {
     #[tokio::test]
     async fn m184_missing_split_worktrees_are_rebuilt() {
         let (_temp, root, _remote, container) = init_repo();
-        let pool = pool_with_objectives(&["missing-a", "missing-b"]).await;
+        let pool = split_repair_database(_temp.path(), &["missing-a", "missing-b"]).await;
         let a = allocate_or_attach(
             &pool,
             request_for_session(&root, &container, "missing-a", "missing-session", "a"),
@@ -6939,9 +6960,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m306b_split_repair_does_not_orphan_dirty_or_delivering_donor() {
+        for mode in ["dirty", "delivery", "clean"] {
+            let (_temp, root, _remote, container) = init_repo();
+            let db_dir = tempfile::tempdir().unwrap();
+            let url = format!("sqlite://{}?mode=rwc", db_dir.path().join("split.db").display());
+            let pool = crate::storage::db::connect(&url).await.unwrap();
+            for (id, session) in [("m306b-keeper", "m306b-session"), ("m306b-donor", "m306b-other")] {
+                sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES (?,'synthetic',?,'model',1,1)").bind(session).bind(root.to_string_lossy().as_ref()).execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO objectives(id,kind,session_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES (?,'delivery',?,'active','continue','chat','merged',1,1)").bind(id).bind(session).execute(&pool).await.unwrap();
+            }
+            let a = allocate_or_attach(&pool, request_for_session(&root, &container, "m306b-keeper", "m306b-session", "old-a")).await.unwrap();
+            let b = allocate_or_attach(&pool, request_for_session(&root, &container, "m306b-donor", "m306b-other", "old-b")).await.unwrap();
+            std::fs::write(a.worktree_path.join("keeper.txt"), "keep\n").unwrap();
+            if mode == "dirty" {
+                std::fs::write(b.worktree_path.join("donor.txt"), "unsubmitted\n").unwrap();
+            }
+            if mode == "delivery" {
+                sqlx::query("INSERT INTO delivery_runs(id,objective_id,run_kind,requested_ceiling,reached_ceiling,stage,status,last_observed_at,last_progress_at,app_version,app_build,process_instance,created_at,updated_at) VALUES ('m306b-run','m306b-donor','objective','through_merge','local','preflight','running',1,1,'test','test','test',1,1)").execute(&pool).await.unwrap();
+            }
+            sqlx::query("UPDATE execution_workspaces SET session_id='m306b-session', created_at=CASE objective_id WHEN 'm306b-keeper' THEN 1 ELSE 2 END").execute(&pool).await.unwrap();
+            sqlx::query("UPDATE objectives SET session_id='m306b-session' WHERE id='m306b-donor'").execute(&pool).await.unwrap();
+            super::repair_session_split(&pool, "m306b-session", "restart").await.unwrap();
+            let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE id='m306b-donor'").fetch_one(&pool).await.unwrap();
+            let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_events WHERE objective_id='m306b-donor' AND event_type='status_transition' AND status='legacy_orphan' AND json_extract(detail_json,'$.previous_status')='active'").fetch_one(&pool).await.unwrap();
+            crate::agent::background_tasks::ensure_wake_schema(&pool).await.unwrap();
+            let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m306b-session' AND status='pending'").fetch_one(&pool).await.unwrap();
+            if mode == "clean" {
+                assert_eq!((status.as_str(), events, wakes), ("legacy_orphan", 1, 0));
+            } else {
+                assert_eq!((status.as_str(), events, wakes), ("active", 0, 1), "{mode}");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn m163_split_recovery_preserves_both_dirty_workspaces() {
         let (_temp, root, _remote, container) = init_repo();
-        let pool = pool_with_objectives(&["split-a", "split-b"]).await;
+        let pool = split_repair_database(_temp.path(), &["split-a", "split-b"]).await;
         let a = allocate_or_attach(
             &pool,
             request_for_session(&root, &container, "split-a", "split-session", "old-a"),
@@ -6998,7 +7054,7 @@ mod tests {
     #[tokio::test]
     async fn split_recovery_keeps_the_workspace_that_owns_the_pull_request() {
         let (_temp, root, _remote, container) = init_repo();
-        let pool = pool_with_objectives(&["pr-split-a", "pr-split-b"]).await;
+        let pool = split_repair_database(_temp.path(), &["pr-split-a", "pr-split-b"]).await;
         let _a = allocate_or_attach(
             &pool,
             request_for_session(&root, &container, "pr-split-a", "pr-split-session", "p-a"),

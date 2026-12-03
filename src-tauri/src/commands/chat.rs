@@ -1338,9 +1338,13 @@ async fn close_objective_in_pool_with_live_run(
     if status != "completed" {
         let now = Utc::now().timestamp_millis();
         let event_id = uuid::Uuid::new_v4().to_string();
-        let changed = sqlx::query("UPDATE objectives SET status='completed',decision_type='complete',revision=revision+1,requires_user_action=0,failure_code=NULL,recovery_owner=NULL,remediation_id=NULL,next_observation_at=NULL,lease_owner=NULL,lease_expires_at=NULL,attention_request_json=NULL,evidence_ref=?,completed_at=?,updated_at=? WHERE id=? AND status='waiting_system' AND reached_acceptance='merged' AND (lease_expires_at IS NULL OR lease_expires_at<=?)")
-            .bind(format!("objective_events:{event_id}")).bind(now).bind(now).bind(&id).bind(now).execute(&mut *tx).await?;
-        anyhow::ensure!(changed.rows_affected() == 1, "task is currently owned by a running executor");
+        let changed = crate::agent::objective::transition_objective_in_tx(
+            &mut tx, &id, "chat_command", "explicit_acceptance", now,
+            sqlx::query("UPDATE objectives SET status=?,decision_type='complete',revision=revision+1,requires_user_action=0,failure_code=NULL,recovery_owner=NULL,remediation_id=NULL,next_observation_at=NULL,lease_owner=NULL,lease_expires_at=NULL,attention_request_json=NULL,evidence_ref=?,completed_at=?,updated_at=? WHERE id=? AND status='waiting_system' AND reached_acceptance='merged' AND (lease_expires_at IS NULL OR lease_expires_at<=?)")
+                .bind(crate::agent::objective::ObjectiveStatus::Completed.as_str())
+                .bind(format!("objective_events:{event_id}")).bind(now).bind(now).bind(&id).bind(now),
+        ).await?;
+        anyhow::ensure!(changed == 1, "task is currently owned by a running executor");
         sqlx::query("INSERT INTO objective_events (id,objective_id,revision,event_type,status,decision_type,domain,detail_json,created_at) SELECT ?,id,revision,'acceptance_confirmed',status,decision_type,domain,?,? FROM objectives WHERE id=?")
             .bind(&event_id).bind(serde_json::json!({"outcome":outcome,"source":"explicit_acceptance"}).to_string()).bind(now).bind(&id).execute(&mut *tx).await?;
         crate::agent::execution_workspace::mark_objective_terminal_in_tx(&mut tx, &id, now).await?;

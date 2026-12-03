@@ -1923,6 +1923,28 @@ fn sidecar_path(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn m306b_reopens_released_0028_and_applies_continuation_schema() {
+        use std::borrow::Cow;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("released-0028.sqlite").display());
+        let old_pool = super::pool_builder().connect_with(super::pool_connect_options(&url).unwrap()).await.unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        let released = sqlx::migrate::Migrator {
+            migrations: Cow::Owned(migrations.iter().filter(|migration| migration.version <= 28).cloned().collect()),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        released.run(&old_pool).await.unwrap();
+        let checksum: String = sqlx::query_scalar("SELECT lower(hex(checksum)) FROM _sqlx_migrations WHERE version=28 AND success=1").fetch_one(&old_pool).await.unwrap();
+        assert_eq!(checksum, "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+        old_pool.close().await;
+        let pool = super::connect_startup(&url).await.unwrap();
+        let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version=29 AND success=1").fetch_one(&pool).await.unwrap();
+        assert_eq!(applied, 1, "startup must not silently fall back from migration validation");
+        migrations.run(&pool).await.unwrap();
+        sqlx::query("SELECT id, root_turn_id, next_at, status FROM wakeup_schedules LIMIT 0").execute(&pool).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn m137_dispatch_policy_survives_database_reopen_and_omitted_followup() {
         use crate::headless_dispatch::parse_request;
         let dir = tempfile::tempdir().unwrap();
