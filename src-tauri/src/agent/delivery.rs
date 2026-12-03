@@ -9309,6 +9309,24 @@ impl GhCliRemote {
         Ok(crate::git_remote::github::ci_check_states(&value, &required))
     }
 
+    /// Read one registered PR, including old PRs outside the batched listing.
+    pub(crate) fn observed_merged_pr_head(&self, number: i64) -> Result<Option<String>, String> {
+        if number <= 0 || !github_api_budget::current_rate_limit_policy().allows_observation() {
+            return Ok(None);
+        }
+        github_api_budget::record_gh_call(github_api_budget::CALLER_OBSERVE);
+        let raw = self.gh(&[
+            "pr".into(), "view".into(), number.to_string(), "-R".into(), self.repo.clone(),
+            "--json".into(), "state,headRefOid".into(),
+        ])?;
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("gh pr view returned non-JSON: {error}"))?;
+        if value.get("state").and_then(serde_json::Value::as_str) != Some("MERGED") {
+            return Ok(None);
+        }
+        Ok(value.get("headRefOid").and_then(serde_json::Value::as_str).map(str::to_owned))
+    }
+
     /// M114/R4: one batched listing for every due candidate in this repository.
     /// Replaces one `gh pr view` (state) + one `gh pr view` (labels) per record
     /// with a single `gh pr list --state all`, which also carries the queue-arm
