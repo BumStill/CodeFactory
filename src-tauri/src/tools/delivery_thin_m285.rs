@@ -67,8 +67,9 @@ async fn classify_arm_removal(
     let (Some(event_id), Some(actor), Some(at)) = (event["id"].as_i64(), event["actor"]["login"].as_str(),
         event["created_at"].as_str().and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())) else { return Ok(None); };
     let at = at.timestamp_millis();
-    let matching: Option<String> = sqlx::query_scalar("SELECT t.id FROM tool_calls t JOIN messages m ON m.id=t.message_id WHERE m.session_id=? AND t.tool_name IN ('bash','shell') AND t.created_at BETWEEN ? AND ? AND t.arguments LIKE '%gh pr edit%' AND t.arguments LIKE '%--remove-label%' AND t.arguments LIKE '%merge-queue: armed%' ORDER BY t.created_at DESC LIMIT 1")
-        .bind(session).bind(at - 300_000).bind(at + 300_000).fetch_optional(db).await?;
+    let command_prefix = format!("gh pr edit {number} ");
+    let matching: Option<String> = sqlx::query_scalar("SELECT t.id FROM tool_calls t JOIN messages m ON m.id=t.message_id WHERE m.session_id=? AND t.tool_name IN ('bash','shell') AND t.created_at BETWEEN ? AND ? AND json_valid(t.arguments) AND instr(ltrim(json_extract(t.arguments,'$.command')), ?) = 1 AND t.arguments LIKE '%--remove-label%' AND t.arguments LIKE '%merge-queue: armed%' ORDER BY t.created_at DESC LIMIT 1")
+        .bind(session).bind(at - 300_000).bind(at + 300_000).bind(command_prefix).fetch_optional(db).await?;
     if let Some(tool_call) = matching {
         tracing::info!(%session, number, event_id, %tool_call, "armed removal matched a session tool call");
         return Ok(None);
@@ -276,6 +277,7 @@ mod tests {
         let args = serde_json::json!({"command":"gh pr edit 42 --remove-label 'merge-queue: armed'"});
         sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES ('tool','m','bash',?,'completed',?)")
             .bind(args.to_string()).bind(millis).execute(&db).await.unwrap();
+        assert_eq!(classify_arm_removal(&db, "s", 99, &serde_json::json!({"number":99}), &events).await.unwrap(), Some((7,"synthetic".into())), "a tool call for another PR must not suppress this revocation");
         assert_eq!(classify_arm_removal(&db, "s", 42, &pr, &events).await.unwrap(), None);
         events[0][0]["actor"]["type"] = Value::String("Bot".into());
         assert_eq!(classify_arm_removal(&db, "other", 42, &pr, &events).await.unwrap(), None);
