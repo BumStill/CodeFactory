@@ -1,0 +1,70 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>记忆与决策</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);height:776px;display:flex;flex-direction:column}
+.topbar{height:56px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 24px;gap:22px}
+.topbar .tb{font-size:13.5px;color:var(--ink2);height:56px;display:flex;align-items:center}
+.topbar .tb.on{color:var(--pri);font-weight:600;box-shadow:inset 0 -2px 0 var(--pri)}
+.main{flex:1;display:flex;min-height:0}
+.left{width:560px;border-right:1px solid var(--line);background:#fff;display:flex;flex-direction:column}
+.search{margin:16px;height:40px;border:1px solid var(--line);border-radius:10px;display:flex;align-items:center;padding:0 12px;gap:8px;color:var(--faint)}
+.tabs{display:flex;gap:6px;padding:0 16px 12px}
+.tabs span{padding:4px 10px;border-radius:14px;font-size:12px;background:#F2F4F7;color:var(--ink2)}
+.tabs span.on{background:var(--ink);color:#fff}
+.it{padding:12px 16px;border-top:1px solid var(--line2);display:flex;gap:10px}
+.it.on{background:#F5F8FF;box-shadow:inset 3px 0 0 var(--pri)}
+.right{flex:1;padding:20px 24px;display:flex;flex-direction:column;gap:14px;overflow:hidden}
+.chain{display:flex;align-items:stretch;gap:0}
+.cnode{flex:1;border:1px solid var(--line);border-radius:10px;background:#fff;padding:10px 12px;font-size:12px}
+.arrow{width:28px;display:flex;align-items:center;justify-content:center;color:var(--faint)}
+.quote{border-left:3px solid #C7D4FF;background:#F8FAFF;padding:8px 12px;border-radius:0 8px 8px 0;font-size:12.5px}
+.field{display:grid;grid-template-columns:96px 1fr;row-gap:8px;font-size:13px}
+.field span:nth-child(odd){color:var(--muted)}
+</style></head><body>
+<div class="shot-title"><b>原型 05 · 记忆与决策</b>项目记忆对人可见、可追溯、可纠正：决策日志、证据链、可见范围</div>
+<div class="app">
+ <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span>计划</span><span>风险</span><span>变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab on">✦ PDH 数字人</span></div><div class="grow"></div><span class="xs" style="color:#AEB8CF">张伟 · 项目经理</span></div>
+ <div class="ppm-sub"><span>驾驶舱</span><span>价值中心</span><span class="on">记忆与决策</span><span>报告与推送</span><span>智能体任务</span><span>设置</span><div class="grow"></div><div class="row g8"><span class="tag t-gray">记忆条目 2,316 · 本周新增 184</span></div></div>
+ <div class="main">
+  <div class="left">
+   <div class="search">⌕ <span>问记忆：“为什么积分要异步记账？”</span></div>
+   <div class="tabs"><span class="on">决策 48</span><span>承诺 126</span><span>风险 21</span><span>假设 6</span><span>术语 64</span><span>人物 19</span><span>待确认 5</span></div>
+   <div class="it on"><span class="tag t-ok" style="flex:none">生效</span><div class="col grow g4"><div class="row"><span class="b grow">D-047 积分兑换改用方案 B（异步记账 + 对账补偿）</span></div><span class="xs muted">11/27 积分兑换方案评审 · 拍板：张伟 · 取代 D-031</span><div class="row g6"><span class="src">会议转写</span><span class="src">压测报告 v2</span><span class="tag t-gray">项目全员可见</span></div></div></div>
+   <div class="it"><span class="tag t-ok" style="flex:none">生效</span><div class="col grow g4"><span class="b">D-048 首期只开放积分抵现，换券延到二期</span><span class="xs muted">11/27 积分兑换方案评审 · 拍板：刘洋</span><div class="row g6"><span class="src">会议转写</span><span class="tag t-gray">项目全员可见</span></div></div></div>
+   <div class="it"><span class="tag t-warn" style="flex:none">待确认</span><div class="col grow g4"><span class="b">D-049 供应商同意 12/10 前交付短信通道扩容</span><span class="xs muted">从邮件抽取 · 置信度 0.72 · 等待赵敏确认</span><div class="row g6"><span class="src">邮件 11/30</span><span class="tag t-gray">仅 PM 与采购可见</span></div></div></div>
+   <div class="it"><span class="tag t-gray" style="flex:none">已取代</span><div class="col grow g4"><span class="b faint" style="text-decoration:line-through">D-031 积分兑换采用同步扣减</span><span class="xs muted">11/08 架构评审 · 被 D-047 取代</span></div></div>
+   <div class="it"><span class="tag t-ok" style="flex:none">生效</span><div class="col grow g4"><span class="b">D-044 会员等级规则以运营 11/20 版本为准</span><span class="xs muted">IM 群 11/21 · 拍板：刘洋 · PDH 抽取后经 PM 确认</span><div class="row g6"><span class="src">群消息</span><span class="src">规则文档 v5</span></div></div></div>
+   <div class="it"><span class="tag t-ok" style="flex:none">生效</span><div class="col grow g4"><span class="b">D-039 灰度按 5% → 20% → 100% 分三批</span><span class="xs muted">11/15 上线策略会 · 拍板：张伟</span></div></div>
+  </div>
+  <div class="right">
+   <div class="row g10"><span class="tag t-ok">生效</span><span class="lg b grow">D-047 积分兑换改用方案 B（异步记账 + 对账补偿）</span><span class="btn">纠正</span><span class="btn">调整可见范围</span><span class="btn">导出</span></div>
+   <div class="card pad">
+    <div class="field"><span>决策内容</span><span>积分兑换由同步扣减改为异步记账；新增与支付中心的对账补偿；大促期间对账周期 5 分钟</span><span>拍板人</span><span>张伟（项目经理）· 刘洋（业务负责人）知悉</span><span>理由</span><span>同步扣减在峰值下 P99 &gt; 800ms；支付中心可提供补偿接口</span><span>代价</span><span>增加对账任务约 3 人天；依赖支付中心新接口（→ R-019）</span><span>影响对象</span><span><span class="src">A-112</span> <span class="src">A-113</span> <span class="src">A-118</span> <span class="src">价值树 · 积分抵现</span></span></div>
+   </div>
+   <div class="b md">决策演变</div>
+   <div class="chain">
+    <div class="cnode"><div class="row"><span class="tag t-gray">11/08</span></div><div class="b" style="margin-top:6px">D-031 同步扣减</div><div class="muted">架构评审会</div></div>
+    <div class="arrow">→</div>
+    <div class="cnode"><div class="row"><span class="tag t-warn">11/21</span></div><div class="b" style="margin-top:6px">压测发现峰值超时</div><div class="muted">R-015 · 压测报告 v2</div></div>
+    <div class="arrow">→</div>
+    <div class="cnode" style="border-color:#9DB5FF;background:#F5F8FF"><div class="row"><span class="tag t-pri">11/27</span></div><div class="b" style="margin-top:6px">D-047 改方案 B</div><div class="muted">积分兑换方案评审</div></div>
+    <div class="arrow">→</div>
+    <div class="cnode"><div class="row"><span class="tag t-bad">12/02</span></div><div class="b" style="margin-top:6px">接口延迟 R-019</div><div class="muted">方案 B 的依赖风险</div></div>
+   </div>
+   <div class="b md">原始证据</div>
+   <div class="card pad col g10">
+    <div class="row g8"><span class="tag t-pri">会议转写</span><span class="sm muted grow">11/27 积分兑换方案评审 · 14:32–14:38</span><span class="btn ghost">播放录音片段</span></div>
+    <div class="quote"><b>张伟：</b>压测结果大家都看了，同步扣减扛不住大促，我们就定方案 B 吧，对账补偿那边王磊来对。<br><b>王磊：</b>可以，接口我们这边要排一下期，尽量下周给。</div>
+    <div class="row g8"><span class="tag t-pri">文档</span><span class="sm muted grow">压测报告 v2 · 第 4 页 · 表 3 峰值延迟</span><span class="btn ghost">打开</span></div>
+   </div>
+   <div class="card" style="padding:10px 14px;background:#FCFCFD"><div class="row g8 sm"><span class="muted">写入记录</span><span>11/27 15:12 PDH 抽取（隔离抽取器）→ 15:20 张伟确认 → 生效</span><div class="grow"></div><span class="muted">被引用 14 次 · 最近一次：今天 10:07 影响分析</span></div></div>
+  </div>
+ </div>
+</div>
+<div class="pin" style="left:12px;top:168px">1</div>
+<div class="pin" style="left:530px;top:436px">2</div>
+<div class="pin" style="left:1410px;top:156px">3</div>
+<div class="pin" style="left:563px;top:378px">4</div>
+<div class="pin" style="left:1410px;top:756px">5</div>
+<div class="legend"><span><i>1</i>记忆按类型组织，可用自然语言直接问</span><span><i>2</i>从邮件等渠道抽取、置信度不足的，先“待确认”，不直接生效</span><span><i>3</i>人可以纠正、调整可见范围，所有改动入审计</span><span><i>4</i>决策演变链：被取代的旧决策保留，不覆盖历史</span><span><i>5</i>证据回到原话与原文档，写入过程可追溯</span></div>
+</body></html>
