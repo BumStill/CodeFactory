@@ -1963,6 +1963,29 @@ pub fn start_runtime(app: tauri::AppHandle) {
             }
         });
         let sink = ChatWakeSink { app: app.clone() };
+        let queue_pool = pool.clone();
+        let queue_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            use futures_util::{stream, StreamExt};
+            if let Err(error) = crate::commands::queued_delivery::restore_interrupted_claims(&queue_pool).await {
+                tracing::warn!(%error, "queued dispatch restart recovery failed");
+            }
+            loop {
+                match crate::commands::queued_delivery::sessions_with_pending(&queue_pool).await {
+                    Ok(sessions) => stream::iter(sessions).for_each_concurrent(8, |session| {
+                        let db = &queue_pool;
+                        let app = queue_app.clone();
+                        async move {
+                            if let Err(error) = crate::commands::chat::deliver_queued_head(app, db, &session).await {
+                                tracing::warn!(%error, %session, "queued dispatch admission deferred");
+                            }
+                        }
+                    }).await,
+                    Err(error) => tracing::warn!(%error, "queued dispatch scan failed"),
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        });
         let patrol_pool = pool.clone();
         tauri::async_runtime::spawn(async move {
             loop {

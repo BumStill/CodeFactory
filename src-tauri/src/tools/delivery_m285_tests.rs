@@ -27,7 +27,7 @@ fn effective_ceiling_is_the_lower_authorized_and_requested_value() {
 fn draft_and_removed_arm_are_readable_revocations() {
     let draft =
         existing_pr_merge_refusal(true, true, false, DeliveryCeiling::ThroughMerge).unwrap();
-    assert!(draft.contains("草稿") && draft.contains("撤回"));
+    assert!(draft.contains("草稿") && draft.contains("未打 merge-queue: armed"));
     let removed =
         existing_pr_merge_refusal(false, true, false, DeliveryCeiling::ThroughMerge).unwrap();
     assert!(removed.contains("摘掉") && removed.contains("明确授权"));
@@ -230,7 +230,7 @@ exit /b 3
             .contains("--add-label"));
     }
     #[tokio::test]
-    async fn draft_revocation_persists_across_restart_until_new_authorization() {
+    async fn draft_snapshot_blocks_delivery_without_persisting_a_revocation() {
         let (d, _b, db, state) = setup().await;
         fs::write(state.with_extension("draft"), "true").unwrap();
         sqlx::query("INSERT INTO thin_delivery_refs VALUES('s','feature',101,'ThroughMerge')")
@@ -252,13 +252,17 @@ exit /b 3
         )
         .await
         .unwrap();
-        assert!(b.is_error && b.content.contains("撤回"), "{}", b.content);
+        assert!(b.is_error && b.content.contains("草稿"), "{}", b.content);
+        let log = fs::read_to_string(state.with_extension("log")).unwrap();
+        assert!(!log.contains("--add-label") && !log.contains("pr ready"));
+        assert!(!b.content.contains("已撤回"), "{}", b.content);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT delivery_authorized FROM sessions WHERE id='s'")
                 .fetch_one(&db)
                 .await
                 .unwrap(),
-            0
+            1,
+            "a draft snapshot is not evidence of a human converting the PR to draft"
         );
     }
     #[tokio::test]
