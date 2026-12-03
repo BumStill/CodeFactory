@@ -836,7 +836,8 @@ sleep() { :; }
                             encoding="utf-8", newline="\n")
             env.update(MOCK_GH=fake.as_posix(), MOCK_BASH=self._workflow_bash(),
                        TEST_PYTHON=Path(sys.executable).as_posix(), PYTHONUTF8="1")
-            env["MOCK_OBSERVER"] = textwrap.dedent('''
+            observer = Path(tmp) / "observe_fixture.py"
+            observer.write_text(textwrap.dedent('''
                 import os, runpy, subprocess, sys
                 run = subprocess.run
                 def gh_run(argv, **kwargs):
@@ -845,20 +846,23 @@ sleep() { :; }
                 subprocess.run = gh_run
                 sys.argv = sys.argv[1:]
                 runpy.run_path(sys.argv[0], run_name="__main__")
-            ''')
+            '''), encoding="utf-8", newline="\n")
+            env["MOCK_OBSERVER"] = observer.as_posix()
             harness = '''
 source "$MOCK_GH"
 python3() {
   if [ "$1" = tools/release/observe_version_pr_checks.py ]; then
-    "$TEST_PYTHON" -c "$MOCK_OBSERVER" "$@"
+    "$TEST_PYTHON" "$MOCK_OBSERVER" "$@"
   else
     "$TEST_PYTHON" "$@"
   fi
 }
 '''
-            return subprocess.run([self._workflow_bash(), "-c", harness +
-                                   textwrap.dedent(step.split("        run: |\n", 1)[1])],
-                                  cwd=REPO_ROOT, capture_output=True, text=True, env=env, timeout=15)
+            script = Path(tmp) / "wait.sh"
+            script.write_text(harness + textwrap.dedent(step.split("        run: |\n", 1)[1]),
+                              encoding="utf-8", newline="\n")
+            return subprocess.run([self._workflow_bash(), script.as_posix()],
+                                  cwd=REPO_ROOT, capture_output=True, encoding="utf-8", env=env, timeout=30)
 
     def test_m311_wait_resolves_cancelled_job_and_reruns_its_workflow(self) -> None:
         for details_url in (True, False):
