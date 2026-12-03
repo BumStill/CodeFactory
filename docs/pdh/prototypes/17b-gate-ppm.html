@@ -1,0 +1,96 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>里程碑评审</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.pg{display:grid;grid-template-columns:1fr 390px}
+.rec{padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+.fld{display:grid;grid-template-columns:84px 1fr;row-gap:8px;column-gap:10px;font-size:12.5px}
+.fld>span:nth-child(odd){color:var(--muted)}
+table.o{width:100%;border-collapse:collapse;font-size:12px}
+.o th{text-align:left;font-size:11px;color:var(--muted);font-weight:600;padding:6px;background:#F9FAFB;border-bottom:1px solid var(--line)}
+.o td{padding:7px 6px;border-bottom:1px solid var(--line2);vertical-align:top}
+.ext{border:1px dashed #B9A8FF;background:#FAF8FF;border-radius:12px;padding:10px 14px}
+.ext .eg{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}
+.ext .eg div{font-size:11px;color:var(--muted)}
+.ext .eg b{display:block;font-size:13.5px;color:var(--ink);margin-top:2px;white-space:nowrap}
+.outs{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.outs div{border:1px solid var(--line);border-radius:8px;padding:6px 4px;font-size:11.5px;text-align:center;color:var(--ink2);background:#fff}
+.vt{display:flex;align-items:center;gap:8px;padding:6px 0;border-bottom:1px solid var(--line2);font-size:12.5px}
+.pp{padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.tl{display:flex;flex-direction:column;gap:0}
+.tl .s{display:flex;gap:10px;font-size:12px;padding:5px 0}
+.tl .s i{font-style:normal;width:46px;color:var(--muted);flex:none}
+.adr{border:1px solid var(--line);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:3px;font-size:12px;background:#fff}
+.adr.old{background:#F9FAFB;color:var(--muted)}
+.adr.old b{text-decoration:line-through;color:var(--muted)}
+</style></head><body style="width:1027px">
+<div class="shot-title"><b>原型 17b · 关键决策 · PPM</b>里程碑记录逐条对照准入标准与证据；本阶段的技术决策一并列出，结论由评审人作出</div>
+<div style="display:flex;gap:18px;align-items:flex-start"><div style="position: relative; width: 979px; flex: 0 0 auto;">
+  <div class="lab"><span class="chan" style="background:#14213D">PPM</span>计划 › 里程碑 › 灰度准入 · 右侧为 PDH 面板</div>
+  <div class="app">
+   <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span class="on">计划</span><span>风险</span><span>变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab">✦ PDH 数字人</span></div></div>
+   <div class="pg">
+    <div class="rec">
+     <div class="row g8"><span class="xs muted">里程碑 /</span><b class="lg">M3 灰度准入评审</b><span class="tag t-warn">评审待开</span></div>
+     <div class="row g6"><span class="native">PPM 原生里程碑</span><span class="pdhmark">准入核对由 PDH 维护</span></div>
+     <div class="card" style="padding:12px 14px"><div class="fld">
+      <span>评审时间</span><span>12/16 周三 10:00 · 评审材料 12/11 已发出</span>
+      <span>评审人</span><span>刘洋（业务负责人，最终决定）· 张伟 · 何峰 · 赵敏</span>
+      <span>决策问题</span><span>是否在 12/16 向 5% 会员开放积分抵现灰度</span>
+      <span>准入标准</span><span>11/27 方案评审时确认，本阶段内不改 <span class="src">D-047 会议纪要</span></span>
+     </div></div>
+     <div class="card" style="padding:4px 10px 6px">
+      <table class="o"><tbody>
+       <tr><th style="width:150px">准入标准</th><th>当前证据</th><th style="width:66px">状态</th><th style="width:52px">负责人</th></tr>
+       <tr><td>功能完成</td><td>31 / 33，剩余 2 项不在灰度范围 <span class="src">PPM 迭代 4</span></td><td><span class="tag t-ok">达标</span></td><td>张伟</td></tr>
+       <tr><td>性能 P99 ≤ 300 ms</td><td>210 ms <span class="src">压测报告 v3</span></td><td><span class="tag t-ok">达标</span></td><td>何峰</td></tr>
+       <tr><td>安全扫描无高危</td><td>0 高危、2 中危已排期 <span class="src">扫描 12/09</span></td><td><span class="tag t-ok">达标</span></td><td>何峰</td></tr>
+       <tr><td>回滚预案已评审</td><td>12/08 评审通过 <span class="src">文档库</span></td><td><span class="tag t-ok">达标</span></td><td>孙杰</td></tr>
+       <tr><td>支付接口联调通过</td><td>12/10 通过，含退款回调 <span class="src">联调记录</span></td><td><span class="tag t-ok">达标</span></td><td>李娜</td></tr>
+       <tr><td>回归覆盖率 ≥ 80%</td><td>78%，差对账异常分支 <span class="src">CodeHub 12/11</span></td><td><span class="tag t-bad">未达标</span></td><td>赵敏</td></tr>
+       <tr style="border:none"><td>对账连续 3 天零差错</td><td>12/09–12/11 零差错 <span class="src">对账日报</span></td><td><span class="tag t-ok">达标</span></td><td>孙杰</td></tr>
+      </tbody></table>
+     </div>
+     <div class="ext">
+      <div class="row g6"><b class="sm grow">PDH 扩展字段</b><span class="pdhmark">由 PDH 写入 · 只读 · 12/11 18:00 更新</span></div>
+      <div class="eg"><div>准入达标<b>6 / 7</b>1 项未达标</div><div>上线日 P85<b>12/19</b>基线 12/18</div><div>价值影响<b>无</b>灰度范围不变</div><div>相关决策<b>3 条</b>D-047 · D-052 · D-053</div></div>
+     </div>
+     <div class="card" style="padding:12px 14px">
+      <div class="row g6" style="margin-bottom:8px"><b class="sm grow">评审结论</b><span class="native">PPM 原生 · 由评审人填写</span></div>
+      <div class="outs"><div>通过</div><div>带条件通过</div><div>暂缓</div><div>返工</div><div>终止</div></div>
+      <span class="xs muted" style="display:block;margin-top:8px">PDH 不预填结论；会后把结论和附加条件写入决策日志，条件建成任务跟踪到关闭</span>
+     </div>
+    </div>
+    <div class="pdh-panel">
+     <div class="ph"><div class="pdh-av" style="width:24px;height:24px;font-size:11px">P</div><b class="grow">PDH · 评审准备</b><span class="tag t-gray">剧本：里程碑评审</span></div>
+     <div class="pp">
+      <div>
+       <b class="sm">准备进度</b>
+       <div class="tl" style="margin-top:4px">
+        <div class="s"><i>12/04</i><span>提前核对：4 项达标、2 项缺口、1 项待数据；缺口已私聊责任人</span></div>
+        <div class="s"><i>12/10</i><span>支付联调通过，状态自动更新</span></div>
+        <div class="s"><i>12/11</i><span>评审材料发给 4 位评审人，含证据链接</span></div>
+        <div class="s"><i>12/16</i><span>会上陈述证据，记录各方意见</span></div>
+       </div>
+      </div>
+      <div class="divider"></div>
+      <div class="col g6">
+       <b class="sm">未达标项 · 供评审人参考</b>
+       <span class="sm">回归覆盖率 78%：差的是对账异常分支。赵敏建议补齐前灰度范围不含“退款后再抵现”路径。</span>
+       <span class="xs muted">这是赵敏的建议，不是 PDH 的结论</span>
+      </div>
+      <div class="divider"></div>
+      <div class="col g8">
+       <b class="sm">本阶段相关技术决策</b>
+       <div class="adr"><div class="row g6"><b class="grow">D-052 对账补偿改为消息驱动 + 每日兜底</b><span class="tag t-ok">生效</span></div><span class="xs muted">12/03 何峰 · 影响对账模块、A-118</span></div>
+       <div class="adr old"><div class="row g6"><b class="grow">D-049 对账补偿定时批处理</b><span class="tag t-gray">已取代</span></div><span class="xs">被 D-052 取代 · 原因：高峰期延迟超 5 分钟</span></div>
+       <div class="adr"><div class="row g6"><b class="grow">D-053 灰度按会员尾号分流 5%</b><span class="tag t-ok">生效</span></div><span class="xs muted">12/09 何峰、刘洋 · 影响灰度方案</span></div>
+      </div>
+     </div>
+    </div>
+   </div>
+  </div>
+ <div class="pin" style="left: -11px; top: 150px;">1</div><div class="pin" style="left: -11px; top: 300px;">2</div><div class="pin" style="left: -11px; top: 620px;">3</div><div class="pin" style="left: 968px; top: 110px;">4</div><div class="pin" style="left: 968px; top: 470px;">5</div></div></div>
+<div class="legend"><span><i>1</i>评审先写清决策问题和决策人，标准在阶段开始前确认</span><span><i>2</i>每条准入标准对应证据和负责人，状态随数据自动更新</span><span><i>3</i>五种结论由评审人选择，PDH 不预填</span><span><i>4</i>按剧本提前核对、发材料，会上只陈述证据</span><span><i>5</i>技术决策带状态与取代关系，评审人一眼看到本阶段改了什么</span></div>
+</body></html>
