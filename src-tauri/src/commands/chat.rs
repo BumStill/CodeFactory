@@ -3638,9 +3638,28 @@ pub(crate) async fn deliver_queued_head(
     session_id: &str,
 ) -> Result<(), AppError> {
     use tauri::Manager;
-    use super::queued_delivery as queue;
     let state = app.state::<AppState>();
-    if state.chat_cancels.lock().await.contains_key(session_id) {
+    let busy = state.chat_cancels.lock().await.contains_key(session_id);
+    consume_queued_head(db, session_id, busy, |row| {
+        Box::pin(send_message_with_origin(
+            app.clone(), session_id.to_owned(), row.content, Some(row.root_turn_id),
+            crate::agent::objective::TurnOrigin::User, state, app.state::<Arc<McpManager>>(),
+        ))
+    }).await
+}
+
+async fn consume_queued_head<F, Fut>(
+    db: &sqlx::SqlitePool,
+    session_id: &str,
+    busy: bool,
+    send: F,
+) -> Result<(), AppError>
+where
+    F: FnOnce(super::queued_delivery::QueuedDispatchMessage) -> Fut,
+    Fut: std::future::Future<Output = Result<(), AppError>>,
+{
+    use super::queued_delivery as queue;
+    if busy {
         return Ok(());
     }
     let Some(row) = queue::claim_next_background(db, session_id).await? else { return Ok(()); };
@@ -3650,10 +3669,7 @@ pub(crate) async fn deliver_queued_head(
         queue::mark_failed(db, session_id, &row.id, "session was deleted before delivery").await?;
         return Ok(());
     }
-    let result = Box::pin(send_message_with_origin(
-        app.clone(), session_id.to_owned(), row.content.clone(), Some(row.root_turn_id.clone()),
-        crate::agent::objective::TurnOrigin::User, state, app.state::<Arc<McpManager>>(),
-    )).await;
+    let result = send(row.clone()).await;
     // Admission marks the row delivered in the same transaction as the user
     // turn. Releasing a claim after that point is a no-op.
     queue::release_claim(db, &row).await?;
@@ -6670,10 +6686,16 @@ mod tests {
         pool.close().await;
         let pool = crate::storage::db::connect_startup(&url).await.unwrap();
         queue::restore_interrupted_claims(&pool).await.unwrap();
-        let row = queue::claim_next(&pool, session).await.unwrap().unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(30), admit_persisted_chat_turn_with_origin(
-            &pool, &crate::ChatRunControl::pending(), session, Some(&row.root_turn_id), &row.content, TurnOrigin::User,
-        )).await.unwrap().unwrap();
+        let busy = true;
+        consume_queued_head(&pool, session, busy, |_| async { panic!("an active turn must retain the queue head") }).await.unwrap();
+        assert_eq!(queue::status_of(&pool, session, &row.id).await.unwrap().unwrap().attempts, 1);
+        tokio::time::timeout(std::time::Duration::from_secs(30), consume_queued_head(&pool, session, false, |row| {
+            let pool = &pool;
+            async move {
+                admit_persisted_chat_turn_with_origin(pool, &crate::ChatRunControl::pending(), session, Some(&row.root_turn_id), &row.content, TurnOrigin::User).await?;
+                Ok(())
+            }
+        })).await.unwrap().unwrap();
         assert_eq!(queue::status_of(&pool, session, &row.id).await.unwrap().unwrap().status, "delivered");
         let messages: Vec<String> = sqlx::query_scalar("SELECT content FROM messages WHERE session_id=? AND role='user'").bind(session).fetch_all(&pool).await.unwrap();
         assert_eq!(messages, [row.content]);
