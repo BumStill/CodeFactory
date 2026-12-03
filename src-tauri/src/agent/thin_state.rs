@@ -705,43 +705,17 @@ pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinSt
         }
     }
     let at = now();
-    let has_revision: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM pragma_table_info('objectives') WHERE name='revision'",
-    ).fetch_one(db).await?;
-    let has_events: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='objective_events'",
-    ).fetch_one(db).await?;
-    if has_revision == 0 || has_events == 0 {
-        sqlx::query(
-            "UPDATE objectives SET status='legacy_orphan',
-               failure_code=NULL,failure_signature=NULL,remediation_id=NULL,
-               next_observation_at=NULL,completed_at=?,updated_at=?
-             WHERE id=? AND status NOT IN ('completed','cancelled','legacy_orphan')",
-        ).bind(at).bind(at).bind(objective_id).execute(db).await?;
-        return Ok(());
-    }
     let mut tx = crate::storage::db::begin_write(db).await?;
-    let changed = sqlx::query(
-        // `legacy_orphan` is the only terminal status that claims no legacy
-        // completion evidence. The four-state row above is the actual outcome.
-        "UPDATE objectives SET status='legacy_orphan', revision=revision+1,
-           failure_code=NULL, failure_signature=NULL, remediation_id=NULL,
-           next_observation_at=NULL, completed_at=?, updated_at=?
-         WHERE id=? AND status NOT IN ('completed','cancelled','legacy_orphan')",
-    ).bind(at).bind(at).bind(objective_id).execute(&mut *tx).await?;
-    if changed.rows_affected() == 1 {
-        let detail = serde_json::json!({
-            "actor": "thin_state",
-            "reason": state.reason.as_deref().unwrap_or("thin_session_ended"),
-        }).to_string();
+    super::objective::transition_objective_in_tx(
+        &mut tx, objective_id, "thin_state",
+        state.reason.as_deref().unwrap_or("thin_session_ended"), at,
         sqlx::query(
-            "INSERT INTO objective_events
-             (id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
-             SELECT ?,id,revision,'status_transition',status,decision_type,domain,NULL,?,?
-               FROM objectives WHERE id=?",
-        ).bind(uuid::Uuid::new_v4().to_string()).bind(detail).bind(at).bind(objective_id)
-         .execute(&mut *tx).await?;
-    }
+            "UPDATE objectives SET status=?, revision=revision+1,
+               failure_code=NULL, failure_signature=NULL, remediation_id=NULL,
+               next_observation_at=NULL, completed_at=?, updated_at=?
+             WHERE id=? AND status NOT IN ('completed','cancelled','legacy_orphan')",
+        ).bind(super::objective::ObjectiveStatus::LegacyOrphan.as_str()).bind(at).bind(at).bind(objective_id),
+    ).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -749,6 +723,30 @@ pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinSt
 #[cfg(test)]
 mod settle_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn m306b_thin_terminal_event_records_previous_status_and_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("m306b.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m306b','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,kind,session_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES ('m306b-objective','informational','m306b','active','continue','chat','informational_answer',1,1)").execute(&db).await.unwrap();
+        let ended = ThinState::ended("synthetic completion", "synthetic receipt");
+        sqlx::query("CREATE TRIGGER m306b_reject_event BEFORE INSERT ON objective_events BEGIN SELECT RAISE(ABORT, 'synthetic event write failure'); END").execute(&db).await.unwrap();
+        assert!(close_objective(&db, "m306b-objective", &ended).await.is_err());
+        let before: (String, i64) = sqlx::query_as("SELECT status,revision FROM objectives WHERE id='m306b-objective'").fetch_one(&db).await.unwrap();
+        assert_eq!(before.0, "active");
+        sqlx::query("DROP TRIGGER m306b_reject_event").execute(&db).await.unwrap();
+        close_objective(&db, "m306b-objective", &ended).await.unwrap();
+        close_objective(&db, "m306b-objective", &ended).await.unwrap();
+        let events: Vec<(String, String, i64, String)> = sqlx::query_as("SELECT event_type,status,revision,detail_json FROM objective_events WHERE objective_id='m306b-objective'").fetch_all(&db).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!((&*events[0].0, &*events[0].1, events[0].2), ("status_transition", "legacy_orphan", before.1 + 1));
+        let detail: serde_json::Value = serde_json::from_str(&events[0].3).unwrap();
+        assert_eq!(detail["actor"], "thin_state");
+        assert_eq!(detail["reason"], "synthetic completion");
+        assert_eq!(detail["previous_status"], "active");
+    }
 
     #[tokio::test]
     async fn m231_uncovered_wait_is_rejected_and_contention_is_bounded() {
@@ -980,7 +978,12 @@ mod settle_tests {
 
     #[tokio::test]
     async fn thin_final_settlement_writes_only_the_four_state_authority() {
-        let db = db().await;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("thin-final.sqlite").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('s-1','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES ('o-1','informational','s-1','root-1','active','continue','chat','informational_answer',1,1)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,status,phase,revision,started_at,updated_at) VALUES ('root-1','s-1','o-1','working','working',1,1,1)").execute(&db).await.unwrap();
         let state = settle_final(&db, "s-1", "root-1", None).await.unwrap();
         assert_eq!(state.state, SessionState::Ended);
         close_objective(&db, "o-1", &state).await.unwrap();
