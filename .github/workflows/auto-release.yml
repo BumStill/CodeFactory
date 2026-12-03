@@ -616,7 +616,11 @@ jobs:
                   echo "::warning::$CHECK infrastructure retry $((USED + 1))/$MAX_INFRA_RETRIES: $REASON"
                 done
                 INFRA_RETRIES=$((INFRA_RETRIES + 1))
-                echo "::warning::$REASON -- rerunning affected workflow runs instead of failing the release"
+                if jq -e '.cancelled_run_ids | length > 0' <<< "$OBSERVATION" >/dev/null; then
+                  echo "::warning::$REASON -- rerunning affected workflow runs instead of failing the release"
+                else
+                  echo "::warning::$REASON -- rerunning failed jobs instead of failing the release"
+                fi
                 for RUN_ID in $(jq -r '.retry_run_ids[]' <<< "$DECISION_JSON"); do
                   RERUN_ARGS=(--failed)
                   if jq -e --argjson id "$RUN_ID" '.cancelled_run_ids | index($id) != null' \
