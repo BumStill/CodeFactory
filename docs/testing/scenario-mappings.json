@@ -90,6 +90,16 @@
     { "pattern": "src-tauri/src/agent/attachments.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/agent/model_transport.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/objective.rs", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/migrations/0028_objective_continuation_wakes.sql", "scenario_id": "HLT-001" }
+    { "pattern": "src-tauri/crates/cloud-node/Cargo.toml", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/cloud-node/src/executor.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/cloud-node/src/gateway.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/cloud-node/src/lib.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/cloud-node/src/main.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/cloud-node/src/router.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/migrations/0028_objective_continuation_wakes.sql", "scenario_id": "HLT-001" },
+    { "pattern": "scripts/verify-windows-real-app-gui.mjs", "scenario_id": "UI-007" },
+    { "pattern": "scripts/verify-windows-real-app-gui.mjs", "scenario_id": "HLT-001" },
+    { "pattern": "src/acceptance/windowsRealAppGui.tsx", "scenario_id": "UI-007" },
+    { "pattern": "src/acceptance/windowsRealAppGui.tsx", "scenario_id": "HLT-001" }
   ]
 }
