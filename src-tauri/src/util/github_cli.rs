@@ -91,31 +91,15 @@ fn gh_command() -> Command {
     command
 }
 
-/// Remaining core API quota for the authenticated user, or `None` when it
-/// cannot be read.
-///
-/// `/rate_limit` is explicitly exempt from GitHub's own rate limit, so asking
-/// costs nothing. Best-effort: not knowing must never fail or slow the command
-/// the caller actually wanted to run.
-pub fn read_core_quota() -> Option<(u32, u32)> {
-    admit("shell_quota_probe", true).ok()?;
-    let out = gh_command()
-        .args([
-            "api",
-            "rate_limit",
-            "--jq",
-            ".resources.core.remaining,.resources.core.limit",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
-    let remaining = lines.next()?.trim().parse().ok()?;
-    let limit = lines.next()?.trim().parse().ok()?;
-    Some((remaining, limit))
+/// Last quota snapshot from the delivery observer. Shell audit never spawns
+/// a second GitHub CLI process, including when no snapshot is available.
+pub fn cached_quota() -> Option<(u32, u32)> {
+    quota_for_footer(crate::agent::delivery::github_api_budget::rate_limit_snapshot())
+}
+
+fn quota_for_footer(snapshot: Option<crate::agent::delivery::github_api_budget::RateLimitSnapshot>) -> Option<(u32, u32)> {
+    let snapshot = snapshot?;
+    Some((snapshot.remaining.try_into().ok()?, snapshot.limit.try_into().ok()?))
 }
 
 fn parse_token(success: bool, stdout: &[u8]) -> Option<String> {
@@ -155,6 +139,12 @@ pub fn auth_status(hostname: &str) -> GithubCliAuthStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m315_shell_quota_footer_does_not_probe_when_no_snapshot_exists() {
+        assert_eq!(quota_for_footer(None), None);
+        assert_eq!(quota_for_footer(Some(crate::agent::delivery::github_api_budget::RateLimitSnapshot { remaining: 487, limit: 5000 })), Some((487, 5000)));
+    }
 
     #[test]
     fn m315_batch_is_reserved_atomically() {
