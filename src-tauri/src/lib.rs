@@ -259,9 +259,6 @@ mod trajectory;
 mod util;
 
 #[doc(hidden)]
-pub use util::github_cli_shell::launcher_exit_code as github_cli_launcher_exit_code;
-
-#[doc(hidden)]
 pub fn m315_test_shell_gate(app: &std::path::Path, cli: &std::path::Path) -> std::io::Result<util::github_cli_shell::ShellGate> {
     util::github_cli_shell::ShellGate::new(app, cli)
 }
@@ -2340,6 +2337,10 @@ pub fn run() {
     // context line on purpose: `tests/test_desktop_isolation_contract.py`
     // requires the context macro call to open `run()`.
     crate::std_stream_guard::install();
+    // Standalone shell launchers exit before initializing the desktop.
+    if let Some(code) = util::github_cli_shell::launcher_exit_code() {
+        std::process::exit(code);
+    }
     // U34: the local-only dispatch client entry. `src-tauri/src/main.rs` is the
     // E2E-001 trust root and an ordinary PR must keep it byte-identical, so the
     // client is resolved here — the entry the frozen main falls through to —
