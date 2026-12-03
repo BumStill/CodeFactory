@@ -6,6 +6,62 @@
 //! logged or copied into application settings.
 
 use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const WINDOW: Duration = Duration::from_secs(3600);
+const TOTAL_LIMIT: usize = 280;
+const BACKGROUND_LIMIT: usize = 120;
+
+#[derive(Default)]
+struct Budget {
+    calls: VecDeque<(Instant, &'static str, bool)>,
+    totals: HashMap<&'static str, u64>,
+    last_warning: HashMap<&'static str, Instant>,
+}
+
+impl Budget {
+    fn admit(&mut self, now: Instant, caller: &'static str, critical: bool, scarce: bool) -> Result<u64, &'static str> {
+        while self.calls.front().is_some_and(|(at, _, _)| now.saturating_duration_since(*at) >= WINDOW) {
+            self.calls.pop_front();
+        }
+        if !critical && scarce { return Err("GitHub quota reserved for delivery (remaining < 500)"); }
+        if self.calls.len() >= TOTAL_LIMIT { return Err("GitHub CLI hourly budget exhausted"); }
+        if !critical && self.calls.iter().filter(|(_, _, critical)| !critical).count() >= BACKGROUND_LIMIT {
+            return Err("GitHub CLI background budget exhausted");
+        }
+        self.calls.push_back((now, caller, critical));
+        let count = self.totals.entry(caller).or_default();
+        *count += 1;
+        Ok(*count)
+    }
+}
+
+/// Reserve immediately before executing a managed GitHub CLI invocation.
+/// Never log args: they may contain credentials or unpublished data.
+pub(crate) fn admit(caller: &'static str, critical: bool) -> Result<(), String> {
+    static BUDGET: OnceLock<Mutex<Budget>> = OnceLock::new();
+    let scarce = crate::agent::delivery::github_api_budget::rate_limit_snapshot()
+        .is_some_and(|snapshot| snapshot.remaining < 500);
+    let mut budget = BUDGET.get_or_init(|| Mutex::new(Budget::default())).lock()
+        .map_err(|_| "GitHub CLI budget unavailable".to_owned())?;
+    let now = Instant::now();
+    match budget.admit(now, caller, critical, scarce) {
+        Ok(caller_total) => {
+            tracing::info!(target: "github_cli_budget", caller, caller_total, hourly_total=budget.calls.len(), "GitHub CLI admitted");
+            Ok(())
+        }
+        Err(reason) => {
+            if budget.last_warning.get(caller).is_none_or(|at| now.duration_since(*at) >= Duration::from_secs(60)) {
+                budget.last_warning.insert(caller, now);
+                tracing::warn!(target: "github_cli_budget", caller, reason, "GitHub CLI deferred");
+            }
+            Err(reason.into())
+        }
+    }
+}
+
 use std::process::Command;
 
 use crate::util::command_env;
@@ -30,6 +86,7 @@ fn gh_command() -> Command {
 /// costs nothing. Best-effort: not knowing must never fail or slow the command
 /// the caller actually wanted to run.
 pub fn read_core_quota() -> Option<(u32, u32)> {
+    admit("shell_quota_probe", true).ok()?;
     let out = gh_command()
         .args([
             "api",
@@ -62,6 +119,7 @@ fn parse_token(success: bool, stdout: &[u8]) -> Option<String> {
 /// Deliberately returns only `Option`: callers must never include command
 /// output in an error because stdout contains the secret.
 pub fn auth_token(hostname: &str) -> Option<String> {
+    admit("github_auth_token", true).ok()?;
     let output = gh_command()
         .args(["auth", "token", "--hostname", hostname])
         .output()
@@ -70,7 +128,7 @@ pub fn auth_token(hostname: &str) -> Option<String> {
 }
 
 pub fn auth_status(hostname: &str) -> GithubCliAuthStatus {
-    let installed = gh_command()
+    let installed = admit("github_auth_status", false).is_ok() && gh_command()
         .arg("--version")
         .output()
         .map(|output| output.status.success())
@@ -85,6 +143,25 @@ pub fn auth_status(hostname: &str) -> GithubCliAuthStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m315_budget_reserves_capacity_and_recovers_after_the_window() {
+        let now = Instant::now();
+        let mut budget = Budget::default();
+        let mut executed = 0;
+        let mut run = |budget: &mut Budget, at, critical, scarce| {
+            if budget.admit(at, if critical { "delivery" } else { "poll" }, critical, scarce).is_ok() {
+                executed += 1;
+            }
+        };
+        run(&mut budget, now, false, true);
+        for _ in 0..150 { run(&mut budget, now, false, false); }
+        assert_eq!(budget.totals.get("poll"), Some(&120));
+        for _ in 0..200 { run(&mut budget, now, true, true); }
+        assert_eq!(budget.totals.get("delivery"), Some(&160));
+        run(&mut budget, now + WINDOW, false, false);
+        assert_eq!(executed, 281);
+    }
 
     #[test]
     fn token_parser_requires_success_and_non_empty_output() {

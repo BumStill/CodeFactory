@@ -335,6 +335,7 @@ impl CanonicalPrObserver for RemoteCanonicalPrObserver {
         if crate::agent::delivery::gh_remote_for(root).is_none() {
             return Ok(Vec::new());
         }
+        crate::util::github_cli::admit("workspace_merged_heads", false).map_err(anyhow::Error::msg)?;
         let mut command = tokio::process::Command::new("gh").no_window();
         command.current_dir(external_path(root)).kill_on_drop(true)
             .args(["pr", "list", "--state", "merged", "--head", branch,

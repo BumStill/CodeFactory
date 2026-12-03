@@ -8732,7 +8732,7 @@ fn gh_auth_status_for_host(bin: &str, hostname: &str) -> bool {
     github_api_budget::record_gh_call(
         github_api_budget::CALLER_AUTH_PROBE,
     );
-    dev_command(bin)
+    crate::util::github_cli::admit("delivery_auth_probe", false).is_ok() && dev_command(bin)
         .args(["auth", "status", "--hostname", hostname])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -9321,7 +9321,7 @@ impl GhCliRemote {
         if numbers.is_empty() {
             return Ok(out);
         }
-        let raw = self.gh(&[
+        let raw = self.gh_with_budget(&[
             "pr".into(),
             "list".into(),
             "-R".into(),
@@ -9332,7 +9332,7 @@ impl GhCliRemote {
             "200".into(),
             "--json".into(),
             "number,state,isDraft,headRefOid,mergeCommit,autoMergeRequest,labels".into(),
-        ])?;
+        ], "workspace_pr_batch", false)?;
         let value: serde_json::Value = serde_json::from_str(&raw)
             .map_err(|error| format!("gh pr list returned non-JSON: {error}"))?;
         let rows = value
@@ -9449,7 +9449,7 @@ impl GhCliRemote {
     pub(crate) fn observed_rate_limit(
         &self,
     ) -> Option<github_api_budget::RateLimitSnapshot> {
-        let raw = self.gh(&["api".into(), "rate_limit".into()]).ok()?;
+        let raw = self.gh_with_budget(&["api".into(), "rate_limit".into()], "quota_refresh", true).ok()?;
         github_api_budget::parse_rate_limit(&raw)
     }
 }
@@ -9505,8 +9505,15 @@ pub fn gh_remote_for(cwd: &Path) -> Option<GhCliRemote> {
 
 impl GhCliRemote {
     fn gh(&self, args: &[String]) -> Result<String, String> {
+        self.gh_with_budget(args, "delivery", true)
+    }
+
+    fn gh_with_budget(&self, args: &[String], caller: &'static str, critical: bool) -> Result<String, String> {
         let step = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
-        let operation = || bounded_delivery_output(dev_command("gh").current_dir(&self.cwd).args(args));
+        let operation = || {
+            crate::util::github_cli::admit(caller, critical)?;
+            bounded_delivery_output(dev_command("gh").current_dir(&self.cwd).args(args))
+        };
         // Creation is reconciled by open_or_get_pr before redispatch. Never
         // blindly replay an ambiguous external mutation here.
         if args.get(1).is_some_and(|arg| matches!(arg.as_str(), "view" | "list" | "status")) || args.first().is_some_and(|arg| arg == "api") && !args.iter().any(|arg| arg == "--method" || arg == "-X" || arg == "-f" || arg == "-F") {
@@ -10819,7 +10826,7 @@ pub struct GithubRemote {
 }
 
 /// Extract `owner/name` from a GitHub remote URL (https or ssh).
-fn parse_owner_repo(url: &str) -> Option<String> {
+pub(crate) fn parse_owner_repo(url: &str) -> Option<String> {
     let host = remote_host(url)?;
     if classify_forge(url) != ForgeFamily::Github {
         return None;
@@ -12501,6 +12508,11 @@ pub(crate) mod github_api_budget {
         let core = value.get("resources").and_then(|v| v.get("core"))?;
         let remaining = core.get("remaining").and_then(|v| v.as_i64())?;
         let limit = core.get("limit").and_then(|v| v.as_i64())?;
+        let graphql = value.pointer("/resources/graphql");
+        let graphql_remaining = graphql.and_then(|v| v.get("remaining")).and_then(|v| v.as_i64());
+        if let (Some(resource), Some(left)) = (graphql, graphql_remaining.filter(|left| *left < remaining)) {
+            return Some(RateLimitSnapshot { remaining: left, limit: resource.get("limit")?.as_i64()? });
+        }
         Some(RateLimitSnapshot { remaining, limit })
     }
 

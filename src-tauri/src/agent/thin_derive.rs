@@ -370,6 +370,7 @@ fn reserve_external_call() -> bool {
 
 fn observe_command(cwd: &str, args: &[&str]) -> Option<String> {
     if !reserve_external_call() { return None; }
+    crate::util::github_cli::admit("thin_pr_observer", false).ok()?;
     super::delivery::bounded_delivery_output(super::delivery::dev_command("gh").current_dir(cwd).args(args)).ok()
 }
 
@@ -641,6 +642,13 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
             Some((pr, released))
         }).await.ok().flatten();
         if let Some((pr, released)) = observed {
+            if pr["state"] == "MERGED" {
+                if let Some(sha) = pr["mergeCommit"]["oid"].as_str().filter(|sha| valid_merge_sha(sha)) {
+                    ensure_closeout_storage(db).await?;
+                    sqlx::query("INSERT OR IGNORE INTO thin_session_merge_commits VALUES (?,?,?)")
+                        .bind(session).bind(number).bind(sha).execute(db).await?;
+                }
+            }
             apply_pr_observation(db, session, number, &ceiling, &pr, released).await?;
         }
     }
@@ -1148,17 +1156,71 @@ pub(crate) async fn denial_continuation(
     .await
 }
 
-/// M259：结束原因只写当场查到的事实。查得到的写结果，查不到的写「未核验」和原因；
-/// 不再用固定的「未核验项」清单，因为那会把已经做完的收尾说成没做。
+/// Durable receipt keyed to the current merge, not just to the session.
+async fn stored_closeout_reason(db: &SqlitePool, session: &str) -> sqlx::Result<Option<String>> {
+    if !has_table(db, "thin_closeout_results").await? { return Ok(None); }
+    sqlx::query_scalar("SELECT r.reason FROM thin_closeout_results r JOIN thin_external_observations o ON o.session_id=r.session_id AND o.pr_number=r.pr_number AND o.merged_at=r.merged_at WHERE r.session_id=?")
+        .bind(session).fetch_optional(db).await
+}
+
+async fn ensure_closeout_storage(db: &SqlitePool) -> sqlx::Result<()> {
+    sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_closeout_results(session_id TEXT NOT NULL, pr_number INTEGER NOT NULL, merged_at INTEGER NOT NULL, reason TEXT NOT NULL, PRIMARY KEY(session_id,pr_number,merged_at));
+        CREATE TABLE IF NOT EXISTS thin_merge_commits(repo TEXT NOT NULL, pr_number INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(repo,pr_number));
+        CREATE TABLE IF NOT EXISTS thin_session_merge_commits(session_id TEXT NOT NULL, pr_number INTEGER NOT NULL, sha TEXT NOT NULL, PRIMARY KEY(session_id,pr_number));")
+        .execute(db).await?;
+    Ok(())
+}
+
+/// Explicit settlement only. Status projection consumes the durable receipt.
 pub(crate) async fn closeout_result(db: &SqlitePool, session: &str, reason: &str) -> String {
+    settle_closeout_result(db, session, reason).await.unwrap_or_else(|error| format!("{reason}；收尾未核验：{error}。"))
+}
+
+async fn settle_closeout_result(db: &SqlitePool, session: &str, reason: &str) -> anyhow::Result<String> {
+    static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LANE.lock().await;
+    ensure_closeout_storage(db).await?;
+    if let Some(stored) = stored_closeout_reason(db, session).await? { return Ok(stored); }
+    let identity: Option<(i64, i64)> = if has_column(db, "thin_external_observations", "merged_at").await? {
+        sqlx::query_as("SELECT pr_number,merged_at FROM thin_external_observations WHERE session_id=? AND merged_at IS NOT NULL")
+            .bind(session).fetch_optional(db).await?
+    } else { None };
     let facts = match closeout_target(db, session).await {
         Ok(Some(target)) => {
+            let repo = closeout_git(&target.root, &["config", "--get", &format!("remote.{}.url", target.remote)])
+                .ok().and_then(|url| {
+                    Some(format!("{}/{}", super::delivery::remote_host(&url)?, super::delivery::parse_owner_repo(&url)?))
+                });
+            let observed: Option<String> = sqlx::query_scalar("SELECT sha FROM thin_session_merge_commits WHERE session_id=? AND pr_number=?")
+                .bind(session).bind(target.pr_number).fetch_optional(db).await?;
+            let mut commit = observed.clone().ok_or_else(|| "数据库中没有真实合并提交编号".to_owned());
+            if let Some(repo) = repo {
+                let repo = repo.to_ascii_lowercase();
+                let known: Option<String> = sqlx::query_scalar("SELECT sha FROM thin_merge_commits WHERE repo=? AND pr_number=?")
+                    .bind(&repo).bind(target.pr_number).fetch_optional(db).await?;
+                commit = match known.or(observed) {
+                    Some(sha) => {
+                        sqlx::query("INSERT OR IGNORE INTO thin_merge_commits VALUES (?,?,?)")
+                            .bind(&repo).bind(target.pr_number).bind(&sha).execute(db).await?;
+                        Ok(sha)
+                    }
+                    None => {
+                        let number = target.pr_number;
+                        let root = target.root.clone();
+                        let repo_arg = repo.clone();
+                        let result = tokio::task::spawn_blocking(move || closeout_gh_merge_commit(&root, &repo_arg, number)).await?;
+                        if let Ok(sha) = &result {
+                            sqlx::query("INSERT OR IGNORE INTO thin_merge_commits VALUES (?,?,?)")
+                                .bind(&repo).bind(number).bind(sha).execute(db).await?;
+                        }
+                        result
+                    }
+                };
+            }
             match tokio::time::timeout(
                 CLOSEOUT_PROBE_BUDGET,
-                tokio::task::spawn_blocking(move || verify_closeout(&target)),
-            )
-            .await
-            {
+                tokio::task::spawn_blocking(move || verify_closeout_with(&target, |_| commit.clone())),
+            ).await {
                 Ok(Ok(items)) => items,
                 Ok(Err(_)) => vec!["收尾未核验：检查过程异常退出".to_string()],
                 Err(_) => vec!["收尾未核验：检查超时，远端状态未知".to_string()],
@@ -1167,7 +1229,12 @@ pub(crate) async fn closeout_result(db: &SqlitePool, session: &str, reason: &str
         Ok(None) => vec!["收尾未核验：找不到本会话的工作区，无法核对合并提交、远端分支与本地改动".to_string()],
         Err(error) => vec![format!("收尾未核验：{error}")],
     };
-    format!("{reason}；{}。", facts.join("；"))
+    let result = format!("{reason}；{}。", facts.join("；"));
+    if let Some((number, merged_at)) = identity {
+        sqlx::query("INSERT OR IGNORE INTO thin_closeout_results VALUES (?,?,?,?)")
+            .bind(session).bind(number).bind(merged_at).bind(&result).execute(db).await?;
+    }
+    Ok(result)
 }
 
 /// M259：核对收尾所需的仓库坐标，全部来自本会话自己的记录。
@@ -1199,16 +1266,23 @@ fn closeout_git(root: &std::path::Path, args: &[&str]) -> Result<String, String>
 
 /// M262：这个 PR 真实的合并提交编号。提交信息里带 `(#N)` 并不可靠——本仓库 PR #1031
 /// 的合并提交 `139f4488a` 标题和正文都没有 `1031`，按文本匹配会把已合并说成没合并。
-fn closeout_gh_merge_commit(target: &CloseoutTarget) -> Result<String, String> {
-    let number = target.pr_number.to_string();
-    let mut command = crate::agent::delivery::dev_command("gh");
+fn valid_merge_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|ch| ch.is_ascii_hexdigit())
+}
+
+fn closeout_gh_merge_commit(root: &std::path::Path, repo: &str, number: i64) -> Result<String, String> {
+    let number = number.to_string();
+    crate::util::github_cli::admit("closeout", false)?;
+    let mut command = crate::agent::delivery::dev_command_in("gh", root);
     command
-        .current_dir(&target.root)
+        .current_dir(root)
         .env("GH_PROMPT_DISABLED", "1")
         .args([
             "pr",
             "view",
             number.as_str(),
+            "--repo",
+            repo,
             "--json",
             "mergeCommit",
             "--jq",
@@ -1220,7 +1294,7 @@ fn closeout_gh_merge_commit(target: &CloseoutTarget) -> Result<String, String> {
     )
     .map_err(|error| format!("读不到 PR #{number} 的合并提交（{error}）"))?;
     let sha = raw.trim().to_string();
-    if sha.len() == 40 && sha.chars().all(|ch| ch.is_ascii_hexdigit()) {
+    if valid_merge_sha(&sha) {
         Ok(sha)
     } else {
         Err(format!(
@@ -1399,8 +1473,9 @@ fn clean_build_dirs(
 }
 
 /// M259/R1/R2/R3：逐项核对，返回按固定顺序排列的事实句。
-pub(crate) fn verify_closeout(target: &CloseoutTarget) -> Vec<String> {
-    verify_closeout_with(target, closeout_gh_merge_commit)
+#[cfg(test)]
+fn verify_closeout(target: &CloseoutTarget) -> Vec<String> {
+    verify_closeout_with(target, |_| Err("数据库中没有真实合并提交编号".into()))
 }
 
 fn verify_closeout_with(
@@ -1408,6 +1483,10 @@ fn verify_closeout_with(
     merge_commit_of: impl Fn(&CloseoutTarget) -> Result<String, String>,
 ) -> Vec<String> {
     let mut facts = Vec::new();
+    if !target.root.join(".git").exists() {
+        let why = "未找到目标工作区的 Git 元数据";
+        return vec![format!("合并提交未核验：{why}"), format!("工作区状态未核验：{why}"), format!("远端分支 {} 未核验：{why}", target.branch), format!("构建目录未核验：{why}")];
+    }
     let tracked = format!("{}/{}", target.remote, target.default_branch);
     // M264/R2：无法核对的项写「未核验」，核对了但不该删的写「未清理」，两者分开。
     let mut unverified: Option<String> = None;
@@ -1933,9 +2012,11 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     // or assistant-declared-unfinished branch can rearm a model round.
     if let Some((reason, fires)) = merged_closeout_fact(db, session).await? {
         if fires > 0 {
-            let result = if closeout_report(db, session).await?.is_some() {
+            let result = if let Some(stored) = stored_closeout_reason(db, session).await? {
+                stored
+            } else if closeout_report(db, session).await?.is_some() {
                 format!("{reason}；收尾已完成，明细见本会话工具记录")
-            } else { closeout_result(db, session, &reason).await };
+            } else { reason };
             return Ok(ThinState::ended(&result, "本会话记录"));
         }
         // merged_at remains authoritative when a legacy through_release
@@ -2513,7 +2594,7 @@ mod tests {
         assert!(restored, "nested untracked work must remain recoverable after cleanup");
     }
 
-    async fn m230_legacy_fixture() -> SqlitePool {
+    pub(super) async fn m230_legacy_fixture() -> SqlitePool {
         let db = m211_fixture().await;
         super::super::background_tasks::ensure_wake_schema(&db).await.unwrap();
         m211_workspace(&db, "history", "feat/history", "closed", false).await;
@@ -6140,6 +6221,53 @@ mod m210_tests {
         assert!(facts.contains("远端分支 feat-m259 未核验："), "{facts}");
         assert!(facts.contains("工作区状态未核验："), "{facts}");
         assert!(!facts.contains("已清理") && !facts.contains("没有未提交改动"), "{facts}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn m315_merged_status_batch_never_executes_gh() {
+        use std::os::unix::fs::PermissionsExt;
+        let (tmp, work, sha) = m262_repo_without_pr_marker();
+        let binary = tmp.path().join("gh");
+        let calls = tmp.path().join("calls");
+        std::fs::write(&binary, format!("#!/bin/sh\nprintf '%s\\n' \"$3\" >> '{}'; printf '%s\\n' '{}'\n", calls.display(), sha)).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
+        super::super::delivery::register_test_gh(&work.canonicalize().unwrap(), binary);
+        let db = super::tests::m230_legacy_fixture().await;
+        for number in 100..150 {
+            let session = format!("m315-{number}");
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES (?,'synthetic',?,'model',1,1,'thin')").bind(&session).bind(work.to_str().unwrap()).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO thin_delivery_refs VALUES (?,?,?,'ThroughMerge')").bind(&session).bind(&session).bind(number).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling,merged_at) VALUES (?,?,'ThroughMerge',100)").bind(&session).bind(number).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES (?,'local_mutation',?,?,'legacy_orphan','continue','chat','validated_change',1,1)")
+                .bind(&session).bind(&session).bind(&session).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES (?,?,?,'synthetic',?,?,?,?,?,'main','sha','sha','closed',1,1)")
+                .bind(&session).bind(&session).bind(&session).bind(work.to_str().unwrap()).bind(work.join(".git").to_str().unwrap()).bind(tmp.path().join(&session).to_str().unwrap()).bind(&session).bind(&session).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at,fire_count,last_fired_at) VALUES (?,?,'synthetic','agent_decided',1,'done',1,1,1)").bind(format!("thin-closeout-{session}")).bind(&session).execute(&db).await.unwrap();
+        }
+        for i in 0..100 {
+            let state = derive_state(&db, &format!("m315-{}", 100 + i % 50)).await.unwrap();
+            assert_eq!(state.state, SessionState::Ended, "{state:?}");
+        }
+        assert!(!calls.exists(), "state reads spawned gh: {:?}", std::fs::read_to_string(&calls));
+
+        // Present a GitHub identity to the CLI, but send all Git transport to the
+        // local fixture. Only the injected executable can answer the SHA query.
+        let remote = git_in(&work, &["config", "--get", "remote.origin.url"]);
+        let github_url = "https://github.com/synthetic/m315-fixture.git";
+        git_in(&work, &["remote", "set-url", "origin", github_url]);
+        git_in(&work, &["config", &format!("url.{remote}.insteadOf"), github_url]);
+        for number in 100..150 {
+            let session = format!("m315-{number}");
+            let reason = format!("PR #{number} 已合并");
+            let first = closeout_result(&db, &session, &reason).await;
+            assert!(first.contains(&format!("合并提交已在 main 分支（{}）", &sha[..8])), "{first}");
+            assert_eq!(closeout_result(&db, &session, &reason).await, first);
+            assert_eq!(derive_state(&db, &session).await.unwrap().reason.as_deref(), Some(first.as_str()));
+        }
+        let actual = std::fs::read_to_string(&calls).unwrap();
+        let expected = (100..150).map(|number| format!("{number}\n")).collect::<String>();
+        assert_eq!(actual, expected, "one merge-SHA process per legacy PR");
     }
 
     #[tokio::test]

@@ -540,6 +540,9 @@ pub async fn start(pool: &SqlitePool, request: StartRequest) -> Result<Started, 
     ensure_schema(pool).await.map_err(|error| error.to_string())?;
     let timeout_sec = preflight(&request.command, request.timeout_sec)?;
     admit(pool, &request.session_id).await?;
+    if crate::tools::shell_policy::touches_github_api(&request.command) {
+        crate::util::github_cli::admit("background_shell", false)?;
+    }
 
     std::fs::create_dir_all(&request.output_dir).map_err(|error| error.to_string())?;
     let id = format!("bg-{}", uuid::Uuid::new_v4().simple());
