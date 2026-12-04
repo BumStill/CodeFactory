@@ -1,0 +1,112 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>质量看护</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.pg{display:grid;grid-template-columns:1fr 330px}
+.main{padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+.sec{background:#fff;border:1px solid var(--line);border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:8px}
+.sec h4{font-size:13.5px;display:flex;align-items:center;gap:8px}
+.kpis{display:grid;grid-template-columns:repeat(5,1fr);gap:8px}
+.kp{border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:#fff;display:flex;flex-direction:column;gap:2px}
+.kp .t{font-size:11px;color:var(--muted)}
+.kp b{font-size:17px;color:var(--ink)}
+.kp .s{font-size:11px;color:var(--muted)}
+.kp.bad{border-color:#FDA29B;background:#FFFBFA}
+.kp.bad b{color:#B42318}
+table.o{width:100%;border-collapse:collapse;font-size:12px}
+.o th{text-align:left;font-size:11px;color:var(--muted);font-weight:600;padding:6px;background:#F9FAFB;border-bottom:1px solid var(--line)}
+.o td{padding:7px 6px;border-bottom:1px solid var(--line2);vertical-align:top}
+.o tr:last-child td{border-bottom:none}
+.pp{padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.jd{border:1px solid #FEC84B;background:#FFFCF5;border-radius:10px;padding:9px 10px;display:flex;flex-direction:column;gap:5px;font-size:12px}
+.jd .ac{display:flex;gap:6px;margin-top:2px}
+.jd .btn{height:24px;padding:0 8px;font-size:11.5px}
+.spark{display:flex;flex-direction:column;gap:4px}
+.spark svg{width:100%;height:84px}
+</style></head><body style="width:1027px">
+<div class="shot-title"><b>原型 19 · 质量看护 · PPM</b>QA 视角：按质量计划核对过程检查点，疑似不符合项由 QA 判定，整改与改进跟踪到关闭</div>
+<div style="display:flex;gap:18px;align-items:flex-start"><div style="position:relative;width:979px;flex:0 0 auto">
+  <div class="lab"><span class="chan" style="background:#14213D">PPM</span>PDH 数字人 › 质量看护 · 当前查看人：周宁（QA）</div>
+  <div class="app">
+   <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span>计划</span><span>风险</span><span>变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab on">✦ PDH 数字人</span></div></div>
+   <div class="ppm-sub"><span>驾驶舱</span><span>价值中心</span><span class="on">质量看护</span><span>记忆与决策</span><span>报告与推送</span><span>智能体任务</span><span>设置</span><span class="grow"></span><span class="xs muted">数据截至 12/11 18:00 · 迭代 5</span></div>
+   <div class="pg">
+    <div class="main">
+     <div class="sec">
+      <h4>质量计划 v1.2 <span class="tag t-ai">PDH 起草</span><span class="tag t-ok">周宁 10/28 确认 · 11/27 修订</span><span class="grow"></span><span class="xs muted">质量目标 5 项 · 度量 6 项 · 过程检查点 8 个</span></h4>
+      <div class="kpis">
+       <div class="kp"><span class="t">过程检查点符合</span><b>3 / 6</b><span class="s">本迭代触发 6 个，2 个疑似不符合待判定</span></div>
+       <div class="kp"><span class="t">缺陷逃逸率</span><b>4.2%</b><span class="s">阈值 ≤ 5%</span></div>
+       <div class="kp bad"><span class="t">返工率</span><b>12% ↑</b><span class="s">阈值 ≤ 10%，连续 2 个迭代超出</span></div>
+       <div class="kp"><span class="t">主干构建失败率</span><b>6%</b><span class="s">阈值 ≤ 8%</span></div>
+       <div class="kp"><span class="t">验收标准完成度</span><b>94%</b><span class="s">差 2 项需求</span></div>
+      </div>
+     </div>
+     <div class="sec">
+      <h4>过程检查点 · 本迭代核对结果 <span class="pdhmark">由 PDH 按规则核对 · 不经交付团队筛选</span></h4>
+      <table class="o"><tbody>
+       <tr><th style="width:178px">检查点</th><th style="width:84px">核对方式</th><th>结果与证据</th><th style="width:84px">状态</th></tr>
+       <tr><td>合并请求经评审后才合入</td><td>确定性规则</td><td>2 个合并请求无评审记录即合入，均在 12/09 夜间 <span class="src">CodeHub !412 · !415</span></td><td><span class="tag t-warn">疑似不符合</span></td></tr>
+       <tr><td>需求有验收标准才进入迭代</td><td>确定性规则</td><td>REQ-233“积分抵现退款提示”进入迭代 5 时无验收标准 <span class="src">PPM 迭代 5</span></td><td><span class="tag t-warn">疑似不符合</span></td></tr>
+       <tr><td>严重缺陷 48 小时内响应</td><td>确定性规则</td><td>11 / 11 按时响应 <span class="src">缺陷库</span></td><td><span class="tag t-ok">符合</span></td></tr>
+       <tr><td>主干构建失败 4 小时内修复</td><td>确定性规则</td><td>3 / 3 按时修复，最长 2.5 小时 <span class="src">流水线</span></td><td><span class="tag t-ok">符合</span></td></tr>
+       <tr><td>回归覆盖率在里程碑前 ≥ 80%</td><td>确定性规则</td><td>78%，差对账异常分支；已列入 M3 评审准入核对 <span class="src">CodeHub 12/11</span></td><td><span class="tag t-gray">评审时判定</span></td></tr>
+       <tr><td>技术评审有决策记录</td><td>人工核对</td><td>D-052、D-053 均有记录和出处，周宁 12/10 抽查 <span class="src">决策记录</span></td><td><span class="tag t-ok">符合</span></td></tr>
+      </tbody></table>
+      <span class="xs muted">另 2 个检查点（发布前安全扫描、上线前回滚演练）本迭代未触发</span>
+     </div>
+     <div class="sec">
+      <h4>不符合项与过程改进 <span class="native">PPM 原生任务</span></h4>
+      <table class="o"><tbody>
+       <tr><th style="width:62px">编号</th><th>内容</th><th style="width:96px">判定</th><th style="width:94px">整改负责人</th><th style="width:78px">状态</th></tr>
+       <tr><td>NC-004</td><td>迭代 4 有 3 个缺陷修复未关联需求，无法追溯 · 整改：提交模板加需求编号校验</td><td>周宁 11/28</td><td>何峰 · 12/06</td><td><span class="tag t-ok">已关闭 · 复核通过</span></td></tr>
+       <tr><td>IMP-14</td><td>回顾改进项：返工集中在对账模块，补测异常分支并在评审清单加对账核对项</td><td>回顾 12/04</td><td>赵敏 · 12/13</td><td><span class="tag t-warn">进行中 2 / 3</span></td></tr>
+       <tr><td>IMP-15</td><td>评审等待超 1 天的合并请求在站会前提示，降低夜间无评审合入</td><td>回顾 12/04</td><td>何峰 · 12/18</td><td><span class="tag t-gray">未到期</span></td></tr>
+      </tbody></table>
+     </div>
+    </div>
+    <div class="pdh-panel">
+     <div class="ph"><div class="pdh-av" style="width:24px;height:24px;font-size:11px">P</div><b class="grow">PDH · 质量看护</b><span class="tag t-gray">只标疑似，不判定</span></div>
+     <div class="pp">
+      <div class="col g6">
+       <b class="sm">待你判定 · 2 项</b>
+       <div class="jd">
+        <span><b>!412、!415 无评审即合入</b></span>
+        <span class="xs muted">提交人：12/09 夜间修复对账告警，已补评审 1 个</span>
+        <div class="ac"><span class="btn p">判定为不符合</span><span class="btn">不构成</span><span class="btn">要补证据</span></div>
+       </div>
+       <div class="jd">
+        <span><b>REQ-233 无验收标准进入迭代</b></span>
+        <span class="xs muted">张伟 12/10 已补写，测试尚未开始</span>
+        <div class="ac"><span class="btn p">判定为不符合</span><span class="btn">不构成</span><span class="btn">要补证据</span></div>
+       </div>
+       <span class="xs muted">判定为不符合后，PDH 私聊责任人整改并跟踪；团队内解决不了的由你按组织规定升级</span>
+      </div>
+      <div class="divider"></div>
+      <div class="spark">
+       <div class="row g6"><b class="sm grow">返工率 · 近 5 个迭代</b><span class="tag t-bad">趋势恶化</span></div>
+       <svg viewBox="0 0 300 84">
+        <line x1="10" x2="290" y1="34" y2="34" stroke="#F04438" stroke-dasharray="4 3" stroke-width="1"/>
+        <text x="290" y="29" text-anchor="end" font-size="10" fill="#B42318">阈值 10%</text>
+        <polyline points="20,58 85,52 150,46 215,24 280,14" fill="none" stroke="#475467" stroke-width="2"/>
+        <g fill="#475467"><circle cx="20" cy="58" r="3"/><circle cx="85" cy="52" r="3"/><circle cx="150" cy="46" r="3"/></g>
+        <g fill="#F04438"><circle cx="215" cy="24" r="3.5"/><circle cx="280" cy="14" r="3.5"/></g>
+        <g font-size="10" fill="#667085" text-anchor="middle"><text x="20" y="78">迭代1 6%</text><text x="85" y="78">7%</text><text x="150" y="78">8%</text><text x="215" y="78">11%</text><text x="280" y="78">12%</text></g>
+       </svg>
+       <span class="xs">返工 7 次中 5 次在对账模块。已告知你和何峰，附出处 <span class="src">CodeHub 重开记录</span></span>
+      </div>
+      <div class="divider"></div>
+      <div class="col g6">
+       <b class="sm">下一个节点</b>
+       <span class="sm">M3 灰度准入评审 · 12/16 · 你是评审人</span>
+       <span class="xs muted">过程符合性结论待你确认后随评审材料发出；两项疑似不符合判定后一并写入</span>
+       <span class="row g6"><span class="btn" style="height:26px">确认过程符合性</span><span class="btn ghost" style="height:26px">查看准入核对</span></span>
+      </div>
+     </div>
+    </div>
+   </div>
+  </div>
+ <div class="pin" style="left:-11px;top:147px">1</div><div class="pin" style="left:-11px;top:327px">2</div><div class="pin" style="left:-11px;top:722px">3</div><div class="pin" style="left:968px;top:179px">4</div><div class="pin" style="left:968px;top:454px">5</div><div class="pin" style="left:968px;top:626px">6</div></div></div>
+<div class="legend"><span><i>1</i>质量计划由 PDH 起草、QA 确认，度量对照阈值</span><span><i>2</i>过程检查点按规则核对并附证据，数据不经交付团队筛选</span><span><i>3</i>不符合项与过程类改进项建成 PPM 任务，跟踪到关闭并复核</span><span><i>4</i>PDH 只标疑似，是否构成不符合由 QA 判定</span><span><i>5</i>质量趋势超阈值时告知 QA 和版本负责人</span><span><i>6</i>里程碑评审前，过程符合性结论交 QA 确认</span></div>
+</body></html>
