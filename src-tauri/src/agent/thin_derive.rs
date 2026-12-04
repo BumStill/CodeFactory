@@ -1117,10 +1117,12 @@ async fn latest_assistant_text(db: &SqlitePool, session: &str) -> sqlx::Result<O
 
 /// Unfinished work may wait only for an identifiable PR or background task.
 async fn continue_state(db: &SqlitePool, session: &str, _at: i64, why: &str) -> sqlx::Result<Option<ThinState>> {
-    if let Some(number) = unfinished_delivery(db, session).await? {
-        return Ok(Some(super::thin_state::after_final(super::thin_state::WaitNeed::External {
-            what: format!("PR #{number} 状态变化"), covered: true,
-        }, "本会话记录")));
+    if !stale_delivery_scope(db, session).await? && !delivery_fact_belongs_to_earlier_objective(db, session).await? {
+        if let Some(number) = unfinished_delivery(db, session).await? {
+            return Ok(Some(super::thin_state::after_final(super::thin_state::WaitNeed::External {
+                what: format!("PR #{number} 状态变化"), covered: true,
+            }, "本会话记录")));
+        }
     }
     if live_background_count(db, session).await? > 0 {
         return Ok(Some(super::thin_state::after_final(super::thin_state::WaitNeed::External {
@@ -2447,11 +2449,10 @@ mod tests {
             .execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
         assert_ne!(state.state, SessionState::Ended, "blocked summary must not end undelivered work");
-        assert_eq!(state.state, SessionState::WaitingWake);
-        assert!(
-            state.wake_source.unwrap_or_default().contains("thin-continue-"),
-            "a real continuation wake is required"
-        );
+        assert_eq!(state.state, SessionState::WaitingUser);
+        assert!(state.question.is_some());
+        assert!(state.wake_source.is_none());
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }
 
     /// M269/R2: a user stop is still the only way to end the whole task. A
@@ -2491,11 +2492,10 @@ mod tests {
             .execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
         assert_ne!(state.state, SessionState::Ended, "a denied operation must not end undelivered work");
-        assert_eq!(state.state, SessionState::WaitingWake);
-        assert!(
-            state.wake_source.unwrap_or_default().contains("thin-continue-"),
-            "a real continuation wake is required"
-        );
+        assert_eq!(state.state, SessionState::WaitingUser);
+        assert!(state.question.is_some());
+        assert!(state.wake_source.is_none());
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }
 
     /// M276/R2: the two independent settlement paths both recognise the incident
@@ -2747,12 +2747,12 @@ mod tests {
         let db = m211_fixture().await;
         m211_merged_previous_objective(&db).await;
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "reason={:?}", state.reason);
-        assert!(state.wake_source.as_deref().is_some_and(|source| source.contains("thin-continue-")), "source={:?}", state.wake_source);
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND id LIKE 'thin-continue-%' AND status='pending'").fetch_one(&db).await.unwrap();
-        assert_eq!(pending, 1);
-        // A stale PR fact must never resurrect an "等 PR #917" wait either.
-        assert!(!state.waiting_for.as_deref().unwrap_or_default().contains("PR #917"));
+        assert_eq!(state.state, SessionState::WaitingUser, "reason={:?}", state.reason);
+        assert!(state.wake_source.is_none());
+        let question = state.question.as_deref().expect("unfinished work needs a user handoff");
+        assert!(!question.contains("PR #917"), "the old PR must not own new work");
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND status='pending'").fetch_one(&db).await.unwrap();
+        assert_eq!(pending, 0);
     }
 
     #[tokio::test]
@@ -2764,20 +2764,22 @@ mod tests {
             .execute(&db).await.unwrap();
         super::reconcile_running_liveness(&db).await.unwrap();
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "reason={:?}", state.reason);
+        assert_eq!(state.state, SessionState::WaitingUser, "reason={:?}", state.reason);
+        assert!(state.question.is_some());
     }
 
     #[tokio::test]
-    async fn m211_unfinished_answer_self_continues_without_any_pr() {
+    async fn m211_unfinished_answer_hands_off_without_any_pr() {
         let db = fixture().await;
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('task','derive','user','做三件事',100),('answer','derive','assistant','第一件事做完，其余尚未完成，我会继续。',200)")
             .execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "reason={:?}", state.reason);
+        assert_eq!(state.state, SessionState::WaitingUser, "reason={:?}", state.reason);
+        assert!(state.question.is_some());
         let again = refresh(&db, "derive").await.unwrap();
-        assert_eq!(again.state, SessionState::WaitingWake);
-        let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND id LIKE 'thin-continue-%'").fetch_one(&db).await.unwrap();
-        assert_eq!(wakes, 1, "same assistant message must map to exactly one continuation wake");
+        assert_eq!(again, state);
+        let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND status='pending'").fetch_one(&db).await.unwrap();
+        assert_eq!(wakes, 0, "same assistant message must not schedule a continuation");
     }
 
     #[tokio::test]
@@ -3359,17 +3361,17 @@ mod tests {
     #[tokio::test]
     async fn m183_startup_repairs_waiting_wake_without_a_source() {
         let db = fixture().await;
-        // M197/R1 之后，「系统自己盯着」的等待才允许自动补来源；要人决定的等待转人话提问
-        // （见 m197_self_continue_is_bounded_then_asks_user）。这里仍验证补来源路径。
+        // The historical row mentions a task but has no actual task receipt.
         m197_wait("derive", &db, "等待后台任务完成").await;
         reconcile_waiting_on_startup(&db).await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND status='pending'")
             .fetch_one(&db).await.unwrap();
-        assert_eq!(count, 1, "waiting_wake must have a real durable wake");
+        assert_eq!(count, 0, "startup must not create a timer without an owner");
+        let handoff = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
+        assert_eq!(handoff.state, SessionState::WaitingUser);
+        assert!(handoff.question.is_some());
         reconcile_waiting_on_startup(&db).await.unwrap();
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND status='pending'")
-            .fetch_one(&db).await.unwrap();
-        assert_eq!(count, 1, "startup repair must be idempotent");
+        assert_eq!(super::super::thin_state::load(&db, "derive").await.unwrap(), Some(handoff));
     }
 
     #[tokio::test]
@@ -4070,29 +4072,26 @@ mod tests {
         assert!(!has_table(&db, "thin_external_observations").await.unwrap());
     }
 
-    /// M158 取代 M140 的「外部等待立刻抛给用户」：等 PR / CI 是系统自己能监视的
-    /// 对象，没有活着的监视源时由系统登记默认心跳，绝不变成用户的问题
-    /// （现场 816bc573 / 9161c74a）。
+    /// A real PR identity can own a wait; a description alone cannot.
     #[tokio::test]
-    async fn m158_external_wait_stays_a_system_wait_with_or_without_a_live_monitor() {
+    async fn m158_external_wait_requires_a_live_monitor() {
         let db = fixture().await;
         let waiting = super::super::thin_state::after_final(
             super::super::thin_state::WaitNeed::External { what: "交付 PR / CI".into(), covered: false }, "");
         super::super::thin_state::save(&db, "derive", &waiting).await.unwrap();
         let unwatched = refresh(&db, "derive").await.unwrap();
-        assert_eq!(unwatched.state, SessionState::WaitingWake, "{unwatched:?}");
-        assert!(unwatched.question.is_none(), "外部等待不得变成用户问题：{:?}", unwatched.question);
-        assert!(unwatched.wake_source.unwrap_or_default().starts_with("pending wakeup："));
-        assert!(super::super::background_tasks::wake_source_cover(&db, "derive").await.is_covered());
-        super::super::thin_state::save(&db, "derive", &waiting).await.unwrap();
-        super::super::background_tasks::wake_source_cover(&db, "derive").await;
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('monitor','derive','synthetic','agent_decided',9223372036854775807,'pending',1)")
+        assert_eq!(unwatched.state, SessionState::WaitingUser, "{unwatched:?}");
+        assert!(unwatched.question.is_some());
+        assert!(!super::super::background_tasks::wake_source_cover(&db, "derive").await.is_covered());
+        sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',158,'ThroughMerge')")
             .execute(&db).await.unwrap();
-        assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::WaitingWake);
-        sqlx::query("UPDATE wakeup_schedules SET next_at=1").execute(&db).await.unwrap();
-        let expired = refresh(&db, "derive").await.unwrap();
-        assert_eq!(expired.state, SessionState::WaitingWake, "监视到期的外部等待仍由系统跟进：{expired:?}");
-        assert!(expired.question.is_none());
+        for _ in 0..2 {
+            let watched = refresh(&db, "derive").await.unwrap();
+            assert_eq!(watched.state, SessionState::WaitingWake, "{watched:?}");
+            assert_eq!(watched.wake_source.as_deref(), Some("系统 PR 监视订阅：derive/PR#158"));
+            assert!(watched.question.is_none());
+        }
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }
 
     /// M158/R3：历史上写进库里的内部问题（waiting_user + 内部用词）不得永久粘在
@@ -4115,16 +4114,16 @@ mod tests {
         assert!(!has_internal_wording(&question), "{question}");
     }
 
-    /// M158/R2：后台任务 / 定时唤醒这类系统占位等待也是系统自己跟进的，
-    /// 到期没有进展时不许把它变成用户的问题。
+    /// Placeholders are not evidence of a system executor.
     #[tokio::test]
-    async fn m158_system_placeholder_wait_never_becomes_a_user_question() {
+    async fn m158_system_placeholder_wait_hands_off_without_an_actor() {
         for what in ["后台任务或未来定时唤醒", "定时唤醒（十分钟后）", "PR / CI 监视"] {
             let db = fixture().await;
             m197_wait("derive", &db, what).await;
             let state = refresh(&db, "derive").await.unwrap();
-            assert_eq!(state.state, SessionState::WaitingWake, "{what}: {state:?}");
-            assert!(state.question.is_none(), "{what}: {:?}", state.question);
+            assert_eq!(state.state, SessionState::WaitingUser, "{what}: {state:?}");
+            assert!(state.question.as_deref().is_some_and(|question| question.contains(what)));
+            assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
         }
     }
 
@@ -4215,7 +4214,7 @@ mod tests {
         assert_eq!(super::super::thin_state::load(&db, "derive-live").await.unwrap().unwrap().state, SessionState::Running);
         crate::unregister_session_executor("derive-live", &control);
         drop(control);
-        assert_eq!(derive_state(&db, "derive-live").await.unwrap().state, SessionState::WaitingWake);
+        assert_eq!(derive_state(&db, "derive-live").await.unwrap().state, SessionState::WaitingUser);
     }
     #[tokio::test]
     async fn future_wakes_and_unanswered_questions_follow_fact_precedence() {
@@ -4265,8 +4264,8 @@ mod tests {
             let derived = derive_state(&db, "derive").await.unwrap();
             assert_eq!(
                 derived.state,
-                SessionState::WaitingWake,
-                "{reason} 无 executor 时应等待恢复而非 ended/running（reason={:?}）",
+                SessionState::WaitingUser,
+                "{reason} 无 executor 时应向用户说明阻碍（reason={:?}）",
                 derived.reason
             );
         }
@@ -4363,7 +4362,8 @@ mod tests {
         let mut repaired_at = None;
         for _ in 0..3 {
             let derived = refresh(&db, "derive").await.unwrap();
-            assert_eq!(derived.state, SessionState::WaitingWake);
+            assert_eq!(derived.state, SessionState::WaitingUser);
+            assert!(derived.question.is_some());
             assert_eq!(*repaired_at.get_or_insert(derived.updated_at), derived.updated_at);
         }
     }
@@ -5721,6 +5721,8 @@ pub(crate) mod merged_settlement {
         async fn r3_settlement_cancels_wakes_atomically() {
             let dir = scratch_dir("atomic");
             let pool = seed_state(&dir).await;
+            sqlx::query("INSERT INTO wakeup_schedules(id, session_id, prompt, source, next_at, status, created_at) VALUES ('w-c','sess-c','p','pr_event',1,'pending',1)")
+                .execute(&pool).await.unwrap();
             thin_state::save(
                 &pool,
                 "sess-c",
@@ -5732,8 +5734,6 @@ pub(crate) mod merged_settlement {
             )
             .await
             .unwrap();
-            sqlx::query("INSERT INTO wakeup_schedules(id, session_id, prompt, source, next_at, status, created_at) VALUES ('w-c','sess-c','p','agent_decided',1,'pending',1)")
-                .execute(&pool).await.unwrap();
             assert_eq!(
                 waiting_wake_without_wake_source(&pool).await,
                 Vec::<String>::new()
