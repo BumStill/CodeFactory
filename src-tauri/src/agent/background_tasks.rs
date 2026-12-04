@@ -1659,6 +1659,16 @@ async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[Wake
     Ok(true)
 }
 
+async fn deliver_user_reminder(pool: &SqlitePool, wake: &WakeupSchedule, now: i64) -> sqlx::Result<bool> {
+    let key = format!("reminder:{}:{}", wake.id, wake.next_at);
+    crate::storage::persist_turn_notice_once(pool, &wake.session_id, &key, &format!("提醒：{}", wake.prompt)).await?;
+    let updated = sqlx::query("UPDATE wakeup_schedules SET status=?,next_at=?,fire_count=fire_count+1,last_fired_at=? WHERE id=? AND status='pending' AND next_at=?")
+        .bind(if wake.every_sec.is_some() { "pending" } else { "done" })
+        .bind(wake.every_sec.map_or(wake.next_at, |every| now.saturating_add(every as i64)))
+        .bind(now).bind(&wake.id).bind(wake.next_at).execute(pool).await?;
+    Ok(updated.rows_affected() == 1)
+}
+
 pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i64) -> usize {
     use futures_util::{stream::FuturesUnordered, StreamExt};
     // 同一进程只有一个扫描器可推进计划；先锁再读，不能依赖入队后的 CAS 去重。
@@ -1681,9 +1691,18 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
         Err(error) => { tracing::warn!(%error, "due wake scan failed; automatic retry next tick"); return 0; }
     };
     let mut sessions = std::collections::BTreeMap::<String, Vec<WakeupSchedule>>::new();
+    let mut reminders = 0;
     for row in rows {
         let wake = row_to_wakeup(&row);
-        sessions.entry(wake.session_id.clone()).or_default().push(wake);
+        if wake.source == TaskSource::UserRequested {
+            match deliver_user_reminder(pool, &wake, now).await {
+                Ok(true) => reminders += 1,
+                Ok(false) => {},
+                Err(error) => tracing::warn!(%error, wakeup = %wake.id, "reminder remains pending"),
+            }
+        } else {
+            sessions.entry(wake.session_id.clone()).or_default().push(wake);
+        }
     }
     let mut pending = FuturesUnordered::new();
     for (session, wakes) in sessions {
@@ -1829,7 +1848,7 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
             usize::from(advanced)
         });
     }
-    let mut delivered = 0;
+    let mut delivered = reminders;
     while let Some(count) = pending.next().await { delivered += count; }
     delivered
 }
@@ -3112,6 +3131,24 @@ mod tests {
             m310b_due(&pool, &format!("thin-source-repair-file-{i}"), at).await;
             assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), at).await, usize::from(i < 6), "attempt {i}");
         }
+    }
+
+    #[tokio::test]
+    async fn m314_due_user_reminder_does_not_enqueue_a_model_turn() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('reminder','fixture','/synthetic','model',1,1)")
+            .execute(&pool).await.unwrap();
+        let wake = schedule_wakeup_at(&pool, WakeupRequest {
+            source: TaskSource::UserRequested,
+            ..wakeup_request("reminder", "合成提醒", None)
+        }, 100).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        drain_due_wakeups_at(&pool, sink(&recorder), wake.next_at).await;
+        assert!(recorder.take().is_empty(), "a reminder must not start a model turn");
+        assert_eq!(get_wakeup(&pool, &wake.id).await.unwrap().unwrap().status, "done");
+        drain_due_wakeups_at(&pool, sink(&recorder), wake.next_at + 1).await;
+        let notices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id='reminder' AND completion_state='turn_notice' AND content LIKE '%合成提醒%'").fetch_one(&pool).await.unwrap();
+        assert_eq!(notices, 1);
     }
 
     #[tokio::test]
