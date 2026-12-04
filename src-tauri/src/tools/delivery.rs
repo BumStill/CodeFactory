@@ -142,7 +142,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     }
 }
 
-pub(super) async fn wait_for_github_quota(ctx: &ExecCtx, now: i64, resume_at: i64) -> Result<ToolOutput> {
+pub(crate) async fn wait_for_github_quota(ctx: &ExecCtx, now: i64, resume_at: i64) -> Result<ToolOutput> {
     let (Some(db), Some(session)) = (&ctx.db, &ctx.session_id) else {
         return Ok(ToolOutput::waiting("GitHub 剩余额度不足，交付暂缓，额度重置后可继续。"));
     };
