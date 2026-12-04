@@ -483,9 +483,8 @@ pub async fn settle_outcome(
     stop_label: &str,
     external_what: Option<String>,
 ) -> sqlx::Result<ThinState> {
-    // M179: permission transport/identity reconciliation is system-owned,
-    // not a real technical failure. Use the persisted typed turn fact, never
-    // model prose or the broad PlatformIncident label alone.
+    // A closed or expired permission channel has no executor. Preserve the
+    // request without replaying effects or reusing expired authorization.
     if !finished && stop_label == "PlatformIncident" {
         let permission_wait: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=?
@@ -493,25 +492,9 @@ pub async fn settle_outcome(
              AND terminal_reason IN ('permission_channel_closed','permission_timed_out'))",
         ).bind(root_turn_id).bind(session_id).fetch_one(db).await?;
         if permission_wait {
-            // list_wakeups initializes the durable scheduler schema as well.
-            super::background_tasks::list_wakeups(db, session_id).await
-                .map_err(sqlx::Error::Protocol)?;
-            let wake_id = format!("permission-reconcile-{session_id}");
-            let notice = "权限请求与当前任务暂未对齐，未执行操作；系统自动重试/自愈，工作区和改动保留";
-            sqlx::query(
-                "INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
-                 VALUES (?,?,?,?,'agent_decided',?,'pending',?)
-                 ON CONFLICT(id) DO UPDATE SET root_turn_id=excluded.root_turn_id,
-                   prompt=excluded.prompt,next_at=excluded.next_at,status='pending',last_fired_at=NULL",
-            ).bind(&wake_id).bind(session_id).bind(root_turn_id)
-                .bind(format!("{notice}。重新核对当前会话 Objective 及最新 revision，继续原任务；不得重放已执行操作或沿用失效授权。"))
-                .bind(now().div_euclid(1000) + 60).bind(now().div_euclid(1000)).execute(db).await?;
-            let state = ThinState {
-                state: SessionState::WaitingWake,
-                waiting_for: Some(notice.into()), wake_source: Some(wake_id),
-                reason: Some(notice.into()), ..ThinState::running()
-            };
-            save(db, session_id, &state).await?;
+            let state = super::thin_derive::ask_user_without_actor(
+                db, session_id, "重新发起权限请求；受保护操作未执行，工作区和改动已保留",
+            ).await?;
             project_turn(db, root_turn_id, &state).await?;
             return Ok(state);
         }
@@ -772,10 +755,10 @@ mod settle_tests {
         sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,status,phase,revision,started_at,updated_at,terminal_reason,waiting_reason) VALUES ('m179-root','m179','waiting','waiting',1,1,1,'permission_channel_closed','系统正在核对权限绑定')").execute(&db).await.unwrap();
         for _ in 0..3 {
             let state = settle_outcome(&db, "m179", "m179-root", false, false, "", "PlatformIncident", None).await.unwrap();
-            assert_eq!(state.state, SessionState::WaitingWake);
+            assert_eq!(state.state, SessionState::WaitingUser);
             assert_eq!(state.consecutive_failures, 0);
-            assert!(state.waiting_for.as_deref().unwrap().contains("系统自动重试/自愈"));
-            assert_eq!(super::super::background_tasks::list_wakeups(&db, "m179").await.unwrap().len(), 1);
+            assert!(state.question.as_deref().is_some_and(|question| question.contains("权限") && question.contains("保留")));
+            assert!(super::super::background_tasks::list_wakeups(&db, "m179").await.unwrap().is_empty());
         }
         let completed: Option<i64> = sqlx::query_scalar("SELECT completed_at FROM chat_turn_state WHERE root_turn_id='m179-root'").fetch_one(&db).await.unwrap();
         assert!(completed.is_none());
