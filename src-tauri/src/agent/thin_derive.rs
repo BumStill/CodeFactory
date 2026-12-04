@@ -367,8 +367,20 @@ async fn apply_pr_observation(db: &SqlitePool, session: &str, number: i64, ceili
         unseen |= seen == 0;
     }
     if let Some(run) = release_run {
-        sqlx::query("UPDATE thin_external_observations SET release_run_id=?,completed_reason=?,merged_at=COALESCE(?,merged_at),closeout_queued=CASE WHEN completed_reason IS ? THEN closeout_queued ELSE 0 END WHERE session_id=? AND pr_number=? AND ceiling=?")
-            .bind(run).bind(&reason).bind(merged_at_millis(pr)).bind(&reason).bind(session).bind(number).bind(ceiling).execute(db).await?;
+        super::background_tasks::ensure_schema(db).await?;
+        let mut tx = crate::storage::db::begin_write(db).await?;
+        let at = chrono::Utc::now().timestamp_millis();
+        let task = format!("release-run-{session}-{number}-{run}");
+        let inserted = sqlx::query("INSERT OR IGNORE INTO background_tasks(id,session_id,command,cwd,source,status,exit_code,output_path,created_at,finished_at,timeout_sec,wake_state)
+            SELECT ?,s.id,?,s.cwd,'pr_event','exited',0,'',?,?,0,'pending' FROM sessions s
+            JOIN thin_external_observations o ON o.session_id=s.id
+            WHERE o.session_id=? AND o.pr_number=? AND o.ceiling=? AND o.release_run_id IS NULL")
+            .bind(&task).bind(format!("发布运行 #{run} 已成功完成；PR #{number} 已合并并已发布。请核对交付事实并执行 §8 收尾，不要重复交付。"))
+            .bind(at).bind(at).bind(session).bind(number).bind(ceiling).execute(&mut *tx).await?.rows_affected() != 0;
+        sqlx::query("UPDATE thin_external_observations SET release_run_id=?,completed_reason=?,merged_at=COALESCE(?,merged_at),closeout_queued=1 WHERE session_id=? AND pr_number=? AND ceiling=? AND release_run_id IS NULL")
+            .bind(run).bind(&reason).bind(merged_at_millis(pr)).bind(session).bind(number).bind(ceiling).execute(&mut *tx).await?;
+        tx.commit().await?;
+        if inserted { super::background_tasks::WAKE_DISPATCH_READY.notify_one(); }
     } else {
         apply_observation(db, session, number, ceiling, reason.as_deref(), merged_at_millis(pr)).await?;
     }
@@ -745,7 +757,7 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
     // Repair the old silent-closeout receipt: queued=1 without an actual wake
     // is not delivery. An explicit historical §8 final remains terminal.
     if derive_state(db, session).await?.state == SessionState::WaitingWake {
-        sqlx::query("UPDATE thin_external_observations SET closeout_queued=0 WHERE session_id=? AND closeout_queued=1 AND completed_reason LIKE '%已合并%' AND NOT EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=? AND wake.id LIKE 'thin-closeout-%' AND wake.prompt LIKE thin_external_observations.completed_reason || '%')")
+        sqlx::query("UPDATE thin_external_observations SET closeout_queued=0 WHERE session_id=? AND closeout_queued=1 AND release_run_id IS NULL AND completed_reason LIKE '%已合并%' AND NOT EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=? AND wake.id LIKE 'thin-closeout-%' AND wake.prompt LIKE thin_external_observations.completed_reason || '%')")
             .bind(session).bind(session).execute(db).await?;
     }
     if has_table(db, "chat_session_cancel_intents").await? {
@@ -1800,7 +1812,14 @@ pub(crate) async fn merged_closeout_fact(db: &SqlitePool, session: &str) -> sqlx
         sqlx::query_scalar("SELECT COALESCE(SUM(fire_count),0) FROM wakeup_schedules WHERE session_id=? AND last_fired_at*1000>=? AND (id LIKE 'thin-closeout-%' OR id LIKE 'thin-source-repair-%' OR id LIKE 'thin-repair-%' OR id LIKE 'thin-continue-%' OR id LIKE 'continue-%')")
             .bind(session).bind(merged_at).fetch_one(db).await?
     } else { 0 };
-    Ok(Some((format!("PR #{number} 已合并"), fires)))
+    Ok(Some((format!("PR #{number} 已合并"), fires + i64::from(release_receipt(db, session).await?.is_some_and(|(_, state)| state == "enqueued")))))
+}
+
+async fn release_receipt(db: &SqlitePool, session: &str) -> sqlx::Result<Option<(String, String)>> {
+    if !has_column(db, "thin_external_observations", "release_run_id").await? || !has_table(db, "background_tasks").await? { return Ok(None); }
+    sqlx::query_as("SELECT task.id,task.wake_state FROM thin_external_observations o JOIN background_tasks task
+        ON task.id='release-run-' || o.session_id || '-' || o.pr_number || '-' || o.release_run_id
+        WHERE o.session_id=?").bind(session).fetch_optional(db).await
 }
 
 /// 唯一四态判定。缓存中的 state/question/reason 不参与事实选择。
@@ -2097,8 +2116,14 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
             } else { reason };
             return Ok(ThinState::ended(&result, "本会话记录"));
         }
-        // merged_at remains authoritative when a legacy through_release
-        // observation cleared completed_reason while waiting for a release.
+        if let Some((_, receipt)) = release_receipt(db, session).await? {
+            if receipt == "pending" {
+                return Ok(super::thin_state::after_final(super::thin_state::WaitNeed::External {
+                    what: "等待发布运行完成通知".into(), covered: true,
+                }, "本会话记录"));
+            }
+        }
+        // Recover the recorded merge reason for older merge-only observations.
         sqlx::query("UPDATE thin_external_observations SET completed_reason=? WHERE session_id=? AND completed_reason IS NULL")
             .bind(&reason).bind(session).execute(db).await?;
     }
@@ -2485,6 +2510,23 @@ mod tests {
         assert!(merged_closeout_fact(&db, "derive").await.unwrap().is_some());
         let run: i64 = sqlx::query_scalar("SELECT release_run_id FROM thin_external_observations WHERE session_id='derive' AND pr_number=314").fetch_one(&db).await.unwrap();
         assert_eq!(run, 2718);
+        apply_pr_observation(&db, "derive", 314, "ThroughRelease", &merged, Some(2718)).await.unwrap();
+        let receipts: Vec<String> = sqlx::query_scalar("SELECT id FROM background_tasks WHERE session_id='derive' AND wake_state='pending'").fetch_all(&db).await.unwrap();
+        assert_eq!(receipts, vec!["release-run-derive-314-2718"]);
+        let state = refresh(&db, "derive").await.unwrap();
+        assert_eq!(state.wake_source.as_deref(), Some("后台任务：release-run-derive-314-2718"));
+        struct ReleaseSink;
+        impl super::super::background_tasks::WakeSink for ReleaseSink {
+            fn enqueue(&self, session: String, text: String) -> super::super::background_tasks::WakeFuture {
+                assert_eq!(session, "derive");
+                assert!(text.contains("发布运行 #2718") && text.contains("§8 收尾"), "{text}");
+                Box::pin(async { true })
+            }
+        }
+        assert_eq!(super::super::background_tasks::drain_pending_wakes(&db, &ReleaseSink).await, 1);
+        heartbeat_external(&db, "derive").await.unwrap();
+        assert_eq!(super::super::background_tasks::drain_pending_wakes(&db, &ReleaseSink).await, 0);
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }
 
     #[tokio::test]
