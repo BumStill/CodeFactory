@@ -540,6 +540,10 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
             handoffs.push((session, what));
         }
     }
+    // Existing user handoffs are authoritative; retire their old timers
+    // without overwriting the question or changing their state.
+    sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE status='pending' AND source='agent_decided' AND session_id IN (SELECT session_id FROM thin_session_state WHERE state IN ('waiting_user','ended'))")
+        .execute(&mut *tx).await?;
     tx.commit().await?;
     for (session, what) in handoffs {
         audit_wait_guard(db, &session, "asked_user_no_actor", &what, 0).await;
@@ -3047,9 +3051,17 @@ mod tests {
         sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('thin-source-repair-m314-pr','m314-pr','legacy recovery','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-unprojected','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('m314-unprojected-timer','m314-unprojected','old timer','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-already-user','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        super::super::thin_state::ask_user(&db, "m314-already-user", "请提供新的授权").await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('m314-already-user-timer','m314-already-user','old timer','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
         db.close().await;
 
         let db = crate::storage::db::connect_startup(&path).await.unwrap();
+        let existing = super::super::thin_state::load(&db, "m314-already-user").await.unwrap().unwrap();
+        assert_eq!(existing.state, SessionState::WaitingUser);
+        assert_eq!(existing.question.as_deref(), Some("请提供新的授权"));
+        let stale_status: String = sqlx::query_scalar("SELECT status FROM wakeup_schedules WHERE id='m314-already-user-timer'").fetch_one(&db).await.unwrap();
+        assert_eq!(stale_status, "cancelled");
         let unprojected = super::super::thin_state::load(&db, "m314-unprojected").await.unwrap().unwrap();
         assert_eq!(unprojected.state, SessionState::WaitingUser);
         assert!(unprojected.question.is_some());
