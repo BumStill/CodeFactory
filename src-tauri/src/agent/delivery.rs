@@ -8732,7 +8732,7 @@ fn gh_auth_status_for_host(bin: &str, hostname: &str) -> bool {
     github_api_budget::record_gh_call(
         github_api_budget::CALLER_AUTH_PROBE,
     );
-    crate::util::github_cli::admit("delivery_auth_probe", false).is_ok() && dev_command(bin)
+    crate::util::github_cli::admit("delivery_auth_probe", true).is_ok() && dev_command(bin)
         .args(["auth", "status", "--hostname", hostname])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
