@@ -137,6 +137,7 @@ pub(super) fn prepare_document_attachments(
 mod tests {
     use super::*;
     use crate::tools::{read, xlsx, ExecCtx};
+    use crate::util::no_window::NoWindow;
     use serde_json::json;
     use std::io::Write;
 
@@ -162,7 +163,13 @@ mod tests {
         std::fs::create_dir_all(&uploads).unwrap();
         std::fs::create_dir_all(&worktree).unwrap();
         // The user's repository intentionally has no root .gitignore.
-        assert!(std::process::Command::new("git").args(["init", "-q"]).current_dir(&worktree).status().unwrap().success());
+        assert!(std::process::Command::new("git")
+            .no_window()
+            .args(["init", "-q"])
+            .current_dir(&worktree)
+            .status()
+            .unwrap()
+            .success());
 
         let word = uploads.join("会议 纪要.docx");
         office_fixture(&word, &[("word/document.xml", r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>合成会议内容</w:t></w:r></w:p></w:body></w:document>"#)]);
@@ -216,7 +223,13 @@ mod tests {
             };
             assert!(!output.is_error && output.content.contains(expected), "{}", output.content);
             assert!(Path::new(path).is_relative() && worktree.join(path).is_file());
-            assert!(std::process::Command::new("git").args(["check-ignore", "-q", "--", path]).current_dir(&worktree).status().unwrap().success());
+            assert!(std::process::Command::new("git")
+                .no_window()
+                .args(["check-ignore", "-q", "--", path])
+                .current_dir(&worktree)
+                .status()
+                .unwrap()
+                .success());
         }
         assert!(message.contains(&image));
         assert!(message.ends_with(&lines[3]));
