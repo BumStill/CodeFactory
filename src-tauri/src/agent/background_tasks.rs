@@ -1375,7 +1375,7 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
         if active > 0 { return Ok(false); }
         let report = super::thin_derive::closeout_report(pool, session).await?;
         let result = if report.is_some() { format!("{reason}；收尾已完成，明细见本会话工具记录") }
-            else { super::thin_derive::closeout_result(pool, session, reason).await };
+            else { super::thin_derive::settle_closeout_result(pool, session, reason).await? };
         let state = super::thin_state::ThinState::ended(&result, "本会话记录");
         super::thin_state::save(pool, session, &state).await?;
         sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending'").bind(session).execute(pool).await?;

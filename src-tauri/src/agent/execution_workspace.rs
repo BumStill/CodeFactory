@@ -346,6 +346,7 @@ impl CanonicalPrObserver for RemoteCanonicalPrObserver {
         if crate::agent::delivery::gh_remote_for(root).is_none() {
             return Ok(Vec::new());
         }
+        crate::util::github_cli::admit("workspace_merged_heads", false).map_err(anyhow::Error::msg)?;
         let mut command = tokio::process::Command::new("gh").no_window();
         command.current_dir(external_path(root)).kill_on_drop(true)
             .args(["pr", "list", "--state", "merged", "--head", branch,
@@ -2416,7 +2417,7 @@ pub(crate) async fn reconcile_parked_delivery_progress_at(
     // R6: one free `gh api rate_limit` reading at most every five minutes. The
     // endpoint consumes no core quota, so quota awareness cannot itself become
     // a cost.
-    if crate::agent::delivery::github_api_budget::rate_limit_refresh_due() {
+    if crate::agent::delivery::github_api_budget::claim_rate_limit_refresh() {
         if let Some(snapshot) = observer.observe_rate_limit().await {
             crate::agent::delivery::github_api_budget::record_gh_call(
                 crate::agent::delivery::github_api_budget::CALLER_RATE_LIMIT,
