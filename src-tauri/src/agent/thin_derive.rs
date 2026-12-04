@@ -1176,7 +1176,9 @@ async fn continue_state(db: &SqlitePool, session: &str, _at: i64, why: &str) -> 
             }, "本会话记录")));
         }
     }
-    if live_background_count(db, session).await? > 0 {
+    if live_background_count(db, session).await? > 0
+        || super::background_tasks::wake_source_cover(db, session).await.pending_results > 0
+    {
         return Ok(Some(super::thin_state::after_final(super::thin_state::WaitNeed::External {
             what: "后台任务完成".into(), covered: true,
         }, "本会话记录")));
@@ -3132,6 +3134,8 @@ mod tests {
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
         assert_eq!(state.state, SessionState::WaitingWake);
         assert_eq!(state.wake_source.as_deref(), Some("后台任务：finished-m314"));
+        let continued = continue_state(&db, "derive", 1000, "等待后台测试结果").await.unwrap().unwrap();
+        assert_eq!(continued.state, SessionState::WaitingWake);
         patrol_waiting_wake_sources(&db).await.unwrap();
         assert_eq!(super::super::thin_state::load(&db, "derive").await.unwrap().unwrap(), state);
         assert!(state.question.is_none());
