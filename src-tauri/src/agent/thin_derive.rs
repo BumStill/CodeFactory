@@ -249,6 +249,36 @@ fn m314_release_wait_requires_a_single_completed_exact_run() {
     assert_eq!(completed_release_run(&runs, tag), None);
 }
 
+fn observe_pr_and_release(
+    ceiling: &str, observe: impl Fn(&[&str]) -> Option<String>, number: i64,
+) -> Option<(serde_json::Value, Option<u64>)> {
+    let pr: serde_json::Value = serde_json::from_str(&observe(&["pr", "view", &number.to_string(), "--json", "state,headRefOid,comments,mergeCommit,mergedAt,mergeable,mergeStateStatus,labels,statusCheckRollup"])?).ok()?;
+    let run = (|| {
+        if !matches!(ceiling, "ThroughRelease" | "through_release") || pr["state"] != "MERGED" { return None; }
+        let sha = pr["mergeCommit"]["oid"].as_str().filter(|sha| valid_merge_sha(sha))?;
+        let release: serde_json::Value = serde_json::from_str(&observe(&["api", "repos/{owner}/{repo}/releases/latest"])?).ok()?;
+        let tag = published_release_tag(&release)?;
+        let comparison: serde_json::Value = serde_json::from_str(&observe(&["api", &format!("repos/{{owner}}/{{repo}}/compare/{sha}...{tag}")])?).ok()?;
+        if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) { return None; }
+        let runs = serde_json::from_str(&observe(&["run", "list", "--workflow", "release.yml", "--limit", "20", "--json", "databaseId,displayTitle,status,conclusion"])?).ok()?;
+        completed_release_run(&runs, tag)
+    })();
+    Some((pr, run))
+}
+
+#[cfg(test)]
+#[test]
+fn m314_release_lookup_failure_preserves_merge_observation() {
+    let pr = serde_json::json!({"state":"MERGED","mergeCommit":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}});
+    let (observed, run) = observe_pr_and_release("ThroughRelease", |args| match args {
+        ["pr", ..] => Some(pr.to_string()),
+        ["api", "repos/{owner}/{repo}/releases/latest"] => None,
+        _ => panic!("unexpected query after release lookup failed: {args:?}"),
+    }, 314).unwrap();
+    assert_eq!(observed, pr);
+    assert_eq!(run, None);
+}
+
 fn failed_checks(pr: &serde_json::Value) -> Vec<&serde_json::Value> {
     pr["statusCheckRollup"].as_array().into_iter().flatten().filter(|check| {
         matches!(check["conclusion"].as_str(), Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE"))
@@ -710,24 +740,9 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
     if claimed {
         let observe_ceiling = ceiling.clone();
         let observed = tokio::task::spawn_blocking(move || {
-            let raw = observe_command(&cwd, &["pr", "view", &number.to_string(), "--json", "state,headRefOid,comments,mergeCommit,mergedAt,mergeable,mergeStateStatus,labels,statusCheckRollup"])?;
-            let pr: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            let release_run = (|| {
-                if !matches!(observe_ceiling.as_str(), "ThroughRelease" | "through_release") || pr["state"] != "MERGED" { return None; }
-                let sha = pr["mergeCommit"]["oid"].as_str().filter(|sha| valid_merge_sha(sha))?;
-                let release = observe_command(&cwd, &["api", "repos/{owner}/{repo}/releases/latest"])?;
-                let release: serde_json::Value = serde_json::from_str(&release).ok()?;
-                let tag = published_release_tag(&release)?;
-                let comparison = observe_command(&cwd, &["api", &format!("repos/{{owner}}/{{repo}}/compare/{sha}...{tag}")])?;
-                let comparison: serde_json::Value = serde_json::from_str(&comparison).ok()?;
-                if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) { return None; }
-                let runs = observe_command(&cwd, &["run", "list", "--workflow", "release.yml", "--limit", "20", "--json", "databaseId,displayTitle,status,conclusion"])?;
-                let runs: serde_json::Value = serde_json::from_str(&runs).ok()?;
-                completed_release_run(&runs, tag)
-            })();
-            Some((pr, release_run.is_some()))
+            observe_pr_and_release(&observe_ceiling, |args| observe_command(&cwd, args), number)
         }).await.ok().flatten();
-        if let Some((pr, released)) = observed {
+        if let Some((pr, release_run)) = observed {
             if pr["state"] == "MERGED" {
                 if let Some(sha) = pr["mergeCommit"]["oid"].as_str().filter(|sha| valid_merge_sha(sha)) {
                     ensure_closeout_storage(db).await?;
@@ -735,7 +750,7 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
                         .bind(session).bind(number).bind(sha).execute(db).await?;
                 }
             }
-            apply_pr_observation(db, session, number, &ceiling, &pr, released).await?;
+            apply_pr_observation(db, session, number, &ceiling, &pr, release_run.is_some()).await?;
         }
     }
     let pending: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
