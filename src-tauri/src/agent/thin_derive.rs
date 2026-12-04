@@ -3140,6 +3140,7 @@ mod tests {
         patrol_waiting_wake_sources(&db).await.unwrap();
         assert_eq!(super::super::thin_state::load(&db, "derive").await.unwrap().unwrap(), state);
         assert!(state.question.is_none());
+        super::super::thin_state::save(&db, "derive", &state).await.unwrap();
         assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }
 

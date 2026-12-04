@@ -189,7 +189,7 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
             .bind(session_id).fetch_one(&mut *tx).await?;
         let mut covered = pending > 0;
         for (table, predicate) in [
-            ("background_tasks", "status='running'"),
+            ("background_tasks", "(status='running' OR wake_state='pending')"),
             ("thin_external_observations", "completed_reason IS NULL"),
         ] {
             let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?")
