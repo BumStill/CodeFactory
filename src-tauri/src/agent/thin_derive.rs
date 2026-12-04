@@ -627,9 +627,7 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
         .execute(&mut *tx).await?;
     tx.commit().await?;
     for (session, what) in handoffs {
-        audit_wait_guard(db, &session, "asked_user_no_actor", &what, 0).await;
-        emit_wait_health_event(&session, "waiting_user_no_actor");
-        tracing::warn!(session, "EVENT: waiting_user_no_actor");
+        record_no_actor_handoff(db, &session, &what).await;
     }
     Ok(())
 }
@@ -639,16 +637,21 @@ pub(crate) fn no_actor_question(what: &str) -> String {
 }
 
 pub(super) async fn ask_user_without_actor(db: &SqlitePool, session: &str, what: &str) -> sqlx::Result<ThinState> {
-    let question = no_actor_question(what);
-    let mut state = ThinState::running();
-    state.state = SessionState::WaitingUser;
-    state.reason = Some("wait_needs_actor".into());
-    state.question = Some(question.clone());
+    let state = ThinState {
+        state: SessionState::WaitingUser,
+        reason: Some("wait_needs_actor".into()),
+        question: Some(no_actor_question(what)),
+        ..ThinState::running()
+    };
     super::thin_state::save(db, session, &state).await?;
+    record_no_actor_handoff(db, session, what).await;
+    Ok(state)
+}
+
+async fn record_no_actor_handoff(db: &SqlitePool, session: &str, what: &str) {
     audit_wait_guard(db, session, "asked_user_no_actor", what, 0).await;
     emit_wait_health_event(session, "waiting_user_no_actor");
     tracing::warn!(session, "EVENT: waiting_user_no_actor");
-    Ok(state)
 }
 
 #[cfg(test)]
