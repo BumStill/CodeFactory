@@ -825,8 +825,8 @@ async fn ensure_terminal_wake(db: &SqlitePool, session: &str, reason: &str, pref
                 format!("{reason}。系统自动重试/自愈：执行任务模板 §8 收尾：确认合并与 squash commit、检查并清理远端分支、检查本地未提交/未推送状态、清理本任务产物与后台进程，然后给出收尾回答。不要重复交付；若已无事可做直接报告完成。保留未提交或未推送的文件，不向用户询问是否继续收尾。")
             };
             let now = chrono::Utc::now().timestamp();
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,?,?,'agent_decided',60,?,'pending',?) ON CONFLICT(id) DO UPDATE SET prompt=excluded.prompt,next_at=excluded.next_at,status='pending'")
-                .bind(&id).bind(session).bind(prompt).bind(now + closeout_rearm_delay(fires)).bind(now).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'pr_event',?,'pending',?) ON CONFLICT(id) DO UPDATE SET prompt=excluded.prompt,source=excluded.source,after_sec=NULL,every_sec=NULL,next_at=excluded.next_at,status='pending'")
+                .bind(&id).bind(session).bind(prompt).bind(now).bind(now).execute(&mut *tx).await?;
             changed = true;
             id
         };
@@ -841,7 +841,10 @@ async fn ensure_terminal_wake(db: &SqlitePool, session: &str, reason: &str, pref
     sqlx::query("UPDATE thin_external_observations SET closeout_queued=1 WHERE session_id=?")
         .bind(session).execute(&mut *tx).await?;
     tx.commit().await?;
-    if changed { audit_wait_guard(db, session, if result.is_ok() { "m199_closeout_wake" } else { "m199_closeout_ended" }, reason, fires).await; }
+    if changed {
+        if result.is_ok() { super::background_tasks::WAKE_DISPATCH_READY.notify_one(); }
+        audit_wait_guard(db, session, if result.is_ok() { "m199_closeout_wake" } else { "m199_closeout_ended" }, reason, fires).await;
+    }
     Ok(result)
 }
 
@@ -3246,11 +3249,12 @@ mod tests {
         reconcile_waiting_wake_sources(&db).await.unwrap();
         let cover = super::super::background_tasks::wake_source_cover(&db, "derive").await;
         assert!(cover.is_covered(), "{cover:?}");
-        let prompt: String = sqlx::query_scalar(
-            "SELECT prompt FROM wakeup_schedules WHERE session_id='derive' AND status='pending' ORDER BY created_at DESC LIMIT 1",
+        let (prompt, source, delay): (String, String, i64) = sqlx::query_as(
+            "SELECT prompt,source,next_at-created_at FROM wakeup_schedules WHERE session_id='derive' AND status='pending' ORDER BY created_at DESC LIMIT 1",
         ).fetch_one(&db).await.unwrap();
         assert!(prompt.contains("已合并"), "{prompt}");
         assert!(prompt.contains("§8 收尾"), "{prompt}");
+        assert_eq!((source.as_str(), delay), ("pr_event", 0));
     }
 
     /// R2：活着的外部观测本身就是唤醒源；收尾入队之后再算账。
