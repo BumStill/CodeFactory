@@ -466,16 +466,8 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
         ask_user_without_actor(db, session, &what).await?;
         return Ok(());
     }
-    // M210/R1/R5：模型可用性等待是系统自愈，不计入自动重试次数、也不升级成提问。
-    // 唤醒已经触发过而模型仍不可用（10-30 12:00 现场）时，在这里重挂下一个恢复时间。
-    if let Some(wait) = super::usage_windows::model_wait::load(db, session).await? {
-        let at = super::usage_windows::model_wait::next_at(&wait, chrono::Utc::now().timestamp_millis());
-        let root = open_root_turn(db, session).await?;
-        let wake = super::background_tasks::persist_model_wakeup(
-            db, session, root.as_deref().unwrap_or_default(), at, &wait.reason,
-        ).await?;
-        audit_wait_guard(db, session, "model_wait_rearm", &wait.reason, 0).await;
-        tracing::warn!(session, %wake, "model availability wait re-armed; not counted as a retry");
+    if super::usage_windows::model_wait::load(db, session).await?.is_some() {
+        ask_user_without_actor(db, session, "模型恢复可用；也可切换模型后继续").await?;
         return Ok(());
     }
     // R1：没有等待对象 = 没有待办，不能停在「等唤醒」。
@@ -1806,18 +1798,8 @@ pub(crate) async fn reconcile_orphan_turns(db: &SqlitePool) -> sqlx::Result<u64>
                 .bind(&session).bind(&root).fetch_one(db).await?;
             if pending > 0 { continue; }
         }
-        // M210/R1/R5/R6：模型可用性等待不是孤儿。唤醒已经触发过而模型仍不可用时，
-        // 重挂下一个恢复时间（新 id），保持 waiting_wake —— 没有重启就不能写
-        // `orphaned_by_restart`（10-30 12:00 现场）。
-        if let Some(wait) = super::usage_windows::model_wait::load(db, &session).await? {
-            let pending_model: i64 = if has_wakes {
-                sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%'")
-                    .bind(&session).fetch_one(db).await?
-            } else { 0 };
-            if pending_model == 0 {
-                let at = super::usage_windows::model_wait::next_at(&wait, chrono::Utc::now().timestamp_millis());
-                super::background_tasks::persist_model_wakeup(db, &session, &root, at, &wait.reason).await?;
-            }
+        // Retain the interrupted root; the user handoff owns resumption.
+        if super::usage_windows::model_wait::load(db, &session).await?.is_some() {
             continue;
         }
         if has_interruptions {
@@ -1879,22 +1861,6 @@ pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     super::thin_state::ensure(db).await?;
     ensure_pr_monitor(db, session).await?;
     let has_monitor = has_table(db, "thin_external_observations").await?;
-    // M210/R1/R5：模型可用性等待重新挂上下一个恢复时间（新 id），让下面的
-    // wake_source 指向真实 pending 行，也就永远走不到「自动重试 N 次后问用户」。
-    if let Some(wait) = super::usage_windows::model_wait::load(db, session).await? {
-        state.waiting_for = Some(wait.reason.clone());
-        state.reason = Some(wait.reason.clone());
-        let pending_model: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM wakeup_schedules WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%' LIMIT 1",
-        ).bind(session).fetch_optional(db).await?;
-        if pending_model.is_none() {
-            let at = super::usage_windows::model_wait::next_at(&wait, chrono::Utc::now().timestamp_millis());
-            let root = open_root_turn(db, session).await?;
-            super::background_tasks::persist_model_wakeup(
-                db, session, root.as_deref().unwrap_or_default(), at, &wait.reason,
-            ).await?;
-        }
-    }
     let mut tx = crate::storage::db::begin_write(db).await?;
     let wake: Option<String> = sqlx::query_scalar("SELECT id FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested' ORDER BY next_at,id LIMIT 1")
         .bind(session).fetch_optional(&mut *tx).await?;
@@ -6198,9 +6164,9 @@ mod m210_tests {
         }
     }
 
-    /// M210/R1/R5：唤醒已触发而模型仍不可用 → 重挂新 id，保持等待，绝不问用户。
+    /// A consumed legacy timer must not be rearmed while no actor can resume.
     #[tokio::test]
-    async fn m210_fired_model_wake_rearms_with_new_id_instead_of_asking() {
+    async fn m210_fired_model_wake_is_not_rearmed() {
         let db = fixture().await;
         save_wait(&db, "系统自动重试/自愈：等模型可用后继续原任务").await;
         seed_fired_model_wake(&db).await;
@@ -6211,19 +6177,17 @@ mod m210_tests {
             Some(chrono::Utc::now().timestamp_millis() + 14 * 60 * 1000),
         ).await.unwrap();
 
+        let before: (String, i64) = sqlx::query_as("SELECT status,fire_count FROM wakeup_schedules WHERE id='model-availability-m210'").fetch_one(&db).await.unwrap();
         reconcile_waiting_wake_sources(&db).await.unwrap();
 
         let state = super::super::thin_state::load(&db, "m210").await.unwrap().unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "{state:?}");
-        assert!(state.question.is_none(), "no question may be raised for a model wait: {state:?}");
-
-        let pending: Vec<String> = sqlx::query_scalar(
-            "SELECT id FROM wakeup_schedules WHERE session_id='m210' AND status='pending' AND id LIKE 'model-availability-%'",
-        ).fetch_all(&db).await.unwrap();
-        assert_eq!(pending.len(), 1, "exactly one re-armed model wake: {pending:?}");
-        assert_ne!(pending[0], "model-availability-m210", "a fired wake must not be reused: {}",
-            pending[0]);
-        assert!(pending[0].starts_with("model-availability-m210-re"), "{}", pending[0]);
+        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("模型")));
+        let receipt: (String, i64) = sqlx::query_as("SELECT status,fire_count FROM wakeup_schedules WHERE id='model-availability-m210'").fetch_one(&db).await.unwrap();
+        assert_eq!(before, ("fired".into(), 1));
+        assert_eq!(receipt, before, "reconciliation must preserve the historical receipt");
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m210' AND status='pending'").fetch_one(&db).await.unwrap();
+        assert_eq!(pending, 0);
 
         let repair: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m210' AND id LIKE 'thin-source-repair-%' AND status='pending'",
@@ -6232,9 +6196,9 @@ mod m210_tests {
         db.close().await;
     }
 
-    /// M210/R1：即使自动重试次数已经用尽，模型等待也不升级成「请决定做法」。
+    /// A model wait without a completion signal must surface a user action.
     #[tokio::test]
-    async fn m210_model_wait_never_becomes_a_question() {
+    async fn m210_model_wait_without_actor_surfaces_question() {
         let db = fixture().await;
         save_wait(&db, "系统自动重试/自愈：等模型可用后继续原任务").await;
         seed_repair_exhausted(&db).await;
@@ -6242,10 +6206,10 @@ mod m210_tests {
             .await.unwrap();
 
         let state = refresh(&db, "m210").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "derive_state must keep waiting: {state:?}");
-        assert!(state.question.is_none(), "model availability is system-owned: {state:?}");
-        let source = state.wake_source.unwrap_or_default();
-        assert!(source.contains("model-availability-"), "the projection must name the wake: {source}");
+        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("模型")));
+        assert!(state.wake_source.is_none());
+        assert!(!super::super::background_tasks::wake_source_cover(&db, "m210").await.is_covered());
         db.close().await;
     }
 
@@ -6272,7 +6236,7 @@ mod m210_tests {
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m210' AND status='pending' AND id LIKE 'model-availability-%'",
         ).fetch_one(&db).await.unwrap();
-        assert_eq!(pending, 1, "the wait must be re-armed instead of abandoned");
+        assert_eq!(pending, 0, "retaining the interrupted root must not create a timer");
         db.close().await;
     }
 

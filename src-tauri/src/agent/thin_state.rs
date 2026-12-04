@@ -432,25 +432,11 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
             project_turn(db, root_turn_id, &state).await?;
             return Ok(state);
         }
-        let at = unavailable.resume_at_ms.unwrap_or_else(|| now().saturating_add(60_000));
-        let wake = super::background_tasks::persist_model_wakeup(db, session_id, root_turn_id, at, &unavailable.notice).await?;
-        // M210/R1：模型可用性等待是一等事实，与「自动重试次数」分开记账——
-        // 它不该把会话推进到「自动重试 2 次仍未推进，请决定」。
         super::usage_windows::model_wait::record(db, session_id, &unavailable.notice, unavailable.resume_at_ms).await?;
-        ThinState {
-            waiting_for: Some(unavailable.notice.clone()),
-            reason: Some(unavailable.notice),
-            wake_source: Some(format!("模型可用性唤醒 {wake}")),
-            ..after_no_model(at.saturating_sub(now()))
-        }
+        let when = unavailable.resume_at_ms.map(|at| format!("，建议约 {} 分钟后再试", at.saturating_sub(now()).max(0).saturating_add(59_999) / 60_000)).unwrap_or_default();
+        super::thin_derive::ask_user_without_actor(db, session_id, &format!("模型恢复可用{when}；也可切换模型后继续")).await?
     } else if error_text.contains("no_model_available") {
-        let at = now().saturating_add(60_000);
-        let wake = super::background_tasks::persist_model_wakeup(db, session_id, root_turn_id, at, "模型暂不可用").await?;
-        super::usage_windows::model_wait::record(db, session_id, "当前没有可用模型；系统自动重试/自愈，到点自动继续。", None).await?;
-        ThinState {
-            wake_source: Some(format!("模型可用性唤醒 {wake}")),
-            ..after_no_model(60_000)
-        }
+        super::thin_derive::ask_user_without_actor(db, session_id, "模型恢复可用；请检查模型设置或切换到可用模型").await?
     } else {
         record_technical_failure(db, session_id, &first_line(error_text)).await?
     };
@@ -685,34 +671,17 @@ mod settle_tests {
                 let error = super::super::failover::ModelUnavailable { resume_at_ms: Some(at), notice: "DeepSeek 时段外，系统自动重试/自愈，到点自动继续".into() }.encode();
                 for _ in 0..3 {
                     let state = settle_error(&db, "m178", "m178-root", &error).await.unwrap();
-                    assert_eq!(state.state, SessionState::WaitingWake);
+                    assert_eq!(state.state, SessionState::WaitingUser);
+                    assert!(state.question.as_deref().is_some_and(|q| q.contains("模型")));
                     assert_eq!(state.consecutive_failures, 0);
                     assert!(state.failure_signature.is_none());
-                    assert!(state.reason.as_deref().is_some_and(|reason| !reason.trim().is_empty()));
                 }
             } else {
                 let state = load(&db, "m178").await.unwrap().unwrap();
-                assert_eq!(state.state, SessionState::WaitingWake);
+                assert_eq!(state.state, SessionState::WaitingUser);
                 assert_eq!(state.consecutive_failures, 0);
-                assert!(state.reason.as_deref().unwrap().contains("自动继续"));
-                let wakes = super::super::background_tasks::list_wakeups(&db, "m178").await.unwrap();
-                assert_eq!(wakes.len(), 1);
-                assert_eq!(wakes[0].root_turn_id.as_deref(), Some("m178-root"));
-                struct Sink(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-                impl super::super::background_tasks::WakeSink for Sink {
-                    fn enqueue(&self, session: String, text: String) -> super::super::background_tasks::WakeFuture {
-                        assert_eq!(session, "m178");
-                        assert!(text.contains("自动继续"));
-                        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        Box::pin(async { true })
-                    }
-                }
-                let sink = Sink(Default::default());
-                let at = wakes[0].next_at;
-                assert_eq!(super::super::background_tasks::drain_due_wakeups_at(&db, &sink, at - 1).await, 0);
-                assert_eq!(super::super::background_tasks::drain_due_wakeups_at(&db, &sink, at).await, 1);
-                assert_eq!(super::super::background_tasks::drain_due_wakeups_at(&db, &sink, at).await, 0);
-                assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert!(state.question.as_deref().is_some_and(|q| q.contains("模型")));
+                assert!(super::super::background_tasks::list_wakeups(&db, "m178").await.unwrap().is_empty());
             }
             db.close().await;
             return;
@@ -725,7 +694,6 @@ mod settle_tests {
                 .env(ENV, &url).env("CODEFACTORY_M178_PHASE", phase).output().unwrap();
             assert!(result.status.success(), "{phase}: {} {}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
         }
-        assert!(after_no_model(60_000).reason.as_deref().is_some_and(|reason| reason.contains("自动继续")));
     }
 
     async fn db() -> SqlitePool {
@@ -789,30 +757,16 @@ mod settle_tests {
             resume_at_ms: Some(due), notice: "GPT 已到你设的 80% 上限，约到点自动继续".into(),
         };
         let state = settle_error(&db, "m164", "root-m164", &unavailable.encode()).await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake);
-        let wakes = super::super::background_tasks::list_wakeups(&db, "m164").await.unwrap();
-        assert_eq!(wakes.len(), 1, "waiting_wake 必须有真实落盘调度，而非仅 wake_source 文本");
-        assert_eq!(wakes[0].next_at, (due + 999) / 1000);
-        settle_error(&db, "m164", "root-m164", &unavailable.encode()).await.unwrap();
-        assert_eq!(super::super::background_tasks::list_wakeups(&db, "m164").await.unwrap().len(), 1);
+        assert_eq!(state.state, SessionState::WaitingUser);
+        assert!(super::super::background_tasks::list_wakeups(&db, "m164").await.unwrap().is_empty());
         db.close().await;
-        let db = crate::storage::db::connect(&url).await.unwrap();
-        struct Sink(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-        impl super::super::background_tasks::WakeSink for Sink {
-            fn enqueue(&self, session: String, text: String) -> super::super::background_tasks::WakeFuture {
-                assert_eq!(session, "m164");
-                assert!(text.contains("系统自动重试/自愈"));
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async { true })
-            }
-        }
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let sink = Sink(calls.clone());
-        let at = (due + 999) / 1000;
-        assert_eq!(super::super::background_tasks::drain_due_wakeups_at(&db, &sink, at - 1).await, 0);
-        assert_eq!(super::super::background_tasks::drain_due_wakeups_at(&db, &sink, at).await, 1);
-        assert_eq!(super::super::background_tasks::drain_due_wakeups_at(&db, &sink, at + 1).await, 0);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let db = crate::storage::db::connect_startup(&url).await.unwrap();
+        let restored = load(&db, "m164").await.unwrap().unwrap();
+        assert_eq!(restored.state, SessionState::WaitingUser);
+        assert_eq!(restored.question, state.question);
+        let wait = super::super::usage_windows::model_wait::load(&db, "m164").await.unwrap().unwrap();
+        assert_eq!(wait.resume_at_ms, Some(due));
+        assert!(super::super::background_tasks::list_wakeups(&db, "m164").await.unwrap().is_empty());
         db.close().await;
     }
 
@@ -907,7 +861,8 @@ mod settle_tests {
         // A fresh admitted turn, rather than a late error, may resume a terminal task.
         save(&db, "s-1", &ThinState::running()).await.unwrap();
         let model = settle_error(&db, "s-1", "root-1", "no endpoints are available: no_model_available").await.unwrap();
-        assert_eq!(model.state, SessionState::WaitingWake);
+        assert_eq!(model.state, SessionState::WaitingUser);
+        assert!(model.question.as_deref().is_some_and(|q| q.contains("模型")));
     }
 }
 
@@ -954,7 +909,7 @@ mod m210_tests {
         db
     }
 
-    /// M210/R4：额度上限 + 致命错误 → `waiting_wake`，唤醒落在 resets_at，没有提问。
+    /// The quota reset is retained as a fact, not as an automatic wake.
     #[tokio::test]
     async fn m210_quota_cap_plus_fatal_waits_until_reset() {
         let db = db().await;
@@ -972,16 +927,11 @@ mod m210_tests {
         }
         .encode();
         let state = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "{state:?}");
-        assert!(state.question.is_none(), "model availability must never ask the user");
+        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("14 分钟后再试")));
         assert_eq!(state.consecutive_failures, 0, "a model wait is not a technical failure");
-        assert!(state.wake_source.as_deref().is_some_and(|s| s.contains("模型可用性唤醒")), "{state:?}");
-
-        let wake: (String, i64) = sqlx::query_as(
-            "SELECT id, next_at FROM wakeup_schedules WHERE session_id='m210' AND status='pending' AND id LIKE 'model-availability-%'",
-        ).fetch_one(&db).await.unwrap();
-        assert!((wake.1 * 1000 - reset_at).abs() <= 1000, "the wake must land on resets_at: {} vs {reset_at}", wake.1 * 1000);
-        assert!(wake.0.starts_with("model-availability-m210"), "{}", wake.0);
+        assert!(state.wake_source.is_none());
+        assert!(super::super::background_tasks::list_wakeups(&db, "m210").await.unwrap().is_empty());
 
         let wait = super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().expect("model wait is a durable fact");
         assert_eq!(wait.resume_at_ms, Some(reset_at));
@@ -1001,7 +951,9 @@ mod m210_tests {
         for (attempt, minutes) in [1, 2, 5, 10, 30, 30, 30, 30, 30, 30, 30, 30].into_iter().enumerate() {
             let before = now();
             let state = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
-            assert_eq!(state.state, SessionState::WaitingWake, "attempt {}: {state:?}", attempt + 1);
+            assert_eq!(state.state, SessionState::WaitingUser, "attempt {}: {state:?}", attempt + 1);
+            assert!(state.question.is_some());
+            assert!(state.wake_source.is_none());
             let wait = super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().unwrap();
             assert!(wait.resume_at_ms.unwrap() >= before + minutes * 60_000, "{wait:?}");
             assert!(wait.reason.contains(&format!("{minutes} 分钟后重试")), "{wait:?}");
@@ -1079,6 +1031,15 @@ mod m210_tests {
             assert!(wait.notice.contains(&format!("{minutes} 分钟后重试")));
             db.close().await;
         }
+    }
+
+    #[tokio::test]
+    async fn m314_model_unavailable_does_not_schedule_a_turn() {
+        let db = db().await;
+        let state = settle_error(&db, "m210", "root", "no endpoints are available: no_model_available").await.unwrap();
+        assert_eq!(state.state, SessionState::WaitingUser);
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("模型")));
+        assert!(super::super::background_tasks::list_wakeups(&db, "m210").await.unwrap().is_empty());
     }
 
     #[tokio::test]

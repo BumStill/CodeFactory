@@ -5521,7 +5521,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m173_thin_setup_failure_keeps_durable_wake_and_never_orphans() {
+    async fn m173_thin_setup_failure_preserves_user_handoff_and_never_orphans() {
         use crate::agent::{thin_state, background_tasks, failover::ModelUnavailable};
         let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m173','synthetic','/synthetic','model',1,1,'thin')").execute(&pool).await.unwrap();
@@ -5532,25 +5532,12 @@ mod tests {
         let settled = converge_aborted_chat_setup(&pool, &control, "m173", Some(&reason)).await.unwrap().unwrap();
         assert_ne!(settled.objective.status.as_str(), "legacy_orphan");
         let thin = thin_state::load(&pool, "m173").await.unwrap().expect("startup must persist visible state");
-        assert_eq!(thin.state, thin_state::SessionState::WaitingWake);
-        assert!(thin.reason.as_deref().unwrap().contains("达到上限"));
+        assert_eq!(thin.state, thin_state::SessionState::WaitingUser);
+        assert!(thin.question.as_deref().is_some_and(|question| question.contains("模型")));
         let turn: (String, Option<i64>) = sqlx::query_as("SELECT status,completed_at FROM chat_turn_state WHERE root_turn_id=?").bind(&admission.root_turn_id).fetch_one(&pool).await.unwrap();
         assert_eq!(turn.0, "waiting");
         assert_eq!(turn.1, None);
-        let wakes = background_tasks::list_wakeups(&pool, "m173").await.unwrap();
-        assert_eq!(wakes.len(), 1);
-        assert_eq!(wakes[0].next_at, (at + 999) / 1000);
-        struct Sink;
-        impl background_tasks::WakeSink for Sink {
-            fn enqueue(&self, session: String, text: String) -> background_tasks::WakeFuture {
-                assert_eq!(session, "m173");
-                assert!(text.contains("继续原任务"));
-                Box::pin(async { true })
-            }
-        }
-        assert_eq!(background_tasks::drain_due_wakeups_at(&pool, &Sink, wakes[0].next_at - 1).await, 0);
-        assert_eq!(background_tasks::drain_due_wakeups_at(&pool, &Sink, wakes[0].next_at).await, 1);
-        assert_eq!(background_tasks::drain_due_wakeups_at(&pool, &Sink, wakes[0].next_at).await, 0);
+        assert!(background_tasks::list_wakeups(&pool, "m173").await.unwrap().is_empty());
     }
 
     #[tokio::test]
