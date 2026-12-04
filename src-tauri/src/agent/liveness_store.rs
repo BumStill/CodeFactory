@@ -255,7 +255,7 @@ pub(crate) async fn preserve_for_continuation(
     tx: &mut Transaction<'_, Sqlite>,
     objective_id: &str,
     session_id: &str,
-    root_turn_id: Option<&str>,
+    _root_turn_id: Option<&str>,
     actor: &str,
     reason: &str,
     now_ms: i64,
@@ -265,12 +265,15 @@ pub(crate) async fn preserve_for_continuation(
     let Some(previous) = previous else { return Ok(()); };
     sqlx::query("UPDATE objectives SET status='active',revision=revision+1,requires_user_action=0,completed_at=NULL,updated_at=? WHERE id=?")
         .bind(now_ms).bind(objective_id).execute(&mut **tx).await?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,after_sec,next_at,status,fire_count,created_at)
-         VALUES (?,?,?,'检测到未完成的工作，系统自动重试/自愈：继续原任务并完成交付。','agent_decided',60,?,'pending',0,?)",
-    ).bind(format!("objective-continuation-{objective_id}"))
-     .bind(session_id).bind(root_turn_id).bind(now_ms.div_euclid(1000).saturating_add(60))
-     .bind(now_ms.div_euclid(1000)).execute(&mut **tx).await?;
+    let question = "检测到未完成的工作，改动已保留。请告诉我应继续原任务，还是先停止？";
+    if crate::session_executor_alive(session_id) != Some(true) {
+        sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,question,updated_at)
+            SELECT id,'waiting_user','wait_needs_actor',?,? FROM sessions WHERE id=? AND delivery_mode='thin'
+            ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,reason=excluded.reason,question=excluded.question,
+              waiting_for=NULL,wake_source=NULL,updated_at=excluded.updated_at
+            WHERE thin_session_state.state='running'")
+            .bind(question).bind(now_ms).bind(session_id).execute(&mut **tx).await?;
+    }
     let detail = serde_json::json!({"actor":actor,"reason":reason,"previous_status":previous}).to_string();
     sqlx::query(
         "INSERT INTO objective_events(id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
@@ -1032,7 +1035,9 @@ mod tests {
         let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m306' AND status='pending'").fetch_one(&pool).await.unwrap();
         let orphan_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_events WHERE objective_id='m306-objective' AND status='legacy_orphan'").fetch_one(&pool).await.unwrap();
         assert_eq!(status, "active");
-        assert_eq!(wakes, 1, "unfinished delivery must receive exactly one continuation wake");
+        assert_eq!(wakes, 0, "unfinished delivery without an actor must not schedule a wake");
+        let question: String = sqlx::query_scalar("SELECT question FROM thin_session_state WHERE session_id='m306' AND state='waiting_user'").fetch_one(&pool).await.unwrap();
+        assert!(question.contains("未完成"));
         assert_eq!(orphan_events, 0);
     }
 
