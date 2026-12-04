@@ -1,0 +1,77 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>新成员入门</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.cols{display:grid;grid-template-columns:560px 1fr;gap:18px;align-items:start}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.msgs{padding:14px;display:flex;flex-direction:column;gap:12px}
+.m{display:flex;gap:8px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 11px;font-size:12.5px;max-width:460px}
+.me{flex-direction:row-reverse}.me .bub{background:#3E68F0;color:#fff;border-radius:12px 4px 12px 12px}
+.pc{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;width:480px}
+.pc .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:10px 12px;display:flex;align-items:center;gap:6px}
+.pc .bd{padding:10px 12px;display:flex;flex-direction:column;gap:9px;font-size:12.5px}
+.pc .ft{border-top:1px solid var(--line2);padding:8px 12px;display:flex;gap:6px}
+.grp{display:flex;flex-direction:column;gap:5px}
+.grp>b{font-size:12px;color:var(--muted);font-weight:600}
+.li{display:flex;gap:8px;align-items:flex-start}
+.li .k{font-family:Inter;font-size:11.5px;color:var(--pri);background:var(--pri-50);border-radius:5px;padding:0 6px;flex:none}
+.sys{align-self:center;font-size:11.5px;color:var(--faint);background:#F2F4F7;border-radius:10px;padding:2px 10px}
+.wrap{position:relative}
+</style></head><body>
+<div class="shot-title"><b>原型 14 · 新成员入门 · IM</b>新成员入群后，PDH 私聊发出按岗位定制的入门包，并随时回答“为什么这么定”</div>
+<div class="cols">
+ <div>
+  <div class="lab"><span class="chan">IM 私聊</span>PDH → 测试工程师周婷 · 12/01 周二 09:20（入群 10 分钟后）</div>
+  <div class="wrap"><div class="win"><div class="msgs">
+   <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+    <div class="pc">
+     <div class="hd"><b class="grow">欢迎加入星河会员中台 2.0 · 你的入门包</b><span class="tag t-ai">AI 生成</span></div>
+     <div class="bd">
+      <div class="grp"><b>一句话</b><span>让会员下单时能用积分抵现，目标是复购率提升 5 个百分点。现在处于联调期，12/16 灰度，上线日 P85 为 12/19。</span></div>
+      <div class="grp"><b>和你的岗位最相关的 3 个决定</b>
+       <div class="li"><span class="k">D-047</span><span>积分兑换改为异步记账 + 对账补偿：回归要覆盖补偿场景</span></div>
+       <div class="li"><span class="k">D-039</span><span>灰度按 5% → 20% → 100% 分三批：每批都有回归门禁</span></div>
+       <div class="li"><span class="k">R-021</span><span>测试覆盖率整改中，你接手其中的 12 条回归用例</span></div>
+      </div>
+      <div class="grp"><b>这周你会参加的会</b><span>12/02 每日站会 · 12/04 v2.1 排期会 · 12/08 灰度评审</span></div>
+      <div class="grp"><b>该找谁</b><span>带教人赵敏（测试负责人）· 积分服务李娜 · 支付中心接口王磊</span></div>
+      <span class="xs muted">只包含你有权查看的内容；预算与合同数据未列出。</span>
+     </div>
+     <div class="ft"><span class="btn p" style="height:26px">看项目一页纸</span><span class="btn" style="height:26px">听 5 分钟讲解</span></div>
+    </div></div>
+   <div class="m me"><div class="av" style="background:#EC4899;width:26px;height:26px">周</div><div class="bub">灰度为什么要分三批？之前不是说一次放量吗</div></div>
+   <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div><div class="bub">11/08 的方案里确实是一次放量。11/15 上线策略会改成分三批（D-039），原因是积分改成异步记账后，对账补偿需要在小流量下先跑通；每批之间留 2 天观察对账差异。<span class="xs" style="display:flex;gap:6px;margin-top:6px"><span class="src">决策 D-039</span><span class="src">上线策略会转写 11/15</span></span></div></div>
+   <div class="m me"><div class="av" style="background:#EC4899;width:26px;height:26px">周</div><div class="bub">回归用例放在哪？</div></div>
+   <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div><div class="bub">在 CodeHub 仓库 <span style="color:var(--pri)">member-center/tests/regression</span>，赵敏上周新建了“兑换链路”目录，你负责的 12 条在 R-021 的任务里列着。</div></div>
+  </div></div><div class="pin" style="left:-11px;top:14px">1</div><div class="pin" style="left:-11px;top:450px">2</div></div>
+ </div>
+ <div class="col g16">
+  <div>
+   <div class="lab"><span class="chan">IM 项目群</span>星河会员中台 2.0 · 12/01 09:10</div>
+   <div class="wrap"><div class="win"><div class="msgs">
+    <span class="sys">张伟 邀请 周婷 加入群聊</span>
+    <div class="m"><div class="av" style="background:#0BA5EC;width:26px;height:26px">张</div><div class="bub">欢迎周婷，接下来主要负责积分兑换链路的测试 👏</div></div>
+    <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div><div class="bub">欢迎周婷！入门资料已私聊发你。大家有项目问题也可以随时 @PDH。</div></div>
+   </div></div><div class="pin" style="left:-11px;top:14px">3</div></div>
+  </div>
+  <div>
+   <div class="lab"><span class="chan">IM 私聊</span>PDH → 带教人赵敏 · 12/04 周五 18:00 · 首周小结</div>
+   <div class="wrap"><div class="win"><div class="msgs">
+    <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+     <div class="pc" style="width:420px">
+      <div class="hd"><b class="grow">周婷 · 入门第一周</b><span class="tag t-ai">AI</span></div>
+      <div class="bd">
+       <div class="row g16"><div class="col"><span class="xs muted">向 PDH 提问</span><b class="lg">14 次</b></div><div class="col"><span class="xs muted">PDH 直接答上</span><b class="lg">12 次</b></div><div class="col"><span class="xs muted">转给你回答</span><b class="lg">2 次</b></div></div>
+       <span>她问得最多的是对账补偿和灰度门禁。下面两个问题我答不了，已转给你：</span>
+       <span>· 对账差异多少算“需要人工介入”？项目里没有书面定义</span>
+       <span>· 回归环境的支付沙箱账号找谁开？</span>
+       <span class="xs muted">建议把第一个问题的答案补成决策记录，之后的新人就能直接问到。</span>
+      </div>
+     </div></div>
+   </div></div><div class="pin" style="left:-11px;top:14px">4</div></div>
+  </div>
+ </div>
+</div>
+<div class="legend"><span><i>1</i>入门包按岗位定制：只讲和她相关的决定、会议与联系人，且只含她有权看的内容</span><span><i>2</i>“为什么这么定”直接回到决策日志，带出处</span><span><i>3</i>群里只做简短欢迎，详细内容走私聊</span><span><i>4</i>首周小结发给带教人，答不上的问题转人，并建议补成项目记忆</span></div>
+</body></html>

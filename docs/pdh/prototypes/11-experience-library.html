@@ -1,0 +1,58 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>组织经验库</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.wrap{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.panel{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.10);background:var(--bg);display:flex;flex-direction:column}
+.topbar{height:52px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 18px;gap:10px}
+.body{padding:16px 18px 18px;display:flex;flex-direction:column;gap:14px}
+.exp{display:flex;gap:10px;padding:12px 14px;border-top:1px solid var(--line2);align-items:flex-start}
+.rv{display:flex;gap:4px}
+.rv span{font-size:10.5px;padding:1px 6px;border-radius:5px}
+.cmp{display:grid;grid-template-columns:1fr 24px 1fr;gap:6px;align-items:center;font-size:12px}
+.cmp .x{border:1px solid var(--line);border-radius:8px;padding:8px 10px;background:#fff}
+.rec{display:flex;gap:10px;padding:11px 14px;border-top:1px solid var(--line2);align-items:flex-start}
+.conf{display:flex;gap:2px}
+.conf i{width:6px;height:12px;border-radius:2px;background:#D0D5DD;display:block}
+.conf i.on{background:var(--ok)}
+</style></head><body>
+<div class="shot-title"><b>原型 11 · 结项提炼 → 组织经验库 → 新项目复用</b>项目结束时 PDH 提炼经验，经脱敏与三方审核入库；新项目立项时按画像主动推荐</div>
+<div class="wrap">
+ <div class="panel">
+  <div class="topbar"><div class="pdh-av" style="width:26px;height:26px;font-size:12px">P</div><b>星河会员中台 2.0 · 结项复盘</b><span class="tag t-gray">已上线 6 周</span><div class="grow"></div><span class="xs muted">候选经验 14 条 · 已入库 9</span></div>
+  <div class="body">
+   <div class="card pad row g10" style="background:#F5F8FF;border-color:#D9E1FF;align-items:flex-start"><div class="pdh-av" style="width:24px;height:24px;font-size:11px">P</div><span class="sm">我从 48 项决策、21 个风险、7 个变更、6 个价值假设和估算偏差里提炼了 14 条候选经验，已去掉人名、客户名和金额。<b>与个人绩效相关的内容没有提炼。</b>请审核。</span></div>
+   <div class="card" style="overflow:hidden">
+    <div class="row g8" style="padding:12px 14px"><b class="md grow">候选经验</b><span class="xs muted">审核：PM 准确性 · PMO 推广价值 · 安全 脱敏</span></div>
+    <div class="exp"><span class="tag t-bad" style="flex:none">风险</span><div class="col grow g4"><b>支付类外部依赖的接口交付平均晚 4 天</b><span class="xs muted">证据：本项目 R-019 及同类依赖 3 次 · 建议：立项即建 Mock、预留 5 天缓冲</span><div class="rv"><span class="t-ok">PM ✓</span><span class="t-ok">PMO ✓</span><span class="t-ok">安全 ✓</span></div></div><span class="tag t-ok">已入库</span></div>
+    <div class="exp"><span class="tag t-pri" style="flex:none">做法</span><div class="col grow g4"><b>CI 增加“新代码无用例”拦截，可防止覆盖率下滑</b><span class="xs muted">证据：R-021 整改，覆盖率 10 天从 64% 回到 82%</span><div class="rv"><span class="t-ok">PM ✓</span><span class="t-ok">PMO ✓</span><span class="t-warn">安全 审核中</span></div></div><span class="tag t-warn">审核中</span></div>
+    <div class="exp"><span class="tag t-ai" style="flex:none">估算</span><div class="col grow g4"><b>积分 / 账务类故事实际工作量是估算的 1.3 倍</b><span class="xs muted">证据：38 个故事的估算 vs 实际 · 置信区间 1.15–1.45</span><div class="rv"><span class="t-ok">PM ✓</span><span class="t-gray">PMO 待审</span><span class="t-gray">安全 待审</span></div></div><span class="tag t-gray">待审</span></div>
+    <div class="exp"><span class="tag t-ok" style="flex:none">价值</span><div class="col grow g4"><b>“积分抵现提升复购”实测 +5.1%，约为立项假设的 64%</b><span class="xs muted">证据：H-3 灰度 4 周 + 全量 6 周 · 用于校准同类价值假设</span><div class="rv"><span class="t-ok">PM ✓</span><span class="t-ok">PMO ✓</span><span class="t-ok">安全 ✓</span></div></div><span class="tag t-ok">已入库</span></div>
+   </div>
+   <div class="card pad col g8">
+    <b class="sm">脱敏预览</b>
+    <div class="cmp"><div class="x"><span class="xs muted">原记忆</span><br>王磊说支付中心接口下周一给，结果 12/07 才给，客户“某连锁商超”的大促因此推迟</div><span class="faint" style="text-align:center">→</span><div class="x" style="border-color:#A6F4C5;background:#F6FEF9"><span class="xs muted">入库内容</span><br>外部支付团队承诺的接口交付晚了 4 天，影响了客户大促节点</div></div>
+   </div>
+  </div>
+ </div>
+ <div class="panel">
+  <div class="topbar"><div class="pdh-av" style="width:26px;height:26px;font-size:12px">P</div><b>新项目 · 鲸选供应商结算平台 · 立项</b><span class="tag t-pri">第 1 天</span><div class="grow"></div><span class="xs muted">画像：结算 / 支付对接 / 12 人 / 4 个月</span></div>
+  <div class="body">
+   <div class="card pad row g10" style="background:#F5F8FF;border-color:#D9E1FF;align-items:flex-start"><div class="pdh-av" style="width:24px;height:24px;font-size:11px">P</div><span class="sm">你好，我是这个项目的 PDH。根据项目画像，我在组织经验库里找到 <b>6 条</b>相关经验，已经用在风险清单初稿、估算和价值假设里。每一条都可以采纳或忽略。</span></div>
+   <div class="card" style="overflow:hidden">
+    <div class="row g8" style="padding:12px 14px"><b class="md grow">推荐给本项目的经验</b><span class="xs muted">置信度 = 被几个项目验证</span></div>
+    <div class="rec"><span class="tag t-bad" style="flex:none">风险</span><div class="col grow g4"><b>支付类外部依赖平均晚 4 天</b><span class="xs muted">已加入风险清单初稿：R-001 “银行结算接口延迟”，建议第 2 周建好 Mock</span></div><div class="col g4" style="align-items:flex-end"><div class="conf"><i class="on"></i><i class="on"></i><i class="on"></i><i></i></div><span class="xs muted">3 个项目</span></div></div>
+    <div class="rec"><span class="tag t-ai" style="flex:none">估算</span><div class="col grow g4"><b>账务类故事估算 × 1.3</b><span class="xs muted">已用于第一版计划：P85 上线日从 03/20 调整到 04/08</span><div class="row g6"><span class="btn" style="height:24px">采纳</span><span class="btn ghost" style="height:24px">忽略并说明原因</span></div></div><div class="col g4" style="align-items:flex-end"><div class="conf"><i class="on"></i><i class="on"></i><i></i><i></i></div><span class="xs muted">2 个项目</span></div></div>
+    <div class="rec"><span class="tag t-ok" style="flex:none">价值</span><div class="col grow g4"><b>同类“提升复购 / 留存”假设，历史兑现率约 60%</b><span class="xs muted">建议立项时把收益按 0.6 打折，并设 4 周复核点</span></div><div class="col g4" style="align-items:flex-end"><div class="conf"><i class="on"></i><i class="on"></i><i class="on"></i><i class="on"></i></div><span class="xs muted">5 个项目</span></div></div>
+    <div class="rec"><span class="tag t-pri" style="flex:none">做法</span><div class="col grow g4"><b>CI 新代码无用例拦截</b><span class="xs muted">建议第 1 个迭代就开启 · 需要研发负责人确认</span></div><div class="col g4" style="align-items:flex-end"><div class="conf"><i class="on"></i><i></i><i></i><i></i></div><span class="xs muted">1 个项目</span></div></div>
+   </div>
+   <div class="card pad row g10"><span class="dot" style="background:var(--pri)"></span><span class="sm grow">本项目结束时，经验被验证或推翻都会回写置信度；新项目 PDH 只能读经验库，查不到原项目的记忆</span></div>
+  </div>
+ </div>
+</div>
+<div class="pin" style="left:10px;top:150px">1</div>
+<div class="pin" style="left:700px;top:290px">2</div>
+<div class="pin" style="left:10px;top:690px">3</div>
+<div class="pin" style="left:1410px;top:150px">4</div>
+<div class="pin" style="left:1410px;top:300px">5</div>
+<div class="legend"><span><i>1</i>结项时自动提炼，不提炼与个人绩效相关的内容</span><span><i>2</i>PM、PMO、安全三方审核后才入库</span><span><i>3</i>入库的是去标识化后的经验，不是原始对话</span><span><i>4</i>新项目立项第一天，PDH 按项目画像主动推荐</span><span><i>5</i>经验直接落到风险清单、计划与价值假设里，标明置信度，可采纳或忽略</span></div>
+</body></html>

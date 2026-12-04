@@ -1,0 +1,70 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>关键决策</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.msgs{padding:12px;display:flex;flex-direction:column;gap:10px}
+.m{display:flex;gap:8px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 11px;font-size:12.5px;max-width:330px}
+.me{flex-direction:row-reverse}.me .bub{background:#3E68F0;color:#fff;border-radius:12px 4px 12px 12px}
+.pc{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;width:330px}
+.pc .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:9px 12px;display:flex;align-items:center;gap:6px}
+.pc .bd{padding:9px 12px;display:flex;flex-direction:column;gap:5px;font-size:12px}
+.pc .ft{border-top:1px solid var(--line2);padding:8px 12px;display:flex;gap:6px}
+.time{align-self:center;font-size:11px;color:var(--faint);background:#F2F4F7;border-radius:10px;padding:1px 10px}
+.op{border:1px solid var(--line);border-radius:8px;padding:6px 8px;display:flex;flex-direction:column;gap:2px}
+.li{display:flex;gap:6px;align-items:flex-start}
+.ck{font-style:normal;width:15px;height:15px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:9px;color:#fff;background:var(--ok);flex:none;margin-top:1px}
+.ck.w{background:#fff;border:2px solid var(--warn);color:var(--warn)}
+.ck.q{background:#fff;border:2px solid var(--faint);color:var(--faint)}
+</style></head><body style="width:866px">
+<div class="shot-title"><b>原型 17a · 关键决策 · IM</b>技术分歧整理成决策记录；里程碑评审前约两周核对准入标准</div>
+<div style="display:flex;gap:18px;align-items:flex-start">
+<div style="position: relative; width: 400px; flex: 0 0 auto;">
+ <div class="lab"><span class="chan">IM 研发群</span>星河会员中台 2.0 · 研发群 · 12/03 周四</div>
+ <div class="win"><div class="msgs">
+  <div class="m"><div class="av" style="background:#F79009;width:26px;height:26px">孙</div><div class="bub">对账补偿每 10 分钟跑一次批，高峰期积分会有 10 分钟对不上，客服已经收到投诉了。</div></div>
+  <div class="m"><div class="av" style="background:#12B76A;width:26px;height:26px">李</div><div class="bub">改成支付回调消息驱动吧，到账即补偿。</div></div>
+  <div class="m"><div class="av" style="background:#475467;width:26px;height:26px">何</div><div class="bub">消息会丢，得有兜底。@PDH 把方案整理一下，明天定。</div></div>
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+   <div class="pc">
+    <div class="hd"><b class="grow">决策记录草稿 D-052 · 对账补偿触发方式</b><span class="tag t-warn">待确认</span></div>
+    <div class="bd">
+     <span class="muted">背景：高峰期积分最长 10 分钟不一致；业务要求 ≤ 5 分钟</span>
+     <div class="op"><b>A 保持定时批处理，间隔缩到 2 分钟</b><span class="xs muted">改动小；对账库负载约 ×5</span></div>
+     <div class="op" style="border-color:var(--pri)"><b>B 消息驱动 + 每日兜底批</b><span class="xs muted">延迟 &lt; 5 秒；需处理消息重复，约 3 人日</span></div>
+     <span class="muted">将取代 D-049（11/20 定的定时批处理）；影响 A-118、对账模块</span>
+     <div class="row g6"><span class="src">研发群 12/03 讨论</span><span class="src">D-049</span><span class="src">客服工单 3 条</span></div>
+    </div>
+    <div class="ft"><span class="btn p" style="height:26px">何峰确认</span><span class="btn" style="height:26px">补充方案</span></div>
+   </div></div>
+  <div class="m me"><div class="av" style="background:#475467;width:26px;height:26px">何</div><div class="bub">定 B，消息去重用支付流水号。</div></div>
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div><div class="bub">D-052 已生效，D-049 标为“已取代”。已通知孙杰、李娜，A-118 估算加 3 人日，等张伟确认后改 PPM 计划。</div></div>
+ </div></div>
+ <div class="pin" style="left: -4px; top: 238px;">1</div><div class="pin" style="left: -4px; top: 600px;">2</div>
+</div>
+<div style="position: relative; width: 400px; flex: 0 0 auto;">
+ <div class="lab"><span class="chan">IM 私聊</span>PDH → 项目经理张伟 · 12/04 周五 17:00</div>
+ <div class="win"><div class="msgs">
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+   <div class="pc">
+    <div class="hd"><b class="grow">灰度准入评审 · 12/16 · 提前核对</b><span class="tag t-ai">AI</span></div>
+    <div class="bd">
+     <span class="muted">按 11/27 方案评审时约定的 7 条准入标准逐项核对</span>
+     <div class="li"><i class="ck">✓</i><span>性能：P99 210 ms，标准 ≤ 300 ms</span></div>
+     <div class="li"><i class="ck">✓</i><span>安全扫描无高危；回滚预案已评审</span></div>
+     <div class="li"><i class="ck">✓</i><span>功能完成 31 / 33，剩余 2 项不在灰度范围</span></div>
+     <div class="li"><i class="ck w">!</i><span>回归覆盖率 64%，标准 ≥ 80% · 已私聊赵敏</span></div>
+     <div class="li"><i class="ck w">!</i><span>支付接口联调未通过 · 已私聊李娜、王磊</span></div>
+     <div class="li"><i class="ck q">?</i><span>对账连续 3 天零差错：12/09 起才有数据</span></div>
+     <span class="xs muted">12/11 周五发出评审材料（前 3 天遇周末提前）；结论由评审人在会上决定</span>
+    </div>
+    <div class="ft"><span class="btn p" style="height:26px">在 PPM 查看</span><span class="btn" style="height:26px">调整评审时间</span></div>
+   </div></div>
+  <div class="m me"><div class="av" style="background:#0BA5EC;width:26px;height:26px">张</div><div class="bub">覆盖率能补到多少？</div></div>
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div><div class="bub">赵敏回复 12/11 前能到 78%，差的 2% 是对账异常分支，她建议作为评审附加条件而不是改标准。</div></div>
+ </div></div>
+ <div class="pin" style="left: -4px; top: 39px;">3</div><div class="pin" style="left: -4px; top: 420px;">4</div>
+</div></div>
+<div class="legend"><span><i>1</i>技术分歧整理成决策记录：背景、方案、影响，由研发负责人拍板</span><span><i>2</i>新决策取代旧决策时标注并通知受影响的人</span><span><i>3</i>里程碑前 10 天（遇周末提前）按事先约定的准入标准核对证据</span><span><i>4</i>缺口私聊责任人，标准不在评审前临时修改</span></div>
+</body></html>

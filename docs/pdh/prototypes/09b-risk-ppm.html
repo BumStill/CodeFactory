@@ -1,0 +1,88 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>风险整改</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.cols{display:grid;grid-template-columns:400px 1fr;gap:18px;align-items:start}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.win .bar{height:44px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;padding:0 12px}
+.msgs{padding:12px;display:flex;flex-direction:column;gap:10px}
+.m{display:flex;gap:8px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 11px;font-size:12.5px;max-width:320px}
+.me{flex-direction:row-reverse}.me .bub{background:#3E68F0;color:#fff;border-radius:12px 4px 12px 12px}
+.pc{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;width:320px}
+.pc .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:9px 12px;display:flex;align-items:center;gap:6px}
+.pc .bd{padding:9px 12px;display:flex;flex-direction:column;gap:5px;font-size:12px}
+.pc .ft{border-top:1px solid var(--line2);padding:8px 12px;display:flex;gap:6px}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.pg{display:grid;grid-template-columns:1fr 380px}
+.rec{padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+.fld{display:grid;grid-template-columns:84px 1fr 84px 1fr;row-gap:9px;column-gap:10px;font-size:12.5px}
+.fld>span:nth-child(odd){color:var(--muted)}
+table.t{width:100%;border-collapse:collapse;font-size:12.5px}
+.t th{text-align:left;font-size:11.5px;color:var(--muted);font-weight:600;padding:7px 8px;background:#F9FAFB;border-bottom:1px solid var(--line)}
+.t td{padding:8px;border-bottom:1px solid var(--line2)}
+.pp{padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.sg{display:flex;gap:8px;font-size:12px;align-items:flex-start}
+.lad .s{display:flex;gap:8px;align-items:flex-start;padding:4px 0;font-size:12px}
+.lad .c{width:18px;height:18px;border-radius:50%;border:2px solid var(--line);flex:none;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;background:#fff}
+.lad .done .c{background:var(--ok);border-color:var(--ok);color:#fff}
+.lad .cur .c{border-color:var(--pri);color:var(--pri)}
+.ext{border:1px dashed #B9A8FF;background:#FAF8FF;border-radius:12px;padding:10px 14px}
+.ext .eg{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}
+.ext .eg div{font-size:11px;color:var(--muted)}
+.ext .eg b{display:block;font-size:13.5px;color:var(--ink);margin-top:2px;white-space:nowrap}
+</style></head><body style="width:1022px">
+<div class="shot-title"><b>原型 09b · 风险整改 · PPM</b>风险与整改任务记在 PPM 原有的风险登记册里，PDH 面板挂在记录旁</div>
+<div style="display:flex;gap:18px;align-items:flex-start"><div style="position: relative; width: 974px; flex: 0 0 auto;">
+  <div class="lab"><span class="chan" style="background:#14213D">PPM</span>风险登记册 › R-021 · 右侧为 PDH 面板</div>
+  <div class="app">
+   <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span>计划</span><span class="on">风险</span><span>变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab">✦ PDH 数字人</span></div></div>
+   <div class="pg">
+    <div class="rec">
+     <div class="row g8"><span class="xs muted">风险登记册 /</span><b class="lg">R-021 测试覆盖率不足，可能卡住 12/16 灰度</b></div>
+     <div class="row g6"><span class="native">PPM 原生记录</span><span class="pdhmark">由 PDH 登记 · 张伟批准</span><span class="tag t-bad">高</span><span class="tag t-pri">应对中</span></div>
+     <div class="card" style="padding:14px">
+      <div class="fld"><span>类别</span><span>质量</span><span>负责人</span><span>赵敏</span><span>概率</span><span>高（0.9）</span><span>影响</span><span>上线日后移 ≥ 5 天</span><span>应对策略</span><span>减轻</span><span>触发条件</span><span>12/16 门禁覆盖率 &lt; 80%</span><span>关闭条件</span><span style="grid-column:2 / span 3">覆盖率连续 3 天 ≥ 80% 且缺陷重开率 &lt; 10%</span></div>
+     </div>
+     <div class="ext">
+      <div class="row g6"><b class="sm grow">PDH 扩展字段</b><span class="pdhmark">由 PDH 写入 · 只读 · 12/02 09:31 更新</span></div>
+      <div class="eg"><div>价值影响<b style="color:var(--bad)">−¥4.3 万</b>若灰度晚 5 天</div><div>预计达标<b>12/09</b>P85 12/11</div><div>PDH 置信度<b>0.82</b>3 个信号源</div><div>关联价值节点<b>积分抵现</b>复购率提升</div></div>
+     </div>
+     <div class="card" style="overflow:hidden">
+      <div class="row" style="padding:10px 12px"><b class="grow">应对措施</b><span class="native">PPM 原生任务</span></div>
+      <table class="t"><tbody><tr><th>任务</th><th>负责人</th><th>截止</th><th>状态</th><th>最近催办</th></tr>
+       <tr><td>构造脱敏会员测试数据集</td><td>王磊</td><td>11/30</td><td><span class="tag t-ok">完成</span></td><td class="muted">—</td></tr>
+       <tr><td>积分模块补单测 ≥ 85%</td><td>李娜</td><td>12/05</td><td><span class="tag t-pri">进行中</span></td><td class="muted">—</td></tr>
+       <tr><td>兑换链路补 12 条回归用例</td><td>赵敏</td><td>12/06</td><td><span class="tag t-pri">进行中</span></td><td class="muted">—</td></tr>
+       <tr><td>CI 增加无用例拦截</td><td>孙杰</td><td>12/01</td><td><span class="tag t-warn">逾期 1 天</span></td><td><span class="pdhmark">PDH 私聊 09:05</span></td></tr>
+      </tbody></table>
+     </div>
+     <div class="card" style="padding:10px 12px"><div class="row g6"><b class="sm grow">变更历史</b><span class="native">PPM 原生</span></div><div class="xs muted" style="margin-top:6px">11/28 22:31 PDH 创建（经张伟批准）· 11/29 赵敏确认负责 · 12/02 09:31 PDH 更新进度：71%</div></div>
+    </div>
+    <div class="pdh-panel">
+     <div class="ph"><div class="pdh-av" style="width:24px;height:24px;font-size:11px">P</div><b class="grow">PDH · 正在跟进</b><span class="tag t-ai">L3 自动跟踪</span></div>
+     <div class="pp">
+      <div><b class="sm">为什么判定为风险</b>
+       <div class="col g6" style="margin-top:6px">
+        <div class="sg"><span class="tag t-pri">CodeHub</span><span class="grow">覆盖率 78% → 64%（10 天）</span></div>
+        <div class="sg"><span class="tag t-pri">PPM</span><span class="grow">缺陷重开率 9% → 17%</span></div>
+        <div class="sg"><span class="tag t-pri">群聊</span><span class="grow">3 次反馈缺测试数据</span><span class="src">原话</span></div>
+       </div></div>
+      <div><b class="sm">进度与预测</b>
+       <svg viewBox="0 0 340 110" width="100%"><line x1="10" x2="330" y1="24" y2="24" stroke="#F04438" stroke-dasharray="4 3"></line><text x="12" y="18" font-size="10" fill="#B42318">80% 门禁</text><path d="M10 88 L50 85 L90 74 L130 62" fill="none" stroke="#2F6BFF" stroke-width="2"></path><path d="M130 62 L180 48 L230 34 L270 24 L320 20" fill="none" stroke="#2F6BFF" stroke-dasharray="3 3" opacity=".6"></path><circle cx="130" cy="62" r="3.5" fill="#2F6BFF"></circle><text x="136" y="66" font-size="10.5">71%</text><line x1="270" x2="270" y1="24" y2="100" stroke="#D0D5DD"></line><g font-size="9.5" fill="#98A2B3"><text x="4" y="106">11/28</text><text x="118" y="106">12/02</text><text x="256" y="106">12/09</text></g></svg>
+      </div>
+      <div class="lad"><b class="sm">升级阶梯</b>
+       <div class="s done"><span class="c">✓</span><span>D0 通知责任人 · 4 人已确认</span></div>
+       <div class="s done"><span class="c">✓</span><span>D+1 私聊提醒逾期项 · 孙杰已回复</span></div>
+       <div class="s cur"><span class="c">3</span><span>D+3 若 12/04 &lt; 74%：站会提出并告知 PM</span></div>
+       <div class="s"><span class="c">4</span><span>D+5 升级业务负责人（需 PM 同意）</span></div>
+      </div>
+      <div class="card" style="padding:8px 10px;background:#FCFCFD"><b class="xs">PDH 写回 PPM 的内容</b><div class="xs muted" style="margin-top:4px">仅限：风险进度字段、任务状态（来自 CodeHub 与 PPM 的事实）、扩展字段、评论。改负责人、截止日期和关闭风险都需要 PM 确认。</div></div>
+      <div class="row g6"><span class="btn" style="height:26px">问 PDH</span><span class="btn" style="height:26px">暂停跟进</span></div>
+     </div>
+    </div>
+   </div>
+  </div>
+ <div class="pin" style="left: -11px; top: 90px;">1</div><div class="pin" style="left: -11px; top: 340px;">2</div><div class="pin" style="left: 968px; top: 90px;">3</div><div class="pin" style="left: 968px; top: 500px;">4</div></div></div>
+<div class="legend"><span><i>1</i>风险与整改任务登记在 PPM 原有的风险登记册，PDH 不另建流程</span><span><i>2</i>PDH 扩展字段（价值影响、预计达标、置信度）直接显示在 PPM 记录上；PDH 的催办、更新留痕在任务与历史里</span><span><i>3</i>PDH 面板挂在 PPM 记录旁：证据、预测、升级阶梯</span><span><i>4</i>写回 PPM 有边界：事实性字段可自动更新，责任与关闭需要人确认</span></div>
+</body></html>
