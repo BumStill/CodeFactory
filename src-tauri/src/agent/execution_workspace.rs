@@ -3353,8 +3353,10 @@ pub(crate) async fn run_cleanup_pass_with(
     process_instance: &str,
     observer: &dyn CanonicalPrObserver,
 ) -> Result<CleanupPassOutcome> {
-    ensure_schema(pool).await?;
+    // Serialize schema setup as well as cleanup: a concurrent pass must not
+    // inspect SQLite while the legacy-requeue journal is being initialized.
     let _guard = ALLOCATION_LOCK.lock().await;
+    ensure_schema(pool).await?;
     requeue_legacy_snapshot_incidents(pool).await?;
     let closed_missing = close_missing_identity_incidents(pool, workspace_container).await?;
     let now = Utc::now().timestamp_millis();
