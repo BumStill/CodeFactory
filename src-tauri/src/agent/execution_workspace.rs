@@ -2675,6 +2675,18 @@ pub(crate) async fn reconcile_parked_delivery_progress_at(
             .await?;
             continue;
         }
+        // A locally deferred call learned nothing about the PR. Preserve the
+        // last observation and its stability count; only move the next check.
+        if observation_columns && state.as_ref().err().is_some_and(|error| {
+            crate::util::github_cli::is_local_deferral(&error.to_string())
+        }) {
+            let next = now.saturating_add(previous.min_delay_ms.max(300_000));
+            sqlx::query("UPDATE delivery_runs SET pr_observation_next_at=? WHERE id=? AND claim_epoch=? AND canonical_pr_number=? AND canonical_head_sha=? AND pr_observation_concluded_at IS NULL")
+                .bind(next).bind(&reference.run_id).bind(reference.claim_epoch)
+                .bind(reference.canonical_pr_number).bind(&reference.canonical_head_sha)
+                .execute(pool).await?;
+            continue;
+        }
         let state_label = match &state {
             Ok(CanonicalPrState::Merged { .. }) => "merged",
             Ok(CanonicalPrState::ClosedUnmerged) => "closed",
@@ -9732,6 +9744,19 @@ mod tests {
                 .unwrap();
             assert_eq!(actual, revision);
         }
+        sqlx::query("UPDATE delivery_runs SET pr_observation_next_at=NULL")
+            .execute(&pool).await.unwrap();
+        let before: (Option<String>, i64, Option<i64>) = sqlx::query_as(
+            "SELECT pr_observation_last_state,pr_observation_stable_count,last_observed_at FROM delivery_runs",
+        ).fetch_one(&pool).await.unwrap();
+        super::run_cleanup_pass_with(&pool, &container, "m71-observer", &ScriptedPrObserver::new(vec![
+            Err(anyhow::anyhow!("GitHub CLI background budget exhausted")),
+        ])).await.unwrap();
+        let after: (Option<String>, i64, Option<i64>, Option<i64>) = sqlx::query_as(
+            "SELECT pr_observation_last_state,pr_observation_stable_count,last_observed_at,pr_observation_next_at FROM delivery_runs",
+        ).fetch_one(&pool).await.unwrap();
+        assert_eq!((after.0, after.1, after.2), before, "local deferral is not a remote observation");
+        assert!(after.3.is_some_and(|next| next > chrono::Utc::now().timestamp_millis()));
         let observer = ScriptedPrObserver::new(vec![Ok(super::CanonicalPrState::Merged {
             merge_sha: "synthetic-m71-merge".into(),
         })]);

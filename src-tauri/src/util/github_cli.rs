@@ -15,6 +15,12 @@ const TOTAL_LIMIT: usize = 1_000;
 const BACKGROUND_LIMIT: usize = 45;
 
 // User-requested verification is not an autonomous observation.
+pub(crate) fn is_local_deferral(message: &str) -> bool {
+    message.ends_with("GitHub CLI hourly budget exhausted")
+        || message.ends_with("GitHub CLI background budget exhausted")
+        || message.ends_with("GitHub quota reserved for delivery (remaining < 500)")
+}
+
 fn is_background(caller: &str) -> bool {
     caller != "verification_cli"
 }
