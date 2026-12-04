@@ -547,7 +547,7 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
         "SELECT s.id, COALESCE(NULLIF(state.waiting_for,''),'原任务'), pr.pr_number, pr.ceiling,
                 (SELECT task.id FROM background_tasks task WHERE task.session_id=s.id AND (task.status='running' OR task.wake_state='pending') ORDER BY (task.wake_state='pending') DESC, task.id LIMIT 1), state.state
            FROM sessions s LEFT JOIN thin_session_state state ON state.session_id=s.id
-           LEFT JOIN thin_delivery_refs pr ON pr.session_id=s.id AND pr.pr_number>0
+           LEFT JOIN thin_delivery_refs pr ON pr.session_id=s.id AND pr.pr_number>0 AND pr.branch<>'pr-' || pr.pr_number
           WHERE s.delivery_mode='thin' AND (state.state IS NULL OR state.state IN ('waiting_wake','running'))
             AND EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=s.id AND wake.status='pending' AND wake.source='agent_decided')",
     ).fetch_all(&mut *tx).await?;
@@ -3075,6 +3075,8 @@ mod tests {
         sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('thin-source-repair-m314-pr','m314-pr','legacy recovery','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-unprojected','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         super::super::thin_state::save(&db, "m314-unprojected", &ThinState::running()).await.unwrap();
+        // Old versions inferred these references from prose. They cannot own a wait.
+        sqlx::query("INSERT INTO thin_delivery_refs VALUES ('m314-unprojected','pr-999',999,'PrOnly')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('m314-running-timer','m314-unprojected','old timer','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-already-user','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         super::super::thin_state::ask_user(&db, "m314-already-user", "请提供新的授权").await.unwrap();
