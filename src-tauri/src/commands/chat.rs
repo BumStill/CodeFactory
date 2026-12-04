@@ -44,6 +44,40 @@ fn emit_execution_workspace(
     .ok();
 }
 
+#[path = "chat_attachment_staging.rs"]
+mod attachment_staging;
+
+async fn stage_chat_documents(
+    mut history: Vec<crate::storage::Message>,
+    source_cwd: &str,
+    execution_cwd: &std::path::Path,
+) -> Result<Vec<crate::storage::Message>, AppError> {
+    let source = PathBuf::from(source_cwd);
+    if source == execution_cwd || !history.iter().any(|message| {
+        message.role == "user" && attachment_staging::has_document_records(&message.content)
+    }) {
+        return Ok(history);
+    }
+    let workspace = execution_cwd.to_path_buf();
+    // Files can be large; keep copies off the async executor. Rewrite only
+    // the model-facing history; persisted messages still open the originals.
+    tokio::task::spawn_blocking(move || {
+        for message in history.iter_mut().filter(|message| message.role == "user") {
+            if let Err(error) = attachment_staging::prepare_document_attachments(
+                &mut message.content,
+                &source,
+                &workspace,
+            ) {
+                tracing::warn!(%error, "could not stage chat documents");
+                message.content.push_str("\n\n附件准备失败：无法将此消息的附件复制到执行工作区。请重新上传或检查磁盘与权限。");
+            }
+        }
+        history
+    })
+    .await
+    .map_err(|error| AppError::Other(format!("附件准备任务中断：{error}")))
+}
+
 async fn resolve_chat_execution_cwd(
     app: &AppHandle,
     db: &sqlx::SqlitePool,
@@ -3949,6 +3983,7 @@ async fn send_message_with_origin(
         let pool = state.db.read().await;
         setup_or_recover!(crate::storage::load_agent_history(&pool, &session_id).await)
     };
+    let source_cwd_for_run = session.cwd.clone();
     let requires_vision = history.iter().any(|message| {
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
     });
@@ -4089,6 +4124,7 @@ async fn send_message_with_origin(
         let db_for_error = db.clone();
         let session_for_error = session_id_clone.clone();
         let loop_result = supervise_chat_task(async move {
+            let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd).await?;
             let mut agent = AgentLoop::new_with_mode(
                 app,
                 db,
@@ -4547,6 +4583,7 @@ pub(crate) async fn resume_thin_running_session(
         }
     };
 
+    let source_cwd_for_run = session.cwd.clone();
     let event_name = format!("stream:{session_id}");
     let app_for_run = app.clone();
     let db_for_run = db.clone();
@@ -4554,6 +4591,7 @@ pub(crate) async fn resume_thin_running_session(
     let session_for_error = session_id.clone();
     let interjections_cleanup = interjections.clone();
     let loop_result = supervise_chat_task(async move {
+        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd).await?;
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
             db_for_run,
@@ -5030,6 +5068,7 @@ async fn resume_chat_objective_inner(
         }
     };
 
+    let source_cwd_for_run = session.cwd.clone();
     let event_name = format!("stream:{session_id}");
     let force_context_compression = context_authorization.and_then(|authorization| {
         crate::agent::claimed_context_compression_authorization(
@@ -5043,6 +5082,7 @@ async fn resume_chat_objective_inner(
     let session_for_run = session_id.clone();
     let permit_for_run = mutation_permit.clone();
     let loop_result = supervise_chat_task(async move {
+        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd).await?;
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
             db_for_run,
