@@ -203,7 +203,7 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
         .bind(session_id).fetch_one(&mut *tx).await?;
     if stopped > 0 { return Ok(()); }
     if state.state == SessionState::WaitingWake {
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending'")
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested'")
             .bind(session_id).fetch_one(&mut *tx).await?;
         let mut covered = pending > 0;
         for (table, predicate) in [

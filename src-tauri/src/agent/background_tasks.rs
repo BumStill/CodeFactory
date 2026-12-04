@@ -1880,10 +1880,7 @@ impl WakeSourceCover {
             return None;
         }
         Some(
-            "结束这个等待前先挂一个唤醒源：background_task_start（等待的命令结束时唤醒本会话）\
-             或 schedule_wakeup（到点唤醒）。没有唤醒源就没人会把你叫回来继续收尾。\
-             等 CI 时推荐 `background_task_start` + `gh pr checks <n> --watch`；\
-             如果要自己轮询，间隔必须 ≥180s（M114：GitHub API 额度）。"
+            "没有后台任务或已登记的 PR 能推进这件事。请在本回合继续处理，或说明需要用户解决的具体阻碍。"
                 .to_string(),
         )
     }
@@ -1907,7 +1904,7 @@ pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourc
     .unwrap_or(0);
     let pending_wakeups: i64 = if ensure_wakeup_schema(pool).await.is_ok() {
         sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id = ? AND status = 'pending'",
+            "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id = ? AND status = 'pending' AND source <> 'user_requested'",
         )
         .bind(session_id)
         .fetch_one(pool)

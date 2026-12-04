@@ -1921,7 +1921,7 @@ pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         }
     }
     let mut tx = crate::storage::db::begin_write(db).await?;
-    let wake: Option<String> = sqlx::query_scalar("SELECT id FROM wakeup_schedules WHERE session_id=? AND status='pending' ORDER BY next_at,id LIMIT 1")
+    let wake: Option<String> = sqlx::query_scalar("SELECT id FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested' ORDER BY next_at,id LIMIT 1")
         .bind(session).fetch_optional(&mut *tx).await?;
     let monitor: Option<i64> = if has_monitor {
         sqlx::query_scalar("SELECT pr_number FROM thin_external_observations WHERE session_id=? AND (completed_reason IS NULL OR completed_reason NOT LIKE '%已合并%')")
@@ -2080,7 +2080,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
             .bind(session).fetch_one(db).await?
     } else { 0 };
     let due_wakes: i64 = if has_table(db, "wakeup_schedules").await? {
-        sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND next_at<=?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested' AND next_at<=?")
             .bind(session).bind(at / 1000).fetch_one(db).await?
     } else { 0 };
     let tasks = live_background_count(db, session).await?;
@@ -2090,7 +2090,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         }, "本会话记录"));
     }
     let wakes: i64 = if has_table(db, "wakeup_schedules").await? {
-        sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND next_at>?")
+        sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested' AND next_at>?")
             .bind(session).bind(at / 1000).fetch_one(db).await?
     } else { 0 };
     // M211/R1：上一单的 closeout 完成事实同样只对本单有效。
@@ -3026,12 +3026,16 @@ mod tests {
     #[tokio::test]
     async fn m314_save_rejects_a_pr_mentioned_without_an_observer() {
         let db = fixture().await;
+        super::super::background_tasks::ensure_wake_schema(&db).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('m314-independent','derive','提醒我开会','user_requested',9999999999,'pending',1)")
+            .execute(&db).await.unwrap();
+        assert!(!super::super::background_tasks::wake_source_cover(&db, "derive").await.is_covered());
         let waiting = super::super::thin_state::after_final(
             super::super::thin_state::WaitNeed::External { what: "PR #314 CI".into(), covered: true },
             "合成记录",
         );
         assert!(super::super::thin_state::save(&db, "derive", &waiting).await.is_err());
-        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
+        assert_eq!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().len(), 1);
     }
 
     #[tokio::test]
