@@ -1168,22 +1168,22 @@ async fn latest_assistant_text(db: &SqlitePool, session: &str) -> sqlx::Result<O
 }
 
 /// Unfinished work may wait only for an identifiable PR or background task.
-async fn continue_state(db: &SqlitePool, session: &str, _at: i64, why: &str) -> sqlx::Result<Option<ThinState>> {
+async fn continue_state(db: &SqlitePool, session: &str, why: &str) -> sqlx::Result<ThinState> {
     if !stale_delivery_scope(db, session).await? && !delivery_fact_belongs_to_earlier_objective(db, session).await? {
         if let Some(number) = unfinished_delivery(db, session).await? {
-            return Ok(Some(super::thin_state::after_final(super::thin_state::WaitNeed::External {
+            return Ok(super::thin_state::after_final(super::thin_state::WaitNeed::External {
                 what: format!("PR #{number} 状态变化"), covered: true,
-            }, "本会话记录")));
+            }, "本会话记录"));
         }
     }
     if live_background_count(db, session).await? > 0
         || super::background_tasks::wake_source_cover(db, session).await.pending_results > 0
     {
-        return Ok(Some(super::thin_state::after_final(super::thin_state::WaitNeed::External {
+        return Ok(super::thin_state::after_final(super::thin_state::WaitNeed::External {
             what: "后台任务完成".into(), covered: true,
-        }, "本会话记录")));
+        }, "本会话记录"));
     }
-    ask_user_without_actor(db, session, &why.chars().take(200).collect::<String>()).await.map(Some)
+    ask_user_without_actor(db, session, &why.chars().take(200).collect::<String>()).await
 }
 
 /// M278/R1：本会话里真实发生过的「审批被拒」——`permission_intents` 的 denied 行
@@ -1248,7 +1248,7 @@ pub(crate) async fn denial_continuation(
             .bind(session).bind(denied_at).fetch_one(db).await?;
         if newer_user { return Ok(None); }
     }
-    continue_state(db, session, denied_at, "上一回合的审批被拒，任务未交付").await
+    continue_state(db, session, "上一回合的审批被拒，任务未交付").await.map(Some)
 }
 
 /// Durable receipt keyed to the current merge, not just to the session.
@@ -2118,8 +2118,8 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         }
     }
     // M211/R2：回合自己说「还没做完」不能被翻译成「任务结束」；必须有真实续接唤醒。
-    if let Some((at_answer, why)) = assistant_declared_unfinished(db, session).await? {
-        if let Some(state) = continue_state(db, session, at_answer, &why).await? { return Ok(state); }
+    if let Some((_, why)) = assistant_declared_unfinished(db, session).await? {
+        return continue_state(db, session, &why).await;
     }
     let pending_background: i64 = if has_table(db, "background_tasks").await? {
         sqlx::query_scalar("SELECT COUNT(*) FROM background_tasks WHERE session_id=? AND wake_state='pending'")
@@ -2306,17 +2306,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
                 .await?
                 .is_some_and(|text| is_blocked_summary(&text))
         {
-            let at = terminal.as_ref().map_or(0, |end| end.0);
-            if let Some(state) = continue_state(
-                db,
-                session,
-                at,
-                "上一回合以阻断总结结束，任务尚未交付：接续剩余工作",
-            )
-            .await?
-            {
-                return Ok(state);
-            }
+            return continue_state(db, session, "上一回合以阻断总结结束，任务尚未交付：接续剩余工作").await;
         }
         if completed.as_deref().is_some_and(|value| !is_external_failure(value))
             && unfinished_delivery(db, session).await?.is_none() {
@@ -3088,8 +3078,7 @@ mod tests {
     #[tokio::test]
     async fn m314_unfinished_turn_without_actor_does_not_schedule_a_retry() {
         let db = fixture().await;
-        let state = continue_state(&db, "derive", 1000, "还没完成本地验证")
-            .await.unwrap().unwrap();
+        let state = continue_state(&db, "derive", "还没完成本地验证").await.unwrap();
         assert_eq!(state.state, SessionState::WaitingUser);
         assert!(state.question.unwrap().contains("本地验证"));
         assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
@@ -3134,7 +3123,7 @@ mod tests {
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
         assert_eq!(state.state, SessionState::WaitingWake);
         assert_eq!(state.wake_source.as_deref(), Some("后台任务：finished-m314"));
-        let continued = continue_state(&db, "derive", 1000, "等待后台测试结果").await.unwrap().unwrap();
+        let continued = continue_state(&db, "derive", "等待后台测试结果").await.unwrap();
         assert_eq!(continued.state, SessionState::WaitingWake);
         patrol_waiting_wake_sources(&db).await.unwrap();
         assert_eq!(super::super::thin_state::load(&db, "derive").await.unwrap().unwrap(), state);
