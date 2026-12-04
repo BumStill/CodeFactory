@@ -261,7 +261,9 @@ fn observe_pr_and_release(
         let comparison: serde_json::Value = serde_json::from_str(&observe(&["api", &format!("repos/{{owner}}/{{repo}}/compare/{sha}...{tag}")])?).ok()?;
         if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) { return None; }
         let runs = serde_json::from_str(&observe(&["run", "list", "--workflow", "release.yml", "--limit", "20", "--json", "databaseId,displayTitle,status,conclusion"])?).ok()?;
-        completed_release_run(&runs, tag)
+        let id = completed_release_run(&runs, tag)?;
+        let details = serde_json::from_str(&observe(&["run", "view", &id.to_string(), "--json", "databaseId,displayTitle,status,conclusion"])?).ok()?;
+        completed_release_run(&serde_json::Value::Array(vec![details]), tag).filter(|actual| *actual == id)
     })();
     Some((pr, run))
 }
@@ -277,6 +279,23 @@ fn m314_release_lookup_failure_preserves_merge_observation() {
     }, 314).unwrap();
     assert_eq!(observed, pr);
     assert_eq!(run, None);
+}
+
+#[cfg(test)]
+#[test]
+fn m314_release_completion_rechecks_the_selected_run_by_id() {
+    let pr = serde_json::json!({"state":"MERGED","mergeCommit":{"oid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}});
+    for (returned_id, expected) in [(315, None), (314, Some(314))] {
+        let (_, run) = observe_pr_and_release("ThroughRelease", |args| match args {
+            ["pr", ..] => Some(pr.to_string()),
+            ["api", "repos/{owner}/{repo}/releases/latest"] => Some(r#"{"tag_name":"v1.2.3","draft":false,"published_at":"2026-12-03T04:00:00Z"}"#.into()),
+            ["api", _] => Some(r#"{"status":"ahead"}"#.into()),
+            ["run", "list", ..] => Some(r#"[{"databaseId":314,"displayTitle":"Release v1.2.3","status":"completed","conclusion":"success"}]"#.into()),
+            ["run", "view", "314", ..] => Some(serde_json::json!({"databaseId":returned_id,"displayTitle":"Release v1.2.3","status":"completed","conclusion":"success"}).to_string()),
+            _ => panic!("unexpected observer call: {args:?}"),
+        }, 314).unwrap();
+        assert_eq!(run, expected);
+    }
 }
 
 fn failed_checks(pr: &serde_json::Value) -> Vec<&serde_json::Value> {
