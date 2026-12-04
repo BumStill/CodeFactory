@@ -280,6 +280,7 @@ pub(crate) async fn record_terminal_tool_outcome(
     } else { false };
     transaction.commit().await?;
     if emitted {
+        crate::agent::thin_derive::emit_wait_health_event(session_id, "repeated_tool_error");
         tracing::warn!(session_id, "EVENT: repeated_tool_error");
     }
     Ok(())

@@ -1644,6 +1644,7 @@ async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[Wake
         let question = question.unwrap_or_else(|| "自动继续连续 3 次没有产生进展，已停止自动唤醒；任务停在这里，需要你回复后才能继续。".into());
         super::thin_state::ask_user(pool, session, &question).await?;
         if claims >= NO_PROGRESS_WAKE_LIMIT {
+            super::thin_derive::emit_wait_health_event(session, "automatic_wake_no_progress");
             tracing::warn!(session, claims, "EVENT: automatic_wake_no_progress");
             sqlx::query("INSERT OR IGNORE INTO session_audit_events(id,session_id,kind,actor,detail_json,created_at) SELECT ?,?,'automatic_wake_no_progress','system',?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?)")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(session)

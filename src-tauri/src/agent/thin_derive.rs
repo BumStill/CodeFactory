@@ -572,7 +572,8 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
     tx.commit().await?;
     for (session, what) in handoffs {
         audit_wait_guard(db, &session, "asked_user_no_actor", &what, 0).await;
-        tracing::warn!(session, question = %no_actor_question(&what), "EVENT: waiting_user_no_actor");
+        emit_wait_health_event(&session, "waiting_user_no_actor");
+        tracing::warn!(session, "EVENT: waiting_user_no_actor");
     }
     Ok(())
 }
@@ -589,7 +590,8 @@ pub(super) async fn ask_user_without_actor(db: &SqlitePool, session: &str, what:
     state.question = Some(question.clone());
     super::thin_state::save(db, session, &state).await?;
     audit_wait_guard(db, session, "asked_user_no_actor", what, 0).await;
-    tracing::warn!(session, %question, "EVENT: waiting_user_no_actor");
+    emit_wait_health_event(session, "waiting_user_no_actor");
+    tracing::warn!(session, "EVENT: waiting_user_no_actor");
     Ok(state)
 }
 
@@ -614,6 +616,25 @@ async fn queue_missing_pr_receipt(db: &SqlitePool, session: &str, prefix: &str, 
     if inserted { super::background_tasks::WAKE_DISPATCH_READY.notify_one(); }
     Ok(inserted)
 }
+
+fn append_wait_health_event(path: &std::path::Path, session: &str, kind: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let detail = serde_json::json!({"session_id": session, "kind": kind});
+    let line = format!("EVENT {} {kind} {detail}\n", chrono::Local::now().format("%H:%M:%S"));
+    std::fs::OpenOptions::new().append(true).create(true).open(path)?.write_all(line.as_bytes())
+}
+
+#[cfg(not(test))]
+pub(crate) fn emit_wait_health_event(session: &str, kind: &'static str) {
+    let Some(home) = dirs::home_dir() else { return; };
+    let path = home.join(".codefactory/agent-tools/events.log");
+    if let Err(error) = append_wait_health_event(&path, session, kind) {
+        tracing::debug!(%error, kind, "local health event log unavailable");
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn emit_wait_health_event(_: &str, _: &'static str) {}
 
 async fn audit_wait_guard(db: &SqlitePool, session: &str, action: &str, waiting_for: &str, fired: i64) {
     if !has_table(db, "session_audit_events").await.unwrap_or(false) { return; }
@@ -3027,6 +3048,19 @@ mod tests {
         );
         assert!(super::super::thin_state::save(&db, "derive", &waiting).await.is_err());
         assert_eq!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().len(), 1);
+    }
+
+    #[test]
+    fn m314_health_events_append_single_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.log");
+        append_wait_health_event(&path, "fixture\nspoofed", "waiting_user_no_actor").unwrap();
+        append_wait_health_event(&path, "fixture", "repeated_tool_error").unwrap();
+        let contents = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<_> = contents.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("EVENT ") && lines[0].contains("waiting_user_no_actor"));
+        assert!(lines[1].starts_with("EVENT ") && lines[1].contains("repeated_tool_error"));
     }
 
     #[tokio::test]
