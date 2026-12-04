@@ -1131,6 +1131,9 @@ async fn ensure_wakeup_schema(pool: &SqlitePool) -> sqlx::Result<()> {
 /// M210/R5：同一次等待续期时沿用仍在 pending 的那一行（避免同一等待出现两个唤醒）；
 /// 唤醒已经触发过、模型仍不可用时，重挂**新 id** 的唤醒，让会话保持
 /// `waiting_wake` 而不是被孤儿清理或升级成提问。
+// Historical model-wake rows are still needed by compatibility fixtures.
+// Production model recovery retains the recovery fact without arming a timer.
+#[cfg(test)]
 pub(crate) async fn persist_model_wakeup(
     pool: &SqlitePool, session: &str, root: &str, at_ms: i64, notice: &str,
 ) -> sqlx::Result<String> {
