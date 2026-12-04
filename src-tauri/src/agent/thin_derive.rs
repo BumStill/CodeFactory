@@ -886,9 +886,7 @@ async fn ensure_terminal_wake(db: &SqlitePool, session: &str, reason: &str, pref
     // Legacy wakes carry the PR fact in their prompt; never spend another PR's budget.
     // M226: these reads and the "may this session end" probe run before the write
     // transaction, so the probe never contends with the open SQLite writer.
-    let fires: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(fire_count),0) FROM wakeup_schedules WHERE session_id=? AND id LIKE ? AND prompt LIKE ?")
-        .bind(session).bind(prefix).bind(format!("{reason}%")).fetch_one(db).await?;
-    let cancelled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND id LIKE ? AND prompt LIKE ? AND status='cancelled'")
+    let (fires, cancelled): (i64, i64) = sqlx::query_as("SELECT COALESCE(SUM(fire_count),0), COUNT(*) FILTER (WHERE status='cancelled') FROM wakeup_schedules WHERE session_id=? AND id LIKE ? AND prompt LIKE ?")
         .bind(session).bind(prefix).bind(format!("{reason}%")).fetch_one(db).await?;
     // A missing cwd plus a cancelled receipt proves an abandoned legacy closeout.
     removed |= merged && cancelled > 0 && cwd.as_deref().is_some_and(|cwd| !std::path::Path::new(cwd).exists());
