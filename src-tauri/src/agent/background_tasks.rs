@@ -1841,6 +1841,7 @@ pub async fn drain_due_wakeups(pool: &SqlitePool, sink: &dyn WakeSink) -> usize 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeSourceCover {
     pub running_tasks: usize,
+    pub pending_results: usize,
     pub pending_wakeups: usize,
     /// M197/R2：系统按有界心跳（≥180s、遵守 GitHub 配额）观测的 PR/CI 事项。
     /// 它本身就是 durable 唤醒源——心跳会把它推进到「合并/检查全绿/失败」，
@@ -1850,7 +1851,7 @@ pub struct WakeSourceCover {
 
 impl WakeSourceCover {
     pub fn is_covered(&self) -> bool {
-        self.running_tasks + self.pending_wakeups + self.external_observations > 0
+        self.running_tasks + self.pending_results + self.pending_wakeups + self.external_observations > 0
     }
 
     /// 缺唤醒源时给 agent 的一句可执行提示（不针对用户、不进对话）。
@@ -1870,17 +1871,18 @@ pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourc
     if ensure_schema(pool).await.is_err() {
         return WakeSourceCover {
             running_tasks: 0,
+            pending_results: 0,
             pending_wakeups: 0,
             external_observations: 0,
         };
     }
-    let running_tasks: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM background_tasks WHERE session_id = ? AND status = 'running'",
+    let (running_tasks, pending_results): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE status='running'), COUNT(*) FILTER (WHERE wake_state='pending') FROM background_tasks WHERE session_id=?",
     )
     .bind(session_id)
     .fetch_one(pool)
     .await
-    .unwrap_or(0);
+    .unwrap_or_default();
     let pending_wakeups: i64 = if ensure_wakeup_schema(pool).await.is_ok() {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id = ? AND status = 'pending' AND source <> 'user_requested'",
@@ -1905,6 +1907,7 @@ pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourc
     };
     WakeSourceCover {
         running_tasks: running_tasks.max(0) as usize,
+        pending_results: pending_results.max(0) as usize,
         pending_wakeups: pending_wakeups.max(0) as usize,
         external_observations: external_observations.max(0) as usize,
     }
@@ -3818,6 +3821,11 @@ mod tests {
         assert!(with_task.missing_hint().is_none());
 
         stop(&pool, "s1", &started.id).await.unwrap();
+        let stopped = wake_source_cover(&pool, "s1").await;
+        assert_eq!((stopped.running_tasks, stopped.pending_results), (0, 1));
+        assert!(stopped.is_covered());
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_pending_wakes(&pool, sink(&recorder)).await, 1);
         assert!(!wake_source_cover(&pool, "s1").await.is_covered());
 
         schedule_wakeup_at(&pool, wakeup_request("s1", "巡检", Some(60)), 1_000)
