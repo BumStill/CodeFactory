@@ -238,7 +238,7 @@ pub(crate) async fn record_terminal_tool_outcome(
     )
     .bind(redacted_result)
     .bind(status)
-    .bind(redacted_error)
+    .bind(&redacted_error)
     .bind(duration_ms.max(0))
     .bind(&trace_id)
     .execute(&mut *transaction)
@@ -273,8 +273,40 @@ pub(crate) async fn record_terminal_tool_outcome(
     .bind(Utc::now().timestamp_millis())
     .execute(&mut *transaction)
     .await?;
+    let emitted = if status == "error" {
+        if let Some(signature) = redacted_error.as_deref().filter(|text| !text.is_empty()) {
+            record_repeated_error(&mut transaction, session_id, &trace_id, signature).await?
+        } else { false }
+    } else { false };
     transaction.commit().await?;
+    if emitted {
+        tracing::warn!(session_id, "EVENT: repeated_tool_error");
+    }
     Ok(())
+}
+
+async fn record_repeated_error(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str, trace_id: &str, signature: &str,
+) -> sqlx::Result<bool> {
+    let has_audit: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='session_audit_events' AND type='table')")
+        .fetch_one(&mut **tx).await?;
+    if !has_audit { return Ok(false); }
+    let now = Utc::now().timestamp_millis();
+    let event = sqlx::query(
+        "INSERT INTO session_audit_events(id,session_id,kind,actor,detail_json,created_at)
+         SELECT ?,?,'repeated_tool_error','system',json_object('tool',current.tool_name,'signature',?),?
+         FROM tool_calls current WHERE current.id=? AND
+           (SELECT COUNT(*) FROM tool_calls recent JOIN messages m ON m.id=recent.message_id
+            WHERE m.session_id=? AND recent.tool_name=current.tool_name AND recent.status='error'
+              AND recent.error=? AND recent.created_at>=?) >= 5
+           AND NOT EXISTS (SELECT 1 FROM session_audit_events a WHERE a.session_id=?
+             AND a.kind='repeated_tool_error' AND a.created_at>=?
+             AND json_extract(a.detail_json,'$.tool')=current.tool_name
+             AND json_extract(a.detail_json,'$.signature')=?)",
+    ).bind(uuid::Uuid::new_v4().to_string()).bind(session).bind(signature).bind(now)
+        .bind(trace_id).bind(session).bind(signature).bind(now - 3_600_000)
+        .bind(session).bind(now - 3_600_000).bind(signature).execute(&mut **tx).await?;
+    Ok(event.rows_affected() == 1)
 }
 
 pub(crate) async fn record_tool_call_metadata(
@@ -361,6 +393,20 @@ mod tests {
     use crate::openrouter::types::{FunctionCall, ToolCall};
     use serde_json::json;
     use sqlx::{sqlite::SqlitePoolOptions, Row};
+
+    #[tokio::test]
+    async fn m314_fifth_matching_tool_error_emits_one_health_event() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('health','fixture','/synthetic','model',1,1)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('owner','health','assistant','fixture',1)").execute(&db).await.unwrap();
+        for n in 1..=6 {
+            let id = format!("health-{n}");
+            record_tool_call_started(&db, "health", "owner", &id, "read_file", &json!({})).await.unwrap();
+            record_terminal_tool_outcome(&db, "health", &id, "error", None, Some("synthetic file unavailable"), 1).await.unwrap();
+            let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM session_audit_events WHERE session_id='health' AND kind='repeated_tool_error'").fetch_one(&db).await.unwrap();
+            assert_eq!(count, i64::from(n >= 5), "attempt {n}");
+        }
+    }
 
     async fn test_pool() -> SqlitePool {
         let pool = SqlitePoolOptions::new()
