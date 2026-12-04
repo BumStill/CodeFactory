@@ -508,14 +508,6 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
         ask_user_without_actor(db, session, "模型恢复可用；也可切换模型后继续").await?;
         return Ok(());
     }
-    // R1：没有等待对象 = 没有待办，不能停在「等唤醒」。
-    if what.is_empty() {
-        let ended = ThinState::ended("没有待办事项，任务已结束", "本会话记录");
-        super::thin_state::save(db, session, &ended).await?;
-        audit_wait_guard(db, session, "ended_no_wait", "", 0).await;
-        tracing::warn!(session, "waiting_wake without a wait target ended");
-        return Ok(());
-    }
     let completed = completed_external(db, session).await?;
     if completed.as_deref().is_some_and(|reason| !is_external_failure(reason))
         && derive_state(db, session).await?.state == SessionState::Ended { return Ok(()); }
@@ -534,7 +526,7 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
             return Ok(());
         }
     }
-    ask_user_without_actor(db, session, &what).await?;
+    ask_user_without_actor(db, session, if what.is_empty() { "原任务继续推进（旧记录未说明在等什么）" } else { &what }).await?;
     Ok(())
 }
 
@@ -3035,6 +3027,16 @@ mod tests {
         );
         assert!(super::super::thin_state::save(&db, "derive", &waiting).await.is_err());
         assert_eq!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn m314_missing_wait_description_does_not_end_work() {
+        let db = fixture().await;
+        m197_wait("derive", &db, "").await;
+        patrol_waiting_wake_sources(&db).await.unwrap();
+        let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
+        assert_eq!(state.state, SessionState::WaitingUser);
+        assert!(state.question.is_some());
     }
 
     #[tokio::test]
