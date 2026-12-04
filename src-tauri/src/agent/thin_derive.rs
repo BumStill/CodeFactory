@@ -1079,16 +1079,16 @@ fn declares_unfinished(content: &str) -> bool {
     MARKERS.iter().any(|marker| text.contains(marker)) || declares_undelivered_work(text)
 }
 
-async fn assistant_declared_unfinished(db: &SqlitePool, session: &str) -> sqlx::Result<Option<(i64, String)>> {
+async fn assistant_declared_unfinished(db: &SqlitePool, session: &str) -> sqlx::Result<Option<String>> {
     if !has_table(db, "messages").await? || !has_column(db, "messages", "role").await? { return Ok(None); }
-    let row: Option<(i64, String)> = sqlx::query_as(
-        "SELECT created_at,content FROM messages
+    let row: Option<String> = sqlx::query_scalar(
+        "SELECT content FROM messages
           WHERE session_id=? AND role='assistant' AND TRIM(content)<>''
             AND (tool_calls IS NULL OR tool_calls='' OR tool_calls='[]')
             AND (completion_state IS NULL OR completion_state='' OR completion_state='final')
           ORDER BY created_at DESC LIMIT 1",
     ).bind(session).fetch_optional(db).await?;
-    Ok(row.filter(|(_, content)| declares_unfinished(content)))
+    Ok(row.filter(|content| declares_unfinished(content)))
 }
 
 /// M269/R3: wording that marks a turn as a blocker summary rather than a finish.
@@ -2121,7 +2121,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         }
     }
     // M211/R2：回合自己说「还没做完」不能被翻译成「任务结束」；必须有真实续接唤醒。
-    if let Some((_, why)) = assistant_declared_unfinished(db, session).await? {
+    if let Some(why) = assistant_declared_unfinished(db, session).await? {
         return continue_state(db, session, &why).await;
     }
     let pending_background: i64 = if has_table(db, "background_tasks").await? {
@@ -2583,7 +2583,7 @@ mod tests {
             .execute(&db).await.unwrap();
         let declared = assistant_declared_unfinished(&db, "derive").await.unwrap();
         assert!(
-            declared.as_ref().is_some_and(|(_, text)| text.contains("未开 PR")),
+            declared.as_ref().is_some_and(|text| text.contains("未开 PR")),
             "undelivered wording must count as unfinished: {declared:?}"
         );
     }
