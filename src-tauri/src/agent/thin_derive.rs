@@ -3139,6 +3139,8 @@ mod tests {
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
         assert_eq!(state.state, SessionState::WaitingWake);
         assert_eq!(state.wake_source.as_deref(), Some("后台任务：finished-m314"));
+        assert_eq!(super::super::thin_state::sweep(&db, i64::MAX / 4).await.unwrap(), 0);
+        assert_eq!(super::super::thin_state::load(&db, "derive").await.unwrap().unwrap(), state);
         assert!(state.question.is_none());
         assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }

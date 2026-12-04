@@ -322,6 +322,9 @@ pub async fn sweep(db: &SqlitePool, now_ms: i64) -> sqlx::Result<usize> {
         if cover.is_covered() || now_ms.saturating_sub(updated_at) < WAKE_EXPIRY_MS {
             continue;
         }
+        let pending_result: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND wake_state='pending')")
+            .bind(&session_id).fetch_one(db).await?;
+        if pending_result { continue; }
         // M210/R1：模型可用性等待有自己的恢复时间，不是「唤醒源失效」，
         // 也不能被升级成让用户决定做法的问题。
         if super::usage_windows::model_wait::load(db, &session_id).await?.is_some() {
