@@ -123,6 +123,16 @@ fn cadence_text(every_sec: Option<u64>, after_sec: Option<u64>) -> String {
     }
 }
 
+async fn has_explicit_reminder_request(db: &sqlx::SqlitePool, session: &str, root: Option<&str>) -> sqlx::Result<bool> {
+    let Some(root) = root else { return Ok(false); };
+    sqlx::query("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY)").execute(db).await?;
+    let text: Option<String> = sqlx::query_scalar("SELECT content FROM messages WHERE id=? AND session_id=? AND role='user' AND NOT EXISTS (SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)")
+        .bind(root).bind(session).bind(root).fetch_optional(db).await?;
+    static REQUEST: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let request = REQUEST.get_or_init(|| regex::Regex::new(r"(?i)^(?:(?:please\s+)?remind me\b|(?:请\s*)?(?:在\s*)?(?:(?:[0-9零一二两三四五六七八九十百半]+\s*(?:秒钟?|分钟?|小时|点钟?)(?:后|以后)?|(?:每天|每隔)\s*[0-9零一二两三四五六七八九十百半]+\s*(?:秒钟?|分钟?|小时|点钟?))\s*[,，]?\s*)?(?:请\s*)?提醒我)").expect("valid reminder request pattern"));
+    Ok(text.is_some_and(|text| request.is_match(text.trim_start())))
+}
+
 pub async fn execute_schedule(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     let args: ScheduleArgs = match serde_json::from_value(args) {
         Ok(args) => args,
@@ -140,7 +150,9 @@ pub async fn execute_schedule(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> 
         Ok(pool) => pool,
         Err(message) => return Ok(ToolOutput::err(message)),
     };
-    if args.source.as_deref() != Some("user_requested") {
+    if args.source.as_deref() != Some("user_requested")
+        || !has_explicit_reminder_request(&pool, &session_id, ctx.root_turn_id.as_deref()).await.unwrap_or(false)
+    {
         return Ok(ToolOutput::err("不能用定时器等待任务推进。请继续处理、使用已有后台任务或 PR 的状态变化，或者说明需要用户做什么。"));
     }
     let prefer_once = args.after_sec.is_some_and(|value| value > 0)
@@ -269,19 +281,25 @@ mod tests {
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         let mut ctx = ExecCtx::new(std::env::current_dir().unwrap(), Some(db.clone()));
         ctx.session_id = Some("synthetic-ownerless".into());
-        let result = execute_schedule(
-            json!({"prompt": "等待本地环境恢复", "after_sec": 120, "every_sec": 300}),
-            &ctx,
-        ).await.unwrap();
-        assert!(result.is_error, "{}", result.content);
+        for source in ["agent_decided", "user_requested"] {
+            let result = execute_schedule(
+                json!({"prompt": "等待本地环境恢复", "source": source, "after_sec": 120, "every_sec": 300}),
+                &ctx,
+            ).await.unwrap();
+            assert!(result.is_error, "{source}: {}", result.content);
+        }
         assert!(background_tasks::list_wakeups(&db, "synthetic-ownerless").await.unwrap().is_empty());
     }
 
     #[tokio::test]
     async fn m314_explicit_reminder_with_both_fields_uses_after_sec_and_explains_it() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('synthetic-reminder','fixture','.','model',1,1);
+            INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('reminder-root','synthetic-reminder','user','两分钟后提醒我核对会议纪要',1)")
+            .execute(&db).await.unwrap();
         let mut ctx = ExecCtx::new(std::env::current_dir().unwrap(), Some(db.clone()));
         ctx.session_id = Some("synthetic-reminder".into());
+        ctx.root_turn_id = Some("reminder-root".into());
         let out = execute_schedule(
             json!({"prompt": "提醒我核对会议纪要", "source": "user_requested", "after_sec": 120, "every_sec": 300}),
             &ctx,
@@ -293,6 +311,10 @@ mod tests {
         let reminders = background_tasks::list_wakeups(&db, "synthetic-reminder").await.unwrap();
         assert_eq!(reminders.len(), 1);
         assert_eq!((reminders[0].after_sec, reminders[0].every_sec), (Some(120), None));
+        sqlx::query("INSERT INTO thin_system_wake_roots VALUES ('reminder-root')").execute(&db).await.unwrap();
+        let denied = execute_schedule(json!({"prompt":"提醒我核对会议纪要","source":"user_requested","after_sec":120}), &ctx).await.unwrap();
+        assert!(denied.is_error, "system wake must not authorize a reminder");
+        assert_eq!(background_tasks::list_wakeups(&db, "synthetic-reminder").await.unwrap().len(), 1);
     }
 
     #[tokio::test]
