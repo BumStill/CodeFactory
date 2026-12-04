@@ -22,9 +22,12 @@ async fn ensure_external(db: &SqlitePool) -> sqlx::Result<()> {
         sqlx::query("ALTER TABLE thin_external_observations ADD COLUMN next_check_at INTEGER NOT NULL DEFAULT 0")
             .execute(db).await?;
     }
-    if !has_column(db, "thin_external_observations", "failure_keys").await? {
-        sqlx::query("ALTER TABLE thin_external_observations ADD COLUMN failure_keys TEXT")
-            .execute(db).await?;
+    for column in ["failure_keys", "release_run_id"] {
+        if !has_column(db, "thin_external_observations", column).await? {
+            let ty = if column == "release_run_id" { "INTEGER" } else { "TEXT" };
+            sqlx::query(&format!("ALTER TABLE thin_external_observations ADD COLUMN {column} {ty}"))
+                .execute(db).await?;
+        }
     }
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_pr_failure_wakes(session_id TEXT NOT NULL,pr_number INTEGER NOT NULL,event_key TEXT NOT NULL,PRIMARY KEY(session_id,pr_number,event_key))")
         .execute(db).await?;
@@ -184,7 +187,7 @@ pub(crate) async fn ensure_pr_monitor(db: &SqlitePool, session: &str) -> sqlx::R
     };
     ensure_external(db).await?;
     sqlx::query(
-        "INSERT INTO thin_external_observations(session_id,pr_number,ceiling,observed_at,closeout_queued) VALUES (?,?,?,0,0) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,closeout_queued=0 WHERE thin_external_observations.pr_number<>excluded.pr_number OR thin_external_observations.ceiling<>excluded.ceiling",
+        "INSERT INTO thin_external_observations(session_id,pr_number,ceiling,observed_at,closeout_queued) VALUES (?,?,?,0,0) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,closeout_queued=0,merged_at=NULL,release_run_id=NULL WHERE thin_external_observations.pr_number<>excluded.pr_number OR thin_external_observations.ceiling<>excluded.ceiling",
     )
     .bind(session)
     .bind(number)
@@ -352,7 +355,9 @@ fn failure_event_keys(pr: &serde_json::Value) -> Vec<String> {
     keys
 }
 
-async fn apply_pr_observation(db: &SqlitePool, session: &str, number: i64, ceiling: &str, pr: &serde_json::Value, released: bool) -> sqlx::Result<()> {
+async fn apply_pr_observation(db: &SqlitePool, session: &str, number: i64, ceiling: &str, pr: &serde_json::Value, release_run: Option<u64>) -> sqlx::Result<()> {
+    let release_run = release_run.and_then(|id| i64::try_from(id).ok()).filter(|id| *id > 0 && pr["state"] == "MERGED" && matches!(ceiling, "ThroughRelease" | "through_release"));
+    let released = release_run.is_some();
     let reason = failure_reason(pr, number).or_else(|| completion_reason(pr, ceiling, released, number));
     let keys = failure_event_keys(pr);
     let mut unseen = false;
@@ -361,7 +366,12 @@ async fn apply_pr_observation(db: &SqlitePool, session: &str, number: i64, ceili
             .bind(session).bind(number).bind(key).fetch_one(db).await?;
         unseen |= seen == 0;
     }
-    apply_observation(db, session, number, ceiling, reason.as_deref(), merged_at_millis(pr)).await?;
+    if let Some(run) = release_run {
+        sqlx::query("UPDATE thin_external_observations SET release_run_id=?,completed_reason=?,merged_at=COALESCE(?,merged_at),closeout_queued=CASE WHEN completed_reason IS ? THEN closeout_queued ELSE 0 END WHERE session_id=? AND pr_number=? AND ceiling=?")
+            .bind(run).bind(&reason).bind(merged_at_millis(pr)).bind(&reason).bind(session).bind(number).bind(ceiling).execute(db).await?;
+    } else {
+        apply_observation(db, session, number, ceiling, reason.as_deref(), merged_at_millis(pr)).await?;
+    }
     // Poll timestamps are not progress. Compare only the observed head and business state.
     let mut checks: Vec<_> = pr["statusCheckRollup"].as_array().into_iter().flatten().map(|check| {
         serde_json::json!([check["name"], check["context"], check["workflowName"], check["status"], check["state"], check["conclusion"]]).to_string()
@@ -751,7 +761,7 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
             .bind(session).fetch_one(db).await? > 0
     } else { false };
     let arm_allowed = !revoked && !matches!(ceiling.as_str(), "PrOnly" | "pr_only");
-    sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,closeout_queued=0 WHERE pr_number<>excluded.pr_number OR ceiling<>excluded.ceiling")
+    sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,closeout_queued=0,merged_at=NULL,release_run_id=NULL WHERE pr_number<>excluded.pr_number OR ceiling<>excluded.ceiling")
         .bind(session).bind(number).bind(&ceiling).execute(db).await?;
     let at = chrono::Utc::now().timestamp_millis();
     let claimed = sqlx::query("UPDATE thin_external_observations SET observed_at=?,next_check_at=? WHERE session_id=? AND (completed_reason IS NULL OR completed_reason NOT LIKE '%已合并%') AND observed_at<=?")
@@ -769,7 +779,7 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
                         .bind(session).bind(number).bind(sha).execute(db).await?;
                 }
             }
-            apply_pr_observation(db, session, number, &ceiling, &pr, release_run.is_some()).await?;
+            apply_pr_observation(db, session, number, &ceiling, &pr, release_run).await?;
         }
     }
     let pending: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
@@ -2468,11 +2478,13 @@ mod tests {
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',314,'ThroughRelease')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES ('derive',314,'ThroughRelease')").execute(&db).await.unwrap();
         let merged = serde_json::json!({"state":"MERGED","mergedAt":"2026-12-03T04:00:00Z"});
-        apply_pr_observation(&db, "derive", 314, "ThroughRelease", &merged, false).await.unwrap();
+        apply_pr_observation(&db, "derive", 314, "ThroughRelease", &merged, None).await.unwrap();
         assert!(merged_closeout_fact(&db, "derive").await.unwrap().is_none());
         assert_eq!(unfinished_delivery(&db, "derive").await.unwrap(), Some(314));
-        apply_pr_observation(&db, "derive", 314, "ThroughRelease", &merged, true).await.unwrap();
+        apply_pr_observation(&db, "derive", 314, "ThroughRelease", &merged, Some(2718)).await.unwrap();
         assert!(merged_closeout_fact(&db, "derive").await.unwrap().is_some());
+        let run: i64 = sqlx::query_scalar("SELECT release_run_id FROM thin_external_observations WHERE session_id='derive' AND pr_number=314").fetch_one(&db).await.unwrap();
+        assert_eq!(run, 2718);
     }
 
     #[tokio::test]
@@ -2990,15 +3002,15 @@ mod tests {
         let db = fixture().await;
         ensure_external(&db).await.unwrap();
         let mut pr = serde_json::json!({"state":"OPEN", "headRefOid":"synthetic", "statusCheckRollup":[{"name":"test","status":"IN_PROGRESS"},{"name":"lint","status":"COMPLETED","conclusion":"SUCCESS"}]});
-        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, None).await.unwrap();
         let read = || async { sqlx::query_scalar::<_, String>("SELECT fingerprint FROM thin_pr_progress WHERE session_id='derive'").fetch_one(&db).await.unwrap() };
         let initial = read().await;
         pr["statusCheckRollup"].as_array_mut().unwrap().reverse();
-        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, None).await.unwrap();
         assert_eq!(read().await, initial);
         pr["statusCheckRollup"][1]["status"] = serde_json::json!("COMPLETED");
         pr["statusCheckRollup"][1]["conclusion"] = serde_json::json!("SUCCESS");
-        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, None).await.unwrap();
         assert_ne!(read().await, initial);
     }
 
@@ -4547,13 +4559,13 @@ mod tests {
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',91,'ThroughMerge')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES ('derive',91,'ThroughMerge')").execute(&db).await.unwrap();
         let mut pr = serde_json::json!({"state":"OPEN","headRefOid":"head-a","labels":[{"name":"merge-queue: armed"}],"statusCheckRollup":[{"name":"check-rust","status":"IN_PROGRESS"}]});
-        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, None).await.unwrap();
         let reason: Option<String> = sqlx::query_scalar("SELECT completed_reason FROM thin_external_observations WHERE session_id='derive'").fetch_one(&db).await.unwrap();
         assert!(reason.is_none());
         pr["labels"] = serde_json::json!([{"name":"merge-queue: blocked"}]);
         pr["statusCheckRollup"] = serde_json::json!([{"name":"check-rust","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://example.invalid/runs/19"}]);
         for expected in [1_i64, 1] {
-            apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+            apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, None).await.unwrap();
             let reason = failure_reason(&pr, 91).unwrap();
             queue_observed_wake(&db, "derive", 91, &reason, 180_000, true).await.unwrap();
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE id LIKE 'thin-repair-%'").fetch_one(&db).await.unwrap();
@@ -4565,11 +4577,11 @@ mod tests {
         assert_ne!(derive_state(&db, "derive").await.unwrap().state, SessionState::Ended);
         // Even a changed queue summary/run URL must not repeat this check/head.
         pr["statusCheckRollup"][0]["detailsUrl"] = serde_json::json!("https://example.invalid/runs/20");
-        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, None).await.unwrap();
         let queued: i64 = sqlx::query_scalar("SELECT closeout_queued FROM thin_external_observations WHERE session_id='derive'").fetch_one(&db).await.unwrap();
         assert_eq!(queued, 1);
         pr["headRefOid"] = serde_json::json!("head-b");
-        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, false).await.unwrap();
+        apply_pr_observation(&db, "derive", 91, "ThroughMerge", &pr, None).await.unwrap();
         queue_observed_wake(&db, "derive", 91, &failure_reason(&pr, 91).unwrap(), 360_000, true).await.unwrap();
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE id LIKE 'thin-repair-%'").fetch_one(&db).await.unwrap();
         assert_eq!(count, 2, "a new head must get a fresh repair turn");
