@@ -3197,7 +3197,10 @@ mod tests {
     async fn m197_wake_without_source_is_never_left_waiting() {
         let db = fixture().await;
         m197_wait("derive", &db, "PR #77 合并/CI").await;
-        m197_fired_repair(&db, "derive", 1).await;
+        // S1: a PR mentioned in text cannot supply a wake. Use a recorded
+        // delivery identity and verify reconciliation attaches its observer.
+        sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',77,'PrOnly')")
+            .execute(&db).await.unwrap();
         let report = reconcile_waiting_wake_sources(&db).await.unwrap();
         assert_eq!(report.scanned, 1, "{report:?}");
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
@@ -3205,10 +3208,8 @@ mod tests {
         let cover = super::super::background_tasks::wake_source_cover(&db, "derive").await;
         assert!(cover.is_covered(), "no real wake source after reconcile: {cover:?}");
         assert!(state.question.is_none(), "system-followable wait must not ask the user: {state:?}");
-        let prompt: String = sqlx::query_scalar(
-            "SELECT prompt FROM wakeup_schedules WHERE session_id='derive' AND status='pending'",
-        ).fetch_one(&db).await.unwrap();
-        assert!(prompt.contains("系统自动重试"), "{prompt}");
+        assert!(state.wake_source.as_deref().is_some_and(|source| source.contains("PR#77")));
+        assert_eq!(cover.pending_wakeups, 0, "PR observation must not create a timer");
     }
 
     /// R1/R5：自愈有界。同一会话自动补过两次仍然没有推进对象时，必须变成人话提问，
