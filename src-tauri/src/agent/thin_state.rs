@@ -166,19 +166,6 @@ pub fn after_failure(streak: i64, what: &str) -> ThinState {
     }
 }
 
-/// R5/M123: no model is a wait with a real wake source (the model coming back),
-/// not a technical failure and not a prompt for the user.
-pub fn after_no_model(lead_ms: i64) -> ThinState {
-    let at = now().saturating_add(lead_ms.max(1_000));
-    ThinState {
-        state: SessionState::WaitingWake,
-        waiting_for: Some("模型恢复可用".to_string()),
-        reason: Some("模型暂不可用，系统将在恢复时间自动继续，无需操作。".into()),
-        wake_source: Some(format!("模型恢复时间 {}", at)),
-        ..ThinState::running()
-    }
-}
-
 pub async fn ensure(db: &SqlitePool) -> sqlx::Result<()> {
     sqlx::raw_sql(include_str!("../../migrations/0024_thin_session_state.sql"))
         .execute(db)

@@ -137,15 +137,12 @@ mod phase2_state_tests {
     }
 
     #[test]
-    fn three_identical_technical_failures_end_and_model_outage_waits_for_its_wake() {
+    fn three_identical_technical_failures_end() {
         assert_eq!(thin_state::after_failure(1, "bash exited 1").state, SessionState::Running);
         assert_eq!(thin_state::after_failure(2, "bash exited 1").state, SessionState::Running);
         let ended = thin_state::after_failure(3, "bash exited 1");
         assert_eq!(ended.state, SessionState::Ended);
         assert!(ended.reason.as_deref().unwrap_or_default().contains("bash exited 1"));
-        let no_model = thin_state::after_no_model(0);
-        assert_eq!(no_model.state, SessionState::WaitingWake);
-        assert!(no_model.wake_source.is_some());
     }
 
     #[tokio::test]
