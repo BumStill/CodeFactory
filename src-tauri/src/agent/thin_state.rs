@@ -130,15 +130,8 @@ pub fn after_final(need: WaitNeed, outcome_location: &str) -> ThinState {
             ..ThinState::running()
         },
         WaitNeed::External { what, covered: false } => ThinState {
-            state: SessionState::WaitingWake,
-            waiting_for: Some(what.clone()),
-            // R5：外部事项（PR/CI/发版）是模型自己能监视的对象。没有唤醒源时，
-            // 工具结果层面已经提示挂监视（background_task_start / schedule_wakeup），
-            // 这里不再把它升级成「需要用户决定」的问题；R4 的失效守卫仍在 30 分钟
-            // 后兜底，避免真的无人看管。
-            reason: Some(format!(
-                "外部事项未挂监视：等 {what}，可用 background_task_start 或 schedule_wakeup 监视"
-            )),
+            state: SessionState::WaitingUser,
+            question: Some(super::thin_derive::no_actor_question(&what)),
             ..ThinState::running()
         },
         WaitNeed::Unwatched { what } => ThinState {
@@ -224,16 +217,6 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
                     .bind(session_id).fetch_one(&mut *tx).await?;
                 covered |= count > 0;
             }
-        }
-        if !covered && state.waiting_for.as_deref().is_some_and(super::thin::is_external_object) {
-            // An external wait without a monitor is system-owned. Install the
-            // continuation before admitting its projection (same transaction).
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,'pending',?)")
-                .bind(format!("thin-source-repair-{session_id}-{}", uuid::Uuid::new_v4()))
-                .bind(session_id).bind("系统自动重试/自愈：为当前外部等待核对事实，使用 background_task_start 或 schedule_wakeup 挂持久监视，继续原任务。")
-                .bind(chrono::Utc::now().timestamp() + 5).bind(chrono::Utc::now().timestamp())
-                .execute(&mut *tx).await?;
-            covered = true;
         }
         if !covered {
             return Err(sqlx::Error::Protocol("waiting_wake requires a durable pending wake or external observer".into()));
@@ -601,7 +584,7 @@ pub async fn settle_outcome(
     // M160: a bounded delivery stop is not a completed task. Read the typed
     // turn fact, never classify the model's final text.
     if blocked {
-        let pending: Option<String> = sqlx::query_scalar("SELECT waiting_reason FROM chat_turn_state WHERE root_turn_id=? AND terminal_reason='delivery_pending'")
+        let pending: Option<String> = sqlx::query_scalar("SELECT waiting_reason FROM chat_turn_state WHERE root_turn_id=? AND terminal_reason IN ('delivery_pending','wait_needs_actor')")
             .bind(root_turn_id).fetch_optional(db).await?.flatten();
         if let Some(reason) = pending {
             let state = ask_user(db, session_id, &reason).await?;

@@ -29,16 +29,16 @@ fn definition(name: &str, description: &str, parameters: Value) -> ToolDefinitio
 pub fn schedule_definition() -> ToolDefinition {
     definition(
         "schedule_wakeup",
-        "Wake this session later: after_sec (once) or every_sec (repeating), with one sentence of \
-         guidance as the prompt. Use it for waits with no process to finish — CI queues, merge \
-         queues, releases, periodic status checks. The wake arrives as a new input to this session \
-         and the schedule survives an app restart. Minimum 60s, maximum 6h, cancel with wakeup_cancel.",
+        "Schedule a reminder only when the user explicitly requested one. Never use this tool to \
+         wait for CI, a release, a background task, or a local environment. Use after_sec (once) \
+         or every_sec (repeating), between 60s and 6h. If both are supplied, after_sec wins. \
+         Cancel with wakeup_cancel.",
         json!({
             "type": "object",
             "properties": {
                 "prompt": {
                     "type": "string",
-                    "description": "One sentence telling the woken session what to check or do (e.g. \"Check whether PR #123 CI is green\")"
+                    "description": "The reminder the user explicitly asked to receive"
                 },
                 "after_sec": {
                     "type": "integer",
@@ -54,11 +54,11 @@ pub fn schedule_definition() -> ToolDefinition {
                 },
                 "source": {
                     "type": "string",
-                    "enum": ["agent_decided", "user_requested"],
-                    "description": "agent_decided when you chose the schedule; user_requested when the user asked you to watch something"
+                    "enum": ["user_requested"],
+                    "description": "The user explicitly requested this reminder"
                 }
             },
-            "required": ["prompt"]
+            "required": ["prompt", "source"]
         }),
     )
 }
@@ -140,17 +140,18 @@ pub async fn execute_schedule(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> 
         Ok(pool) => pool,
         Err(message) => return Ok(ToolOutput::err(message)),
     };
-    let source = match args.source.as_deref() {
-        Some("user_requested") => TaskSource::UserRequested,
-        _ => TaskSource::AgentDecided,
-    };
+    if args.source.as_deref() != Some("user_requested") {
+        return Ok(ToolOutput::err("不能用定时器等待任务推进。请继续处理、使用已有后台任务或 PR 的状态变化，或者说明需要用户做什么。"));
+    }
+    let prefer_once = args.after_sec.is_some_and(|value| value > 0)
+        && args.every_sec.is_some_and(|value| value > 0);
     let request = WakeupRequest {
         session_id,
         root_turn_id: ctx.root_turn_id.clone(),
         prompt: args.prompt.clone(),
-        source,
+        source: TaskSource::UserRequested,
         after_sec: args.after_sec,
-        every_sec: args.every_sec,
+        every_sec: if prefer_once { None } else { args.every_sec },
     };
     match background_tasks::schedule_wakeup(&pool, request).await {
         Ok(wakeup) => {
@@ -159,8 +160,9 @@ pub async fn execute_schedule(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> 
             } else {
                 "触发一次后自动结束。"
             };
+            let precedence = if prefer_once { "\n同时提供了两个间隔，使用 after_sec 并忽略 every_sec。" } else { "" };
             Ok(ToolOutput::ok(format!(
-                "已排好定时唤醒 {}\n节奏：{}｜来源：{}\n提示：{}\n\
+                "已排好定时唤醒 {}\n节奏：{}｜来源：{}\n提示：{}{precedence}\n\
                  到点会以这句话唤醒本会话。{}要提前取消用 wakeup_cancel wakeup_id={}；\
                  查看全部用 wakeup_list。",
                 wakeup.id,
@@ -260,6 +262,19 @@ mod tests {
     fn cadence_text_distinguishes_one_shot_from_repeating() {
         assert_eq!(cadence_text(Some(300), None), "每 300 秒");
         assert_eq!(cadence_text(None, Some(300)), "300 秒后（一次性）");
+    }
+
+    #[tokio::test]
+    async fn m314_model_cannot_create_a_timer_even_with_both_intervals() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        let mut ctx = ExecCtx::new(std::env::current_dir().unwrap(), Some(db.clone()));
+        ctx.session_id = Some("synthetic-ownerless".into());
+        let result = execute_schedule(
+            json!({"prompt": "等待本地环境恢复", "after_sec": 120, "every_sec": 300}),
+            &ctx,
+        ).await.unwrap();
+        assert!(result.is_error, "{}", result.content);
+        assert!(background_tasks::list_wakeups(&db, "synthetic-ownerless").await.unwrap().is_empty());
     }
 
     #[tokio::test]

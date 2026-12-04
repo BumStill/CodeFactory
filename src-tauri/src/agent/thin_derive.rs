@@ -463,15 +463,7 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
     }
     let what = state.waiting_for.clone().unwrap_or_default().trim().to_string();
     if what.contains("本地数据库") {
-        let fires: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(fire_count),0) FROM wakeup_schedules WHERE session_id=? AND id LIKE 'local-store-retry-%'")
-            .bind(session).fetch_one(db).await?;
-        if fires >= super::thin_state::FAILURE_LIMIT {
-            super::thin_state::save(db, session, &ThinState::ended("本地数据库忙，系统自动恢复 3 次后仍未推进，任务明确失败；执行记录保留", "本会话记录")).await?;
-            audit_wait_guard(db, session, "store_retry_exhausted", &what, fires).await;
-        } else {
-            arm_durable_wake(db, session, "local-store-retry", "本地数据库忙，系统自动重试/自愈：先核对工具收据，勿重复执行已发生的副作用，继续原任务。").await?;
-            audit_wait_guard(db, session, "store_retry_repaired", &what, fires).await;
-        }
+        ask_user_without_actor(db, session, &what).await?;
         return Ok(());
     }
     // M210/R1/R5：模型可用性等待是系统自愈，不计入自动重试次数、也不升级成提问。
@@ -511,27 +503,66 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
         tracing::warn!(session, "waiting_wake source missing; durable automatic repair queued");
         return Ok(());
     }
-    let fired = self_continue_fires(db, session).await?;
-    if is_system_followed(&what) && fired < MAX_SELF_CONTINUE {
-        // R1/R5：系统自己能推进 —— 补真实来源（系统自动重试/自愈），不是问用户。
-        arm_durable_wake(db, session, "thin-source-repair", &format!("存量等待仍无推进：{what}。系统自动重试/自愈：核对持久事实并继续原任务；确实无事可做时给出最终回答。")).await?;
-        audit_wait_guard(db, session, "self_continue", &what, fired).await;
-        tracing::warn!(session, attempts = fired, "waiting_wake source missing; durable automatic repair queued");
-        return Ok(());
-    }
-    // R1：需要人，或来源彻底消失且自愈次数用尽 —— 必须让人看到人话原因。
-    let question = if is_system_followed(&what) {
-        format!("我原本在等「{what}」，但这件事已经没有东西会在之后把它推进了；系统自动重试 {fired} 次后仍然停在这里。请你决定：要我换个做法继续，还是就此结束？")
-    } else {
-        format!("我停在「{what}」上，需要你一句话才能继续：是继续做，还是先结束？")
-    };
-    super::thin_state::ask_user(db, session, &question).await?;
-    audit_wait_guard(db, session, "asked_user", &what, fired).await;
-    tracing::warn!(session, attempts = fired, "waiting_wake source gone; asked the user");
+    ask_user_without_actor(db, session, &what).await?;
     Ok(())
 }
 
-/// R5：同一会话最多自动补两次来源；再多就不是「系统自愈」而是空转。
+pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Result<()> {
+    super::background_tasks::ensure_schema(db).await?;
+    super::thin_state::ensure(db).await?;
+    ensure_external(db).await?;
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT state.session_id, COALESCE(NULLIF(state.waiting_for,''),'原任务'), pr.pr_number, pr.ceiling,
+                (SELECT task.id FROM background_tasks task WHERE task.session_id=state.session_id AND task.wake_state='pending' ORDER BY task.id LIMIT 1)
+           FROM thin_session_state state LEFT JOIN thin_delivery_refs pr ON pr.session_id=state.session_id AND pr.pr_number>0
+          WHERE state.state='waiting_wake'
+            AND EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=state.session_id AND wake.status='pending' AND wake.source='agent_decided' AND (wake.id LIKE 'thin-source-repair-%' OR wake.id LIKE 'wk-%' OR wake.id LIKE 'thin-continue-%' OR wake.id LIKE 'local-store-retry-%'))",
+    ).fetch_all(&mut *tx).await?;
+    let mut handoffs = Vec::new();
+    for (session, what, pr, ceiling, task) in rows {
+        sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending' AND source='agent_decided' AND (id LIKE 'thin-source-repair-%' OR id LIKE 'wk-%' OR id LIKE 'thin-continue-%' OR id LIKE 'local-store-retry-%')")
+            .bind(&session).execute(&mut *tx).await?;
+        let source = if let (Some(number), Some(ceiling)) = (pr, ceiling) {
+            sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO NOTHING")
+                .bind(&session).bind(number).bind(ceiling).execute(&mut *tx).await?;
+            Some(format!("系统 PR 监视订阅：{session}/PR#{number}"))
+        } else { task.map(|id| format!("后台任务：{id}")) };
+        let at = chrono::Utc::now().timestamp_millis();
+        if let Some(source) = source {
+            sqlx::query("UPDATE thin_session_state SET wake_source=?,updated_at=? WHERE session_id=?")
+                .bind(source).bind(at).bind(&session).execute(&mut *tx).await?;
+        } else {
+            sqlx::query("UPDATE thin_session_state SET state='waiting_user', waiting_for=NULL, wake_source=NULL, reason='wait_needs_actor', question=?, updated_at=? WHERE session_id=?")
+                .bind(no_actor_question(&what)).bind(at).bind(&session).execute(&mut *tx).await?;
+            handoffs.push((session, what));
+        }
+    }
+    tx.commit().await?;
+    for (session, what) in handoffs {
+        audit_wait_guard(db, &session, "asked_user_no_actor", &what, 0).await;
+        tracing::warn!(session, question = %no_actor_question(&what), "EVENT: waiting_user_no_actor");
+    }
+    Ok(())
+}
+
+pub(crate) fn no_actor_question(what: &str) -> String {
+    format!("我原本在等「{what}」，但没有正在运行的任务或可跟踪的 PR 能推进这件事。请告诉我应换个办法继续，还是先结束？")
+}
+
+async fn ask_user_without_actor(db: &SqlitePool, session: &str, what: &str) -> sqlx::Result<ThinState> {
+    let question = no_actor_question(what);
+    let mut state = ThinState::running();
+    state.state = SessionState::WaitingUser;
+    state.reason = Some("wait_needs_actor".into());
+    state.question = Some(question.clone());
+    super::thin_state::save(db, session, &state).await?;
+    audit_wait_guard(db, session, "asked_user_no_actor", what, 0).await;
+    tracing::warn!(session, %question, "EVENT: waiting_user_no_actor");
+    Ok(state)
+}
+
+#[cfg(test)]
 const MAX_SELF_CONTINUE: i64 = 2;
 
 async fn arm_durable_wake(db: &SqlitePool, session: &str, prefix: &str, prompt: &str) -> sqlx::Result<()> {
@@ -548,15 +579,6 @@ async fn arm_durable_wake(db: &SqlitePool, session: &str, prefix: &str, prompt: 
         .bind(prompt).bind(chrono::Utc::now().timestamp_millis()).bind(session).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(())
-}
-
-async fn self_continue_fires(db: &SqlitePool, session: &str) -> sqlx::Result<i64> {
-    if !has_table(db, "wakeup_schedules").await?
-        || !has_column(db, "wakeup_schedules", "fire_count").await? { return Ok(0); }
-    let fired: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(fire_count),0) FROM wakeup_schedules WHERE session_id=? AND id LIKE 'thin-source-repair-%'",
-    ).bind(session).fetch_one(db).await?;
-    Ok(fired.max(0))
 }
 
 async fn audit_wait_guard(db: &SqlitePool, session: &str, action: &str, waiting_for: &str, fired: i64) {
@@ -702,11 +724,14 @@ async fn queue_observed_wake(db: &SqlitePool, session: &str, number: i64, reason
             } else {
                 format!("{reason}，交付外部事项已完成。现在执行任务模板 §8 收尾：确认合并与 squash commit、检查并清理远端分支、检查本地未提交/未推送状态、清理本任务产物与后台进程，然后给出收尾回答。不要重复交付；若已无事可做直接报告完成。")
             };
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,?,?,'agent_decided',60,?,'pending',?)")
+            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,'pending',?)")
                 .bind(format!("{prefix}-{}", uuid::Uuid::new_v4())).bind(session).bind(prompt)
-                .bind(at / 1000 + 60).bind(at / 1000).execute(&mut *tx).await?;
+                .bind(at / 1000).bind(at / 1000).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        if queued {
+            super::background_tasks::WAKE_DISPATCH_READY.notify_one();
+        }
     }
     Ok(())
 }
@@ -1047,11 +1072,19 @@ async fn latest_assistant_text(db: &SqlitePool, session: &str) -> sqlx::Result<O
     .await
 }
 
-/// M211/R2：为「声明未完成」的助手回合落一条真实 pending 续接唤醒。
-/// 同一轮只挂一条（id 带消息时间戳），已存在的行不重排；连续续接按 60s 起的
-/// 指数退避，既不做 60 秒无限重排，也不把系统恢复改问成用户决定。
-async fn continue_state(db: &SqlitePool, session: &str, at: i64, why: &str) -> sqlx::Result<Option<ThinState>> {
-    continue_state_after(db, session, at, why, None).await
+/// Unfinished work may wait only for an identifiable PR or background task.
+async fn continue_state(db: &SqlitePool, session: &str, _at: i64, why: &str) -> sqlx::Result<Option<ThinState>> {
+    if let Some(number) = unfinished_delivery(db, session).await? {
+        return Ok(Some(super::thin_state::after_final(super::thin_state::WaitNeed::External {
+            what: format!("PR #{number} 状态变化"), covered: true,
+        }, "本会话记录")));
+    }
+    if live_background_count(db, session).await? > 0 {
+        return Ok(Some(super::thin_state::after_final(super::thin_state::WaitNeed::External {
+            what: "后台任务完成".into(), covered: true,
+        }, "本会话记录")));
+    }
+    ask_user_without_actor(db, session, &why.chars().take(200).collect::<String>()).await.map(Some)
 }
 
 /// M278/R1：同一条续接，但不再等 60 秒。只用于「审批刚被拒、任务未交付」——用户
@@ -1887,7 +1920,6 @@ pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
             ).await?;
         }
     }
-    let repair_fires = self_continue_fires(db, session).await?;
     let mut tx = crate::storage::db::begin_write(db).await?;
     let wake: Option<String> = sqlx::query_scalar("SELECT id FROM wakeup_schedules WHERE session_id=? AND status='pending' ORDER BY next_at,id LIMIT 1")
         .bind(session).fetch_optional(&mut *tx).await?;
@@ -1906,17 +1938,8 @@ pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     } else if let Some(id) = task {
         format!("后台任务：{id}")
     } else {
-        if repair_fires >= MAX_SELF_CONTINUE {
-            tx.rollback().await?;
-            super::thin_state::ask_user(db, session, &format!("我原本在等「{}」，系统自动重试 {repair_fires} 次后仍未推进。请决定换个做法继续还是结束？", state.waiting_for.as_deref().unwrap_or("原任务"))).await?;
-            return Ok(super::thin_state::load(db, session).await?.unwrap());
-        }
-        let id = format!("thin-source-repair-{session}-{}", uuid::Uuid::new_v4());
-        let now = chrono::Utc::now().timestamp();
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,'pending',?) ON CONFLICT(id) DO UPDATE SET status='pending',next_at=excluded.next_at,prompt=excluded.prompt")
-            .bind(&id).bind(session).bind(format!("系统自动重试/自愈：{}；核对事实并接续原任务。", state.waiting_for.as_deref().unwrap_or("接续中断回合")))
-            .bind(now + 60).bind(now).execute(&mut *tx).await?;
-        format!("pending wakeup：{id}")
+        tx.rollback().await?;
+        return ask_user_without_actor(db, session, state.waiting_for.as_deref().unwrap_or("原任务")).await;
     });
     sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,reason,updated_at) VALUES (?,'waiting_wake',?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET state='waiting_wake',waiting_for=excluded.waiting_for,wake_source=excluded.wake_source,reason=excluded.reason,updated_at=excluded.updated_at")
         .bind(session).bind(&state.waiting_for).bind(&state.wake_source).bind(&state.reason).bind(state.updated_at).execute(&mut *tx).await?;
@@ -2032,6 +2055,13 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     // Keep a wake guard handoff visible across projection refreshes, but never
     // let it swallow a newer human message or a proven merge closeout.
     if let Some(wait) = super::thin_state::load(db, session).await?.filter(|state| state.state == SessionState::WaitingUser) {
+        if wait.reason.as_deref() == Some("wait_needs_actor") {
+            let newer_user: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND role='user' AND created_at>? AND id NOT IN (SELECT root_turn_id FROM thin_system_wake_roots))")
+                .bind(session).bind(wait.updated_at).fetch_one(db).await?;
+            if !newer_user && unfinished_delivery(db, session).await?.is_none() && live_background_count(db, session).await? == 0 {
+                return Ok(wait);
+            }
+        }
         if merged_closeout_fact(db, session).await?.is_none() && has_table(db, "messages").await? && has_table(db, "thin_wake_streak").await? {
             let newer_user: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND role='user' AND created_at>? AND id NOT IN(SELECT root_turn_id FROM thin_system_wake_roots))")
                 .bind(session).bind(wait.updated_at).fetch_one(db).await?;
@@ -2981,6 +3011,99 @@ mod tests {
         super::super::thin_state::ensure(db).await.unwrap();
         sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,updated_at) VALUES (?,'waiting_wake',?,'legacy missing source',0) ON CONFLICT(session_id) DO UPDATE SET state='waiting_wake',waiting_for=excluded.waiting_for,wake_source=excluded.wake_source")
             .bind(session).bind(what).execute(db).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn m314_unfinished_turn_without_actor_does_not_schedule_a_retry() {
+        let db = fixture().await;
+        let state = continue_state(&db, "derive", 1000, "还没完成本地验证")
+            .await.unwrap().unwrap();
+        assert_eq!(state.state, SessionState::WaitingUser);
+        assert!(state.question.unwrap().contains("本地验证"));
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m314_save_rejects_a_pr_mentioned_without_an_observer() {
+        let db = fixture().await;
+        let waiting = super::super::thin_state::after_final(
+            super::super::thin_state::WaitNeed::External { what: "PR #314 CI".into(), covered: true },
+            "合成记录",
+        );
+        assert!(super::super::thin_state::save(&db, "derive", &waiting).await.is_err());
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m314_ownerless_wait_never_arms_a_fresh_repair_timer() {
+        let db = fixture().await;
+        m197_wait("derive", &db, "PR #314 CI 检查").await;
+        reconcile_waiting_wake_sources(&db).await.unwrap();
+        let handoff = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
+        assert_eq!(handoff.state, SessionState::WaitingUser, "{handoff:?}");
+        for _ in 0..3 {
+            let state = derive_state(&db, "derive").await.unwrap();
+            assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
+            assert!(state.question.is_some(), "missing actionable question: {state:?}");
+        }
+        let timers: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND source='agent_decided'",
+        ).fetch_one(&db).await.unwrap();
+        assert_eq!(timers, 0, "an ownerless wait must not start another model round");
+    }
+
+    #[tokio::test]
+    async fn m314_startup_retires_legacy_ownerless_repair_timers_without_ending_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("sqlite://{}", dir.path().join("m314.db").display());
+        let db = crate::storage::db::connect(&path).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314','synthetic','/synthetic','model',1,1,'thin')")
+            .execute(&db).await.unwrap();
+        m197_wait("m314", &db, "本地构建环境恢复").await;
+        super::super::background_tasks::ensure_wake_schema(&db).await.unwrap();
+        sqlx::query("WITH RECURSIVE wake(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM wake WHERE n<964) INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at,fire_count) SELECT 'thin-source-repair-m314-'||n,'m314','本地构建环境恢复','agent_decided',1,CASE WHEN n=964 THEN 'pending' ELSE 'done' END,1,CASE WHEN n=964 THEN 0 ELSE 1 END FROM wake")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-pr','synthetic','/synthetic','model',1,1,'thin')")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('wk-m314-agent','m314','等本地构建','agent_decided',1,'pending',1),('wk-m314-reminder','m314','用户提醒','user_requested',1,'pending',1)")
+            .execute(&db).await.unwrap();
+        m197_wait("m314-pr", &db, "PR #314").await;
+        sqlx::query("INSERT INTO thin_delivery_refs VALUES ('m314-pr','synthetic',314,'PrOnly')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('thin-source-repair-m314-pr','m314-pr','legacy recovery','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
+        db.close().await;
+
+        let db = crate::storage::db::connect_startup(&path).await.unwrap();
+        let pr = super::super::thin_state::load(&db, "m314-pr").await.unwrap().unwrap();
+        assert_eq!(pr.state, SessionState::WaitingWake);
+        assert!(pr.wake_source.unwrap().contains("PR#314"));
+        let pr_timer: String = sqlx::query_scalar("SELECT status FROM wakeup_schedules WHERE id='thin-source-repair-m314-pr'").fetch_one(&db).await.unwrap();
+        assert_eq!(pr_timer, "cancelled");
+        let state = super::super::thin_state::load(&db, "m314").await.unwrap().unwrap();
+        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
+        assert!(state.question.unwrap().contains("本地构建环境恢复"));
+        let status: String = sqlx::query_scalar("SELECT status FROM wakeup_schedules WHERE id='thin-source-repair-m314-964'")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(status, "cancelled");
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT id,status FROM wakeup_schedules WHERE id IN ('wk-m314-agent','wk-m314-reminder') ORDER BY id").fetch_all(&db).await.unwrap();
+        assert_eq!(rows, vec![("wk-m314-agent".into(), "cancelled".into()), ("wk-m314-reminder".into(), "pending".into())]);
+        let refreshed = refresh(&db, "m314").await.unwrap();
+        assert_eq!(refreshed.state, SessionState::WaitingUser, "{refreshed:?}");
+        assert!(refreshed.question.unwrap().contains("本地构建环境恢复"));
+    }
+
+    #[tokio::test]
+    async fn m314_cancelling_the_last_timer_never_creates_a_replacement_timer() {
+        let db = fixture().await;
+        m197_wait("derive", &db, "本地构建环境恢复").await;
+        super::super::background_tasks::ensure_wake_schema(&db).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('legacy-m314','derive','等待本地构建','agent_decided',1,'pending',1)")
+            .execute(&db).await.unwrap();
+        super::super::background_tasks::cancel_wakeup(&db, "derive", "legacy-m314").await.unwrap();
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND status='pending'")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(pending, 0, "cancellation must not generate another model round");
+        let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
+        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
     }
 
     async fn m197_fired_repair(db: &SqlitePool, session: &str, fire_count: i64) {
@@ -4319,6 +4442,42 @@ mod tests {
         assert_eq!(count, 2, "a new head must get a fresh repair turn");
         let keys: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_pr_failure_wakes").fetch_one(&db).await.unwrap();
         assert_eq!(keys, 2);
+    }
+
+    #[tokio::test]
+    async fn m314_green_transition_queues_one_immediately_due_notification() {
+        use super::super::background_tasks::{drain_due_wakeups_at, WakeFuture, WakeSink};
+        #[derive(Default)]
+        struct Delivered(std::sync::Mutex<Vec<(String, String)>>);
+        impl WakeSink for Delivered {
+            fn enqueue(&self, session: String, text: String) -> WakeFuture {
+                self.0.lock().unwrap().push((session, text));
+                Box::pin(async { true })
+            }
+        }
+        let db = fixture().await;
+        ensure_external(&db).await.unwrap();
+        super::super::background_tasks::ensure_schema(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',314,'ThroughMerge')")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling,completed_reason,closeout_queued) VALUES ('derive',314,'ThroughMerge','PR #314 检查失败：check-rust',1)")
+            .execute(&db).await.unwrap();
+        let at = 1_000_000;
+        let reason = "PR #314 检查已全绿";
+        for _ in 0..2 {
+            apply_observation(&db, "derive", 314, "ThroughMerge", Some(reason), None).await.unwrap();
+            queue_observed_wake(&db, "derive", 314, reason, at, true).await.unwrap();
+        }
+        let due: Vec<i64> = sqlx::query_scalar("SELECT next_at FROM wakeup_schedules WHERE session_id='derive'")
+            .fetch_all(&db).await.unwrap();
+        assert_eq!(due, vec![at / 1000]);
+        let sink = Delivered::default();
+        assert_eq!(drain_due_wakeups_at(&db, &sink, at / 1000).await, 1);
+        assert_eq!(drain_due_wakeups_at(&db, &sink, at / 1000).await, 0);
+        let delivered = sink.0.lock().unwrap();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].0, "derive");
+        assert!(delivered[0].1.contains(reason));
     }
 
     #[test]

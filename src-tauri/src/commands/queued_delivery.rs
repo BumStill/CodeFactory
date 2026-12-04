@@ -343,11 +343,20 @@ pub async fn fail_pending(
     reason: &str,
 ) -> Result<Vec<QueuedDispatchMessage>, AppError> {
     ensure_schema(db).await?;
-    let rows = pending(db, session_id).await?;
-    for row in &rows {
-        mark_failed(db, session_id, &row.id, reason).await?;
-    }
-    Ok(rows)
+    let rows = sqlx::query(
+        "UPDATE queued_dispatch_messages
+            SET status='failed', failure_reason=?, updated_at=?
+          WHERE session_id=? AND status IN ('queued','delivering')
+          RETURNING *",
+    )
+    .bind(reason)
+    .bind(now_ms())
+    .bind(session_id)
+    .fetch_all(db)
+    .await?;
+    let mut failed: Vec<_> = rows.iter().map(|row| row_to_message(row, None)).collect();
+    failed.sort_by_key(|row| (row.created_at, row.id.clone()));
+    Ok(failed)
 }
 
 pub async fn status_of(

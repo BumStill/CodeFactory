@@ -920,6 +920,8 @@ pub async fn run_agent_loop(
     // （几秒失败、不落库任何 assistant 消息）。在唯一入口做一次幂等修复，
     // 断点续跑和用户点「继续」两条路径同时受益。
     let mut messages = crate::history_repair::repair_interrupted_history(messages);
+    let mut boundary_steers = Vec::new();
+    let mut wakeup_errors = std::collections::HashMap::<String, u8>::new();
     let RunConfig {
         finalization,
         turn_capability: initial_turn_capability,
@@ -1078,7 +1080,8 @@ pub async fn run_agent_loop(
             // Same boundary, same discipline as cancellation above: the user's
             // correction reaches the model before its next request, and no
             // in-flight tool call is ever interrupted to deliver it.
-            for steer_text in steer.drain().await {
+            boundary_steers.extend(steer.drain().await);
+            for steer_text in std::mem::take(&mut boundary_steers) {
                 if let Some(next_capability) = steer.capability_override(&steer_text) {
                     // β (2026-09-28): a mid-run sentence may not widen a turn
                     // that a STRUCTURED source made review-only. Since the gate
@@ -1868,6 +1871,15 @@ pub async fn run_agent_loop(
                         (total_input_tokens, total_output_tokens),
                         &last_final_text,
                     ));
+                }
+                if tool_index > 0 {
+                    boundary_steers.extend(steer.drain().await);
+                    if !boundary_steers.is_empty() {
+                        result_messages.extend(cancel_tool_suffix_for_replan(
+                            persistence.as_ref(), events.as_ref(), &tool_calls[tool_index..],
+                        ).await?);
+                        break;
+                    }
                 }
                 // A wall-clock surface stops BETWEEN calls of one batch: the
                 // reserve pays for the closing answer, so the rest of the batch
@@ -2690,6 +2702,20 @@ pub async fn run_agent_loop(
                     .into(),
                     metadata: output.metadata.clone(),
                 });
+                if tc.function.name == "schedule_wakeup" && output.is_error {
+                    let attempts = wakeup_errors.entry(output.content.clone()).or_default();
+                    *attempts = attempts.saturating_add(1);
+                    if *attempts == 2 {
+                        let question = "这件事没有可用的定时等待方式。请告诉我需要你做什么，或我应该换哪种方式继续？";
+                        tracing::warn!(session_id, tool = "schedule_wakeup", "EVENT: repeated_wait_error");
+                        persistence.persist_gate_message(question, "turn_notice").await?;
+                        publish_turn_activity(persistence.as_ref(), events.as_ref(), root_turn_id.as_deref(),
+                            "waiting", "waiting", "waiting_user", question, Some(question), Some("wait_needs_actor")).await?;
+                        finish_cancelled_tool_batch(persistence.as_ref(), events.as_ref(), &tool_calls[tool_index + 1..]).await?;
+                        return Ok(run_outcome_for_terminal(&completion_gate, StopReason::Blocked,
+                            (total_input_tokens, total_output_tokens), question));
+                    }
+                }
                 if heartbeat_emitted {
                     let (status, label, terminal_reason) = match output.status {
                         crate::tool::ToolExecutionStatus::Done => {
@@ -6660,6 +6686,47 @@ mod tests {
             }),
             "the correction must be in the next request, got {second_request:?}",
         );
+    }
+
+    #[tokio::test]
+    async fn m314_repeated_invalid_timer_calls_stop_at_two() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![call("t1", "schedule_wakeup", serde_json::json!({"path":"synthetic-missing"}))], 0),
+            response("", vec![call("t2", "schedule_wakeup", serde_json::json!({"path":"synthetic-missing"}))], 1),
+            response("不该发出第三次请求", vec![], 2),
+        ]));
+        let mut svc = services(transport.clone(), Arc::new(RecordingPersistence::default()), Arc::new(CollectingEventSink::new()));
+        svc.tools = Arc::new(CommandRecoveryTools::default());
+        let outcome = run_agent_loop(inputs(), config(), svc).await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::Blocked);
+        assert_eq!(transport.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn m314_steer_interrupts_the_rest_of_the_current_tool_batch() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("先执行", vec![
+                call("t1", "scripted", serde_json::json!({})),
+                call("t2", "scripted", serde_json::json!({})),
+            ], 0),
+            response("收到更正", vec![], 1),
+        ]));
+        let persistence = Arc::new(RecordingPersistence::default());
+        let events = Arc::new(CollectingEventSink::new());
+        let mut svc = services(transport.clone(), persistence, events.clone());
+        svc.steer = Arc::new(ScriptedSteer {
+            deliver_on_drain: 2,
+            message: "不要执行第二个工具".into(),
+            drains: Mutex::new(0),
+        });
+        run_agent_loop(inputs(), config(), svc).await.unwrap();
+        assert!(events.events().iter().any(|event| matches!(event,
+            StreamEvent::ToolResult { tool_call_id, status, .. }
+                if tool_call_id == "t2" && status == "cancelled"
+        )));
+        assert!(transport.requests()[1].iter().any(|message| matches!(
+            &message.content, MessageContent::Text(text) if message.role == "user" && text == "不要执行第二个工具"
+        )));
     }
 
     #[tokio::test]

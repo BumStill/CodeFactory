@@ -1243,6 +1243,17 @@ pub(super) struct DesktopToolBackend {
 }
 
 /// M160: inspect only the current managed checkout, never the answer text.
+fn branch_delivery_pr(raw: &str, branch: &str, head: &str) -> Result<Option<i64>, String> {
+    let rows: Vec<serde_json::Value> = serde_json::from_str(raw).map_err(|err| err.to_string())?;
+    let matching = |state: &str| rows.iter().find(|pr| {
+        pr["state"].as_str() == Some(state) && pr["headRefName"].as_str() == Some(branch)
+            && pr["headRefOid"].as_str() == Some(head)
+    });
+    matching("OPEN").or_else(|| matching("MERGED")).map(|pr| {
+        pr["number"].as_i64().filter(|number| *number > 0).ok_or_else(|| "GitHub 返回的 PR 缺少有效编号".to_string())
+    }).transpose()
+}
+
 async fn pending_workspace_delivery(
     db: &sqlx::SqlitePool, session_id: &str, cwd: &Path, ceiling_enabled: bool,
 ) -> Result<bool, ToolError> {
@@ -1269,6 +1280,32 @@ async fn pending_workspace_delivery(
     }).await.map_err(|e| error(e.to_string()))?.map_err(error)?;
     if facts.0 { return Ok(true); } // PR cannot include uncommitted changes.
     if !facts.1 { return Ok(false); }
+    let repo = super::delivery::resolve_repo(cwd, None).map_err(error)?;
+    if let Some(repository) = repo.remote_url.as_deref().and_then(|url| {
+        url.strip_prefix("https://github.com/").or_else(|| url.strip_prefix("git@github.com:"))
+    }).map(|name| name.trim_end_matches(".git").to_string()) {
+        let head = facts.2.clone();
+        let branch = repo.branch;
+        let base = repo.default_branch;
+        let root = repo.root;
+        let observed_branch = branch.clone();
+        let number = tokio::task::spawn_blocking(move || {
+            let mut gh = super::delivery::dev_command("gh");
+            gh.current_dir(root).args(["pr", "list", "--repo", &repository, "--head", &branch, "--base", &base, "--state", "all", "--json", "number,state,headRefName,headRefOid"]);
+            branch_delivery_pr(&super::delivery::bounded_delivery_output(&mut gh)?, &branch, &head)
+        }).await.map_err(|e| error(e.to_string()))?.map_err(error)?;
+        if let Some(number) = number {
+            if super::thin::is_thin(db, session_id).await {
+                // Discovery is not a new merge grant. Preserve an existing
+                // delivery receipt; without one, register observation only.
+                sqlx::query("INSERT INTO thin_delivery_refs(session_id,branch,pr_number,ceiling) VALUES (?,?,?,'PrOnly') ON CONFLICT(session_id) DO NOTHING")
+                    .bind(session_id).bind(observed_branch).bind(number)
+                    .execute(db).await.map_err(|e| error(e.to_string()))?;
+            }
+            return Ok(false);
+        }
+        return Ok(true);
+    }
     let has_delivery: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='delivery_runs'")
         .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
     let delivered: i64 = if has_delivery == 0 { 0 } else { sqlx::query_scalar(
@@ -2952,6 +2989,15 @@ mod tests {
     const TEST_ROOT_TURN_ID: &str = "root-tool-fencing";
     const TEST_OBJECTIVE_ID: &str = "5cf0bf25-2ed8-4cad-a775-f55cd16f0830";
     const TEST_BINDING_ID: &str = "binding-tool-fencing";
+
+    #[tokio::test]
+    async fn m314_branch_pr_remote_match_requires_the_exact_head() {
+        let raw = r#"[{"number":1162,"state":"OPEN","headRefName":"synthetic","headRefOid":"current"},{"number":1161,"state":"CLOSED","headRefName":"synthetic","headRefOid":"current"}]"#;
+        assert_eq!(branch_delivery_pr(raw, "synthetic", "current").unwrap(), Some(1162));
+        assert_eq!(branch_delivery_pr(raw, "synthetic", "newer").unwrap(), None);
+        assert_eq!(branch_delivery_pr(raw, "other", "current").unwrap(), None);
+        assert!(branch_delivery_pr("not a forge response", "synthetic", "current").is_err());
+    }
 
     #[tokio::test]
     async fn m160_workspace_facts_cover_committed_dirty_readonly_and_authorization() {

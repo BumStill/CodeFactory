@@ -300,7 +300,11 @@ async fn settle(
     .bind(id)
     .execute(pool)
     .await;
-    matches!(result, Ok(done) if done.rows_affected() == 1)
+    let settled = matches!(result, Ok(done) if done.rows_affected() == 1);
+    if settled && notify {
+        WAKE_DISPATCH_READY.notify_one();
+    }
+    settled
 }
 
 // ── 输出与唤醒文本 ────────────────────────────────────────────────────────────
@@ -1339,12 +1343,28 @@ async fn preserve_cancelled_wait(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, s
     let Some(what) = waiting else { return Ok(()); };
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending'").bind(session).fetch_one(&mut **tx).await?;
     if pending > 0 { return Ok(()); }
-    let id = format!("thin-source-repair-{}", uuid::Uuid::new_v4());
-    sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,'pending',?)")
-        .bind(&id).bind(session).bind(format!("系统自动重试/自愈：继续处理{what}，核对当前事实并接续原任务。"))
-        .bind(now_secs()).bind(now_secs()).execute(&mut **tx).await?;
-    sqlx::query("UPDATE thin_session_state SET wake_source=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
-        .bind(format!("pending wakeup：{id}")).bind(now_secs()*1000).bind(session).execute(&mut **tx).await?;
+    let has_pr_refs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_delivery_refs')")
+        .fetch_one(&mut **tx).await?;
+    let pr: Option<i64> = if has_pr_refs {
+        sqlx::query_scalar("SELECT pr_number FROM thin_delivery_refs WHERE session_id=?")
+            .bind(session).fetch_optional(&mut **tx).await?
+    } else { None };
+    let has_tasks: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_tasks')")
+        .fetch_one(&mut **tx).await?;
+    let task: Option<String> = if has_tasks {
+        sqlx::query_scalar("SELECT id FROM background_tasks WHERE session_id=? AND (status='running' OR wake_state='pending') ORDER BY id LIMIT 1")
+            .bind(session).fetch_optional(&mut **tx).await?
+    } else { None };
+    let at = now_secs() * 1000;
+    if let Some(source) = pr.map(|number| format!("系统 PR 监视订阅：{session}/PR#{number}"))
+        .or_else(|| task.map(|id| format!("后台任务：{id}"))) {
+        sqlx::query("UPDATE thin_session_state SET wake_source=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
+            .bind(source).bind(at).bind(session).execute(&mut **tx).await?;
+    } else {
+        let question = super::thin_derive::no_actor_question(&what);
+        sqlx::query("UPDATE thin_session_state SET state='waiting_user',waiting_for=NULL,wake_source=NULL,reason=NULL,question=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
+            .bind(question).bind(at).bind(session).execute(&mut **tx).await?;
+    }
     Ok(())
 }
 
@@ -1611,6 +1631,7 @@ async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[Wake
         let question = question.unwrap_or_else(|| "自动继续连续 3 次没有产生进展，已停止自动唤醒；任务停在这里，需要你回复后才能继续。".into());
         super::thin_state::ask_user(pool, session, &question).await?;
         if claims >= NO_PROGRESS_WAKE_LIMIT {
+            tracing::warn!(session, claims, "EVENT: automatic_wake_no_progress");
             sqlx::query("INSERT OR IGNORE INTO session_audit_events(id,session_id,kind,actor,detail_json,created_at) SELECT ?,?,'automatic_wake_no_progress','system',?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?)")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(session)
                 .bind(serde_json::json!({"claims": claims, "next_action_owner": "user"}).to_string())
@@ -1940,6 +1961,8 @@ pub fn background_dir(app: &tauri::AppHandle) -> PathBuf {
         .unwrap_or_else(|_| std::env::temp_dir().join("codefactory-background-tasks"))
 }
 
+pub(crate) static WAKE_DISPATCH_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
 /// 启动对账 + 唤醒投递循环。应用启动时调用一次。
 #[cfg(not(test))]
 pub fn start_runtime(app: tauri::AppHandle) {
@@ -2023,7 +2046,10 @@ pub fn start_runtime(app: tauri::AppHandle) {
             if delivered + fired > 0 {
                 tracing::info!(delivered, fired, "durable wakes enqueued");
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = WAKE_DISPATCH_READY.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            }
         }
     });
 }
