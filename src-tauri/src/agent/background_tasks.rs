@@ -2867,7 +2867,7 @@ mod tests {
     async fn external_wait_requires_a_session_owned_wake_source() {
         let pool = memory_pool().await;
         assert!(external_wait_completion_hint(&pool, "s1", false).await.is_none());
-        assert!(external_wait_completion_hint(&pool, "s1", true).await.unwrap().contains("schedule_wakeup"));
+        assert!(external_wait_completion_hint(&pool, "s1", true).await.unwrap().contains("用户解决的具体阻碍"));
         schedule_wakeup_at(&pool, wakeup_request("s2", "other", Some(180)), 1000).await.unwrap();
         assert!(external_wait_completion_hint(&pool, "s1", true).await.is_some());
         schedule_wakeup_at(&pool, wakeup_request("s1", "check CI", Some(180)), 1000).await.unwrap();
@@ -2884,9 +2884,9 @@ mod tests {
         let hint = external_wait_completion_hint(&pool, "thin-session", true)
             .await
             .expect("uncovered external wait must produce a hint");
-        assert!(hint.contains("background_task_start"), "{hint}");
-        assert!(hint.contains("schedule_wakeup"), "{hint}");
-        assert!(hint.contains("180"), "{hint}");
+        assert!(hint.contains("后台任务或已登记的 PR"), "{hint}");
+        assert!(hint.contains("本回合继续处理"), "{hint}");
+        assert!(!hint.contains("schedule_wakeup"), "{hint}");
         schedule_wakeup_at(
             &pool,
             wakeup_request("thin-session", "check CI", Some(180)),
@@ -3833,8 +3833,8 @@ mod tests {
         let empty = wake_source_cover(&pool, "s1").await;
         assert!(!empty.is_covered());
         let hint = empty.missing_hint().expect("missing hint");
-        assert!(hint.contains("background_task_start"), "{hint}");
-        assert!(hint.contains("schedule_wakeup"), "{hint}");
+        assert!(hint.contains("后台任务或已登记的 PR"), "{hint}");
+        assert!(!hint.contains("schedule_wakeup"), "{hint}");
 
         let started = start(&pool, request("s1", &dir, "sleep 60", None))
             .await

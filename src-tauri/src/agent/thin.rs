@@ -126,14 +126,11 @@ mod phase2_state_tests {
         assert_eq!(ended.state, SessionState::Ended);
         let watched = thin_state::after_final(WaitNeed::External { what: "PR #774 合并".into(), covered: true }, "");
         assert_eq!(watched.state, SessionState::WaitingWake);
-        // R5（v1.91.1 会话 6f5e87a2 现场）：外部事项没有唤醒源时不再向用户发问，
-        // 而是停在 `waiting_wake` 并写明该挂什么监视——工具结果层面已经提示过
-        // background_task_start / schedule_wakeup；R4 的 30 分钟失效守卫兜底。
+        // A wait without a concrete actor is a user handoff, not a timer.
         let unwatched = thin_state::after_final(WaitNeed::External { what: "浏览器只读任务".into(), covered: false }, "");
-        assert_eq!(unwatched.state, SessionState::WaitingWake);
-        assert!(unwatched.question.is_none(), "外部事项不得升级成用户问题：{:?}", unwatched.question);
-        assert!(unwatched.reason.as_deref().unwrap_or_default().contains("schedule_wakeup"));
-        assert_eq!(unwatched.waiting_for.as_deref(), Some("浏览器只读任务"));
+        assert_eq!(unwatched.state, SessionState::WaitingUser);
+        assert!(unwatched.question.as_deref().is_some_and(|q| q.contains("浏览器只读任务")));
+        assert!(unwatched.wake_source.is_none());
         let self_invented = thin_state::after_final(WaitNeed::Unwatched { what: "确认范围".into() }, "");
         assert_eq!(self_invented.state, SessionState::WaitingUser);
         assert!(self_invented.question.is_some());
