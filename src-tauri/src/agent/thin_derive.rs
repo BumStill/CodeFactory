@@ -737,10 +737,10 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
         return Ok(());
     }
     ensure_external(db).await?;
-    super::background_tasks::wake_source_cover(db, session).await;
+    super::background_tasks::ensure_wake_schema(db).await?;
     // Repair the old silent-closeout receipt: queued=1 without an actual wake
     // is not delivery. An explicit historical §8 final remains terminal.
-    if derive_state(db, session).await?.state == SessionState::WaitingWake {
+    if waiting == SessionState::WaitingWake {
         sqlx::query("UPDATE thin_external_observations SET closeout_queued=0 WHERE session_id=? AND closeout_queued=1 AND release_run_id IS NULL AND completed_reason LIKE '%已合并%' AND NOT EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=? AND wake.id LIKE 'thin-closeout-%' AND wake.prompt LIKE thin_external_observations.completed_reason || '%')")
             .bind(session).bind(session).execute(db).await?;
     }
