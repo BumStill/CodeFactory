@@ -332,6 +332,7 @@ pub struct GhPrStopDisarm {
 }
 
 fn run_gh(cwd: &std::path::Path, args: &[String]) -> Result<(), String> {
+    crate::util::github_cli::admit("stop_disarm", true)?;
     let output = std::process::Command::new("gh")
         .no_window()
         .args(args)

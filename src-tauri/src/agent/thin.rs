@@ -12,22 +12,9 @@ pub(crate) fn external_pending(pr: &serde_json::Value) -> bool {
     }))
 }
 
-/// Observe GitHub once, never persist a second source of delivery truth.
+/// Read the durable PR observation; only the heartbeat calls GitHub.
 pub(crate) async fn external_wait_hint(db: &sqlx::SqlitePool, session: &str) -> Option<String> {
-    let reference: Option<(String, i64)> = sqlx::query_as("SELECT branch,pr_number FROM thin_delivery_refs WHERE session_id=?")
-        .bind(session).fetch_optional(db).await.ok().flatten();
-    let Some((_branch, number)) = reference else { return None; };
-    let cwd: String = sqlx::query_scalar("SELECT cwd FROM sessions WHERE id=?")
-        .bind(session).fetch_one(db).await.ok()?;
-    let raw = tokio::task::spawn_blocking(move || {
-        super::delivery::bounded_delivery_output(super::delivery::dev_command("gh")
-            .current_dir(cwd).args(["pr", "view", &number.to_string(), "--json", "state,statusCheckRollup"]))
-    }).await;
-    tracing::info!(session_id=session, gh_calls=1, step="completion_observe", "thin_delivery");
-    let pending = match raw {
-        Ok(Ok(raw)) => serde_json::from_str::<serde_json::Value>(&raw).map(|pr| external_pending(&pr)).unwrap_or(true),
-        _ => true,
-    };
+    let pending = super::thin_derive::unfinished_delivery(db, session).await.ok().flatten().is_some();
     super::background_tasks::external_wait_completion_hint(db, session, pending).await
 }
 
