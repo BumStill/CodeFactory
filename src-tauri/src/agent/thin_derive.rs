@@ -514,7 +514,7 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
     let mut tx = crate::storage::db::begin_write(db).await?;
     let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT state.session_id, COALESCE(NULLIF(state.waiting_for,''),'原任务'), pr.pr_number, pr.ceiling,
-                (SELECT task.id FROM background_tasks task WHERE task.session_id=state.session_id AND task.wake_state='pending' ORDER BY task.id LIMIT 1)
+                (SELECT task.id FROM background_tasks task WHERE task.session_id=state.session_id AND (task.status='running' OR task.wake_state='pending') ORDER BY (task.wake_state='pending') DESC, task.id LIMIT 1)
            FROM thin_session_state state LEFT JOIN thin_delivery_refs pr ON pr.session_id=state.session_id AND pr.pr_number>0
           WHERE state.state='waiting_wake'
             AND EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=state.session_id AND wake.status='pending' AND wake.source='agent_decided')",
@@ -3058,6 +3058,30 @@ mod tests {
         let refreshed = refresh(&db, "m314").await.unwrap();
         assert_eq!(refreshed.state, SessionState::WaitingUser, "{refreshed:?}");
         assert!(refreshed.question.unwrap().contains("本地构建环境恢复"));
+    }
+
+    #[tokio::test]
+    async fn m314_startup_rebinds_a_background_task_pending_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = format!("sqlite://{}", dir.path().join("m314-bg.db").display());
+        let db = crate::storage::db::connect(&path).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-bg','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        m197_wait("m314-bg", &db, "后台测试完成").await;
+        super::super::background_tasks::ensure_schema(&db).await.unwrap();
+        sqlx::query("INSERT INTO background_tasks(id,session_id,command,cwd,source,status,output_path,created_at,timeout_sec) VALUES ('m314-task','m314-bg','test','/synthetic','agent_decided','running','/synthetic/output',1,60)")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('old-bg','m314-bg','legacy','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
+        db.close().await;
+        let db = crate::storage::db::connect_startup(&path).await.unwrap();
+        let state = super::super::thin_state::load(&db, "m314-bg").await.unwrap().unwrap();
+        assert_eq!(state.state, SessionState::WaitingWake);
+        assert_eq!(state.wake_source.as_deref(), Some("后台任务：m314-task"));
+        let report = super::super::background_tasks::reconcile(&db).await.unwrap();
+        assert_eq!(report.lost, 1);
+        let task = super::super::background_tasks::get(&db, "m314-task").await.unwrap().unwrap();
+        assert_eq!(task.wake_state, "pending");
+        let status: String = sqlx::query_scalar("SELECT status FROM wakeup_schedules WHERE id='old-bg'").fetch_one(&db).await.unwrap();
+        assert_eq!(status, "cancelled");
     }
 
     #[tokio::test]
