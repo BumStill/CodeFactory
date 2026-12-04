@@ -211,9 +211,9 @@ fn completion_reason(pr: &serde_json::Value, ceiling: &str, released: bool, numb
     Some(format!("PR #{number} 已合并"))
 }
 
-fn completed_release_run(runs: &serde_json::Value, head: &str) -> Option<u64> {
-    if !valid_merge_sha(head) { return None; }
-    let mut matching = runs.as_array()?.iter().filter(|run| run["headSha"].as_str() == Some(head));
+fn completed_release_run(runs: &serde_json::Value, tag: &str) -> Option<u64> {
+    let title = format!("Release {tag}");
+    let mut matching = runs.as_array()?.iter().filter(|run| run["displayTitle"].as_str() == Some(title.as_str()));
     let run = matching.next()?;
     if matching.next().is_some() || run["status"] != "completed" || run["conclusion"] != "success" {
         return None;
@@ -224,17 +224,17 @@ fn completed_release_run(runs: &serde_json::Value, head: &str) -> Option<u64> {
 #[cfg(test)]
 #[test]
 fn m314_release_wait_requires_a_single_completed_exact_run() {
-    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tag = "v1.158.0";
     let mut runs = serde_json::json!([
-        {"databaseId":314,"headSha":head,"status":"in_progress","conclusion":""},
-        {"databaseId":315,"headSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":"completed","conclusion":"success"}
+        {"databaseId":314,"displayTitle":"Release v1.158.0","status":"in_progress","conclusion":""},
+        {"databaseId":315,"displayTitle":"Release v1.159.0","status":"completed","conclusion":"success"}
     ]);
-    assert_eq!(completed_release_run(&runs, head), None);
+    assert_eq!(completed_release_run(&runs, tag), None);
     runs[0]["status"] = "completed".into();
     runs[0]["conclusion"] = "success".into();
-    assert_eq!(completed_release_run(&runs, head), Some(314));
-    runs[1]["headSha"] = head.into();
-    assert_eq!(completed_release_run(&runs, head), None);
+    assert_eq!(completed_release_run(&runs, tag), Some(314));
+    runs[1]["displayTitle"] = "Release v1.158.0".into();
+    assert_eq!(completed_release_run(&runs, tag), None);
 }
 
 fn failed_checks(pr: &serde_json::Value) -> Vec<&serde_json::Value> {
@@ -679,9 +679,15 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
             let pr: serde_json::Value = serde_json::from_str(&raw).ok()?;
             let released = if matches!(observe_ceiling.as_str(), "ThroughRelease" | "through_release") && pr["state"] == "MERGED" {
                 let sha = pr["mergeCommit"]["oid"].as_str().filter(|sha| valid_merge_sha(sha))?;
-                let runs = observe_command(&cwd, &["run", "list", "--workflow", "release.yml", "--commit", sha, "--limit", "20", "--json", "databaseId,headSha,status,conclusion"])?;
+                let release = observe_command(&cwd, &["api", "repos/{owner}/{repo}/releases/latest"])?;
+                let release: serde_json::Value = serde_json::from_str(&release).ok()?;
+                let tag = release["tag_name"].as_str()?;
+                let comparison = observe_command(&cwd, &["api", &format!("repos/{{owner}}/{{repo}}/compare/{sha}...{tag}")])?;
+                let comparison: serde_json::Value = serde_json::from_str(&comparison).ok()?;
+                if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) { return Some((pr, false)); }
+                let runs = observe_command(&cwd, &["run", "list", "--workflow", "release.yml", "--limit", "20", "--json", "databaseId,displayTitle,status,conclusion"])?;
                 let runs: serde_json::Value = serde_json::from_str(&runs).ok()?;
-                completed_release_run(&runs, sha).is_some()
+                completed_release_run(&runs, tag).is_some()
             } else { false };
             Some((pr, released))
         }).await.ok().flatten();
