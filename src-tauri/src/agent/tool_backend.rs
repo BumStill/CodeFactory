@@ -1290,6 +1290,8 @@ async fn pending_workspace_delivery(
         let root = repo.root;
         let observed_branch = branch.clone();
         let number = tokio::task::spawn_blocking(move || {
+            crate::util::github_cli::admit("pending_workspace_delivery", false)
+                .map_err(|err| err.to_string())?;
             let mut gh = super::delivery::dev_command("gh");
             gh.current_dir(root).args(["pr", "list", "--repo", &repository, "--head", &branch, "--base", &base, "--state", "all", "--json", "number,state,headRefName,headRefOid"]);
             branch_delivery_pr(&super::delivery::bounded_delivery_output(&mut gh)?, &branch, &head)
