@@ -3234,16 +3234,23 @@ mod tests {
         let hint = backend.external_wait_completion_hint("watch-session").await.unwrap();
         assert!(hint.contains("后台任务或已登记的 PR"), "{hint}");
         assert!(!hint.contains("schedule_wakeup"), "{hint}");
-        crate::agent::background_tasks::schedule_wakeup(&backend.db, crate::agent::background_tasks::WakeupRequest {
-            session_id: "watch-session".into(), root_turn_id: None, prompt: "Check synthetic CI and repair failures".into(),
-            source: crate::agent::background_tasks::TaskSource::AgentDecided, after_sec: Some(180), every_sec: None,
-        }).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE thin_external_observations(session_id TEXT PRIMARY KEY, completed_reason TEXT);
+            INSERT INTO thin_external_observations VALUES ('other-session',NULL);")
+            .execute(&backend.db).await.unwrap();
+        assert!(backend.external_wait_completion_hint("watch-session").await.is_some());
+        sqlx::query("INSERT INTO thin_external_observations VALUES ('watch-session',NULL)")
+            .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("watch-session").await.is_none());
-        crate::agent::background_tasks::reclaim_session(&backend.db, "watch-session").await;
+        sqlx::query("DELETE FROM thin_external_observations WHERE session_id='watch-session'")
+            .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("watch-session").await.is_some());
         sqlx::query("UPDATE delivery_runs SET status='completed' WHERE session_id='watch-session'")
             .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("watch-session").await.is_none());
+        sqlx::query("ALTER TABLE delivery_runs RENAME COLUMN stage TO broken_stage")
+            .execute(&backend.db).await.unwrap();
+        let hint = backend.external_wait_completion_hint("watch-session").await.unwrap();
+        assert!(hint.contains("暂时无法读取交付状态") && !hint.contains("schedule_wakeup"), "{hint}");
     }
 
     fn call_with_args(id: &str, name: &str, args: &serde_json::Value) -> ToolCall {
