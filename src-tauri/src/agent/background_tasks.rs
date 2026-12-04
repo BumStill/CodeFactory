@@ -1767,8 +1767,6 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
                     return 0;
                 }
             }
-            // M237：模型恢复前投递只会写一条无人回答的消息。顺延到模型唤醒，到点合并为一个回合。
-            if hold_for_model_wake(pool, &session, &wakes, now).await { return 0; }
             // M216：旧版本把准入失败记到了工作区预算，迁移时仅清除这类未结算技术记录。
             if let Err(error) = sqlx::query("DELETE FROM workspace_recovery_budget WHERE session_id=? AND settled_reason IS NULL AND last_error='唤醒投递失败；系统自动重试/自愈'")
                 .bind(&session).execute(pool).await {
@@ -1879,28 +1877,6 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
     let mut delivered = reminders;
     while let Some(count) = pending.next().await { delivered += count; }
     delivered
-}
-
-/// M237：会话正在等模型恢复时，把到点的其它唤醒顺延到恢复时间。不计 `fire_count`。
-async fn hold_for_model_wake(pool: &SqlitePool, session: &str, wakes: &[WakeupSchedule], now: i64) -> bool {
-    if wakes.iter().any(|wake| wake.id.starts_with("model-availability-")) { return false; }
-    let resume_at: Option<i64> = match sqlx::query_scalar(
-        "SELECT MIN(next_at) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%' AND next_at>?",
-    ).bind(session).bind(now).fetch_one(pool).await {
-        Ok(resume_at) => resume_at,
-        Err(error) => {
-            tracing::warn!(%error, session, "model wake lookup failed; delivering due wakes");
-            return false;
-        }
-    };
-    let Some(resume_at) = resume_at else { return false; };
-    for wake in wakes {
-        if let Err(error) = sqlx::query("UPDATE wakeup_schedules SET next_at=? WHERE id=? AND status='pending' AND next_at=?")
-            .bind(resume_at).bind(&wake.id).bind(wake.next_at).execute(pool).await {
-            tracing::warn!(%error, wakeup = %wake.id, "wake hold deferred; automatic retry next tick");
-        }
-    }
-    true
 }
 
 /// 生产入口：用当前时间投递到点唤醒。
@@ -3643,14 +3619,15 @@ mod tests {
         }
         super::super::usage_windows::model_wait::record(&pool, "m252", "过期原因", Some(5_000_000)).await.unwrap();
         super::super::usage_windows::model_wait::clear(&pool, "m252").await.unwrap();
-        let due = list_wakeups(&pool, "m252").await.unwrap();
-        assert!(!hold_for_model_wake(&pool, "m252", &due, 200).await);
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 200).await, 1);
+        assert_eq!(recorder.take().len(), 1);
         let next: i64 = sqlx::query_scalar("SELECT next_at FROM wakeup_schedules WHERE id='permission-m252'").fetch_one(&pool).await.unwrap();
         assert_eq!(next, 100);
     }
 
     #[tokio::test]
-    async fn m237_due_wakes_hold_until_the_model_wake_without_writing_messages() {
+    async fn m237_pr_event_does_not_wait_for_a_legacy_model_timer() {
         let dir = scratch_dir("m237-hold");
         let pool = file_pool(&dir).await;
         super::super::thin_state::ensure(&pool).await.unwrap();
@@ -3660,20 +3637,15 @@ mod tests {
             CREATE TABLE session_audit_events(id TEXT PRIMARY KEY,session_id TEXT,kind TEXT,actor TEXT,detail_json TEXT,created_at INTEGER);
             INSERT INTO sessions VALUES ('m237','thin');").execute(&pool).await.unwrap();
         ensure_wakeup_schema(&pool).await.unwrap();
-        for (id, at) in [("thin-closeout-m237-42", 100), ("model-availability-m237", 5_000)] {
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,'m237','PR #42 已合并，执行收尾','agent_decided',60,?,'pending',1)")
-                .bind(id).bind(at).execute(&pool).await.unwrap();
-        }
+        sqlx::raw_sql("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES
+            ('thin-closeout-m237-42','m237','PR #42 已合并，执行收尾','pr_event',100,'pending',1),
+            ('model-availability-m237','m237','旧模型定时器','agent_decided',5000,'pending',1)")
+            .execute(&pool).await.unwrap();
         let recorder = Arc::new(Recorder::default());
-        for now in (200..4_000).step_by(60) {
-            assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now).await, 0);
-        }
-        assert!(recorder.take().is_empty(), "no model means no wake text in the transcript");
-        let held: (i64, i64) = sqlx::query_as("SELECT fire_count,next_at FROM wakeup_schedules WHERE id='thin-closeout-m237-42'")
-            .fetch_one(&pool).await.unwrap();
-        assert_eq!(held, (0, 5_000), "a held wake is deferred to the model wake, not fired or left overdue");
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 5_000).await, 1);
-        assert_eq!(recorder.take().len(), 1, "wakes held for one session resume as one turn");
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 200).await, 1);
+        assert_eq!(recorder.take().len(), 1);
+        let receipt = get_wakeup(&pool, "thin-closeout-m237-42").await.unwrap().unwrap();
+        assert_eq!((receipt.status.as_str(), receipt.fire_count, receipt.next_at), ("done", 1, 100));
         pool.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
