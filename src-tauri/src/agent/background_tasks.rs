@@ -1402,7 +1402,7 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
               AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop WHERE stop.session_id=user.session_id AND stop.requested_at>=user.created_at))
           OR EXISTS (SELECT 1 FROM wakeup_schedules wake JOIN chat_turn_state turn ON turn.root_turn_id=wake.root_turn_id AND turn.session_id=wake.session_id
             JOIN thin_session_state thin ON thin.session_id=wake.session_id
-            WHERE wake.session_id=objective.session_id AND turn.objective_id=objective.id AND wake.status='pending' AND wake.id LIKE 'model-availability-%' AND thin.state='waiting_wake'))")
+            WHERE wake.session_id=objective.session_id AND turn.objective_id=objective.id AND wake.status='pending' AND (wake.id LIKE 'model-availability-%' OR (wake.id LIKE 'delivery-quota-%' AND objective.status='legacy_orphan')) AND thin.state='waiting_wake'))")
         .bind(session).fetch_one(&mut *tx).await?;
     if recovery > 0 { return Ok(false); }
     // 用户新消息仍由正常入口处理；定时器不能结算正在执行的新回合。
@@ -2403,6 +2403,27 @@ mod tests {
         assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 200).await, 1);
         assert_eq!(recorder.take().len(), 1);
         assert_eq!(super::super::thin_state::load(&pool, "m241").await.unwrap().unwrap().state, super::super::thin_state::SessionState::WaitingWake);
+    }
+
+    #[tokio::test]
+    async fn m315b_quota_wake_survives_retired_objective_and_dispatches_once() {
+        let pool = m241_fixture("legacy_orphan", "synthetic").await;
+        sqlx::query("DELETE FROM wakeup_schedules WHERE session_id='m241'").execute(&pool).await.unwrap();
+        sqlx::query("UPDATE chat_turn_state SET objective_id=(SELECT id FROM objectives WHERE session_id='m241') WHERE root_turn_id='original'")
+            .execute(&pool).await.unwrap();
+        let mut ctx = crate::tools::ExecCtx::new(std::path::PathBuf::from("/synthetic"), Some(pool.clone()));
+        ctx.session_id = Some("m241".into());
+        ctx.root_turn_id = Some("original".into());
+        crate::tools::delivery::wait_for_github_quota(&ctx, 100, 400).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 399).await, 0);
+        assert!(recorder.take().is_empty());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 400).await, 1);
+        let messages = recorder.take();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].0, "m241");
+        assert!(messages[0].1.contains("继续原交付"));
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 401).await, 0);
     }
 
     #[tokio::test]

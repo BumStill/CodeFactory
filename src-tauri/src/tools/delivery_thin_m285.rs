@@ -231,6 +231,9 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
     Ok((guarded, true))
 }
 
+#[cfg(test)]
+pub(super) use legacy::finish_result;
+
 pub(super) async fn execute(
     args: &Value,
     ctx: &ExecCtx,
