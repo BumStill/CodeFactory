@@ -1329,8 +1329,11 @@ pub async fn cancel_wakeup(
     let mut tx = crate::storage::db::begin_write(pool).await.map_err(|error| error.to_string())?;
     sqlx::query("UPDATE wakeup_schedules SET status = 'cancelled' WHERE id = ? AND status = 'pending'")
         .bind(id).execute(&mut *tx).await.map_err(|error| error.to_string())?;
-    preserve_cancelled_wait(&mut tx, session_id).await.map_err(|error| error.to_string())?;
+    let question = preserve_cancelled_wait(&mut tx, session_id).await.map_err(|error| error.to_string())?;
     tx.commit().await.map_err(|error| error.to_string())?;
+    if let Some(question) = question {
+        tracing::warn!(session = %session_id, %question, "EVENT: waiting_user_no_actor");
+    }
     tracing::info!(wakeup = %id, session = %session_id, "wakeup cancelled");
     get_wakeup(pool, id)
         .await?
@@ -1338,14 +1341,14 @@ pub async fn cancel_wakeup(
 }
 
 /// M216/R2：取消与等待投影保护共用同一写事务；历史/极简库没有投影时不改语义。
-async fn preserve_cancelled_wait(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str) -> sqlx::Result<()> {
+async fn preserve_cancelled_wait(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str) -> sqlx::Result<Option<String>> {
     let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_session_state'").fetch_one(&mut **tx).await?;
-    if exists == 0 { return Ok(()); }
+    if exists == 0 { return Ok(None); }
     let waiting: Option<String> = sqlx::query_scalar("SELECT waiting_for FROM thin_session_state WHERE session_id=? AND state='waiting_wake'")
         .bind(session).fetch_optional(&mut **tx).await?.flatten();
-    let Some(what) = waiting else { return Ok(()); };
-    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending'").bind(session).fetch_one(&mut **tx).await?;
-    if pending > 0 { return Ok(()); }
+    let Some(what) = waiting else { return Ok(None); };
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested'").bind(session).fetch_one(&mut **tx).await?;
+    if pending > 0 { return Ok(None); }
     let has_pr_refs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_delivery_refs')")
         .fetch_one(&mut **tx).await?;
     let pr: Option<i64> = if has_pr_refs {
@@ -1365,10 +1368,11 @@ async fn preserve_cancelled_wait(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, s
             .bind(source).bind(at).bind(session).execute(&mut **tx).await?;
     } else {
         let question = super::thin_derive::no_actor_question(&what);
-        sqlx::query("UPDATE thin_session_state SET state='waiting_user',waiting_for=NULL,wake_source=NULL,reason=NULL,question=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
-            .bind(question).bind(at).bind(session).execute(&mut **tx).await?;
+        sqlx::query("UPDATE thin_session_state SET state='waiting_user',waiting_for=NULL,wake_source=NULL,reason='wait_needs_actor',question=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
+            .bind(&question).bind(at).bind(session).execute(&mut **tx).await?;
+        return Ok(Some(question));
     }
-    Ok(())
+    Ok(None)
 }
 
 /// M241：只有确定已无任务才结束会话。查询失败回滚，由调用方退避重试。
@@ -3476,10 +3480,13 @@ mod tests {
         super::super::thin_state::save(&pool, "fixture", &super::super::thin_state::after_final(
             super::super::thin_state::WaitNeed::External { what: "PR #42 修复".into(), covered: true }, "")).await.unwrap();
         cancel_wakeup(&pool, "fixture", &wake.id).await.unwrap();
-        assert!(wake_source_cover(&pool, "fixture").await.is_covered(), "cancellation must commit a replacement with waiting state");
         let recorder = Arc::new(Recorder::default());
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs() + 120).await, 1);
-        assert_eq!(recorder.take().len(), 1);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs() + 120).await, 0);
+        assert!(recorder.take().is_empty());
+        let state = super::super::thin_state::load(&pool, "fixture").await.unwrap().unwrap();
+        assert_eq!(state.state, super::super::thin_state::SessionState::WaitingUser);
+        assert_eq!(state.reason.as_deref(), Some("wait_needs_actor"));
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("PR #42")));
     }
 
     #[tokio::test]
