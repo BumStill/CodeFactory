@@ -521,7 +521,8 @@ async fn reconcile_waiting_sources(db: &SqlitePool, startup: bool) -> sqlx::Resu
     for session in &sessions {
         if startup && current_process_admission(db, session).await? { continue; }
         ensure_pr_monitor(db, session).await?;
-        heartbeat_external(db, session).await?;
+        // Startup recovers durable observations; the supervisor owns periodic network reads.
+        if startup { heartbeat_external(db, session).await?; }
         repair_waiting_wake_source(db, session).await?;
         refresh(db, session).await?;
     }
