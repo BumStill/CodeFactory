@@ -543,18 +543,21 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
     super::thin_state::ensure(db).await?;
     ensure_external(db).await?;
     let mut tx = crate::storage::db::begin_write(db).await?;
-    let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
+    let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>, Option<String>)> = sqlx::query_as(
         "SELECT s.id, COALESCE(NULLIF(state.waiting_for,''),'原任务'), pr.pr_number, pr.ceiling,
-                (SELECT task.id FROM background_tasks task WHERE task.session_id=s.id AND (task.status='running' OR task.wake_state='pending') ORDER BY (task.wake_state='pending') DESC, task.id LIMIT 1)
+                (SELECT task.id FROM background_tasks task WHERE task.session_id=s.id AND (task.status='running' OR task.wake_state='pending') ORDER BY (task.wake_state='pending') DESC, task.id LIMIT 1), state.state
            FROM sessions s LEFT JOIN thin_session_state state ON state.session_id=s.id
            LEFT JOIN thin_delivery_refs pr ON pr.session_id=s.id AND pr.pr_number>0
-          WHERE s.delivery_mode='thin' AND (state.state IS NULL OR state.state='waiting_wake')
+          WHERE s.delivery_mode='thin' AND (state.state IS NULL OR state.state IN ('waiting_wake','running'))
             AND EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=s.id AND wake.status='pending' AND wake.source='agent_decided')",
     ).fetch_all(&mut *tx).await?;
     let mut handoffs = Vec::new();
-    for (session, what, pr, ceiling, task) in rows {
+    for (session, what, pr, ceiling, task, previous_state) in rows {
         sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending' AND source='agent_decided'")
             .bind(&session).execute(&mut *tx).await?;
+        if previous_state.as_deref() == Some("running") && crate::session_executor_alive(&session) == Some(true) {
+            continue;
+        }
         let source = if let (Some(number), Some(ceiling)) = (pr, ceiling) {
             sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO NOTHING")
                 .bind(&session).bind(number).bind(ceiling).execute(&mut *tx).await?;
@@ -562,7 +565,7 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
         } else { task.map(|id| format!("后台任务：{id}")) };
         let at = chrono::Utc::now().timestamp_millis();
         if let Some(source) = source {
-            sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,updated_at) VALUES (?,'waiting_wake',?,?,?) ON CONFLICT(session_id) DO UPDATE SET wake_source=excluded.wake_source,updated_at=excluded.updated_at")
+            sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,updated_at) VALUES (?,'waiting_wake',?,?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=excluded.waiting_for,wake_source=excluded.wake_source,updated_at=excluded.updated_at")
                 .bind(&session).bind(&what).bind(source).bind(at).execute(&mut *tx).await?;
         } else {
             sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,question,updated_at) VALUES (?,'waiting_user','wait_needs_actor',?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=NULL,wake_source=NULL,reason=excluded.reason,question=excluded.question,updated_at=excluded.updated_at")
@@ -3071,7 +3074,8 @@ mod tests {
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('m314-pr','synthetic',314,'PrOnly')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('thin-source-repair-m314-pr','m314-pr','legacy recovery','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-unprojected','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('m314-unprojected-timer','m314-unprojected','old timer','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
+        super::super::thin_state::save(&db, "m314-unprojected", &ThinState::running()).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('m314-running-timer','m314-unprojected','old timer','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-already-user','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         super::super::thin_state::ask_user(&db, "m314-already-user", "请提供新的授权").await.unwrap();
         sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('m314-already-user-timer','m314-already-user','old timer','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
