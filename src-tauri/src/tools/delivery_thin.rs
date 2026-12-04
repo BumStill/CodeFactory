@@ -419,15 +419,43 @@ pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeilin
     }
     let result = run(&mut Local(&ctx.cwd), &effective_args, ceiling, excludes, &mut log);
     if let (Some(db), Some(session), Some(number)) = (&ctx.db, &ctx.session_id, log.pr_number) {
+        let mut tx = crate::storage::db::begin_write(db).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_heads(session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL)")
+            .execute(&mut *tx).await?;
         sqlx::query("INSERT INTO thin_delivery_refs (session_id,branch,pr_number,ceiling) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET branch=excluded.branch,pr_number=excluded.pr_number,ceiling=excluded.ceiling")
-            .bind(session).bind(&log.branch).bind(number as i64).bind(format!("{ceiling:?}")).execute(db).await?;
+            .bind(session).bind(&log.branch).bind(number as i64).bind(format!("{ceiling:?}")).execute(&mut *tx).await?;
+        if let Some(head) = result.as_ref().ok().and_then(|value| value["commit_sha"].as_str()) {
+            sqlx::query("INSERT INTO thin_delivery_heads VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET branch=excluded.branch,pr_number=excluded.pr_number,head_sha=excluded.head_sha")
+                .bind(session).bind(&log.branch).bind(number as i64).bind(head).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
     }
-    let mut metadata = json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps});
+    if result.as_ref().err().is_some_and(|error| delivery::remote_error_is_rate_limited(error)) {
+        // A real GitHub rejection can arrive after the preflight snapshot.
+        let cwd = ctx.cwd.clone();
+        if let Some(snapshot) = tokio::task::spawn_blocking(move || {
+            delivery::gh_remote_for(&cwd)?.observed_rate_limit()
+        }).await.ok().flatten() {
+            delivery::github_api_budget::record_rate_limit(snapshot);
+        }
+    }
+    let now = chrono::Utc::now().timestamp();
+    finish_result(result, ctx, json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps}), now, crate::util::github_cli::delivery_resume_at(now)).await
+}
+
+pub(in crate::tools) async fn finish_result(result: Result<Value, String>, ctx: &ExecCtx, mut metadata: Value, now: i64, reset: Option<i64>) -> crate::errors::Result<ToolOutput> {
     let output = match result {
         Ok(value) => {
             metadata["delivery"] = value.clone();
             if value["state"] == "waiting" { ToolOutput::waiting(value.to_string()) }
             else { ToolOutput::ok(value.to_string()) }
+        }
+        Err(error) if delivery::remote_error_is_rate_limited(&error) => {
+            let resume_at = reset.unwrap_or_else(|| now.saturating_add(300));
+            let waiting = super::delivery::wait_for_github_quota(ctx, now, resume_at).await?;
+            metadata["quota_wait"] = json!({"resume_at": resume_at});
+            tracing::info!(session_id=?ctx.session_id, evidence=%metadata, "thin_delivery deferred by GitHub");
+            return Ok(waiting);
         }
         Err(error) => { metadata["error"] = json!(error); ToolOutput::err(error) }
     };

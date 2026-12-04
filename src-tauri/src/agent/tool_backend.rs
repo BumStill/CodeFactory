@@ -1264,11 +1264,12 @@ async fn pending_workspace_delivery(
     let has_table: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='execution_workspaces'")
         .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
     if has_table == 0 { return Ok(false); }
-    let workspace = sqlx::query("SELECT objective_id, worktree_path, base_sha FROM execution_workspaces WHERE session_id=? AND state IN ('active','delivering','cleanup_pending') AND worktree_path=? ORDER BY updated_at DESC LIMIT 1")
+    let workspace = sqlx::query("SELECT objective_id, worktree_path, base_sha, branch_name FROM execution_workspaces WHERE session_id=? AND state IN ('active','delivering','cleanup_pending') AND worktree_path=? ORDER BY updated_at DESC LIMIT 1")
         .bind(session_id).bind(cwd.to_string_lossy().as_ref()).fetch_optional(db).await.map_err(|e| error(e.to_string()))?;
     let Some(workspace) = workspace else { return Ok(false); };
     let path: String = workspace.get("worktree_path");
     let base: String = workspace.get("base_sha");
+    let branch: String = workspace.get("branch_name");
     let objective: String = workspace.get("objective_id");
     // Use the bounded subprocess runner; no network observation on read-only tasks.
     let facts = tokio::task::spawn_blocking(move || {
@@ -1318,27 +1319,21 @@ async fn pending_workspace_delivery(
         .bind(objective).bind(cwd.to_string_lossy().as_ref()).bind(&facts.2)
         .fetch_one(db).await.map_err(|e| error(e.to_string()))? };
     if delivered > 0 { return Ok(false); }
-    // Thin delivery intentionally does not create legacy delivery_runs. Its PR
-    // reference must be checked against live state/head, not mistaken for no PR.
-    let has_thin: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_delivery_refs'")
+    // Thin delivery records its PR only after it is opened. Completion checks
+    // consume that receipt; the external observer owns remote state refresh.
+    let has_thin: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_delivery_heads'")
         .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
     if has_thin > 0 {
-        let number: Option<i64> = sqlx::query_scalar("SELECT pr_number FROM thin_delivery_refs WHERE session_id=?")
-            .bind(session_id).fetch_optional(db).await.map_err(|e| error(e.to_string()))?;
-        if let Some(number) = number {
-            let cwd = cwd.to_path_buf();
-            let observed = tokio::task::spawn_blocking(move || {
-                let remote = super::delivery::gh_remote_for(&cwd).ok_or_else(|| "无法读取 PR 所属仓库".to_string())?;
-                remote.observed_pr_states(&[number])
-            }).await.map_err(|e| error(e.to_string()))?;
-            // A recorded open/merged PR for this session IS the corresponding
-            // delivery. An unobservable GitHub must not block a finished task.
-            if let Ok(states) = observed {
-                if let Some(pr) = states.get(&number) {
-                    if matches!(pr.state.as_str(), "OPEN" | "MERGED") { return Ok(false); }
-                }
-            }
-        }
+        let has_observations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_external_observations'")
+            .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
+        let query = if has_observations > 0 {
+            "SELECT COUNT(*) FROM thin_delivery_heads receipt JOIN thin_delivery_refs ref ON ref.session_id=receipt.session_id AND ref.branch=receipt.branch AND ref.pr_number=receipt.pr_number WHERE ref.session_id=? AND ref.branch=? AND receipt.head_sha=? AND NOT EXISTS (SELECT 1 FROM thin_external_observations obs WHERE obs.session_id=ref.session_id AND obs.pr_number=ref.pr_number AND obs.completed_reason LIKE '%已关闭但未合并%')"
+        } else {
+            "SELECT COUNT(*) FROM thin_delivery_heads receipt JOIN thin_delivery_refs ref ON ref.session_id=receipt.session_id AND ref.branch=receipt.branch AND ref.pr_number=receipt.pr_number WHERE ref.session_id=? AND ref.branch=? AND receipt.head_sha=?"
+        };
+        let delivered: i64 = sqlx::query_scalar(query).bind(session_id).bind(&branch).bind(&facts.2)
+            .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
+        if delivered > 0 { return Ok(false); }
     }
     Ok(true)
 }
@@ -3006,7 +3001,7 @@ mod tests {
         let backend = backend().await;
         let db = &backend.db;
         sqlx::raw_sql("CREATE TABLE sessions(id TEXT PRIMARY KEY, delivery_authorized INTEGER); INSERT INTO sessions VALUES('synthetic',1);
-            CREATE TABLE execution_workspaces(objective_id TEXT, session_id TEXT, worktree_path TEXT, base_sha TEXT, state TEXT, updated_at INTEGER);
+            CREATE TABLE execution_workspaces(objective_id TEXT, session_id TEXT, worktree_path TEXT, base_sha TEXT, branch_name TEXT, state TEXT, updated_at INTEGER);
             CREATE TABLE delivery_runs(objective_id TEXT, workspace_path TEXT, canonical_head_sha TEXT, canonical_pr_number INTEGER, canonical_pr_url TEXT, reached_ceiling TEXT, status TEXT);")
             .execute(db).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -3018,7 +3013,7 @@ mod tests {
         std::fs::write(path.join("code.txt"), "base\n").unwrap();
         git(&["add", "code.txt"]); git(&["commit", "-m", "base"]);
         let base = git(&["rev-parse", "HEAD"]);
-        sqlx::query("INSERT INTO execution_workspaces VALUES('objective','synthetic',?,?,'active',1)")
+        sqlx::query("INSERT INTO execution_workspaces VALUES('objective','synthetic',?,?,'synthetic-branch','active',1)")
             .bind(path.to_string_lossy().as_ref()).bind(&base).execute(db).await.unwrap();
         assert!(!pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "read-only checkout ends normally");
         std::fs::write(path.join("code.txt"), "implemented\n").unwrap();
@@ -3037,6 +3032,15 @@ mod tests {
         assert!(pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "stale PR head must not cover new commit");
         sqlx::query("UPDATE delivery_runs SET canonical_head_sha=?, reached_ceiling='merged', status='merged'").bind(&head).execute(db).await.unwrap();
         assert!(!pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "merged exact head is delivered");
+        sqlx::query("DELETE FROM delivery_runs").execute(db).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE thin_delivery_refs(session_id TEXT, branch TEXT, pr_number INTEGER); CREATE TABLE thin_delivery_heads(session_id TEXT, branch TEXT, pr_number INTEGER, head_sha TEXT); INSERT INTO thin_delivery_refs VALUES('synthetic','synthetic-branch',1);")
+            .execute(db).await.unwrap();
+        assert!(pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "legacy reference is not proof of head");
+        sqlx::query("INSERT INTO thin_delivery_heads VALUES('synthetic','synthetic-branch',1,?)")
+            .bind(&head).execute(db).await.unwrap();
+        assert!(!pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "exact thin receipt works offline");
+        git(&["commit", "--allow-empty", "-m", "new head"]);
+        assert!(pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "old thin receipt cannot cover new head");
         std::fs::write(path.join("new.txt"), "not in PR").unwrap();
         assert!(pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "PR does not cover untracked changes");
     }
