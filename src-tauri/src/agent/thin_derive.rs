@@ -1087,40 +1087,6 @@ async fn continue_state(db: &SqlitePool, session: &str, _at: i64, why: &str) -> 
     ask_user_without_actor(db, session, &why.chars().take(200).collect::<String>()).await.map(Some)
 }
 
-/// M278/R1：同一条续接，但不再等 60 秒。只用于「审批刚被拒、任务未交付」——用户
-/// 已经当场表态，系统没有理由再隔一分钟才动。
-async fn continue_state_now(db: &SqlitePool, session: &str, at: i64, why: &str) -> sqlx::Result<Option<ThinState>> {
-    continue_state_after(db, session, at, why, Some(0)).await
-}
-
-async fn continue_state_after(db: &SqlitePool, session: &str, at: i64, why: &str, fixed_delay: Option<i64>) -> sqlx::Result<Option<ThinState>> {
-    super::background_tasks::ensure_wake_schema(db).await?;
-    super::thin_state::ensure(db).await?;
-    let why: String = why.chars().take(200).collect();
-    let id = format!("thin-continue-{session}-{at}");
-    let existing: Option<String> = sqlx::query_scalar("SELECT status FROM wakeup_schedules WHERE id=?")
-        .bind(&id).fetch_optional(db).await?;
-    if existing.is_none() {
-        let fired: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND id LIKE 'thin-continue-%' AND COALESCE(last_fired_at,0)>=?",
-        ).bind(session).bind(at / 1000 - 3600).fetch_one(db).await?;
-        let delay = fixed_delay.unwrap_or_else(|| 60i64 * (1i64 << fired.min(5)));
-        let now = chrono::Utc::now().timestamp();
-        let prompt = format!("{why}。系统自动重试/自愈：继续原任务；先核对仓库/工作区的真实状态，再推进剩余验收项，不要重复已完成的部分。");
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,?,'pending',?) ON CONFLICT(id) DO NOTHING")
-            .bind(&id).bind(session).bind(prompt).bind(delay).bind(now + delay).bind(now).execute(db).await?;
-    } else if existing.as_deref() != Some("pending") {
-        return Ok(None);
-    }
-    Ok(Some(ThinState {
-        state: SessionState::WaitingWake,
-        waiting_for: Some("系统自动重试/自愈：接续未完成的回合".into()),
-        wake_source: Some(format!("pending wakeup：{id}")),
-        reason: Some(format!("{why}；系统自动重试/自愈：接续未完成的工作")),
-        ..ThinState::running()
-    }))
-}
-
 /// M278/R1：本会话里真实发生过的「审批被拒」——`permission_intents` 的 denied 行
 /// 是用户当场给出的权限答复，属于结构化事实；助手在回合末尾写了什么词一律不参与。
 /// 返回该行时间戳（只用于生成唯一的续接唤醒 id）。
@@ -1155,11 +1121,8 @@ async fn delivery_settled(db: &SqlitePool, session: &str) -> sqlx::Result<bool> 
     Ok(settled > 0)
 }
 
-/// M282/R1：`refresh` 与回合结束结算（`thin_state::settle_final`）共用的唯一判定。
-/// 用户主动停止、任务已经交付时按原规则结算；确有被拒的审批且任务未交付时，系统立即
-/// 接续——延迟 0，唤醒 id 绑定 denied 行时间戳，所以同一条拒绝只接续一次（M278/R2）。
-/// 这里只读结构化事实（`permission_intents` 的 denied 行），助手在回合末尾写了什么
-/// 词一律不参与判断（R5）。
+/// A recent denial can block unfinished work, but cannot authorize another run.
+/// Reuse a real observer or hand the decision back to the user.
 pub(crate) async fn denial_continuation(
     db: &SqlitePool,
     session: &str,
@@ -1180,13 +1143,13 @@ pub(crate) async fn denial_continuation(
     let Some(denied_at) = denied_intent_at(db, session).await? else {
         return Ok(None);
     };
-    continue_state_now(
-        db,
-        session,
-        denied_at,
-        "上一回合的审批被拒，任务未交付",
-    )
-    .await
+    if has_table(db, "messages").await? {
+        unanswered_user(db, session).await?;
+        let newer_user: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND role='user' AND created_at>? AND id NOT IN (SELECT root_turn_id FROM thin_system_wake_roots))")
+            .bind(session).bind(denied_at).fetch_one(db).await?;
+        if newer_user { return Ok(None); }
+    }
+    continue_state(db, session, denied_at, "上一回合的审批被拒，任务未交付").await
 }
 
 /// Durable receipt keyed to the current merge, not just to the session.
@@ -3189,9 +3152,10 @@ mod tests {
         sqlx::query("UPDATE thin_session_state SET reason='订阅额度 10:52 重置（已过期）' WHERE session_id='derive'").execute(&db).await.unwrap();
         patrol_waiting_wake_sources(&db).await.unwrap();
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake);
-        assert!(!state.reason.as_deref().unwrap_or_default().contains("10:52"));
-        assert!(super::super::background_tasks::wake_source_cover(&db, "derive").await.pending_wakeups > 0);
+        assert_eq!(state.state, SessionState::WaitingUser);
+        assert_eq!(state.reason.as_deref(), Some("wait_needs_actor"));
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("本地数据库写锁释放") && !question.contains("10:52")));
+        assert_eq!(super::super::background_tasks::wake_source_cover(&db, "derive").await.pending_wakeups, 0);
         super::super::thin_state::save(&db, "derive", &ThinState::ended("cancelled：用户停止", "本会话记录")).await.unwrap();
         patrol_waiting_wake_sources(&db).await.unwrap();
         assert_eq!(super::super::thin_state::load(&db, "derive").await.unwrap().unwrap().state, SessionState::Ended);
@@ -3812,11 +3776,10 @@ mod tests {
         assert!(state.question.is_none());
     }
 
-    /// M278/R1：审批被拒是真实权限事实。助手随后用一句「需要你做一件事」收尾，不该被
-    /// 结算成等待用户，也不该再等 60 秒——系统立即接续，而且这份由系统事实触发，
-    /// 与助手写了什么词无关。
+    /// With no remaining executor, a real denial must surface an actionable
+    /// handoff without copying the assistant's proposed workaround.
     #[tokio::test]
-    async fn m278_denied_approval_continues_immediately_instead_of_asking_user() {
+    async fn m278_denied_approval_hands_off_from_structured_facts() {
         let db = fixture().await;
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('q','derive','user','把这个改完',?)")
@@ -3827,22 +3790,23 @@ mod tests {
         sqlx::query("INSERT INTO permission_intents VALUES ('derive','denied',?,?,'bash','{}')")
             .bind(now + 600_000).bind(now - 40_000).execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "{state:?}");
-        assert!(
-            state.wake_source.as_deref().unwrap_or_default().contains("thin-continue-"),
-            "M278/R1: 被拒后应由系统接续，实际 {state:?}"
-        );
-        let (next_at, prompt): (i64, String) =
-            sqlx::query_as("SELECT next_at,prompt FROM wakeup_schedules WHERE session_id='derive'")
-                .fetch_one(&db).await.unwrap();
-        assert!(
-            next_at <= chrono::Utc::now().timestamp(),
-            "M278/R1: 被拒后不应再等 60 秒才动手（next_at={next_at}）"
-        );
-        assert!(
-            !prompt.contains("手动跑一次登录"),
-            "M278/R1: 唤醒词由系统事实拼出，不搬运助手措辞：{prompt}"
-        );
+        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
+        let question = state.question.as_deref().unwrap();
+        assert!(question.contains("审批被拒"));
+        assert!(!question.contains("手动跑一次登录"));
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m314_denied_approval_without_actor_hands_off_instead_of_scheduling() {
+        let db = fixture().await;
+        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents(session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, tool_name TEXT, prompt_args_json TEXT); INSERT INTO permission_intents VALUES ('derive','denied',100,10,'bash','{}');").execute(&db).await.unwrap();
+        let state = denial_continuation(&db, "derive").await.unwrap().unwrap();
+        assert_eq!(state.state, SessionState::WaitingUser);
+        assert!(state.question.as_deref().is_some_and(|q| q.contains("审批")));
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new-request','derive','user','新的任务',11)").execute(&db).await.unwrap();
+        assert!(denial_continuation(&db, "derive").await.unwrap().is_none());
     }
 
     /// M278/R1 反证：没有审批被拒这件事时，不凭空造续接唤醒。
@@ -3904,20 +3868,9 @@ mod tests {
         sqlx::query("INSERT INTO permission_intents VALUES ('derive','denied',?,?,'bash','{}')")
             .bind(now + 600_000).bind(now - 40_000).execute(&db).await.unwrap();
         let state = crate::agent::thin_state::settle_final(&db, "derive", "m282-turn", None).await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "M282/R3: {state:?}");
-        assert!(
-            state.wake_source.as_deref().unwrap_or_default().contains("thin-continue-"),
-            "M282/R3: 回合结束结算也必须由系统接续，实际 {state:?}"
-        );
-        let (id, next_at, status): (String, i64, String) =
-            sqlx::query_as("SELECT id,next_at,status FROM wakeup_schedules WHERE session_id='derive' AND id LIKE 'thin-continue-%'")
-                .fetch_one(&db).await.unwrap();
-        assert!(id.starts_with("thin-continue-derive-"), "M282/R3: {id}");
-        assert!(
-            next_at <= chrono::Utc::now().timestamp(),
-            "M282/R3: 被拒后立即接续，next_at={next_at}"
-        );
-        assert_eq!(status, "pending", "M282/R3: ended 触发器不得取消这条接续唤醒");
+        assert_eq!(state.state, SessionState::WaitingUser, "M282/R3: {state:?}");
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("审批被拒")));
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
         let stored: String = sqlx::query_scalar("SELECT state FROM thin_session_state WHERE session_id='derive'")
             .fetch_one(&db).await.unwrap();
         assert_ne!(stored, "ended", "M282/R3: 被拒且未交付的回合不能被写成 ended");

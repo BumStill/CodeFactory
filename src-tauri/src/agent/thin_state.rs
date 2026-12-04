@@ -674,18 +674,14 @@ mod settle_tests {
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m231','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         let uncovered = ThinState { state: SessionState::WaitingWake, waiting_for: Some("本地数据库".into()), wake_source: Some("invented source".into()), ..ThinState::running() };
         assert!(save(&db, "m231", &uncovered).await.is_err(), "R4: prose is not a durable wake source");
-        for attempt in 1..=FAILURE_LIMIT {
+        for _ in 1..=FAILURE_LIMIT {
             let state = settle_error(&db, "m231", "m231-root", "Database error (code: 5) database is locked").await.unwrap();
-            assert_eq!(state.consecutive_failures, attempt);
-            assert!(!state.reason.as_deref().unwrap_or_default().contains("database is locked"));
-            if attempt < FAILURE_LIMIT {
-                assert_eq!(state.state, SessionState::WaitingWake);
-                assert!(state.reason.as_deref().unwrap().contains("本地数据库忙"));
-                assert!(super::super::background_tasks::wake_source_cover(&db, "m231").await.is_covered());
-            } else {
-                assert_eq!(state.state, SessionState::Ended);
-                assert!(state.reason.as_deref().unwrap().contains("3"));
-            }
+            assert_eq!(state.state, SessionState::WaitingUser);
+            assert_eq!(state.reason.as_deref(), Some("wait_needs_actor"));
+            let question = state.question.as_deref().unwrap();
+            assert!(question.contains("本地数据库写锁"));
+            assert!(!question.contains("database is locked"));
+            assert!(!super::super::background_tasks::wake_source_cover(&db, "m231").await.is_covered());
         }
         let stopped = ThinState::ended("cancelled：用户停止", "本会话记录");
         save(&db, "m231", &stopped).await.unwrap();
@@ -1117,19 +1113,16 @@ mod m210_tests {
     }
 
     #[tokio::test]
-    async fn m252_workspace_busy_is_bounded_system_wait() {
+    async fn m252_workspace_busy_preserves_work_without_scheduling_a_retry() {
         let db = db().await;
         let error = "MANAGED_WORKSPACE_UNAVAILABLE: repository workspace allocation is owned by another live process";
-        for attempt in 1..=3 {
+        for _ in 1..=3 {
             let state = settle_error(&db, "s-1", "root-1", error).await.unwrap();
-            assert_eq!(state.consecutive_failures, attempt);
-            assert_eq!(state.state, if attempt < 3 { SessionState::WaitingWake } else { SessionState::Ended });
-            assert!(state.question.is_none());
-            assert!(state.reason.as_deref().unwrap().contains("用户消息"));
-            assert!(!state.reason.as_deref().unwrap().contains("凭据"));
-            let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='s-1' AND status='pending' AND id LIKE 'workspace-retry-%'")
-                .fetch_one(&db).await.unwrap();
-            assert_eq!(pending, if attempt < 3 { 1 } else { 0 });
+            assert_eq!(state.state, SessionState::WaitingUser);
+            let question = state.question.as_deref().unwrap();
+            assert!(question.contains("用户消息和工作区改动已保留"));
+            assert!(!question.contains("凭据"));
+            assert!(super::super::background_tasks::list_wakeups(&db, "s-1").await.unwrap().is_empty());
         }
     }
 
