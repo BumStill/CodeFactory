@@ -493,9 +493,13 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
     let Some(state) = super::thin_state::load(db, session).await? else { return Ok(()) };
     if state.state != SessionState::WaitingWake { return Ok(()); }
     if super::background_tasks::wake_source_cover(db, session).await.is_covered() { return Ok(()); }
-    // A completed task still owns the wait until its receipt is delivered.
-    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND wake_state='pending')")
-        .bind(session).fetch_one(db).await? { return Ok(()); }
+    // Bind the projection to the result that still owns the wait. Recheck
+    // pending status inside the write so a concurrently delivered result cannot win.
+    let bound = sqlx::query("WITH receipt AS (SELECT id FROM background_tasks WHERE session_id=? AND wake_state='pending' ORDER BY finished_at,id LIMIT 1)
+        UPDATE thin_session_state SET wake_source=(SELECT '后台任务：' || id FROM receipt)
+        WHERE session_id=? AND state='waiting_wake' AND EXISTS(SELECT 1 FROM receipt)")
+        .bind(session).bind(session).execute(db).await?;
+    if bound.rows_affected() != 0 { return Ok(()); }
     // 未决 PR 由已有持久监视登记负责；已完成的 PR 则必须有真实收尾唤醒。
     if has_table(db, "thin_external_observations").await? {
         let monitor: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_external_observations WHERE session_id=? AND completed_reason IS NULL")
@@ -3076,6 +3080,7 @@ mod tests {
         patrol_waiting_wake_sources(&db).await.unwrap();
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
         assert_eq!(state.state, SessionState::WaitingWake);
+        assert_eq!(state.wake_source.as_deref(), Some("后台任务：finished-m314"));
         assert!(state.question.is_none());
         assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }
