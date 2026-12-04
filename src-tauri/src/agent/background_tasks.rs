@@ -73,6 +73,7 @@ impl TaskStatus {
 pub enum TaskSource {
     AgentDecided,
     UserRequested,
+    PrEvent,
 }
 
 impl TaskSource {
@@ -80,12 +81,14 @@ impl TaskSource {
         match self {
             Self::AgentDecided => "agent_decided",
             Self::UserRequested => "user_requested",
+            Self::PrEvent => "pr_event",
         }
     }
 
     pub fn parse(value: &str) -> Self {
         match value {
             "user_requested" => Self::UserRequested,
+            "pr_event" => Self::PrEvent,
             _ => Self::AgentDecided,
         }
     }
@@ -1482,6 +1485,9 @@ pub async fn cancel_session_wakeups(pool: &SqlitePool, session_id: &str) -> usiz
 
 /// R2 / D10：唤醒文本固定形状——id + 提示原文 + 节奏（周期唤醒带序号）。
 pub fn wakeup_text(wakeup: &WakeupSchedule, occurrence: i64, late: bool) -> String {
+    if wakeup.source == TaskSource::PrEvent {
+        return wakeup.prompt.clone();
+    }
     let mut text = format!(
         "定时唤醒 {}：{}\n节奏：{}",
         wakeup.id,

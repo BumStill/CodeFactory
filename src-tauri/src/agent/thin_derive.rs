@@ -724,7 +724,7 @@ async fn queue_observed_wake(db: &SqlitePool, session: &str, number: i64, reason
             } else {
                 format!("{reason}，交付外部事项已完成。现在执行任务模板 §8 收尾：确认合并与 squash commit、检查并清理远端分支、检查本地未提交/未推送状态、清理本任务产物与后台进程，然后给出收尾回答。不要重复交付；若已无事可做直接报告完成。")
             };
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,'pending',?)")
+            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'pr_event',?,'pending',?)")
                 .bind(format!("{prefix}-{}", uuid::Uuid::new_v4())).bind(session).bind(prompt)
                 .bind(at / 1000).bind(at / 1000).execute(&mut *tx).await?;
         }
@@ -4468,9 +4468,9 @@ mod tests {
             apply_observation(&db, "derive", 314, "ThroughMerge", Some(reason), None).await.unwrap();
             queue_observed_wake(&db, "derive", 314, reason, at, true).await.unwrap();
         }
-        let due: Vec<i64> = sqlx::query_scalar("SELECT next_at FROM wakeup_schedules WHERE session_id='derive'")
+        let rows: Vec<(i64, String)> = sqlx::query_as("SELECT next_at,source FROM wakeup_schedules WHERE session_id='derive'")
             .fetch_all(&db).await.unwrap();
-        assert_eq!(due, vec![at / 1000]);
+        assert_eq!(rows, vec![(at / 1000, "pr_event".into())]);
         let sink = Delivered::default();
         assert_eq!(drain_due_wakeups_at(&db, &sink, at / 1000).await, 1);
         assert_eq!(drain_due_wakeups_at(&db, &sink, at / 1000).await, 0);
@@ -4478,6 +4478,7 @@ mod tests {
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].0, "derive");
         assert!(delivered[0].1.contains(reason));
+        assert!(!delivered[0].1.contains("定时唤醒"));
     }
 
     #[test]
