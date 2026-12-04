@@ -2712,7 +2712,7 @@ impl ToolBackend for DesktopToolBackend {
         ).bind(session_id).fetch_one(&self.db).await;
         match pending {
             Ok(count) => super::background_tasks::external_wait_completion_hint(&self.db, session_id, count > 0).await,
-            Err(_) => Some("请重新检查交付等待状态，并为仍在进行的等待挂 schedule_wakeup。".into()),
+            Err(_) => Some("暂时无法读取交付状态；请核对已有后台任务或 PR，并在本回合继续可执行的工作。".into()),
         }
     }
 
@@ -3222,7 +3222,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_completion_guard_reads_real_ci_wait_and_requires_own_timer() {
+    async fn desktop_completion_guard_reads_real_ci_wait_and_requires_own_source() {
         let backend = objective_backend(false).await;
         // Synthetic durable forge state; no production database or GitHub writes.
         sqlx::query("CREATE TABLE IF NOT EXISTS delivery_runs (session_id TEXT, status TEXT, stage TEXT)")
@@ -3231,7 +3231,9 @@ mod tests {
         sqlx::query("INSERT INTO delivery_runs (session_id,status,stage) VALUES ('watch-session','waiting','ci')")
             .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("other-session").await.is_none());
-        assert!(backend.external_wait_completion_hint("watch-session").await.unwrap().contains("schedule_wakeup"));
+        let hint = backend.external_wait_completion_hint("watch-session").await.unwrap();
+        assert!(hint.contains("后台任务或已登记的 PR"), "{hint}");
+        assert!(!hint.contains("schedule_wakeup"), "{hint}");
         crate::agent::background_tasks::schedule_wakeup(&backend.db, crate::agent::background_tasks::WakeupRequest {
             session_id: "watch-session".into(), root_turn_id: None, prompt: "Check synthetic CI and repair failures".into(),
             source: crate::agent::background_tasks::TaskSource::AgentDecided, after_sec: Some(180), every_sec: None,
