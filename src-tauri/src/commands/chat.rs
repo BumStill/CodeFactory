@@ -5639,7 +5639,7 @@ mod tests {
     /// 问题（v1.91.1 会话 6f5e87a2：03:33 停在 waiting_user，问「我在等交付
     /// PR / CI，但这不是我能自己确认的对象」）。
     #[tokio::test]
-    async fn thin_external_wait_settles_waiting_wake_instead_of_asking_the_user() {
+    async fn thin_external_wait_without_an_actor_preserves_a_user_handoff() {
         use crate::agent::objective::{CreateObjective, ObjectiveKind, ObjectiveStore, RecoveryDomain};
         use codefactory_agent_loop::run::{RunOutcome, StopReason};
         let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
@@ -5658,18 +5658,10 @@ mod tests {
         };
         let settled = apply_chat_objective_outcome(&pool, &current.id, current.revision, "unwatched-root", &outcome, None).await.unwrap();
         let thin = crate::agent::thin_state::load(&pool, "unwatched").await.unwrap().unwrap();
-        assert_eq!(
-            thin.state,
-            crate::agent::thin_state::SessionState::WaitingWake,
-            "等 PR/CI 是模型能自己监视的外部事项，不能变成等用户"
-        );
-        assert!(thin.question.is_none(), "不得向用户发问：{:?}", thin.question);
-        assert_eq!(thin.waiting_for.as_deref(), Some("交付 PR / CI"));
-        assert!(
-            thin.reason.as_deref().unwrap_or_default().contains("background_task_start"),
-            "外部事项无唤醒源时必须指明挂监视的做法：{:?}",
-            thin.reason
-        );
+        assert_eq!(thin.state, crate::agent::thin_state::SessionState::WaitingUser);
+        assert!(thin.question.as_deref().is_some_and(|question| question.contains("交付 PR / CI")));
+        assert!(thin.wake_source.is_none());
+        assert!(crate::agent::background_tasks::list_wakeups(&pool, "unwatched").await.unwrap().is_empty());
         assert!(settled.failure_code.is_none());
         assert!(settled.remediation_id.is_none());
     }
