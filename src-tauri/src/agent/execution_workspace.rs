@@ -670,7 +670,7 @@ fn external_path_str(path: &Path) -> Result<String> {
 }
 
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
-    let mut command = Command::new("git");
+    let mut command = crate::util::host_git::command();
     command
         .arg("-C")
         .arg(external_path(cwd))
@@ -862,7 +862,7 @@ fn snapshot_tree(path: &Path, label: &str) -> Result<String> {
     let index_path = index.path().join("index");
     let index_file = index_path.to_string_lossy().to_string();
     let with_index = |args: &[&str]| -> Result<String> {
-        let output = Command::new("git")
+        let output = crate::util::host_git::command()
             .no_window()
             .current_dir(path)
             .env("GIT_INDEX_FILE", &index_file)
@@ -1075,7 +1075,7 @@ async fn restore_registered_branch(
         // only tracked merge debris; remove only files named in the saved
         // untracked tree, never broad `git clean` or ignored user files.
         git(worktree, &["reset", "--hard", "HEAD"])?;
-        let mut command = Command::new("git");
+        let mut command = crate::util::host_git::command();
         let output = command
             .no_window()
             .arg("-C")
@@ -4766,7 +4766,7 @@ fn rescue_snapshot(row: &WorkspaceRow) -> Result<String> {
     let index = tempfile::tempdir()?;
     let index_path = index.path().join("index");
     let run = |args: &[&str]| -> Result<String> {
-        let output = Command::new("git")
+        let output = crate::util::host_git::command()
             .no_window()
             .args(args)
             .current_dir(path)
@@ -4900,7 +4900,7 @@ async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result
             .next()
             .ok_or_else(|| anyhow!("missing recovered tree"))?;
         // Use commit-tree solely as a merge input; the managed branch is unchanged.
-        let output = Command::new("git")
+        let output = crate::util::host_git::command()
             .no_window()
             .current_dir(path)
             .args([
@@ -5225,7 +5225,7 @@ mod tests {
     use std::process::Command;
 
     fn git_at(root: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = crate::util::host_git::command()
             .no_window()
             .current_dir(root)
             .args(args)
@@ -5401,7 +5401,7 @@ mod tests {
     }
 
     fn git(cwd: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = crate::util::host_git::command()
             .no_window()
             .arg("-C")
             .arg(cwd)
@@ -5424,7 +5424,7 @@ mod tests {
         let seed = temp.path().join("seed");
         std::fs::create_dir_all(&root).unwrap();
         std::fs::create_dir_all(&seed).unwrap();
-        assert!(Command::new("git")
+        assert!(crate::util::host_git::command()
             .no_window()
             .args(["init", "--bare", "--initial-branch=main"])
             .arg(&remote)

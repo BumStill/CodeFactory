@@ -6,6 +6,7 @@ pub mod browser_session;
 pub mod web_fetch;
 pub mod delegate_tasks;
 pub mod delivery;
+pub mod sync_remote;
 #[path = "delivery_thin_m285.rs"]
 mod delivery_thin;
 mod delivery_m285_policy;
@@ -219,6 +220,7 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         xlsx::edit_definition(),
         delegate_tasks::definition(),
         delivery::definition(),
+        sync_remote::definition(),
         parallel::definition(),
         update_plan::definition(),
         view_image::definition(),
@@ -295,6 +297,7 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "delegate_tasks" => delegate_tasks::execute(args, ctx).await,
         "pm_create_work_item" | "pm_update_work_item" | "pm_start_worker" | "pm_message_worker" | "pm_worker_status" | "pm_stop_worker" => pm_runtime::execute(name, args, ctx).await,
         "deliver_changes" => delivery::execute(args, ctx).await,
+        "sync_remote" => sync_remote::execute(args, ctx).await,
         "dispatch_parallel_tasks" => parallel::execute(args, ctx).await,
         "update_plan" => update_plan::execute(args, ctx).await,
         other => Ok(ToolOutput::err(format!("Unknown tool: {other}"))),
