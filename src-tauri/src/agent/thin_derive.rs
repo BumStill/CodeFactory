@@ -407,16 +407,11 @@ async fn apply_observation(
     reason: Option<&str>,
     merged_at: Option<i64>,
 ) -> sqlx::Result<()> {
-    let stale_failure = reason.is_none() && sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM thin_external_observations WHERE session_id=? AND (completed_reason NOT LIKE '%已合并%')",
-    ).bind(session).fetch_one(db).await? == 1;
-    if stale_failure {
-        sqlx::query("UPDATE thin_external_observations SET completed_reason=NULL,merged_at=COALESCE(?,merged_at) WHERE session_id=? AND pr_number=? AND ceiling=?")
-            .bind(merged_at).bind(session).bind(number).bind(ceiling).execute(db).await?;
-        return Ok(());
-    }
-    sqlx::query("UPDATE thin_external_observations SET closeout_queued=CASE WHEN completed_reason IS ? THEN closeout_queued ELSE 0 END,completed_reason=COALESCE(?,completed_reason),merged_at=COALESCE(?,merged_at) WHERE session_id=? AND pr_number=? AND ceiling=?")
-        .bind(reason).bind(reason).bind(merged_at).bind(session).bind(number).bind(ceiling).execute(db).await?;
+    sqlx::query("UPDATE thin_external_observations SET
+        closeout_queued=CASE WHEN completed_reason IS ?1 OR (?1 IS NULL AND completed_reason NOT LIKE '%已合并%') THEN closeout_queued ELSE 0 END,
+        completed_reason=CASE WHEN ?1 IS NULL AND completed_reason NOT LIKE '%已合并%' THEN NULL ELSE COALESCE(?1,completed_reason) END,
+        merged_at=COALESCE(?2,merged_at) WHERE session_id=?3 AND pr_number=?4 AND ceiling=?5")
+        .bind(reason).bind(merged_at).bind(session).bind(number).bind(ceiling).execute(db).await?;
     Ok(())
 }
 
