@@ -174,15 +174,17 @@ pub(crate) async fn ensure_pr_monitor(db: &SqlitePool, session: &str) -> sqlx::R
         },
     };
     ensure_external(db).await?;
-    sqlx::query(
-        "INSERT INTO thin_external_observations(session_id,pr_number,ceiling,observed_at,closeout_queued) VALUES (?,?,?,0,0) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,closeout_queued=0,merged_at=NULL,release_run_id=NULL WHERE thin_external_observations.pr_number<>excluded.pr_number OR thin_external_observations.ceiling<>excluded.ceiling",
-    )
-    .bind(session)
-    .bind(number)
-    .bind(&ceiling)
-    .execute(db)
-    .await?;
+    register_pr_observation(db, session, number, &ceiling).await?;
     Ok(Some(number))
+}
+
+async fn register_pr_observation<'a>(db: impl sqlx::Executor<'a, Database = sqlx::Sqlite>, session: &str, number: i64, ceiling: &str) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?)
+        ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,
+        observed_at=0,next_check_at=0,completed_reason=NULL,closeout_queued=0,merged_at=NULL,release_run_id=NULL,failure_keys=NULL
+        WHERE pr_number<>excluded.pr_number OR ceiling<>excluded.ceiling")
+        .bind(session).bind(number).bind(ceiling).execute(db).await?;
+    Ok(())
 }
 
 fn completion_reason(pr: &serde_json::Value, ceiling: &str, released: bool, number: i64) -> Option<String> {
@@ -617,8 +619,7 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
             continue;
         }
         let source = if let (Some(number), Some(ceiling)) = (pr, ceiling) {
-            sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO NOTHING")
-                .bind(&session).bind(number).bind(ceiling).execute(&mut *tx).await?;
+            register_pr_observation(&mut *tx, &session, number, &ceiling).await?;
             Some(format!("系统 PR 监视订阅：{session}/PR#{number}"))
         } else { task.map(|id| format!("后台任务：{id}")) };
         let at = chrono::Utc::now().timestamp_millis();
@@ -761,8 +762,7 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
             .bind(session).fetch_one(db).await? > 0
     } else { false };
     let arm_allowed = !revoked && !matches!(ceiling.as_str(), "PrOnly" | "pr_only");
-    sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,closeout_queued=0,merged_at=NULL,release_run_id=NULL WHERE pr_number<>excluded.pr_number OR ceiling<>excluded.ceiling")
-        .bind(session).bind(number).bind(&ceiling).execute(db).await?;
+    register_pr_observation(db, session, number, &ceiling).await?;
     let at = chrono::Utc::now().timestamp_millis();
     let claimed = sqlx::query("UPDATE thin_external_observations SET observed_at=?,next_check_at=? WHERE session_id=? AND (completed_reason IS NULL OR completed_reason NOT LIKE '%已合并%') AND observed_at<=?")
         .bind(at).bind(at + 180_000).bind(session).bind(at - 180_000).execute(db).await?.rows_affected() == 1;
