@@ -493,6 +493,9 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
     let Some(state) = super::thin_state::load(db, session).await? else { return Ok(()) };
     if state.state != SessionState::WaitingWake { return Ok(()); }
     if super::background_tasks::wake_source_cover(db, session).await.is_covered() { return Ok(()); }
+    // A completed task still owns the wait until its receipt is delivered.
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND wake_state='pending')")
+        .bind(session).fetch_one(db).await? { return Ok(()); }
     // 未决 PR 由已有持久监视登记负责；已完成的 PR 则必须有真实收尾唤醒。
     if has_table(db, "thin_external_observations").await? {
         let monitor: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_external_observations WHERE session_id=? AND completed_reason IS NULL")
@@ -3061,6 +3064,20 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("EVENT ") && lines[0].contains("waiting_user_no_actor"));
         assert!(lines[1].starts_with("EVENT ") && lines[1].contains("repeated_tool_error"));
+    }
+
+    #[tokio::test]
+    async fn m314_patrol_keeps_waiting_for_pending_background_result() {
+        let db = fixture().await;
+        m197_wait("derive", &db, "等待后台测试结果").await;
+        super::super::background_tasks::ensure_schema(&db).await.unwrap();
+        sqlx::query("INSERT INTO background_tasks(id,session_id,command,cwd,source,status,output_path,created_at,timeout_sec,wake_state) VALUES ('finished-m314','derive','test','/synthetic','agent_decided','exited','/synthetic/output',1,60,'pending')")
+            .execute(&db).await.unwrap();
+        patrol_waiting_wake_sources(&db).await.unwrap();
+        let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
+        assert_eq!(state.state, SessionState::WaitingWake);
+        assert!(state.question.is_none());
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }
 
     #[tokio::test]
