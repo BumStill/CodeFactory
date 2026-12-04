@@ -1883,47 +1883,19 @@ pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourc
     .fetch_one(pool)
     .await
     .unwrap_or_default();
-    let pending_wakeups: i64 = if ensure_wakeup_schema(pool).await.is_ok() {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id = ? AND status = 'pending' AND source <> 'user_requested'",
-        )
-        .bind(session_id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0)
-    } else {
-        0
-    };
-    let external_observations: i64 = if ensure_external_table(pool).await.is_ok() {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM thin_external_observations WHERE session_id = ? AND completed_reason IS NULL",
-        )
-        .bind(session_id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0)
-    } else {
-        0
-    };
+    let pending_wakeups: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested'",
+    ).bind(session_id).fetch_one(pool).await.unwrap_or(0);
+    // The observer owns its schema; a database without that table has no PR source.
+    let external_observations: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thin_external_observations WHERE session_id=? AND completed_reason IS NULL",
+    ).bind(session_id).fetch_one(pool).await.unwrap_or(0);
     WakeSourceCover {
         running_tasks: running_tasks.max(0) as usize,
         pending_results: pending_results.max(0) as usize,
         pending_wakeups: pending_wakeups.max(0) as usize,
         external_observations: external_observations.max(0) as usize,
     }
-}
-
-/// M197/R2：观测表由 thin_derive 建立；这里只读，不存在就当没有源。
-async fn ensure_external_table(pool: &SqlitePool) -> sqlx::Result<()> {
-    let exists: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_external_observations'",
-    )
-    .fetch_one(pool)
-    .await?;
-    if exists == 0 {
-        return Err(sqlx::Error::RowNotFound);
-    }
-    Ok(())
 }
 
 /// R5：只约束仍有外部等待的回合，不改变 objective 或交付状态。
