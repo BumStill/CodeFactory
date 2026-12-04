@@ -1033,9 +1033,9 @@ fn append_audit(
     ));
 }
 
-/// Read the caller's remaining GitHub quota, or `None` when unavailable.
+/// Read the observer's last quota snapshot without spawning a process.
 fn read_github_quota() -> Option<shell_policy::GithubQuota> {
-    crate::util::github_cli::read_core_quota()
+    crate::util::github_cli::cached_quota()
         .map(|(remaining, limit)| shell_policy::GithubQuota { remaining, limit })
 }
 
