@@ -153,7 +153,7 @@ pub async fn execute_schedule(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> 
     if args.source.as_deref() != Some("user_requested")
         || !has_explicit_reminder_request(&pool, &session_id, ctx.root_turn_id.as_deref()).await.unwrap_or(false)
     {
-        return Ok(ToolOutput::err("不能用定时器等待任务推进。请继续处理、使用已有后台任务或 PR 的状态变化，或者说明需要用户做什么。"));
+        return Ok(ToolOutput::err("定时调度仅接受用户明确请求的提醒。后台任务完成和 PR 状态变化由各自的观察入口投递，无需另设定时器。"));
     }
     let prefer_once = args.after_sec.is_some_and(|value| value > 0)
         && args.every_sec.is_some_and(|value| value > 0);
