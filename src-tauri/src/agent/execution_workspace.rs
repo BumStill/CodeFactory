@@ -2056,6 +2056,83 @@ async fn archive_orphan_workspace(
     })
 }
 
+async fn rescue_standalone_workspace(
+    pool: &SqlitePool,
+    owner: &str,
+    candidate: &CleanupCandidate,
+    container: &Path,
+) -> Result<CandidateDisposition> {
+    let path = Path::new(&candidate.worktree_path);
+    let rescue = async {
+        validate_managed_path(path, container)?;
+        let git_dir = path.join(".git");
+        if Path::new(&candidate.repo_root).starts_with(path)
+            || !std::fs::symlink_metadata(&git_dir)?.is_dir()
+            || git_dir.canonicalize()? != git_dir
+            || inspect_source_repo(path)?.git_common_dir != git_dir
+            || git(&path, &["worktree", "list", "--porcelain", "-z"])?
+                .split('\0').filter(|field| field.starts_with("worktree ")).count() != 1
+        {
+            bail!("不能确认该目录是没有外部工作树的独立仓库");
+        }
+        let cache = path.join(".codefactory-cache");
+        if cache.try_exists()? {
+            for entry in std::fs::read_dir(cache)? {
+                if crate::build_cache::is_in_use(&entry?.path(), crate::build_cache::now_unix(), crate::build_cache::IN_USE_STALE_AFTER) {
+                    bail!("工作区仍在构建");
+                }
+            }
+        }
+        // Reject indirection and nested Git repositories rather than claim
+        // their objects or linked worktrees are represented by this bundle.
+        if git_dir.join("objects/info/alternates").try_exists()?
+            || git(path, &["rev-parse", "--is-shallow-repository"])? != "false"
+            || git(path, &["ls-files", "--stage"])?.lines().any(|line| line.starts_with("160000 "))
+        {
+            bail!("仓库依赖外部或不完整的 Git 对象");
+        }
+        for entry in walkdir::WalkDir::new(path).follow_links(false) {
+            let entry = entry?;
+            if entry.path() != git_dir && entry.file_name() == ".git" {
+                bail!("工作区包含另一个 Git 仓库");
+            }
+        }
+        snapshot_tree(path, &candidate.id)?;
+        let dir = container.join(".codefactory-cache/rescue");
+        std::fs::create_dir_all(&dir)?;
+        let dir = dir.canonicalize()?;
+        if !dir.starts_with(container.canonicalize()?) || dir.starts_with(path) {
+            bail!("救援归档目录不在独立的托管路径中");
+        }
+        // Save the entire repository, including its index and reflogs (a
+        // bundle only carries refs, losing staged and reflog-only changes).
+        let temp = tempfile::Builder::new().suffix(".tar.gz").tempfile_in(&dir)?;
+        let mut tar = tokio::process::Command::new("tar").no_window();
+        tar.kill_on_drop(true).arg("-czf").arg(external_path(temp.path()))
+            .arg("-C").arg(external_path(path)).arg(".");
+        let output = tokio::time::timeout(std::time::Duration::from_secs(180), tar.output()).await??;
+        if !output.status.success() {
+            bail!("归档失败：{}", String::from_utf8_lossy(&output.stderr).trim());
+        }
+        temp.as_file().sync_all()?;
+        let archive = dir.join(format!("{}.tar.gz", uuid::Uuid::new_v4()));
+        temp.persist_noclobber(&archive)?;
+        let detail = format!("独立仓库救援归档： {}", archive.display());
+        let saved = sqlx::query("UPDATE execution_workspaces SET failure_detail=? WHERE id=? AND state='cleanup_pending' AND lease_owner=? AND lease_expires_at>?")
+            .bind(&detail).bind(&candidate.id).bind(owner).bind(Utc::now().timestamp_millis()).execute(pool).await?;
+        if saved.rows_affected() != 1 {
+            bail!("清理租约已变化");
+        }
+        validate_managed_path(path, container)?;
+        std::fs::remove_dir_all(path).with_context(|| format!("无法移除目录，救援归档在 {}", archive.display()))?;
+        Ok::<_, anyhow::Error>(detail)
+    }.await;
+    Ok(match rescue {
+        Ok(detail) => CandidateDisposition::Closed { pr_number: None, pr_url: None, rescue: Some(detail) },
+        Err(error) => CandidateDisposition::Incident(format!("无法安全清理独立 Git 仓库，已停止自动重试：{error:#}")),
+    })
+}
+
 async fn inspect_and_remove_candidate(
     pool: &SqlitePool,
     owner: &str,
@@ -2137,7 +2214,11 @@ async fn inspect_and_remove_candidate(
             })
         }
     };
+    let mut detached = false;
     if workspace_path.exists() {
+        if !registered && workspace_path.join(".git").is_dir() {
+            return rescue_standalone_workspace(pool, owner, candidate, workspace_container).await;
+        }
         if !registered {
             return Ok(CandidateDisposition::Incident(
                 "managed workspace path exists without an exact Git worktree registration".into(),
@@ -2152,7 +2233,20 @@ async fn inspect_and_remove_candidate(
                 })
             }
         };
-        let identity = match workspace_identity(&workspace_path) {
+        detached = branch.is_empty();
+        let identity_result = if detached {
+            inspect_source_repo(&workspace_path).and_then(|repo| {
+                if repo.root != workspace_path || repo.git_common_dir != common_dir {
+                    bail!("分离 HEAD 的工作区不属于登记的仓库");
+                }
+                let admin = canonical_git_path(&workspace_path, &git(&workspace_path, &["rev-parse", "--git-dir"])?)?;
+                let identity = format!("gitdir-sha256:{:x}", Sha256::digest(admin.to_string_lossy().as_bytes()));
+                Ok((repo.repo_identity, identity, git(&workspace_path, &["rev-parse", "--verify", "HEAD"])?))
+            })
+        } else {
+            workspace_identity(&workspace_path)
+        };
+        let identity = match identity_result {
             Ok(identity) => identity,
             Err(error) => {
                 return Ok(CandidateDisposition::Preserved {
@@ -2161,7 +2255,7 @@ async fn inspect_and_remove_candidate(
                 })
             }
         };
-        if branch != candidate.branch_name
+        if (!detached && branch != candidate.branch_name)
             || identity.0 != candidate.repo_identity
             || identity.1 != candidate.worktree_identity
             || (authority.is_some() && identity.2 != candidate.head_sha)
@@ -2186,6 +2280,11 @@ async fn inspect_and_remove_candidate(
         let snapshots = match snapshot_before_removal(&canonical_repo_root, &workspace_path, &candidate.id)
             .and_then(|refs| { rescue_removal_subtree(&workspace_path)?; Ok(refs) }) {
             Ok(refs) => refs,
+            Err(error) if error.to_string().contains("Git object database is inside removal subtree") => {
+                return Ok(CandidateDisposition::Incident(
+                    "工作区包含独立 Git 对象库，无法确认其中的提交已安全保存在目录外，保留目录且不再重试。".into(),
+                ));
+            }
             Err(error) => return Ok(CandidateDisposition::Preserved {
                 code: "workspace_cleanup_snapshot_failed",
                 detail: format!("清理前无法保存工作区快照，因此先保留整个工作区：{error}"),
@@ -2228,7 +2327,7 @@ async fn inspect_and_remove_candidate(
             }
         };
         let mut discard_build_outputs = false;
-        if authority.is_none() {
+        if authority.is_none() || detached {
             // Only ignore untracked build output; tracked changes anywhere
             // still require a durable rescue.
             let tracked = git(&workspace_path, &["status", "--porcelain=v1", "--untracked-files=no"])?;
@@ -2241,7 +2340,7 @@ async fn inspect_and_remove_candidate(
                 saved_heads.iter().any(|head| head_is_covered(&canonical_repo_root, &identity.2, head)) || !git(&canonical_repo_root,
                     &["for-each-ref", "--format=%(refname)", "--contains", &identity.2, "refs/remotes"])?.is_empty()
             };
-            if dirty || !published {
+            if detached || dirty || !published {
                 let reference = snapshots.first().context("缺少工作区救援快照")?;
                 rescue = Some(format!("救援快照： {reference}"));
             }
@@ -2298,8 +2397,13 @@ async fn inspect_and_remove_candidate(
         ));
     }
 
-    if branch_exists(&canonical_repo_root, &candidate.branch_name) {
-        let branch_ref = format!("refs/heads/{}", candidate.branch_name);
+    let branch_ref = format!("refs/heads/{}", candidate.branch_name);
+    let branch_in_use = || -> Result<bool> {
+        let list = git(&canonical_repo_root, &["worktree", "list", "--porcelain", "-z"])?;
+        Ok(list.split('\0').any(|field| field.strip_prefix("branch ") == Some(branch_ref.as_str())))
+    };
+    let mut keep_branch = detached || branch_in_use()?;
+    if !keep_branch && branch_exists(&canonical_repo_root, &candidate.branch_name) {
         let branch_head = match git(&canonical_repo_root, &["rev-parse", &branch_ref]) {
             Ok(head) => head,
             Err(error) => {
@@ -2318,13 +2422,18 @@ async fn inspect_and_remove_candidate(
             &canonical_repo_root,
             &["branch", "-D", "--", &candidate.branch_name],
         ) {
-            return Ok(CandidateDisposition::Preserved {
-                code: "workspace_cleanup_branch_failed",
-                detail: error.to_string(),
-            });
+            // Git can reject a delete if a different worktree checked out
+            // this exact branch after the earlier check. Never force it.
+            keep_branch = branch_in_use()?;
+            if !keep_branch {
+                return Ok(CandidateDisposition::Preserved {
+                    code: "workspace_cleanup_branch_failed",
+                    detail: error.to_string(),
+                });
+            }
         }
     }
-    if branch_exists(&canonical_repo_root, &candidate.branch_name) {
+    if !keep_branch && branch_exists(&canonical_repo_root, &candidate.branch_name) {
         return Ok(CandidateDisposition::Preserved {
             code: "workspace_cleanup_branch_failed",
             detail: "managed workspace branch still exists after exact deletion".into(),
@@ -2333,7 +2442,7 @@ async fn inspect_and_remove_candidate(
     // CF-CLO-R2: the remote branch is deleted only after the exact local branch
     // is gone, and only when the remote still publishes that exact name. A
     // remote failure keeps the workspace row, so the next pass resumes here.
-    if let Some(remote) = authority.as_ref().and_then(|_| choose_remote(&canonical_repo_root)) {
+    if let Some(remote) = authority.as_ref().filter(|_| !keep_branch).and_then(|_| choose_remote(&canonical_repo_root)) {
         match remote_branch_exists(&canonical_repo_root, &remote, &candidate.branch_name) {
             Ok(false) => {}
             Ok(true) => {
@@ -3157,18 +3266,80 @@ pub(crate) async fn reconcile_parked_delivery_progress_at(
     Ok(())
 }
 
-/// Recover only snapshot failures recorded by the old pathspec implementation.
-/// New exhausted snapshots have a distinct code and must not loop indefinitely.
+/// Only the sweep may adopt stale legacy workspaces. Small isolated databases
+/// without the session schema have no session authority to make this decision.
+async fn enqueue_stale_active_workspaces(pool: &SqlitePool, now: i64) -> Result<()> {
+    let tables: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','thin_session_state')",
+    ).fetch_one(pool).await?;
+    if tables != 2 {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE execution_workspaces SET state='cleanup_pending',
+             lease_owner=NULL, lease_expires_at=NULL, failure_code=NULL, failure_detail=NULL
+         WHERE state='active' AND updated_at<? AND COALESCE(lease_expires_at,0)<=?
+           AND NOT EXISTS (
+               SELECT 1 FROM sessions s JOIN thin_session_state t ON t.session_id=s.id
+               WHERE s.id=execution_workspaces.session_id AND t.state<>'ended'
+           )",
+    ).bind(now - 24 * 60 * 60 * 1000).bind(now).execute(pool).await?;
+    Ok(())
+}
+
+async fn close_missing_identity_incidents(pool: &SqlitePool, container: &Path) -> Result<u64> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, worktree_path FROM execution_workspaces
+         WHERE state='incident' AND failure_code='workspace_identity_conflict'",
+    ).fetch_all(pool).await?;
+    let mut closed = 0;
+    let now = Utc::now().timestamp_millis();
+    for (id, path) in rows {
+        let path = Path::new(&path);
+        if validate_managed_path(path, container).is_err()
+            || !std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            continue;
+        }
+        closed += sqlx::query(
+            "UPDATE execution_workspaces SET state='closed', failure_code=NULL,
+                 failure_detail='工作区目录已不存在，无需删除。', closed_at=?, updated_at=?,
+                 lease_owner=NULL, lease_expires_at=NULL
+             WHERE id=? AND state='incident' AND failure_code='workspace_identity_conflict' AND worktree_path=?",
+        ).bind(now).bind(now).bind(id).bind(path.to_str()).execute(pool).await?.rows_affected();
+    }
+    Ok(closed)
+}
+
+/// Recover only historical errors with a new cleanup path. New failures are
+/// not automatically enrolled again (see the terminal codes below).
 async fn requeue_legacy_snapshot_incidents(pool: &SqlitePool) -> Result<()> {
     let mut tx = pool.begin().await?;
+    sqlx::query("CREATE TABLE IF NOT EXISTS execution_workspace_legacy_cleanup_requeues (workspace_id TEXT PRIMARY KEY REFERENCES execution_workspaces(id) ON DELETE CASCADE)")
+        .execute(&mut *tx).await?;
     let ids: Vec<String> = sqlx::query_scalar(
         "UPDATE execution_workspaces SET state='cleanup_pending', failure_code=NULL,
              failure_detail=NULL, lease_owner=NULL, lease_expires_at=NULL
-         WHERE state='incident' AND failure_code='workspace_cleanup_retry_exhausted'
-           AND failure_detail LIKE '清理连续失败 % 次，已停止自动重试：清理前无法保存工作区快照，因此先保留整个工作区：%'
+         WHERE state='incident' AND NOT EXISTS (
+             SELECT 1 FROM execution_workspace_legacy_cleanup_requeues r
+             WHERE r.workspace_id=execution_workspaces.id
+         ) AND (
+             (failure_code='workspace_cleanup_retry_exhausted' AND (
+                 failure_detail LIKE '清理连续失败 % 次，已停止自动重试：清理前无法保存工作区快照，因此先保留整个工作区：%'
+                 OR failure_detail LIKE '%managed repository root unavailable: %No such file or directory%'
+                 OR failure_detail LIKE '%not a git repository%'
+                 OR failure_detail LIKE '%detached HEAD%'
+                 OR (failure_detail LIKE '%branch%-D%' AND
+                     (failure_detail LIKE '%checked out%' OR failure_detail LIKE '%used by worktree%'))
+             ))
+             OR (failure_code='workspace_cleanup_snapshot_retry_exhausted'
+                 AND failure_detail LIKE '%Git object database is inside removal subtree%')
+         )
          RETURNING id",
     ).fetch_all(&mut *tx).await?;
     for id in ids {
+        sqlx::query("INSERT INTO execution_workspace_legacy_cleanup_requeues(workspace_id) VALUES (?)")
+            .bind(&id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM execution_workspace_cleanup_attempts WHERE workspace_id=?")
             .bind(id).execute(&mut *tx).await?;
     }
@@ -3185,8 +3356,10 @@ pub(crate) async fn run_cleanup_pass_with(
     ensure_schema(pool).await?;
     let _guard = ALLOCATION_LOCK.lock().await;
     requeue_legacy_snapshot_incidents(pool).await?;
-    reconcile_parked_delivery_progress(pool, observer, process_instance).await?;
+    let closed_missing = close_missing_identity_incidents(pool, workspace_container).await?;
     let now = Utc::now().timestamp_millis();
+    enqueue_stale_active_workspaces(pool, now).await?;
+    reconcile_parked_delivery_progress(pool, observer, process_instance).await?;
     let candidates = sqlx::query_as::<_, CleanupCandidate>(
         "SELECT execution_workspaces.id, execution_workspaces.objective_id,
                 execution_workspaces.repo_identity, execution_workspaces.repo_root,
@@ -3208,7 +3381,8 @@ pub(crate) async fn run_cleanup_pass_with(
     .fetch_all(pool)
     .await?;
     let mut outcome = CleanupPassOutcome {
-        scanned: candidates.len(),
+        scanned: candidates.len() + closed_missing as usize,
+        closed: closed_missing as usize,
         ..CleanupPassOutcome::default()
     };
     let owner = format!("workspace-cleanup:{process_instance}");
@@ -5933,6 +6107,160 @@ mod tests {
         let detail = detail.unwrap();
         let reference = detail.strip_prefix("救援快照： ").unwrap();
         assert_eq!(git(&root, &["show", &format!("{reference}:local.txt")]), "not in the merged PR");
+    }
+
+    #[tokio::test]
+    async fn m309d_sweeps_only_stale_active_workspaces_without_live_sessions() {
+        for (case, stale, should_close) in [
+            ("no-thin-state", true, true),
+            ("no-session", true, true),
+            ("ended", true, true),
+            ("running", true, false),
+            ("waiting_user", true, false),
+            ("recent", false, false),
+        ] {
+            let (_temp, root, _, container) = init_repo();
+            let pool = pool_with_objective("objective-dirty-root").await;
+            sqlx::raw_sql(include_str!("../../migrations/0001_init.sql"))
+                .execute(&pool).await.unwrap();
+            sqlx::raw_sql(include_str!("../../migrations/0024_thin_session_state.sql"))
+                .execute(&pool).await.unwrap();
+            crate::agent::delivery_run::ensure_schema(&pool).await.unwrap();
+            let workspace = allocate_or_attach(&pool, request(&root, &container, "m309d-test"))
+                .await.unwrap();
+            let path = &workspace.worktree_path;
+            if case != "no-session" {
+                sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('legacy','Legacy','/synthetic','fixture',1,1)")
+                    .execute(&pool).await.unwrap();
+            }
+            let thin_state = match case {
+                "no-session" | "running" => Some("running"),
+                "ended" => Some("ended"),
+                "waiting_user" => Some("waiting_user"),
+                _ => None,
+            };
+            if let Some(state) = thin_state {
+                sqlx::query("INSERT INTO thin_session_state(session_id,state,updated_at) VALUES ('legacy',?,1)")
+                    .bind(state).execute(&pool).await.unwrap();
+            }
+            sqlx::query("UPDATE execution_workspaces SET session_id='legacy',updated_at=?,lease_owner=NULL,lease_expires_at=NULL WHERE id=?")
+                .bind(if stale { 1 } else { chrono::Utc::now().timestamp_millis() })
+                .bind(&workspace.id).execute(&pool).await.unwrap();
+            for dir in ["dist", "node_modules", "src-tauri/target"] {
+                std::fs::create_dir_all(path.join(dir)).unwrap();
+                std::fs::write(path.join(dir).join("artifact"), "generated").unwrap();
+            }
+            std::fs::write(path.join(".gitignore"), include_str!("../../../.gitignore")).unwrap();
+            if case == "no-thin-state" {
+                std::fs::write(path.join("local.txt"), "unpublished").unwrap();
+                git(path, &["add", ".gitignore", "local.txt"]);
+                git(path, &["commit", "-m", "unpublished commit"]);
+            } else {
+                git(&root, &["update-ref", "refs/remotes/origin/fixture", &workspace.base_sha]);
+            }
+            let head = git(path, &["rev-parse", "HEAD"]);
+            let outcome = run_cleanup_pass(&pool, &container, "m309d-sweep").await.unwrap();
+            let (state, _, detail) = workspace_cleanup_cell(&pool, &workspace.objective_id).await;
+            assert_eq!(state, if should_close { "closed" } else { "active" }, "{case}: {outcome:?}, {detail:?}");
+            assert_eq!(path.exists(), !should_close, "{case}");
+            if case == "no-thin-state" {
+                let receipt = detail.unwrap();
+                let reference = receipt.strip_prefix("救援快照： ").unwrap();
+                assert_eq!(git(&root, &["rev-parse", &format!("{reference}^")]), head);
+                assert_eq!(git(&root, &["show", &format!("{reference}:local.txt")]), "unpublished");
+                let tree = git(&root, &["ls-tree", "-r", "--name-only", reference]);
+                assert!(!tree.contains("artifact"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn m309d_recovers_historical_cleanup_incidents() {
+        for case in ["missing-root", "non-git-root", "detached", "missing-path", "branch-in-use", "standalone"] {
+            let (temp, root, _, container) = init_repo();
+            let pool = pool_with_objective("objective-dirty-root").await;
+            crate::agent::delivery_run::ensure_schema(&pool).await.unwrap();
+            let workspace = allocate_or_attach(&pool, request(&root, &container, "m309d-test"))
+                .await.unwrap();
+            let path = &workspace.worktree_path;
+            let path_arg = external_path_str(path).unwrap();
+            let mut detached = None;
+            let mut other = None;
+            let (code, reason) = match case {
+                "missing-root" | "non-git-root" => {
+                    std::fs::write(path.join("recover.txt"), "orphan contents").unwrap();
+                    std::fs::rename(&root, temp.path().join("former-root")).unwrap();
+                    if case == "non-git-root" { std::fs::create_dir(&root).unwrap(); }
+                    ("workspace_cleanup_retry_exhausted", if case == "missing-root" {
+                        "managed repository root unavailable: No such file or directory"
+                    } else { "fatal: not a git repository" })
+                }
+                "detached" => {
+                    git(path, &["checkout", "--detach"]);
+                    git(path, &["commit", "--allow-empty", "-m", "detached unpublished"]);
+                    detached = Some(git(path, &["rev-parse", "HEAD"]));
+                    ("workspace_cleanup_retry_exhausted", "detached HEAD — check out a branch before delivering")
+                }
+                "missing-path" => {
+                    std::fs::remove_dir_all(path).unwrap();
+                    ("workspace_identity_conflict", "managed worktree not found")
+                }
+                "branch-in-use" => {
+                    git(&root, &["worktree", "remove", &path_arg]);
+                    let sibling = temp.path().join("other-worktree");
+                    git(&root, &["worktree", "add", &external_path_str(&sibling).unwrap(), &workspace.branch_name]);
+                    other = Some(sibling);
+                    ("workspace_cleanup_retry_exhausted", "git branch -D failed: branch is checked out in another worktree")
+                }
+                _ => {
+                    git(&root, &["worktree", "remove", &path_arg]);
+                    std::fs::create_dir_all(path).unwrap();
+                    git(path, &["init", "--initial-branch=main"]);
+                    git(path, &["config", "user.name", "CodeFactory Test"]);
+                    git(path, &["config", "user.email", "test@codefactory.invalid"]);
+                    std::fs::write(path.join("recover.txt"), "standalone commit").unwrap();
+                    git(path, &["add", "recover.txt"]);
+                    git(path, &["commit", "-m", "only in standalone repository"]);
+                    std::fs::write(path.join("dirty.txt"), "standalone edit").unwrap();
+                    ("workspace_cleanup_snapshot_retry_exhausted", "Git object database is inside removal subtree; preserving repository and rescue refs")
+                }
+            };
+            sqlx::query("UPDATE execution_workspaces SET state='incident',failure_code=?,failure_detail=?,lease_owner=NULL,lease_expires_at=NULL WHERE id=?")
+                .bind(code).bind(format!("清理连续失败 3 次，已停止自动重试：{reason}"))
+                .bind(&workspace.id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO execution_workspace_cleanup_attempts(workspace_id,attempts,updated_at) VALUES (?,3,1)")
+                .bind(&workspace.id).execute(&pool).await.unwrap();
+            let outcome = run_cleanup_pass(&pool, &container, "m309d-sweep").await.unwrap();
+            let (state, code, receipt) = workspace_cleanup_cell(&pool, &workspace.objective_id).await;
+            assert_eq!(state, "closed", "{case}: {outcome:?}, {code:?}, {receipt:?}");
+            assert!(!path.exists(), "{case}");
+            if let Some(head) = detached {
+                let detail = receipt.unwrap();
+                let reference = detail.strip_prefix("救援快照： ").unwrap();
+                assert_eq!(git(&root, &["rev-parse", &format!("{reference}^")]), head);
+            } else if let Some(sibling) = other {
+                assert_eq!(git(&sibling, &["branch", "--show-current"]), workspace.branch_name);
+            } else if case == "missing-path" {
+                assert!(receipt.unwrap().contains("不存在"));
+            } else if case == "standalone" {
+                let detail = receipt.unwrap();
+                let archive = detail.strip_prefix("独立仓库救援归档： ").unwrap();
+                let restored = temp.path().join("restored");
+                std::fs::create_dir(&restored).unwrap();
+                let output = Command::new("tar").no_window().args(["-xzf", archive, "-C", &external_path_str(&restored).unwrap()]).output().unwrap();
+                assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                let reference = git(&restored, &["for-each-ref", "--format=%(refname)", "refs/codefactory/rescue"]);
+                assert_eq!(git(&restored, &["show", &format!("{reference}:dirty.txt")]), "standalone edit");
+                assert_eq!(git(&restored, &["show", &format!("{reference}^:recover.txt")]), "standalone commit");
+            } else {
+                let detail = receipt.unwrap();
+                let archive = detail.strip_prefix("孤立工作区救援归档： ").unwrap()
+                    .strip_suffix("（原仓库不可用）").unwrap();
+                let output = Command::new("tar").no_window().args(["-xOzf", archive, "./recover.txt"]).output().unwrap();
+                assert!(output.status.success());
+                assert_eq!(output.stdout, b"orphan contents");
+            }
+        }
     }
 
     #[tokio::test]
