@@ -22,35 +22,75 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The change scope diffs against the PR base SHA.
+          fetch-depth: 0
+
+      # Docs-only PRs skip the whole-app GUI build. Fail-open by construction: the scope
+      # is "false" only when this is a pull_request, the diff against the base
+      # is readable and non-empty, and EVERY changed path is under docs/ outside
+      # the two docs paths the code reads (docs/agent-task-template.md is
+      # include_str!-ed; docs/testing/ feeds scenario tests). Renames are split
+      # so moving a source file into docs/ still counts as touching its origin.
+      # The job itself still runs and reports success, so the required check,
+      # the merge queue and release classification see the usual conclusion.
+      - name: Change scope
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          run=true
+          changed="$(mktemp)"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] \
+            && git diff --no-renames --name-only "$BASE_SHA"...HEAD > "$changed" \
+            && [ -s "$changed" ] \
+            && ! grep -Evq '^docs/' "$changed" \
+            && ! grep -Eq '^docs/(agent-task-template\.md$|testing/)' "$changed"; then
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" = false ]; then
+            echo "::notice::Docs-only change: desktop build and GUI acceptance skipped"
+            { echo "### remote-real-app-gui: docs-only change, desktop build and GUI acceptance skipped"; echo; sed 's/^/- /' "$changed"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Setup pnpm
+        if: ${{ steps.scope.outputs.run != 'false' }}
         uses: pnpm/action-setup@v4
         with:
           version: 10
 
       - name: Setup Node
+        if: ${{ steps.scope.outputs.run != 'false' }}
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: pnpm
 
       - name: Setup Rust
+        if: ${{ steps.scope.outputs.run != 'false' }}
         uses: dtolnay/rust-toolchain@stable
 
       - name: Rust cache
+        if: ${{ steps.scope.outputs.run != 'false' }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
       - name: Install frontend dependencies
+        if: ${{ steps.scope.outputs.run != 'false' }}
         run: pnpm install --frozen-lockfile
 
       - name: Build exact desktop candidate
+        if: ${{ steps.scope.outputs.run != 'false' }}
         run: >-
           pnpm tauri build --debug --bundles app
           --config '{"bundle":{"createUpdaterArtifacts":false}}'
 
       - name: Verify exact app in remote visible session
+        if: ${{ steps.scope.outputs.run != 'false' }}
         shell: bash
         env:
           EVIDENCE_DIR: ${{ runner.temp }}/codefactory-desktop-evidence
@@ -64,7 +104,7 @@ jobs:
           test -s "$EVIDENCE_DIR/window.png"
 
       - name: Upload remote GUI evidence
-        if: always()
+        if: ${{ always() && steps.scope.outputs.run != 'false' }}
         uses: actions/upload-artifact@v4
         with:
           name: lock-independent-desktop-evidence
