@@ -712,19 +712,20 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
         let observed = tokio::task::spawn_blocking(move || {
             let raw = observe_command(&cwd, &["pr", "view", &number.to_string(), "--json", "state,headRefOid,comments,mergeCommit,mergedAt,mergeable,mergeStateStatus,labels,statusCheckRollup"])?;
             let pr: serde_json::Value = serde_json::from_str(&raw).ok()?;
-            let released = if matches!(observe_ceiling.as_str(), "ThroughRelease" | "through_release") && pr["state"] == "MERGED" {
+            let release_run = (|| {
+                if !matches!(observe_ceiling.as_str(), "ThroughRelease" | "through_release") || pr["state"] != "MERGED" { return None; }
                 let sha = pr["mergeCommit"]["oid"].as_str().filter(|sha| valid_merge_sha(sha))?;
                 let release = observe_command(&cwd, &["api", "repos/{owner}/{repo}/releases/latest"])?;
                 let release: serde_json::Value = serde_json::from_str(&release).ok()?;
-                let Some(tag) = published_release_tag(&release) else { return Some((pr, false)); };
+                let tag = published_release_tag(&release)?;
                 let comparison = observe_command(&cwd, &["api", &format!("repos/{{owner}}/{{repo}}/compare/{sha}...{tag}")])?;
                 let comparison: serde_json::Value = serde_json::from_str(&comparison).ok()?;
-                if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) { return Some((pr, false)); }
+                if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) { return None; }
                 let runs = observe_command(&cwd, &["run", "list", "--workflow", "release.yml", "--limit", "20", "--json", "databaseId,displayTitle,status,conclusion"])?;
                 let runs: serde_json::Value = serde_json::from_str(&runs).ok()?;
-                completed_release_run(&runs, tag).is_some()
-            } else { false };
-            Some((pr, released))
+                completed_release_run(&runs, tag)
+            })();
+            Some((pr, release_run.is_some()))
         }).await.ok().flatten();
         if let Some((pr, released)) = observed {
             if pr["state"] == "MERGED" {
