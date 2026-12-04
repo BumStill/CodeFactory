@@ -490,7 +490,8 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
     if completed.as_deref().is_some_and(|reason| !is_external_failure(reason))
         && derive_state(db, session).await?.state == SessionState::Ended { return Ok(()); }
     if let Some(reason) = completed {
-        // R2：外部事项已完成 → 明确的收尾唤醒（幂等，重复补建不叠加）。
+        // Only redeliver a missing receipt for a recorded PR result, never
+        // synthesize a new wake just because the session is still waiting.
         let repair = is_external_failure(&reason);
         let prefix = if repair { "thin-repair-source" } else { "thin-closeout-source" };
         let prompt = if repair {
@@ -498,10 +499,10 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
         } else {
             format!("{reason}。系统自动重试/自愈：核对持久事实并继续原任务；若 PR 已合并，执行任务模板 §8 收尾后给出最终回答，不重复交付。")
         };
-        arm_durable_wake(db, session, prefix, &prompt).await?;
-        audit_wait_guard(db, session, "closeout_wake", &what, 0).await;
-        tracing::warn!(session, "waiting_wake source missing; durable automatic repair queued");
-        return Ok(());
+        if queue_missing_pr_receipt(db, session, prefix, &prompt).await? {
+            audit_wait_guard(db, session, "closeout_wake", &what, 0).await;
+            return Ok(());
+        }
     }
     ask_user_without_actor(db, session, &what).await?;
     Ok(())
@@ -566,20 +567,23 @@ pub(super) async fn ask_user_without_actor(db: &SqlitePool, session: &str, what:
 #[cfg(test)]
 const MAX_SELF_CONTINUE: i64 = 2;
 
-async fn arm_durable_wake(db: &SqlitePool, session: &str, prefix: &str, prompt: &str) -> sqlx::Result<()> {
+async fn queue_missing_pr_receipt(db: &SqlitePool, session: &str, prefix: &str, prompt: &str) -> sqlx::Result<bool> {
     let at = chrono::Utc::now().timestamp();
     let mut tx = crate::storage::db::begin_write(db).await?;
-    let ended: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_session_state WHERE session_id=? AND state='ended'")
-        .bind(session).fetch_one(&mut *tx).await?;
-    if ended > 0 { return Ok(()); }
-    sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) SELECT ?,?,?,'agent_decided',?,'pending',? WHERE NOT EXISTS (SELECT 1 FROM wakeup_schedules WHERE session_id=? AND status='pending')")
-        .bind(format!("{prefix}-{session}-{}", uuid::Uuid::new_v4())).bind(session)
-        .bind(prompt).bind(at).bind(at).bind(session)
-        .execute(&mut *tx).await?;
-    sqlx::query("UPDATE thin_session_state SET reason=?,wake_source='持久自动恢复唤醒',updated_at=? WHERE session_id=? AND state='waiting_wake'")
-        .bind(prompt).bind(chrono::Utc::now().timestamp_millis()).bind(session).execute(&mut *tx).await?;
+    let id = format!("{prefix}-{session}-{}", uuid::Uuid::new_v4());
+    let inserted = sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at)
+        SELECT ?,?,?,'pr_event',?,'pending',? WHERE EXISTS (SELECT 1 FROM thin_session_state WHERE session_id=? AND state='waiting_wake')
+        AND NOT EXISTS (SELECT 1 FROM wakeup_schedules WHERE session_id=? AND ((status='pending' AND source<>'user_requested') OR (status='done' AND prompt=?)))")
+        .bind(&id).bind(session).bind(prompt).bind(at).bind(at).bind(session).bind(session).bind(prompt)
+        .execute(&mut *tx).await?.rows_affected() == 1;
+    if inserted {
+        sqlx::query("UPDATE thin_session_state SET reason=?,wake_source=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
+            .bind(prompt).bind(format!("pending wakeup：{id}")).bind(chrono::Utc::now().timestamp_millis()).bind(session)
+            .execute(&mut *tx).await?;
+    }
     tx.commit().await?;
-    Ok(())
+    if inserted { super::background_tasks::WAKE_DISPATCH_READY.notify_one(); }
+    Ok(inserted)
 }
 
 async fn audit_wait_guard(db: &SqlitePool, session: &str, action: &str, waiting_for: &str, fired: i64) {
@@ -2965,7 +2969,7 @@ mod tests {
         let db = fixture().await;
         let dir = tempfile::tempdir().unwrap();
         m199_merged_fixture(&db, dir.path().to_str().unwrap(), 0).await;
-        arm_durable_wake(&db, "derive", "thin-closeout-source", "PR #908 已合并，执行 §8 收尾").await.unwrap();
+        queue_missing_pr_receipt(&db, "derive", "thin-closeout-source", "PR #908 已合并，执行 §8 收尾").await.unwrap();
         merged_settlement::ask_user_and_cancel(&db, "derive", "合成问题").await.unwrap();
         let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND status='pending'").fetch_one(&db).await.unwrap();
         assert_eq!(pending, 1, "only terminal settlement or explicit stop may cancel");
@@ -3158,12 +3162,13 @@ mod tests {
     async fn m209_reopened_repair_uses_fresh_identity() {
         let db = fixture().await;
         m197_fired_repair(&db, "derive", 1).await;
-        arm_durable_wake(&db, "derive", "thin-source-repair", "resume").await.unwrap();
+        m197_wait("derive", &db, "PR 修复").await;
+        assert!(queue_missing_pr_receipt(&db, "derive", "thin-repair", "resume").await.unwrap());
         let old: (String, i64) = sqlx::query_as("SELECT status,fire_count FROM wakeup_schedules WHERE id='thin-source-repair-derive'").fetch_one(&db).await.unwrap();
         assert_eq!(old, ("done".into(), 1), "historical firing receipt must remain immutable");
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE status='pending' AND fire_count=0").fetch_one(&db).await.unwrap();
         assert_eq!(count, 1);
-        arm_durable_wake(&db, "derive", "thin-source-repair", "resume").await.unwrap();
+        assert!(!queue_missing_pr_receipt(&db, "derive", "thin-repair", "resume").await.unwrap());
         let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE status='pending'").fetch_one(&db).await.unwrap();
         assert_eq!(pending, 1, "reconcile is idempotent while a wake is pending");
     }
@@ -3173,8 +3178,12 @@ mod tests {
         let db = fixture().await;
         sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY); INSERT INTO thin_system_wake_roots VALUES ('wake'); INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('old','derive','assistant','done',100),('wake','derive','user','定时唤醒 synthetic：resume\n节奏：一次性',200);").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "unanswered delivery must retain an automatic continuation: {state:?}");
-        assert!(super::super::background_tasks::wake_source_cover(&db, "derive").await.pending_wakeups > 0);
+        assert_eq!(state.state, SessionState::WaitingUser, "interrupted work must not be marked complete: {state:?}");
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("接续中断回合")));
+        assert!(!super::super::background_tasks::wake_source_cover(&db, "derive").await.is_covered());
+        let again = refresh(&db, "derive").await.unwrap();
+        assert_eq!(again.question, state.question);
+        assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
     }
 
     #[tokio::test]
