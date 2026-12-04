@@ -513,11 +513,12 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
     ensure_external(db).await?;
     let mut tx = crate::storage::db::begin_write(db).await?;
     let rows: Vec<(String, String, Option<i64>, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT state.session_id, COALESCE(NULLIF(state.waiting_for,''),'原任务'), pr.pr_number, pr.ceiling,
-                (SELECT task.id FROM background_tasks task WHERE task.session_id=state.session_id AND (task.status='running' OR task.wake_state='pending') ORDER BY (task.wake_state='pending') DESC, task.id LIMIT 1)
-           FROM thin_session_state state LEFT JOIN thin_delivery_refs pr ON pr.session_id=state.session_id AND pr.pr_number>0
-          WHERE state.state='waiting_wake'
-            AND EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=state.session_id AND wake.status='pending' AND wake.source='agent_decided')",
+        "SELECT s.id, COALESCE(NULLIF(state.waiting_for,''),'原任务'), pr.pr_number, pr.ceiling,
+                (SELECT task.id FROM background_tasks task WHERE task.session_id=s.id AND (task.status='running' OR task.wake_state='pending') ORDER BY (task.wake_state='pending') DESC, task.id LIMIT 1)
+           FROM sessions s LEFT JOIN thin_session_state state ON state.session_id=s.id
+           LEFT JOIN thin_delivery_refs pr ON pr.session_id=s.id AND pr.pr_number>0
+          WHERE s.delivery_mode='thin' AND (state.state IS NULL OR state.state='waiting_wake')
+            AND EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=s.id AND wake.status='pending' AND wake.source='agent_decided')",
     ).fetch_all(&mut *tx).await?;
     let mut handoffs = Vec::new();
     for (session, what, pr, ceiling, task) in rows {
@@ -530,11 +531,11 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
         } else { task.map(|id| format!("后台任务：{id}")) };
         let at = chrono::Utc::now().timestamp_millis();
         if let Some(source) = source {
-            sqlx::query("UPDATE thin_session_state SET wake_source=?,updated_at=? WHERE session_id=?")
-                .bind(source).bind(at).bind(&session).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,updated_at) VALUES (?,'waiting_wake',?,?,?) ON CONFLICT(session_id) DO UPDATE SET wake_source=excluded.wake_source,updated_at=excluded.updated_at")
+                .bind(&session).bind(&what).bind(source).bind(at).execute(&mut *tx).await?;
         } else {
-            sqlx::query("UPDATE thin_session_state SET state='waiting_user', waiting_for=NULL, wake_source=NULL, reason='wait_needs_actor', question=?, updated_at=? WHERE session_id=?")
-                .bind(no_actor_question(&what)).bind(at).bind(&session).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,question,updated_at) VALUES (?,'waiting_user','wait_needs_actor',?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=NULL,wake_source=NULL,reason=excluded.reason,question=excluded.question,updated_at=excluded.updated_at")
+                .bind(&session).bind(no_actor_question(&what)).bind(at).execute(&mut *tx).await?;
             handoffs.push((session, what));
         }
     }
@@ -3037,9 +3038,14 @@ mod tests {
         m197_wait("m314-pr", &db, "PR #314").await;
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('m314-pr','synthetic',314,'PrOnly')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('thin-source-repair-m314-pr','m314-pr','legacy recovery','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-unprojected','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('m314-unprojected-timer','m314-unprojected','old timer','agent_decided',1,'pending',1)").execute(&db).await.unwrap();
         db.close().await;
 
         let db = crate::storage::db::connect_startup(&path).await.unwrap();
+        let unprojected = super::super::thin_state::load(&db, "m314-unprojected").await.unwrap().unwrap();
+        assert_eq!(unprojected.state, SessionState::WaitingUser);
+        assert!(unprojected.question.is_some());
         let pr = super::super::thin_state::load(&db, "m314-pr").await.unwrap().unwrap();
         assert_eq!(pr.state, SessionState::WaitingWake);
         assert!(pr.wake_source.unwrap().contains("PR#314"));
