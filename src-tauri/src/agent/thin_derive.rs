@@ -2412,17 +2412,12 @@ pub async fn refresh(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> 
     }
     // M199: ensure_terminal_wake already committed this projection with its wake.
     // Do not write a stale waiting projection a second time after another writer cancels it.
-    if state.state == SessionState::WaitingWake
-        && state.wake_source.as_deref().is_some_and(|source| source.starts_with("pending wakeup：") || source.starts_with("系统 PR 监视订阅：") || source.starts_with("后台任务：")) {
+    if state.state == SessionState::WaitingWake {
         return Ok(state);
     }
     super::thin_state::ensure(db).await?;
     sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,question,reason,outcome_location,consecutive_failures,updated_at) VALUES (?,?,?,?,?,?,?,0,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=excluded.waiting_for,wake_source=excluded.wake_source,question=excluded.question,reason=excluded.reason,outcome_location=excluded.outcome_location,updated_at=excluded.updated_at")
         .bind(session).bind(state.state.as_str()).bind(&state.waiting_for).bind(&state.wake_source).bind(&state.question).bind(&state.reason).bind(&state.outcome_location).bind(state.updated_at).execute(db).await?;
-    if state.state == SessionState::WaitingWake
-        && state.wake_source.as_deref() == Some("系统周期恢复扫描") {
-        repair_waiting_wake_source(db, session).await?;
-    }
     Ok(state)
 }
 
