@@ -264,18 +264,50 @@ jobs:
           # contract check would fail before it can inspect the real diff.
           fetch-depth: 0
 
+      # Docs-only PRs skip the Rust suite. Fail-open by construction: the scope
+      # is "false" only when this is a pull_request, the diff against the base
+      # is readable and non-empty, and EVERY changed path is under docs/ outside
+      # the two docs paths the code reads (docs/agent-task-template.md is
+      # include_str!-ed; docs/testing/ feeds scenario tests). Renames are split
+      # so moving a source file into docs/ still counts as touching its origin.
+      # The job itself still runs and reports success, so the required check,
+      # the merge queue and release classification see the usual conclusion.
+      - name: Change scope
+        id: scope
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          run=true
+          changed="$(mktemp)"
+          if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$BASE_SHA" ] \
+            && git diff --no-renames --name-only "$BASE_SHA"...HEAD > "$changed" \
+            && [ -s "$changed" ] \
+            && ! grep -Evq '^docs/' "$changed" \
+            && ! grep -Eq '^docs/(agent-task-template\.md$|testing/)' "$changed"; then
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [ "$run" = false ]; then
+            echo "::notice::Docs-only change: Rust build, tests and smokes skipped"
+            { echo "### check-rust: docs-only change, Rust build, tests and smokes skipped"; echo; sed 's/^/- /' "$changed"; } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Install Rust stable
+        if: ${{ steps.scope.outputs.run != 'false' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
 
       - name: Rust cache
+        if: ${{ steps.scope.outputs.run != 'false' }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
 
       - name: Cargo test
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml --quiet
 
       # The command classifier and shared execution contracts live in their
@@ -283,14 +315,14 @@ jobs:
       # such as `npm test` can silently change from verification to mutation
       # while the root and loop test jobs remain green.
       - name: Cargo test (agent-core crate)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml -p codefactory-agent-core --quiet
 
       # The root `cargo test` covers only the `codefactory` package. The shared
       # tauri-free loop crate (keystone slice 4) is a separate workspace member,
       # so test it explicitly — future slices move real loop logic here.
       - name: Cargo test (agent-loop crate)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml -p codefactory-agent-loop --quiet
 
       # Same reason as agent-loop: the headless eval sidecar is its own workspace
@@ -298,11 +330,11 @@ jobs:
       # it. Without this step its tests are invisible to CI — which is exactly how
       # #260 shipped three red sidecar tests (tool_choice regressions) unnoticed.
       - name: Cargo test (agent-headless crate)
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml -p codefactory-agent-headless --quiet
 
       - name: Evolution executable closed-loop smoke
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "evolution-smoke.json"
@@ -321,7 +353,7 @@ jobs:
       # loader path #166 made fragile. Runs on the actual executable, not the
       # unit-test EXE, which is the safe place to exercise the headless seam.
       - name: Headless AgentLoop construction smoke
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "headless-smoke.json"
@@ -340,7 +372,7 @@ jobs:
       # "message admitted -> first model POST" path executable. Reuses the binary
       # the smokes above already built.
       - name: First-request latency fixture
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         shell: pwsh
         run: |
           cargo build --manifest-path src-tauri/Cargo.toml --bin codefactory
@@ -355,7 +387,7 @@ jobs:
       # exact receipt, runs a real project test, and settles the same Objective
       # without manufacturing a second user turn.
       - name: Unattended long-task cross-process smoke
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "unattended-long-task-smoke.json"
@@ -390,7 +422,7 @@ jobs:
       # adopt the exact write-ahead receipt once, while foreign identity drift
       # remains mutation-free and reaches a bounded parked incident.
       - name: Delivery recovery cross-process smoke
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "delivery-recovery-smoke.json"
@@ -421,7 +453,7 @@ jobs:
       # E2E-002/E2E-003/E2E-007: use production SQLite admission, cancellation
       # and recovery exhaustion through distinct copies of this exact executable.
       - name: Browser extension loopback lifecycle smoke
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "browser-extension-lifecycle.json"
@@ -436,7 +468,7 @@ jobs:
           Get-Content $receipt
 
       - name: Historical session continue/stop/incident cross-process smoke
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "history-session-smoke.json"
@@ -467,7 +499,7 @@ jobs:
       # removes its lease instead of leaving a headless browser daemon behind.
       - name: Browser session lifecycle smoke
         id: browser_smoke
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
         shell: pwsh
         env:
           # The runner has Chrome preinstalled but nobody at the keyboard, so
