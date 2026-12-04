@@ -211,6 +211,32 @@ fn completion_reason(pr: &serde_json::Value, ceiling: &str, released: bool, numb
     Some(format!("PR #{number} 已合并"))
 }
 
+fn completed_release_run(runs: &serde_json::Value, head: &str) -> Option<u64> {
+    if !valid_merge_sha(head) { return None; }
+    let mut matching = runs.as_array()?.iter().filter(|run| run["headSha"].as_str() == Some(head));
+    let run = matching.next()?;
+    if matching.next().is_some() || run["status"] != "completed" || run["conclusion"] != "success" {
+        return None;
+    }
+    run["databaseId"].as_u64().filter(|id| *id > 0)
+}
+
+#[cfg(test)]
+#[test]
+fn m314_release_wait_requires_a_single_completed_exact_run() {
+    let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut runs = serde_json::json!([
+        {"databaseId":314,"headSha":head,"status":"in_progress","conclusion":""},
+        {"databaseId":315,"headSha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","status":"completed","conclusion":"success"}
+    ]);
+    assert_eq!(completed_release_run(&runs, head), None);
+    runs[0]["status"] = "completed".into();
+    runs[0]["conclusion"] = "success".into();
+    assert_eq!(completed_release_run(&runs, head), Some(314));
+    runs[1]["headSha"] = head.into();
+    assert_eq!(completed_release_run(&runs, head), None);
+}
+
 fn failed_checks(pr: &serde_json::Value) -> Vec<&serde_json::Value> {
     pr["statusCheckRollup"].as_array().into_iter().flatten().filter(|check| {
         matches!(check["conclusion"].as_str(), Some("FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" | "STALE"))
@@ -652,15 +678,10 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
             let raw = observe_command(&cwd, &["pr", "view", &number.to_string(), "--json", "state,headRefOid,comments,mergeCommit,mergedAt,mergeable,mergeStateStatus,labels,statusCheckRollup"])?;
             let pr: serde_json::Value = serde_json::from_str(&raw).ok()?;
             let released = if matches!(observe_ceiling.as_str(), "ThroughRelease" | "through_release") && pr["state"] == "MERGED" {
-                // 不把任意最新版本当作本 PR 的版本：必须确认 merge commit 被已发布 tag 包含。
-                let release = observe_command(&cwd, &["api", "repos/{owner}/{repo}/releases/latest"])?;
-                let release: serde_json::Value = serde_json::from_str(&release).ok()?;
-                if release["draft"] != false || !release["published_at"].is_string() { return None; }
-                let tag = release["tag_name"].as_str()?;
-                let sha = pr["mergeCommit"]["oid"].as_str()?;
-                let comparison = observe_command(&cwd, &["api", &format!("repos/{{owner}}/{{repo}}/compare/{sha}...{tag}")])?;
-                let comparison: serde_json::Value = serde_json::from_str(&comparison).ok()?;
-                matches!(comparison["status"].as_str(), Some("ahead" | "identical"))
+                let sha = pr["mergeCommit"]["oid"].as_str().filter(|sha| valid_merge_sha(sha))?;
+                let runs = observe_command(&cwd, &["run", "list", "--workflow", "release.yml", "--commit", sha, "--limit", "20", "--json", "databaseId,headSha,status,conclusion"])?;
+                let runs: serde_json::Value = serde_json::from_str(&runs).ok()?;
+                completed_release_run(&runs, sha).is_some()
             } else { false };
             Some((pr, released))
         }).await.ok().flatten();
@@ -1684,7 +1705,7 @@ pub(crate) async fn merged_closeout_fact(db: &SqlitePool, session: &str) -> sqlx
         || !has_column(db, "thin_external_observations", "merged_at").await?
         || stale_delivery_scope(db, session).await?
         || delivery_fact_belongs_to_earlier_objective(db, session).await? { return Ok(None); }
-    let fact: Option<(i64, i64)> = sqlx::query_as("SELECT observation.pr_number,observation.merged_at FROM thin_external_observations observation JOIN thin_delivery_refs ref ON ref.session_id=observation.session_id AND ref.pr_number=observation.pr_number WHERE observation.session_id=? AND observation.merged_at IS NOT NULL")
+    let fact: Option<(i64, i64)> = sqlx::query_as("SELECT observation.pr_number,observation.merged_at FROM thin_external_observations observation JOIN thin_delivery_refs ref ON ref.session_id=observation.session_id AND ref.pr_number=observation.pr_number WHERE observation.session_id=? AND observation.merged_at IS NOT NULL AND (ref.ceiling NOT IN ('ThroughRelease','through_release') OR observation.completed_reason LIKE '%已合并%')")
         .bind(session).fetch_optional(db).await?;
     let Some((number, merged_at)) = fact else { return Ok(None); };
     let fires = if has_table(db, "wakeup_schedules").await? {
@@ -2363,12 +2384,26 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn m314_merge_observation_does_not_complete_a_pending_release() {
+        let db = fixture().await;
+        ensure_external(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',314,'ThroughRelease')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES ('derive',314,'ThroughRelease')").execute(&db).await.unwrap();
+        let merged = serde_json::json!({"state":"MERGED","mergedAt":"2026-12-03T04:00:00Z"});
+        apply_pr_observation(&db, "derive", 314, "ThroughRelease", &merged, false).await.unwrap();
+        assert!(merged_closeout_fact(&db, "derive").await.unwrap().is_none());
+        assert_eq!(unfinished_delivery(&db, "derive").await.unwrap(), Some(314));
+        apply_pr_observation(&db, "derive", 314, "ThroughRelease", &merged, true).await.unwrap();
+        assert!(merged_closeout_fact(&db, "derive").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn m255_merge_budget_counts_fires_not_rows_and_respects_new_work() {
         let db = fixture().await;
         ensure_external(&db).await.unwrap();
         ensure_wake_table(&db).await;
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',42,'ThroughRelease')").execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling,merged_at) VALUES ('derive',42,'ThroughRelease',100000)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling,merged_at,completed_reason) VALUES ('derive',42,'ThroughRelease',100000,'PR #42 已合并')").execute(&db).await.unwrap();
         for (id, fires, last) in [("thin-source-repair-one", 7, 200), ("thin-closeout-old", 9, 50), ("thin-repair-new", 0, 0)] {
             sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,fire_count,created_at,last_fired_at) VALUES (?,'derive','synthetic','agent_decided',1,'done',?,1,?)")
                 .bind(id).bind(fires).bind(last).execute(&db).await.unwrap();
