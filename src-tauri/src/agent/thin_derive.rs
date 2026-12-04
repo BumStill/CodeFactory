@@ -1815,6 +1815,16 @@ pub(crate) async fn merged_closeout_fact(db: &SqlitePool, session: &str) -> sqlx
     Ok(Some((format!("PR #{number} 已合并"), fires + i64::from(release_receipt(db, session).await?.is_some_and(|(_, state)| state == "enqueued")))))
 }
 
+pub(super) async fn release_receipt_is_current(db: &SqlitePool, session: &str, id: &str) -> sqlx::Result<bool> {
+    if stale_delivery_scope(db, session).await? || delivery_fact_belongs_to_earlier_objective(db, session).await? {
+        return Ok(false);
+    }
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_external_observations o
+        JOIN thin_delivery_refs r ON r.session_id=o.session_id AND r.pr_number=o.pr_number AND r.ceiling=o.ceiling
+        WHERE o.session_id=? AND 'release-run-' || o.session_id || '-' || o.pr_number || '-' || o.release_run_id=?)")
+        .bind(session).bind(id).fetch_one(db).await
+}
+
 async fn release_receipt(db: &SqlitePool, session: &str) -> sqlx::Result<Option<(String, String)>> {
     if !has_column(db, "thin_external_observations", "release_run_id").await? || !has_table(db, "background_tasks").await? { return Ok(None); }
     sqlx::query_as("SELECT task.id,task.wake_state FROM thin_external_observations o JOIN background_tasks task
@@ -2527,6 +2537,26 @@ mod tests {
         heartbeat_external(&db, "derive").await.unwrap();
         assert_eq!(super::super::background_tasks::drain_pending_wakes(&db, &ReleaseSink).await, 0);
         assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m314_old_release_receipt_does_not_wake_replacement_delivery() {
+        let db = fixture().await;
+        ensure_external(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',314,'ThroughRelease')").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES ('derive',314,'ThroughRelease')").execute(&db).await.unwrap();
+        let merged = serde_json::json!({"state":"MERGED","mergedAt":"2026-12-03T04:00:00Z"});
+        apply_pr_observation(&db, "derive", 314, "ThroughRelease", &merged, Some(2718)).await.unwrap();
+        sqlx::query("UPDATE thin_delivery_refs SET pr_number=315 WHERE session_id='derive'").execute(&db).await.unwrap();
+        struct NoWake;
+        impl super::super::background_tasks::WakeSink for NoWake {
+            fn enqueue(&self, _: String, _: String) -> super::super::background_tasks::WakeFuture {
+                panic!("a superseded release must not wake the replacement delivery")
+            }
+        }
+        assert_eq!(super::super::background_tasks::drain_pending_wakes(&db, &NoWake).await, 0);
+        let state: String = sqlx::query_scalar("SELECT wake_state FROM background_tasks WHERE id='release-run-derive-314-2718'").fetch_one(&db).await.unwrap();
+        assert_eq!(state, "cancelled");
     }
 
     #[tokio::test]

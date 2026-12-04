@@ -950,6 +950,22 @@ pub async fn drain_pending_wakes(pool: &SqlitePool, sink: &dyn WakeSink) -> usiz
     for row in rows {
         let task = row_to_task(&row);
         pending.push(async move {
+            if task.source == TaskSource::PrEvent && task.id.starts_with("release-run-") {
+                match super::thin_derive::release_receipt_is_current(pool, &task.session_id, &task.id).await {
+                    Ok(true) => {},
+                    Ok(false) => {
+                        if let Err(error) = sqlx::query("UPDATE background_tasks SET wake_state='cancelled' WHERE id=? AND wake_state='pending'")
+                            .bind(&task.id).execute(pool).await {
+                            tracing::warn!(%error, task_id = %task.id, "superseded release receipt cancellation deferred");
+                        }
+                        return 0;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, task_id = %task.id, "release receipt identity check deferred");
+                        return 0;
+                    }
+                }
+            }
             match settle_objectiveless_wake(pool, &task.session_id, now_secs()).await {
                 Ok(true) => return 0,
                 Ok(false) => {},
