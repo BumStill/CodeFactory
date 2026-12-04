@@ -47,18 +47,6 @@ fn has_internal_wording(text: &str) -> bool {
         .any(|token| text.contains(token))
 }
 
-/// M158/R2：系统自己盯着的等待。外部对象之外，后台任务 / 定时唤醒这类系统
-/// 占位等待同样不属于用户的决定——它只能由系统心跳跟进或结束，不能问用户。
-fn is_system_followed(what: &str) -> bool {
-    // M197：执行者缺失/回合中断这类由系统自己恢复的占位等待（「系统自动重试/自愈：…」）
-    // 也必须算系统自己推进；否则重启对账会把「不确定的 running 投影」误判成要用户决定。
-    super::thin::is_external_object(what)
-        || what.contains("后台任务")
-        || what.contains("定时唤醒")
-        || what.contains("系统自动重试")
-        || what.contains("系统周期")
-}
-
 /// 从一段会话事实里认最后一个 PR 号：`/pull/<n>` 链接，或「PR #<n>」叙述。
 fn last_pr_number(text: &str) -> Option<i64> {
     let mut number = None;
@@ -2407,29 +2395,8 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
                     ..ThinState::running()
                 });
             }
-            if let Some(what) = previous
-                .waiting_for
-                .clone()
-                .filter(|what| is_system_followed(what))
-            {
-                return Ok(ThinState {
-                    state: SessionState::WaitingWake,
-                    waiting_for: Some(what),
-                    wake_source: Some("系统自动监视（心跳，间隔不少于 180 秒）".into()),
-                    reason: Some("外部事项仍未完成，系统会自动跟进".into()),
-                    ..ThinState::running()
-                });
-            }
-            let what = previous
-                .waiting_for
-                .clone()
-                .unwrap_or_else(|| "下一步".to_string());
-            return Ok(ThinState {
-                state: SessionState::WaitingUser,
-                waiting_for: Some(what.clone()),
-                question: Some(format!("还在等「{what}」。要我继续等，还是先结束这个任务？")),
-                ..ThinState::running()
-            });
+            let what = previous.waiting_for.as_deref().filter(|what| !what.trim().is_empty()).unwrap_or("原任务");
+            return ask_user_without_actor(db, session, what).await;
         }
         // M151/R2：缓存说 running，但这里已经没有任何活着的执行者。回合结束会
         // 注销执行者，进程重启/崩溃也会让执行者消失；此时把 running 原样返回，
