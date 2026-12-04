@@ -2255,26 +2255,19 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     // `ended/superseded_by_user_reprompt`，M142 的系统 PR 监视随之停摆，PR 失败
     // 无人处理。真实提问（pending_question_at）仍然优先，停止/审批已在最前面处理。
     if pending_question_at == 0 && !stale_scope {
-        if let Some(number) = unfinished_delivery(db, session).await? {
-            return Ok(ThinState {
-                state: SessionState::WaitingWake,
-                waiting_for: Some(format!("等 PR #{number} 合并/CI")),
-                wake_source: Some("系统 PR 监视（心跳，间隔不少于 180 秒）".into()),
-                reason: Some("PR 未合并前不结束会话".into()),
-                ..ThinState::running()
-            });
+        let unfinished = unfinished_delivery(db, session).await?;
+        let mut number = unfinished;
+        if number.is_none() && completed.as_deref().is_none_or(is_external_failure)
+            && has_table(db, "thin_delivery_refs").await? {
+            number = sqlx::query_scalar("SELECT pr_number FROM thin_delivery_refs WHERE session_id=?")
+                .bind(session).fetch_optional(db).await?;
         }
-    }
-    if pending_question_at == 0 && !stale_scope
-        && (completed.is_none() || completed.as_deref().is_some_and(is_external_failure))
-        && has_table(db, "thin_delivery_refs").await? {
-        let number: Option<i64> = sqlx::query_scalar("SELECT pr_number FROM thin_delivery_refs WHERE session_id=?")
-            .bind(session).fetch_optional(db).await?;
         if let Some(number) = number {
             return Ok(ThinState {
                 state: SessionState::WaitingWake,
                 waiting_for: Some(format!("等 PR #{number} 合并/CI")),
                 wake_source: Some("系统 PR 监视（心跳，间隔不少于 180 秒）".into()),
+                reason: unfinished.map(|_| "PR 未合并前不结束会话".into()),
                 ..ThinState::running()
             });
         }
