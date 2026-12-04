@@ -1,0 +1,88 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>私聊 · 催办与审批</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.stage{display:flex;gap:40px;justify-content:center;align-items:flex-start;padding:8px 0}
+.phone{width:390px;height:860px;border-radius:44px;background:#0B0F17;padding:12px;box-shadow:0 18px 50px rgba(16,24,40,.25)}
+.scr{width:100%;height:100%;border-radius:34px;background:#F4F5F7;overflow:hidden;display:flex;flex-direction:column}
+.sb{height:44px;display:flex;align-items:center;justify-content:space-between;padding:0 26px;font-size:13px;font-weight:600}
+.nav{height:52px;display:flex;align-items:center;gap:10px;padding:0 16px;background:#fff;border-bottom:1px solid var(--line)}
+.body{flex:1;padding:14px 12px;display:flex;flex-direction:column;gap:12px;overflow:hidden}
+.m{display:flex;gap:8px;align-items:flex-start}
+.m.me{flex-direction:row-reverse}
+.bub{background:#fff;border-radius:4px 14px 14px 14px;padding:9px 12px;font-size:13.5px;max-width:280px;box-shadow:0 1px 1px rgba(16,24,40,.04)}
+.me .bub{background:#3E68F0;color:#fff;border-radius:14px 4px 14px 14px}
+.card{border-radius:14px;overflow:hidden;width:300px;background:#fff;border:1px solid #E1E6F5}
+.card .hd{padding:10px 12px;background:linear-gradient(90deg,#EEF3FF,#F4F0FF);display:flex;align-items:center;gap:6px}
+.card .bd{padding:10px 12px;display:flex;flex-direction:column;gap:8px;font-size:12.5px}
+.card .ft{display:flex;gap:6px;padding:10px 12px;border-top:1px solid var(--line2);flex-wrap:wrap}
+.opt{border:1px solid var(--line);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:2px}
+.opt.rec{border-color:#9DB5FF;background:#F5F8FF}
+.kv{display:flex;justify-content:space-between;font-size:12px}
+.time{align-self:center;font-size:11px;color:var(--faint)}
+.cap{width:390px;text-align:center;margin-top:12px;font-size:13px;color:#475467}
+.input{height:56px;background:#fff;border-top:1px solid var(--line);display:flex;align-items:center;padding:0 16px;color:var(--faint);font-size:13px}
+</style></head><body>
+<div class="shot-title"><b>原型 02 · 移动端私聊</b>到期催办 → 成员报阻塞 → PM 收到影响分析并一键审批</div>
+<div class="stage">
+ <div>
+ <div class="phone"><div class="scr">
+  <div class="sb"><span>9:41</span><span>●●● 5G</span></div>
+  <div class="nav"><span class="faint">‹</span><div class="pdh-av" style="width:28px;height:28px">P</div><div class="col"><span class="b">PDH · 项目数字人</span><span class="xs muted">星河会员中台 2.0</span></div></div>
+  <div class="body">
+   <span class="time">12/02 周三 10:00</span>
+   <div class="m"><div class="pdh-av" style="width:28px;height:28px">P</div>
+    <div class="card">
+     <div class="hd"><span class="b grow">明天到期提醒</span><span class="tag t-ai">AI</span></div>
+     <div class="bd">
+      <div class="b" style="font-size:13.5px">A-112 积分记账服务与支付中心联调</div>
+      <div class="kv"><span class="muted">截止</span><span>12/03 周四 18:00</span></div>
+      <div class="kv"><span class="muted">来源</span><span class="src">11/27 评审会 · 你本人承诺</span></div>
+      <div class="kv"><span class="muted">下游</span><span>A-118 联调回归、12/18 上线</span></div>
+     </div>
+     <div class="ft"><span class="btn p">能按时完成</span><span class="btn">需要延期</span><span class="btn">遇到阻塞</span></div>
+    </div>
+   </div>
+   <div class="m me"><div class="av" style="background:#F79009;width:28px;height:28px">李</div><div class="bub">遇到阻塞：支付中心的对账补偿接口还没给，王磊说下周一才能提供</div></div>
+   <div class="m"><div class="pdh-av" style="width:28px;height:28px">P</div><div class="bub">收到，已把 A-112 标记为「阻塞 · 等待 A-113」，并同步给项目经理张伟。<br><br>在接口到位前，可以先用我根据接口文档草稿生成的 Mock 联调，要我把链接发你吗？</div></div>
+   <div class="m me"><div class="av" style="background:#F79009;width:28px;height:28px">李</div><div class="bub">好，发我</div></div>
+  </div>
+  <div class="input">发消息…</div>
+ </div></div>
+ <div class="cap">成员李娜视角</div>
+ </div>
+ <div>
+ <div class="phone"><div class="scr">
+  <div class="sb"><span>9:41</span><span>●●● 5G</span></div>
+  <div class="nav"><span class="faint">‹</span><div class="pdh-av" style="width:28px;height:28px">P</div><div class="col"><span class="b">PDH · 项目数字人</span><span class="xs muted">星河会员中台 2.0</span></div></div>
+  <div class="body">
+   <span class="time">12/02 周三 10:07</span>
+   <div class="m"><div class="pdh-av" style="width:28px;height:28px">P</div>
+    <div class="card" style="width:310px">
+     <div class="hd"><span class="b grow">需要你决策 · 关键路径受阻</span><span class="tag t-warn">L2 待审批</span></div>
+     <div class="bd">
+      <div>A-112 被支付中心接口阻塞，预计晚 3 个工作日</div>
+      <div class="kv"><span class="muted">上线日 P85</span><span><s class="faint">12/19</s> → <b style="color:var(--bad)">12/24</b></span></div>
+      <div class="kv"><span class="muted">价值影响</span><span>积分抵现收益晚 5 天 ≈ ¥4.2 万</span></div>
+      <div class="opt rec"><div class="row"><b class="grow">A 用 Mock 先联调，并行推进</b><span class="tag t-pri">推荐</span></div><span class="xs muted">P85 → 12/20 · 需王磊周五前确认字段</span></div>
+      <div class="opt"><b>B 上线日顺延至 12/24</b><span class="xs muted">需通知业务负责人刘洋</span></div>
+      <div class="opt"><b>C 首期去掉对账补偿<span class="xs muted" style="font-weight:400"> · 有资金风险</span></b></div>
+      <span class="xs muted">依据：依赖图、近 6 周吞吐、蒙特卡洛 1 万次模拟 <span class="src">查看推演</span></span>
+     </div>
+     <div class="ft"><span class="btn p">批准 A</span><span class="btn">选 B</span><span class="btn">选 C</span><span class="btn ghost">我来处理</span></div>
+    </div>
+   </div>
+   <div class="m me"><div class="av" style="background:#0BA5EC;width:28px;height:28px">张</div><div class="bub">批准 A，帮我催下王磊</div></div>
+   <div class="m"><div class="pdh-av" style="width:28px;height:28px">P</div><div class="bub">已执行：①A-112 改为“Mock 联调”子任务；②已私聊王磊确认字段，周五 12:00 前未回复我会再提醒你。<span class="xs" style="display:block;margin-top:6px;color:var(--muted)">今日对你的主动消息 2/3</span></div></div>
+  </div>
+  <div class="input">发消息…</div>
+ </div></div>
+ <div class="cap">项目经理张伟视角</div>
+ </div>
+</div>
+<div class="pin" style="left:282px;top:238px">1</div>
+<div class="pin" style="left:282px;top:468px">2</div>
+<div class="pin" style="left:1140px;top:238px">3</div>
+<div class="pin" style="left:1140px;top:400px">4</div>
+<div class="pin" style="left:1140px;top:770px">5</div>
+<div class="legend"><span><i>1</i>提醒带出处与下游影响，而不是一句“该交了”</span><span><i>2</i>一键回复结构化状态；阻塞时 PDH 主动给出替代路径</span><span><i>3</i>按依赖图推演交付影响，并换算成价值影响</span><span><i>4</i>给出 2–3 个选项和推荐理由，审批在 IM 内完成</span><span><i>5</i>执行后回报结果，并显示打扰预算的使用情况</span></div>
+</body></html>
