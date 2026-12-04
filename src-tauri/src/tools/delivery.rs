@@ -5430,12 +5430,12 @@ mod tests {
         let mut ctx = ExecCtx::new(std::path::PathBuf::from("."), Some(db.clone()));
         ctx.session_id = Some("synthetic-midflight".into());
         let output = super::super::delivery_thin::finish_result(
-            Err("HTTP 429: API rate limit exceeded".into()), &ctx, json!({"gh_calls": 2}), 100,
+            Err("HTTP 429: API rate limit exceeded".into()), &ctx, json!({"gh_calls": 2}), 100, Some(381),
         ).await.unwrap();
         assert_eq!(output.status, ToolExecutionStatus::Waiting);
         let next: i64 = sqlx::query_scalar("SELECT next_at FROM wakeup_schedules WHERE session_id='synthetic-midflight' AND status='pending'")
             .fetch_one(&db).await.unwrap();
-        assert_eq!(next, 400);
+        assert_eq!(next, 381);
     }
 
     #[tokio::test]

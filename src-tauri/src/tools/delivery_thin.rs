@@ -430,10 +430,20 @@ pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeilin
         }
         tx.commit().await?;
     }
-    finish_result(result, ctx, json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps}), chrono::Utc::now().timestamp()).await
+    if result.as_ref().err().is_some_and(|error| delivery::remote_error_is_rate_limited(error)) {
+        // A real GitHub rejection can arrive after the preflight snapshot.
+        let cwd = ctx.cwd.clone();
+        if let Some(snapshot) = tokio::task::spawn_blocking(move || {
+            delivery::gh_remote_for(&cwd)?.observed_rate_limit()
+        }).await.ok().flatten() {
+            delivery::github_api_budget::record_rate_limit(snapshot);
+        }
+    }
+    let now = chrono::Utc::now().timestamp();
+    finish_result(result, ctx, json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps}), now, crate::util::github_cli::delivery_resume_at(now)).await
 }
 
-pub(in crate::tools) async fn finish_result(result: Result<Value, String>, ctx: &ExecCtx, mut metadata: Value, now: i64) -> crate::errors::Result<ToolOutput> {
+pub(in crate::tools) async fn finish_result(result: Result<Value, String>, ctx: &ExecCtx, mut metadata: Value, now: i64, reset: Option<i64>) -> crate::errors::Result<ToolOutput> {
     let output = match result {
         Ok(value) => {
             metadata["delivery"] = value.clone();
@@ -441,8 +451,7 @@ pub(in crate::tools) async fn finish_result(result: Result<Value, String>, ctx: 
             else { ToolOutput::ok(value.to_string()) }
         }
         Err(error) if delivery::remote_error_is_rate_limited(&error) => {
-            let resume_at = crate::util::github_cli::delivery_resume_at(now)
-                .unwrap_or_else(|| now.saturating_add(300));
+            let resume_at = reset.unwrap_or_else(|| now.saturating_add(300));
             let waiting = super::delivery::wait_for_github_quota(ctx, now, resume_at).await?;
             metadata["quota_wait"] = json!({"resume_at": resume_at});
             tracing::info!(session_id=?ctx.session_id, evidence=%metadata, "thin_delivery deferred by GitHub");

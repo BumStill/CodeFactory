@@ -87,20 +87,6 @@ fn last_pr_number(text: &str) -> Option<i64> {
     number
 }
 
-/// M206: PR identity never comes from transcript text. Only an explicit
-/// delivery receipt or a head-branch lookup may establish ownership.
-async fn discovered_pr(db: &SqlitePool, session: &str) -> sqlx::Result<Option<i64>> {
-    if !has_table(db, "execution_workspaces").await? { return Ok(None); }
-    let workspace: Option<(String, String)> = sqlx::query_as("SELECT repo_root,branch_name FROM execution_workspaces WHERE session_id=? AND state<>'closed' ORDER BY updated_at DESC LIMIT 1")
-        .bind(session).fetch_optional(db).await?;
-    let Some((cwd, branch)) = workspace else { return Ok(None); };
-    let output = tokio::task::spawn_blocking(move || observe_command(&cwd, &["pr", "list", "--head", &branch, "--state", "all", "--json", "number,headRefName", "--limit", "20"]).map(|output| (output, branch))).await.ok().flatten();
-    let Some((output, branch)) = output else { return Ok(None); };
-    let rows: serde_json::Value = serde_json::from_str(&output).unwrap_or_default();
-    let found: Vec<i64> = rows.as_array().into_iter().flatten().filter(|row| row["headRefName"].as_str() == Some(branch.as_str())).filter_map(|row| row["number"].as_i64()).collect();
-    Ok((found.len() == 1).then(|| found[0]))
-}
-
 /// Quarantine only the legacy synthetic `pr-N` association marker. The
 /// original rows remain in an append-only archive; transcript history is untouched.
 async fn clear_text_pr_association(db: &SqlitePool, session: &str) -> sqlx::Result<()> {
@@ -132,10 +118,9 @@ async fn clear_text_pr_association(db: &SqlitePool, session: &str) -> sqlx::Resu
     Ok(())
 }
 
-/// M158/R1+R2：授权交付会话开出 PR 后，系统**自己**登记 PR 监视。
-/// 先认已有的交付引用；没有时从会话事实里认领 PR 链接，登记默认交付引用
-/// （ceiling: merged）并建立观测行，让既有心跳（≥180 秒、遵守 GitHub 配额
-/// 策略）立刻接管。这件事绝不再升级成「请选择继续监视或结束任务」。
+/// Register the recorded PR for observation. Without an explicit delivery
+/// receipt, there is nothing to watch: never infer identity from prose or scan
+/// a workspace branch on idle state refreshes.
 pub(crate) async fn ensure_pr_monitor(db: &SqlitePool, session: &str) -> sqlx::Result<Option<i64>> {
     clear_text_pr_association(db, session).await?;
     if !has_table(db, "thin_delivery_refs").await? {
@@ -163,25 +148,7 @@ pub(crate) async fn ensure_pr_monitor(db: &SqlitePool, session: &str) -> sqlx::R
             .bind(session)
             .fetch_optional(db)
             .await?;
-    let (number, ceiling) = match existing {
-        Some(found) => found,
-        None => match discovered_pr(db, session).await? {
-            Some(number) => {
-                let branch: String = sqlx::query_scalar("SELECT branch_name FROM execution_workspaces WHERE session_id=? AND state<>'closed' ORDER BY updated_at DESC LIMIT 1")
-                    .bind(session).fetch_one(db).await?;
-                sqlx::query(
-                    "INSERT INTO thin_delivery_refs (session_id,branch,pr_number,ceiling) VALUES (?,?,?,'ThroughMerge') ON CONFLICT(session_id) DO NOTHING",
-                )
-                .bind(session)
-                .bind(branch)
-                .bind(number)
-                .execute(db)
-                .await?;
-                (number, "ThroughMerge".to_string())
-            }
-            None => return Ok(None),
-        },
-    };
+    let Some((number, ceiling)) = existing else { return Ok(None); };
     ensure_external(db).await?;
     sqlx::query(
         "INSERT INTO thin_external_observations(session_id,pr_number,ceiling,observed_at,closeout_queued) VALUES (?,?,?,0,0) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,closeout_queued=0 WHERE thin_external_observations.pr_number<>excluded.pr_number OR thin_external_observations.ceiling<>excluded.ceiling",
@@ -2504,6 +2471,17 @@ mod tests {
     fn m237_closeout_rearm_backs_off_after_two_fires() {
         let delays: Vec<i64> = [0, 1, 2, 3, 7, 87].into_iter().map(super::closeout_rearm_delay).collect();
         assert_eq!(delays, vec![60, 60, 120, 240, 3_600, 3_600]);
+    }
+
+    #[tokio::test]
+    async fn m315b_idle_check_does_not_scan_unrecorded_workspace_branches() {
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("CREATE TABLE thin_delivery_refs(session_id TEXT PRIMARY KEY, branch TEXT, pr_number INTEGER, ceiling TEXT); CREATE TABLE execution_workspaces(session_id TEXT, state TEXT); INSERT INTO execution_workspaces VALUES('derive','active');")
+            .execute(&db).await.unwrap();
+        // Only the local receipt is relevant; lookup inputs must not be read.
+        for _ in 0..120 {
+            assert_eq!(ensure_pr_monitor(&db, "derive").await.unwrap(), None);
+        }
     }
 
     #[tokio::test]
