@@ -2000,29 +2000,22 @@ pub fn start_runtime(app: tauri::AppHandle) {
         });
         let patrol_pool = pool.clone();
         tauri::async_runtime::spawn(async move {
+            let mut tick = 0;
             loop {
+                if tick == 0 {
+                    match crate::agent::thin_derive::reconcile_waiting_wake_sources(&patrol_pool).await {
+                        Ok(report) if report.still_waiting != report.scanned => tracing::info!(
+                            scanned = report.scanned, still_waiting = report.still_waiting, "waiting_wake reconcile tick"
+                        ),
+                        Ok(_) => {},
+                        Err(error) => tracing::warn!(%error, "waiting_wake reconcile failed"),
+                    }
+                }
                 if let Err(error) = crate::agent::thin_derive::patrol_waiting_wake_sources(&patrol_pool).await {
                     tracing::warn!(%error, "local wake patrol failed; automatic retry next tick");
                 }
+                tick = (tick + 1) % 6;
                 tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        });
-        let guard_pool = pool.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                match crate::agent::thin_derive::reconcile_waiting_wake_sources(&guard_pool).await {
-                    Ok(report) => {
-                        if report.still_waiting != report.scanned {
-                            tracing::info!(
-                                scanned = report.scanned,
-                                still_waiting = report.still_waiting,
-                                "waiting_wake reconcile tick"
-                            );
-                        }
-                    }
-                    Err(error) => tracing::warn!(%error, "waiting_wake reconcile failed"),
-                }
-                tokio::time::sleep(Duration::from_secs(180)).await;
             }
         });
         loop {
