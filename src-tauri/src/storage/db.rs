@@ -1699,6 +1699,7 @@ async fn ensure_schema_inner(pool: &SqlitePool, startup: bool) -> crate::errors:
     }
 
     if startup {
+        crate::agent::thin_derive::retire_ownerless_repair_timers(pool).await?;
         crate::knowledge::ensure_schema_for_startup(pool).await?;
     } else {
         crate::knowledge::ensure_schema(pool).await?;

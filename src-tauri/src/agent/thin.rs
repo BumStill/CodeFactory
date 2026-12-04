@@ -126,43 +126,38 @@ mod phase2_state_tests {
         assert_eq!(ended.state, SessionState::Ended);
         let watched = thin_state::after_final(WaitNeed::External { what: "PR #774 合并".into(), covered: true }, "");
         assert_eq!(watched.state, SessionState::WaitingWake);
-        // R5（v1.91.1 会话 6f5e87a2 现场）：外部事项没有唤醒源时不再向用户发问，
-        // 而是停在 `waiting_wake` 并写明该挂什么监视——工具结果层面已经提示过
-        // background_task_start / schedule_wakeup；R4 的 30 分钟失效守卫兜底。
+        // A wait without a concrete actor is a user handoff, not a timer.
         let unwatched = thin_state::after_final(WaitNeed::External { what: "浏览器只读任务".into(), covered: false }, "");
-        assert_eq!(unwatched.state, SessionState::WaitingWake);
-        assert!(unwatched.question.is_none(), "外部事项不得升级成用户问题：{:?}", unwatched.question);
-        assert!(unwatched.reason.as_deref().unwrap_or_default().contains("schedule_wakeup"));
-        assert_eq!(unwatched.waiting_for.as_deref(), Some("浏览器只读任务"));
+        assert_eq!(unwatched.state, SessionState::WaitingUser);
+        assert!(unwatched.question.as_deref().is_some_and(|q| q.contains("浏览器只读任务")));
+        assert!(unwatched.wake_source.is_none());
         let self_invented = thin_state::after_final(WaitNeed::Unwatched { what: "确认范围".into() }, "");
         assert_eq!(self_invented.state, SessionState::WaitingUser);
         assert!(self_invented.question.is_some());
     }
 
     #[test]
-    fn three_identical_technical_failures_end_and_model_outage_waits_for_its_wake() {
+    fn three_identical_technical_failures_end() {
         assert_eq!(thin_state::after_failure(1, "bash exited 1").state, SessionState::Running);
         assert_eq!(thin_state::after_failure(2, "bash exited 1").state, SessionState::Running);
         let ended = thin_state::after_failure(3, "bash exited 1");
         assert_eq!(ended.state, SessionState::Ended);
         assert!(ended.reason.as_deref().unwrap_or_default().contains("bash exited 1"));
-        let no_model = thin_state::after_no_model(0);
-        assert_eq!(no_model.state, SessionState::WaitingWake);
-        assert!(no_model.wake_source.is_some());
     }
 
     #[tokio::test]
-    async fn thin_state_round_trips_and_expired_wake_becomes_a_user_question() {
-        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    async fn legacy_wait_without_an_actor_becomes_a_user_question() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('synthetic-session','fixture','.','model',1,1,'thin')").execute(&db).await.unwrap();
         thin_state::ensure(&db).await.unwrap();
         // Persist a legacy expired wait directly: new source-free writes are rejected by R4.
         sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,updated_at) VALUES ('synthetic-session','waiting_wake','CI 结束',0)").execute(&db).await.unwrap();
         let loaded = thin_state::load(&db, "synthetic-session").await.unwrap().unwrap();
         assert_eq!(loaded.state, SessionState::WaitingWake);
-        let swept = thin_state::sweep(&db, i64::MAX / 4).await.unwrap();
-        assert_eq!(swept, 1);
+        super::super::thin_derive::patrol_waiting_wake_sources(&db).await.unwrap();
         let expired = thin_state::load(&db, "synthetic-session").await.unwrap().unwrap();
         assert_eq!(expired.state, SessionState::WaitingUser);
-        assert!(expired.question.as_deref().unwrap_or_default().contains("已失效"));
+        assert_eq!(expired.reason.as_deref(), Some("wait_needs_actor"));
+        assert!(expired.question.as_deref().is_some_and(|question| question.contains("CI 结束")));
     }
 }

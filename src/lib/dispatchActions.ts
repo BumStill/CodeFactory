@@ -25,7 +25,7 @@ import { deliveryReferenceFromMessages } from "./deliveryReference";
 import { DispatchRequestError } from "./dispatchErrors";
 import { sessionTurnState, type SessionTurnState } from "./sessionTurnState";
 import type { DispatchSendMode } from "./desktopDispatch";
-import { tauriQueuedSendPort } from "./queuedSend";
+import { tauriQueuedSendPort, type QueuedSendRecord } from "./queuedSend";
 import type { ModelInfo, PermissionMode, Session } from "./tauri";
 
 /** 有界等待：拿不到"这一轮真的开始了"的证据就不算送达（R7）。 */
@@ -377,12 +377,15 @@ export async function dispatchSend(
  */
 export async function dispatchStop(input: {
   sessionId?: string;
-}): Promise<{ stopped: boolean; session_id: string }> {
+}): Promise<{ stopped: boolean; session_id: string; discarded_messages?: QueuedSendRecord[] }> {
   const store = useChatStore.getState();
   const id = input.sessionId ? requireSession(input.sessionId).id : store.activeSession?.id;
   if (!id) throw new DispatchRequestError("not_found", "no session is open to stop");
   const stopped = await store.cancelStream(id);
-  return { stopped, session_id: id };
+  const discarded = stopped
+    ? await tauriQueuedSendPort.failPending(id, "session was stopped before delivery")
+    : [];
+  return { stopped, session_id: id, ...(discarded.length ? { discarded_messages: discarded } : {}) };
 }
 
 /** CF-HDE-R0：改的是 session_id 指定的会话的权限模式，界面不会被切走。 */

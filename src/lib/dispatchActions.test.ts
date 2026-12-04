@@ -204,6 +204,16 @@ describe("CF-HDE-R0 · 带 session_id 的操作只作用于该会话", () => {
     expect(state.runtime.B.messages).toHaveLength(0);
   });
 
+  it("M314 R10: stop returns queued messages it discards", async () => {
+    seed({ a: { streaming: true, messages: [userMessage("a-root", "A 的任务")] } });
+    await dispatchSend({ sessionId: "A", message: "合成排队消息", mode: "queue" });
+    await expect(dispatchStop({ sessionId: "A" })).resolves.toMatchObject({
+      stopped: true,
+      session_id: "A",
+      discarded_messages: [expect.objectContaining({ content: "合成排队消息" })],
+    });
+  });
+
   it("复现 14:42：对不存在的会话执行 stop 不会停掉界面上正在跑的会话", async () => {
     seed({ a: { streaming: true }, b: { streaming: true, messages: [userMessage("b-root", "本任务")] } });
     await expect(dispatchStop({ sessionId: "ghost" })).rejects.toMatchObject({

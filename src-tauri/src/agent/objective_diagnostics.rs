@@ -697,12 +697,12 @@ mod tests {
         let report = collect(&db, "diag", "1.0.0", "windows", "powershell").await.unwrap();
         assert_eq!(report.schema, "codefactory.session_diagnostics.v1");
         assert_eq!(report.thin_session_state.as_ref().unwrap().state, "running");
-        assert_eq!(report.derived_state.state, "waiting_wake");
+        assert_eq!(report.derived_state.state, "waiting_user");
         assert!(!report.cache_matches_facts);
         assert_eq!(report.messages.count, 1);
         let json = serde_json::to_string(&report).unwrap();
         assert!(!json.contains("帮我改一下这个函数"), "诊断不得携带消息正文");
-        assert!(json.contains("系统自动重试"), "M206：未回应用户任务必须保留自动恢复归属");
+        assert!(json.contains("wait_needs_actor"), "diagnostics must identify the missing executor");
         assert_eq!(report.evidence.orphan_run_controls, 1);
         assert_eq!(report.run_controls.len(), 1);
         assert!(!report.run_controls[0].live_in_this_process);
@@ -727,7 +727,7 @@ mod tests {
         assert!(outcome.reset, "无活执行者时必须允许重置：{:?}", outcome.reason);
         assert_eq!(outcome.settled_cancel_intents, 1);
         assert_eq!(outcome.retired_run_controls, 1);
-        assert_eq!(outcome.resulting_state, "waiting_wake");
+        assert_eq!(outcome.resulting_state, "waiting_user");
         assert_eq!(outcome.messages_before, 1);
         assert_eq!(outcome.messages_after, 1, "R9：重置绝不删除消息");
         let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_session_cancel_intents WHERE session_id='stuck'")
@@ -741,10 +741,11 @@ mod tests {
             .unwrap();
         assert_eq!(status, "completed");
         // 重置后下一条消息不会再被残留状态挡住。
-        assert_eq!(super::super::thin_derive::derive_state(&db, "stuck").await.unwrap().state, SessionState::WaitingWake);
+        assert_eq!(super::super::thin_derive::derive_state(&db, "stuck").await.unwrap().state, SessionState::WaitingUser);
         let settled = super::super::thin_state::load(&db, "stuck").await.unwrap().unwrap();
-        assert_eq!(settled.state, SessionState::WaitingWake);
-        assert!(settled.wake_source.is_some(), "M206：未回应任务必须绑定持久恢复来源");
+        assert_eq!(settled.state, SessionState::WaitingUser);
+        assert!(settled.question.is_some());
+        assert!(settled.wake_source.is_none());
     }
 
     /// R3：活着的回合不允许被重置。

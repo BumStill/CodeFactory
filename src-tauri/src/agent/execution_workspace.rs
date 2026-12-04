@@ -7672,7 +7672,9 @@ mod tests {
             if mode == "clean" {
                 assert_eq!((status.as_str(), events, wakes), ("legacy_orphan", 1, 0));
             } else {
-                assert_eq!((status.as_str(), events, wakes), ("active", 0, 1), "{mode}");
+                assert_eq!((status.as_str(), events, wakes), ("active", 0, 0), "{mode}");
+                let preserved: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_events WHERE objective_id='m306b-donor' AND event_type='continuation_preserved'").fetch_one(&pool).await.unwrap();
+                assert_eq!(preserved, 1, "{mode}: recovery must record preservation without scheduling a timer");
             }
         }
     }

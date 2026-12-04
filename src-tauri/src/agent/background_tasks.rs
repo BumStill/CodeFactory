@@ -73,6 +73,7 @@ impl TaskStatus {
 pub enum TaskSource {
     AgentDecided,
     UserRequested,
+    PrEvent,
 }
 
 impl TaskSource {
@@ -80,12 +81,14 @@ impl TaskSource {
         match self {
             Self::AgentDecided => "agent_decided",
             Self::UserRequested => "user_requested",
+            Self::PrEvent => "pr_event",
         }
     }
 
     pub fn parse(value: &str) -> Self {
         match value {
             "user_requested" => Self::UserRequested,
+            "pr_event" => Self::PrEvent,
             _ => Self::AgentDecided,
         }
     }
@@ -300,7 +303,11 @@ async fn settle(
     .bind(id)
     .execute(pool)
     .await;
-    matches!(result, Ok(done) if done.rows_affected() == 1)
+    let settled = matches!(result, Ok(done) if done.rows_affected() == 1);
+    if settled && notify {
+        WAKE_DISPATCH_READY.notify_one();
+    }
+    settled
 }
 
 // ── 输出与唤醒文本 ────────────────────────────────────────────────────────────
@@ -943,6 +950,22 @@ pub async fn drain_pending_wakes(pool: &SqlitePool, sink: &dyn WakeSink) -> usiz
     for row in rows {
         let task = row_to_task(&row);
         pending.push(async move {
+            if task.source == TaskSource::PrEvent && task.id.starts_with("release-run-") {
+                match super::thin_derive::release_receipt_is_current(pool, &task.session_id, &task.id).await {
+                    Ok(true) => {},
+                    Ok(false) => {
+                        if let Err(error) = sqlx::query("UPDATE background_tasks SET wake_state='cancelled' WHERE id=? AND wake_state='pending'")
+                            .bind(&task.id).execute(pool).await {
+                            tracing::warn!(%error, task_id = %task.id, "superseded release receipt cancellation deferred");
+                        }
+                        return 0;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, task_id = %task.id, "release receipt identity check deferred");
+                        return 0;
+                    }
+                }
+            }
             match settle_objectiveless_wake(pool, &task.session_id, now_secs()).await {
                 Ok(true) => return 0,
                 Ok(false) => {},
@@ -1119,70 +1142,34 @@ async fn ensure_wakeup_schema(pool: &SqlitePool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// 系统模型等待不受用户工具的 60 秒/6 小时输入范围约束；绝对恢复时间直接落盘。
-///
-/// M210/R5：同一次等待续期时沿用仍在 pending 的那一行（避免同一等待出现两个唤醒）；
-/// 唤醒已经触发过、模型仍不可用时，重挂**新 id** 的唤醒，让会话保持
-/// `waiting_wake` 而不是被孤儿清理或升级成提问。
+/// Seed a legacy model timer for compatibility tests; production never schedules it.
+#[cfg(test)]
 pub(crate) async fn persist_model_wakeup(
     pool: &SqlitePool, session: &str, root: &str, at_ms: i64, notice: &str,
 ) -> sqlx::Result<String> {
     ensure_wakeup_schema(pool).await?;
     super::thin_state::ensure(pool).await?;
     let base = format!("model-availability-{session}");
-    let mut tx = crate::storage::db::begin_write(pool).await?;
-    let wait_table: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_availability_waits'",
-    ).fetch_one(&mut *tx).await?;
-    let real_resume_at: Option<i64> = if wait_table > 0 {
-        sqlx::query_scalar(
-            "SELECT resume_at_ms FROM model_availability_waits WHERE session_id=?",
-        ).bind(session).fetch_optional(&mut *tx).await?.flatten()
-    } else { None };
-    // The durable wait is the truth. A caller may carry an earlier retry guess
-    // or a stale later restriction; neither may move the wake away from the
-    // earliest real recovery time recorded for this session.
-    let at_ms = real_resume_at.unwrap_or(at_ms);
-    let ended: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_session_state WHERE session_id=? AND state='ended'")
-        .bind(session).fetch_one(&mut *tx).await?;
-    if ended > 0 { return Ok(base); }
-    let pending: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM wakeup_schedules
-          WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%'
-          ORDER BY next_at ASC, created_at ASC LIMIT 1",
-    )
-    .bind(session)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let id = match pending {
-        Some(id) => id,
-        None => {
-            let seen: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND id LIKE 'model-availability-%'",
-            )
-            .bind(session)
-            .fetch_one(&mut *tx)
-            .await?;
-            if seen == 0 { base } else { format!("{base}-re{seen}") }
-        }
-    };
     sqlx::query(
-        "INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
-         VALUES (?,?,?,?,'agent_decided',?,'pending',?)
-         ON CONFLICT(id) DO UPDATE SET root_turn_id=excluded.root_turn_id,
-           prompt=excluded.prompt,next_at=excluded.next_at,status='pending',last_fired_at=NULL",
-    )
-    .bind(&id)
-    .bind(session).bind(root)
-    .bind(format!("{notice}。系统自动重试/自愈：模型可用时间已到，重新检查凭据、使用时段和用户额度硬上限，继续原任务。"))
-    .bind(at_ms.saturating_add(999).div_euclid(1000)).bind(now_secs())
-    .execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(id)
+        "INSERT OR IGNORE INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
+         VALUES (?,?,?,?,'agent_decided',?,'pending',?)",
+    ).bind(&base).bind(session).bind(root).bind(notice)
+        .bind(at_ms.saturating_add(999).div_euclid(1000)).bind(now_secs())
+        .execute(pool).await?;
+    Ok(base)
 }
 
 /// R2：创建唤醒。时限、提示文本、上限都在落库前校验，因此被拒时不留任何行。
-pub async fn schedule_wakeup_at(
+#[cfg(test)]
+pub(super) async fn schedule_wakeup_at(
+    pool: &SqlitePool,
+    request: WakeupRequest,
+    now: i64,
+) -> Result<WakeupSchedule, String> {
+    insert_wakeup_at(pool, request, now).await
+}
+
+async fn insert_wakeup_at(
     pool: &SqlitePool,
     request: WakeupRequest,
     now: i64,
@@ -1269,7 +1256,10 @@ pub async fn schedule_wakeup(
     pool: &SqlitePool,
     request: WakeupRequest,
 ) -> Result<WakeupSchedule, String> {
-    schedule_wakeup_at(pool, request, now_secs()).await
+    if request.source != TaskSource::UserRequested {
+        return Err("定时调度仅支持用户明确请求的提醒。".into());
+    }
+    insert_wakeup_at(pool, request, now_secs()).await
 }
 
 pub async fn list_wakeups(
@@ -1322,8 +1312,11 @@ pub async fn cancel_wakeup(
     let mut tx = crate::storage::db::begin_write(pool).await.map_err(|error| error.to_string())?;
     sqlx::query("UPDATE wakeup_schedules SET status = 'cancelled' WHERE id = ? AND status = 'pending'")
         .bind(id).execute(&mut *tx).await.map_err(|error| error.to_string())?;
-    preserve_cancelled_wait(&mut tx, session_id).await.map_err(|error| error.to_string())?;
+    let question = preserve_cancelled_wait(&mut tx, session_id).await.map_err(|error| error.to_string())?;
     tx.commit().await.map_err(|error| error.to_string())?;
+    if let Some(question) = question {
+        tracing::warn!(session = %session_id, %question, "EVENT: waiting_user_no_actor");
+    }
     tracing::info!(wakeup = %id, session = %session_id, "wakeup cancelled");
     get_wakeup(pool, id)
         .await?
@@ -1331,21 +1324,38 @@ pub async fn cancel_wakeup(
 }
 
 /// M216/R2：取消与等待投影保护共用同一写事务；历史/极简库没有投影时不改语义。
-async fn preserve_cancelled_wait(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str) -> sqlx::Result<()> {
+async fn preserve_cancelled_wait(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str) -> sqlx::Result<Option<String>> {
     let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_session_state'").fetch_one(&mut **tx).await?;
-    if exists == 0 { return Ok(()); }
+    if exists == 0 { return Ok(None); }
     let waiting: Option<String> = sqlx::query_scalar("SELECT waiting_for FROM thin_session_state WHERE session_id=? AND state='waiting_wake'")
         .bind(session).fetch_optional(&mut **tx).await?.flatten();
-    let Some(what) = waiting else { return Ok(()); };
-    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending'").bind(session).fetch_one(&mut **tx).await?;
-    if pending > 0 { return Ok(()); }
-    let id = format!("thin-source-repair-{}", uuid::Uuid::new_v4());
-    sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,'pending',?)")
-        .bind(&id).bind(session).bind(format!("系统自动重试/自愈：继续处理{what}，核对当前事实并接续原任务。"))
-        .bind(now_secs()).bind(now_secs()).execute(&mut **tx).await?;
-    sqlx::query("UPDATE thin_session_state SET wake_source=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
-        .bind(format!("pending wakeup：{id}")).bind(now_secs()*1000).bind(session).execute(&mut **tx).await?;
-    Ok(())
+    let Some(what) = waiting else { return Ok(None); };
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested'").bind(session).fetch_one(&mut **tx).await?;
+    if pending > 0 { return Ok(None); }
+    let has_pr_refs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_delivery_refs')")
+        .fetch_one(&mut **tx).await?;
+    let pr: Option<i64> = if has_pr_refs {
+        sqlx::query_scalar("SELECT pr_number FROM thin_delivery_refs WHERE session_id=?")
+            .bind(session).fetch_optional(&mut **tx).await?
+    } else { None };
+    let has_tasks: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_tasks')")
+        .fetch_one(&mut **tx).await?;
+    let task: Option<String> = if has_tasks {
+        sqlx::query_scalar("SELECT id FROM background_tasks WHERE session_id=? AND (status='running' OR wake_state='pending') ORDER BY id LIMIT 1")
+            .bind(session).fetch_optional(&mut **tx).await?
+    } else { None };
+    let at = now_secs() * 1000;
+    if let Some(source) = pr.map(|number| format!("系统 PR 监视订阅：{session}/PR#{number}"))
+        .or_else(|| task.map(|id| format!("后台任务：{id}"))) {
+        sqlx::query("UPDATE thin_session_state SET wake_source=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
+            .bind(source).bind(at).bind(session).execute(&mut **tx).await?;
+    } else {
+        let question = super::thin_derive::no_actor_question(&what);
+        sqlx::query("UPDATE thin_session_state SET state='waiting_user',waiting_for=NULL,wake_source=NULL,reason='wait_needs_actor',question=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
+            .bind(&question).bind(at).bind(session).execute(&mut **tx).await?;
+        return Ok(Some(question));
+    }
+    Ok(None)
 }
 
 /// M241：只有确定已无任务才结束会话。查询失败回滚，由调用方退避重试。
@@ -1462,6 +1472,9 @@ pub async fn cancel_session_wakeups(pool: &SqlitePool, session_id: &str) -> usiz
 
 /// R2 / D10：唤醒文本固定形状——id + 提示原文 + 节奏（周期唤醒带序号）。
 pub fn wakeup_text(wakeup: &WakeupSchedule, occurrence: i64, late: bool) -> String {
+    if wakeup.source == TaskSource::PrEvent {
+        return wakeup.prompt.clone();
+    }
     let mut text = format!(
         "定时唤醒 {}：{}\n节奏：{}",
         wakeup.id,
@@ -1611,6 +1624,8 @@ async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[Wake
         let question = question.unwrap_or_else(|| "自动继续连续 3 次没有产生进展，已停止自动唤醒；任务停在这里，需要你回复后才能继续。".into());
         super::thin_state::ask_user(pool, session, &question).await?;
         if claims >= NO_PROGRESS_WAKE_LIMIT {
+            super::thin_derive::emit_wait_health_event(session, "automatic_wake_no_progress");
+            tracing::warn!(session, claims, "EVENT: automatic_wake_no_progress");
             sqlx::query("INSERT OR IGNORE INTO session_audit_events(id,session_id,kind,actor,detail_json,created_at) SELECT ?,?,'automatic_wake_no_progress','system',?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?)")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(session)
                 .bind(serde_json::json!({"claims": claims, "next_action_owner": "user"}).to_string())
@@ -1622,6 +1637,16 @@ async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[Wake
             .bind(&wake.id).execute(pool).await?;
     }
     Ok(true)
+}
+
+async fn deliver_user_reminder(pool: &SqlitePool, wake: &WakeupSchedule, now: i64) -> sqlx::Result<bool> {
+    let key = format!("reminder:{}:{}", wake.id, wake.next_at);
+    crate::storage::persist_turn_notice_once(pool, &wake.session_id, &key, &format!("提醒：{}", wake.prompt)).await?;
+    let updated = sqlx::query("UPDATE wakeup_schedules SET status=?,next_at=?,fire_count=fire_count+1,last_fired_at=? WHERE id=? AND status='pending' AND next_at=?")
+        .bind(if wake.every_sec.is_some() { "pending" } else { "done" })
+        .bind(wake.every_sec.map_or(wake.next_at, |every| now.saturating_add(every as i64)))
+        .bind(now).bind(&wake.id).bind(wake.next_at).execute(pool).await?;
+    Ok(updated.rows_affected() == 1)
 }
 
 pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i64) -> usize {
@@ -1646,9 +1671,18 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
         Err(error) => { tracing::warn!(%error, "due wake scan failed; automatic retry next tick"); return 0; }
     };
     let mut sessions = std::collections::BTreeMap::<String, Vec<WakeupSchedule>>::new();
+    let mut reminders = 0;
     for row in rows {
         let wake = row_to_wakeup(&row);
-        sessions.entry(wake.session_id.clone()).or_default().push(wake);
+        if wake.source == TaskSource::UserRequested {
+            match deliver_user_reminder(pool, &wake, now).await {
+                Ok(true) => reminders += 1,
+                Ok(false) => {},
+                Err(error) => tracing::warn!(%error, wakeup = %wake.id, "reminder remains pending"),
+            }
+        } else {
+            sessions.entry(wake.session_id.clone()).or_default().push(wake);
+        }
     }
     let mut pending = FuturesUnordered::new();
     for (session, wakes) in sessions {
@@ -1685,8 +1719,6 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
                     return 0;
                 }
             }
-            // M237：模型恢复前投递只会写一条无人回答的消息。顺延到模型唤醒，到点合并为一个回合。
-            if hold_for_model_wake(pool, &session, &wakes, now).await { return 0; }
             // M216：旧版本把准入失败记到了工作区预算，迁移时仅清除这类未结算技术记录。
             if let Err(error) = sqlx::query("DELETE FROM workspace_recovery_budget WHERE session_id=? AND settled_reason IS NULL AND last_error='唤醒投递失败；系统自动重试/自愈'")
                 .bind(&session).execute(pool).await {
@@ -1794,31 +1826,9 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
             usize::from(advanced)
         });
     }
-    let mut delivered = 0;
+    let mut delivered = reminders;
     while let Some(count) = pending.next().await { delivered += count; }
     delivered
-}
-
-/// M237：会话正在等模型恢复时，把到点的其它唤醒顺延到恢复时间。不计 `fire_count`。
-async fn hold_for_model_wake(pool: &SqlitePool, session: &str, wakes: &[WakeupSchedule], now: i64) -> bool {
-    if wakes.iter().any(|wake| wake.id.starts_with("model-availability-")) { return false; }
-    let resume_at: Option<i64> = match sqlx::query_scalar(
-        "SELECT MIN(next_at) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%' AND next_at>?",
-    ).bind(session).bind(now).fetch_one(pool).await {
-        Ok(resume_at) => resume_at,
-        Err(error) => {
-            tracing::warn!(%error, session, "model wake lookup failed; delivering due wakes");
-            return false;
-        }
-    };
-    let Some(resume_at) = resume_at else { return false; };
-    for wake in wakes {
-        if let Err(error) = sqlx::query("UPDATE wakeup_schedules SET next_at=? WHERE id=? AND status='pending' AND next_at=?")
-            .bind(resume_at).bind(&wake.id).bind(wake.next_at).execute(pool).await {
-            tracing::warn!(%error, wakeup = %wake.id, "wake hold deferred; automatic retry next tick");
-        }
-    }
-    true
 }
 
 /// 生产入口：用当前时间投递到点唤醒。
@@ -1831,6 +1841,7 @@ pub async fn drain_due_wakeups(pool: &SqlitePool, sink: &dyn WakeSink) -> usize 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WakeSourceCover {
     pub running_tasks: usize,
+    pub pending_results: usize,
     pub pending_wakeups: usize,
     /// M197/R2：系统按有界心跳（≥180s、遵守 GitHub 配额）观测的 PR/CI 事项。
     /// 它本身就是 durable 唤醒源——心跳会把它推进到「合并/检查全绿/失败」，
@@ -1840,7 +1851,7 @@ pub struct WakeSourceCover {
 
 impl WakeSourceCover {
     pub fn is_covered(&self) -> bool {
-        self.running_tasks + self.pending_wakeups + self.external_observations > 0
+        self.running_tasks + self.pending_results + self.pending_wakeups + self.external_observations > 0
     }
 
     /// 缺唤醒源时给 agent 的一句可执行提示（不针对用户、不进对话）。
@@ -1849,10 +1860,7 @@ impl WakeSourceCover {
             return None;
         }
         Some(
-            "结束这个等待前先挂一个唤醒源：background_task_start（等待的命令结束时唤醒本会话）\
-             或 schedule_wakeup（到点唤醒）。没有唤醒源就没人会把你叫回来继续收尾。\
-             等 CI 时推荐 `background_task_start` + `gh pr checks <n> --watch`；\
-             如果要自己轮询，间隔必须 ≥180s（M114：GitHub API 额度）。"
+            "没有后台任务或已登记的 PR 能推进这件事。请在本回合继续处理，或说明需要用户解决的具体阻碍。"
                 .to_string(),
         )
     }
@@ -1863,57 +1871,31 @@ pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourc
     if ensure_schema(pool).await.is_err() {
         return WakeSourceCover {
             running_tasks: 0,
+            pending_results: 0,
             pending_wakeups: 0,
             external_observations: 0,
         };
     }
-    let running_tasks: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM background_tasks WHERE session_id = ? AND status = 'running'",
+    let (running_tasks, pending_results): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE status='running'), COUNT(*) FILTER (WHERE wake_state='pending') FROM background_tasks WHERE session_id=?",
     )
     .bind(session_id)
     .fetch_one(pool)
     .await
-    .unwrap_or(0);
-    let pending_wakeups: i64 = if ensure_wakeup_schema(pool).await.is_ok() {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id = ? AND status = 'pending'",
-        )
-        .bind(session_id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0)
-    } else {
-        0
-    };
-    let external_observations: i64 = if ensure_external_table(pool).await.is_ok() {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM thin_external_observations WHERE session_id = ? AND completed_reason IS NULL",
-        )
-        .bind(session_id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0)
-    } else {
-        0
-    };
+    .unwrap_or_default();
+    let pending_wakeups: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND source<>'user_requested'",
+    ).bind(session_id).fetch_one(pool).await.unwrap_or(0);
+    // The observer owns its schema; a database without that table has no PR source.
+    let external_observations: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM thin_external_observations WHERE session_id=? AND completed_reason IS NULL",
+    ).bind(session_id).fetch_one(pool).await.unwrap_or(0);
     WakeSourceCover {
         running_tasks: running_tasks.max(0) as usize,
+        pending_results: pending_results.max(0) as usize,
         pending_wakeups: pending_wakeups.max(0) as usize,
         external_observations: external_observations.max(0) as usize,
     }
-}
-
-/// M197/R2：观测表由 thin_derive 建立；这里只读，不存在就当没有源。
-async fn ensure_external_table(pool: &SqlitePool) -> sqlx::Result<()> {
-    let exists: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_external_observations'",
-    )
-    .fetch_one(pool)
-    .await?;
-    if exists == 0 {
-        return Err(sqlx::Error::RowNotFound);
-    }
-    Ok(())
 }
 
 /// R5：只约束仍有外部等待的回合，不改变 objective 或交付状态。
@@ -1939,6 +1921,8 @@ pub fn background_dir(app: &tauri::AppHandle) -> PathBuf {
         .map(|dir| dir.join("background-tasks"))
         .unwrap_or_else(|_| std::env::temp_dir().join("codefactory-background-tasks"))
 }
+
+pub(crate) static WAKE_DISPATCH_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// 启动对账 + 唤醒投递循环。应用启动时调用一次。
 #[cfg(not(test))]
@@ -1988,30 +1972,22 @@ pub fn start_runtime(app: tauri::AppHandle) {
         });
         let patrol_pool = pool.clone();
         tauri::async_runtime::spawn(async move {
+            let mut tick = 0;
             loop {
+                if tick == 0 {
+                    match crate::agent::thin_derive::reconcile_waiting_wake_sources(&patrol_pool).await {
+                        Ok(report) if report.still_waiting != report.scanned => tracing::info!(
+                            scanned = report.scanned, still_waiting = report.still_waiting, "waiting_wake reconcile tick"
+                        ),
+                        Ok(_) => {},
+                        Err(error) => tracing::warn!(%error, "waiting_wake reconcile failed"),
+                    }
+                }
                 if let Err(error) = crate::agent::thin_derive::patrol_waiting_wake_sources(&patrol_pool).await {
                     tracing::warn!(%error, "local wake patrol failed; automatic retry next tick");
                 }
+                tick = (tick + 1) % 6;
                 tokio::time::sleep(Duration::from_secs(30)).await;
-            }
-        });
-        let guard_pool = pool.clone();
-        tauri::async_runtime::spawn(async move {
-            loop {
-                match crate::agent::thin_derive::reconcile_waiting_wake_sources(&guard_pool).await {
-                    Ok(report) => {
-                        if report.swept > 0 || report.still_waiting != report.scanned {
-                            tracing::info!(
-                                scanned = report.scanned,
-                                swept = report.swept,
-                                still_waiting = report.still_waiting,
-                                "waiting_wake reconcile tick"
-                            );
-                        }
-                    }
-                    Err(error) => tracing::warn!(%error, "waiting_wake reconcile failed"),
-                }
-                tokio::time::sleep(Duration::from_secs(180)).await;
             }
         });
         loop {
@@ -2023,7 +1999,10 @@ pub fn start_runtime(app: tauri::AppHandle) {
             if delivered + fired > 0 {
                 tracing::info!(delivered, fired, "durable wakes enqueued");
             }
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            tokio::select! {
+                _ = WAKE_DISPATCH_READY.notified() => {},
+                _ = tokio::time::sleep(Duration::from_secs(1)) => {},
+            }
         }
     });
 }
@@ -2852,7 +2831,7 @@ mod tests {
     async fn external_wait_requires_a_session_owned_wake_source() {
         let pool = memory_pool().await;
         assert!(external_wait_completion_hint(&pool, "s1", false).await.is_none());
-        assert!(external_wait_completion_hint(&pool, "s1", true).await.unwrap().contains("schedule_wakeup"));
+        assert!(external_wait_completion_hint(&pool, "s1", true).await.unwrap().contains("用户解决的具体阻碍"));
         schedule_wakeup_at(&pool, wakeup_request("s2", "other", Some(180)), 1000).await.unwrap();
         assert!(external_wait_completion_hint(&pool, "s1", true).await.is_some());
         schedule_wakeup_at(&pool, wakeup_request("s1", "check CI", Some(180)), 1000).await.unwrap();
@@ -2869,9 +2848,9 @@ mod tests {
         let hint = external_wait_completion_hint(&pool, "thin-session", true)
             .await
             .expect("uncovered external wait must produce a hint");
-        assert!(hint.contains("background_task_start"), "{hint}");
-        assert!(hint.contains("schedule_wakeup"), "{hint}");
-        assert!(hint.contains("180"), "{hint}");
+        assert!(hint.contains("后台任务或已登记的 PR"), "{hint}");
+        assert!(hint.contains("本回合继续处理"), "{hint}");
+        assert!(!hint.contains("schedule_wakeup"), "{hint}");
         schedule_wakeup_at(
             &pool,
             wakeup_request("thin-session", "check CI", Some(180)),
@@ -3096,6 +3075,36 @@ mod tests {
             m310b_due(&pool, &format!("thin-source-repair-file-{i}"), at).await;
             assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), at).await, usize::from(i < 6), "attempt {i}");
         }
+    }
+
+    #[tokio::test]
+    async fn m314_scheduler_rejects_non_user_timer_sources() {
+        let pool = memory_pool().await;
+        for source in [TaskSource::AgentDecided, TaskSource::PrEvent] {
+            assert!(schedule_wakeup(&pool, WakeupRequest {
+                source,
+                ..wakeup_request("s1", "synthetic", None)
+            }).await.is_err());
+        }
+        assert!(list_wakeups(&pool, "s1").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn m314_due_user_reminder_does_not_enqueue_a_model_turn() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('reminder','fixture','/synthetic','model',1,1)")
+            .execute(&pool).await.unwrap();
+        let wake = schedule_wakeup_at(&pool, WakeupRequest {
+            source: TaskSource::UserRequested,
+            ..wakeup_request("reminder", "合成提醒", None)
+        }, 100).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        drain_due_wakeups_at(&pool, sink(&recorder), wake.next_at).await;
+        assert!(recorder.take().is_empty(), "a reminder must not start a model turn");
+        assert_eq!(get_wakeup(&pool, &wake.id).await.unwrap().unwrap().status, "done");
+        drain_due_wakeups_at(&pool, sink(&recorder), wake.next_at + 1).await;
+        let notices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id='reminder' AND completion_state='turn_notice' AND content LIKE '%合成提醒%'").fetch_one(&pool).await.unwrap();
+        assert_eq!(notices, 1);
     }
 
     #[tokio::test]
@@ -3363,34 +3372,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m287_model_wake_uses_real_persisted_earliest_recovery() {
-        let pool = memory_pool().await;
-        super::super::usage_windows::model_wait::ensure(&pool).await.unwrap();
-        sqlx::query(
-            "INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,attempts,updated_at)
-             VALUES ('m287-wake','真实路由数据',5000,1,1)",
-        ).execute(&pool).await.unwrap();
-
-        persist_model_wakeup(&pool, "m287-wake", "root", 1000, "caller too early")
-            .await.unwrap();
-        let early: i64 = sqlx::query_scalar(
-            "SELECT next_at FROM wakeup_schedules WHERE session_id='m287-wake' AND status='pending'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!(early, 5, "wake seconds must come from durable resume_at_ms");
-
-        persist_model_wakeup(&pool, "m287-wake", "root", 9000, "caller stale late")
-            .await.unwrap();
-        let late: i64 = sqlx::query_scalar(
-            "SELECT next_at FROM wakeup_schedules WHERE session_id='m287-wake' AND status='pending'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!(late, 5, "a stale later caller value must not delay earliest recovery");
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m287-wake' AND status='pending'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!(pending, 1);
-    }
-
-    #[tokio::test]
     async fn m216_triggered_pr_subscription_is_not_a_wake_source() {
         let pool = memory_pool().await;
         sqlx::query("CREATE TABLE thin_external_observations(session_id TEXT PRIMARY KEY,completed_reason TEXT)").execute(&pool).await.unwrap();
@@ -3465,10 +3446,13 @@ mod tests {
         super::super::thin_state::save(&pool, "fixture", &super::super::thin_state::after_final(
             super::super::thin_state::WaitNeed::External { what: "PR #42 修复".into(), covered: true }, "")).await.unwrap();
         cancel_wakeup(&pool, "fixture", &wake.id).await.unwrap();
-        assert!(wake_source_cover(&pool, "fixture").await.is_covered(), "cancellation must commit a replacement with waiting state");
         let recorder = Arc::new(Recorder::default());
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs() + 120).await, 1);
-        assert_eq!(recorder.take().len(), 1);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs() + 120).await, 0);
+        assert!(recorder.take().is_empty());
+        let state = super::super::thin_state::load(&pool, "fixture").await.unwrap().unwrap();
+        assert_eq!(state.state, super::super::thin_state::SessionState::WaitingUser);
+        assert_eq!(state.reason.as_deref(), Some("wait_needs_actor"));
+        assert!(state.question.as_deref().is_some_and(|question| question.contains("PR #42")));
     }
 
     #[tokio::test]
@@ -3547,14 +3531,15 @@ mod tests {
         }
         super::super::usage_windows::model_wait::record(&pool, "m252", "过期原因", Some(5_000_000)).await.unwrap();
         super::super::usage_windows::model_wait::clear(&pool, "m252").await.unwrap();
-        let due = list_wakeups(&pool, "m252").await.unwrap();
-        assert!(!hold_for_model_wake(&pool, "m252", &due, 200).await);
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 200).await, 1);
+        assert_eq!(recorder.take().len(), 1);
         let next: i64 = sqlx::query_scalar("SELECT next_at FROM wakeup_schedules WHERE id='permission-m252'").fetch_one(&pool).await.unwrap();
         assert_eq!(next, 100);
     }
 
     #[tokio::test]
-    async fn m237_due_wakes_hold_until_the_model_wake_without_writing_messages() {
+    async fn m237_pr_event_does_not_wait_for_a_legacy_model_timer() {
         let dir = scratch_dir("m237-hold");
         let pool = file_pool(&dir).await;
         super::super::thin_state::ensure(&pool).await.unwrap();
@@ -3564,20 +3549,15 @@ mod tests {
             CREATE TABLE session_audit_events(id TEXT PRIMARY KEY,session_id TEXT,kind TEXT,actor TEXT,detail_json TEXT,created_at INTEGER);
             INSERT INTO sessions VALUES ('m237','thin');").execute(&pool).await.unwrap();
         ensure_wakeup_schema(&pool).await.unwrap();
-        for (id, at) in [("thin-closeout-m237-42", 100), ("model-availability-m237", 5_000)] {
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,'m237','PR #42 已合并，执行收尾','agent_decided',60,?,'pending',1)")
-                .bind(id).bind(at).execute(&pool).await.unwrap();
-        }
+        sqlx::raw_sql("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES
+            ('thin-closeout-m237-42','m237','PR #42 已合并，执行收尾','pr_event',100,'pending',1),
+            ('model-availability-m237','m237','旧模型定时器','agent_decided',5000,'pending',1)")
+            .execute(&pool).await.unwrap();
         let recorder = Arc::new(Recorder::default());
-        for now in (200..4_000).step_by(60) {
-            assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now).await, 0);
-        }
-        assert!(recorder.take().is_empty(), "no model means no wake text in the transcript");
-        let held: (i64, i64) = sqlx::query_as("SELECT fire_count,next_at FROM wakeup_schedules WHERE id='thin-closeout-m237-42'")
-            .fetch_one(&pool).await.unwrap();
-        assert_eq!(held, (0, 5_000), "a held wake is deferred to the model wake, not fired or left overdue");
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 5_000).await, 1);
-        assert_eq!(recorder.take().len(), 1, "wakes held for one session resume as one turn");
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 200).await, 1);
+        assert_eq!(recorder.take().len(), 1);
+        let receipt = get_wakeup(&pool, "thin-closeout-m237-42").await.unwrap().unwrap();
+        assert_eq!((receipt.status.as_str(), receipt.fire_count, receipt.next_at), ("done", 1, 100));
         pool.close().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3815,8 +3795,8 @@ mod tests {
         let empty = wake_source_cover(&pool, "s1").await;
         assert!(!empty.is_covered());
         let hint = empty.missing_hint().expect("missing hint");
-        assert!(hint.contains("background_task_start"), "{hint}");
-        assert!(hint.contains("schedule_wakeup"), "{hint}");
+        assert!(hint.contains("后台任务或已登记的 PR"), "{hint}");
+        assert!(!hint.contains("schedule_wakeup"), "{hint}");
 
         let started = start(&pool, request("s1", &dir, "sleep 60", None))
             .await
@@ -3827,6 +3807,11 @@ mod tests {
         assert!(with_task.missing_hint().is_none());
 
         stop(&pool, "s1", &started.id).await.unwrap();
+        let stopped = wake_source_cover(&pool, "s1").await;
+        assert_eq!((stopped.running_tasks, stopped.pending_results), (0, 1));
+        assert!(stopped.is_covered());
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_pending_wakes(&pool, sink(&recorder)).await, 1);
         assert!(!wake_source_cover(&pool, "s1").await.is_covered());
 
         schedule_wakeup_at(&pool, wakeup_request("s1", "巡检", Some(60)), 1_000)

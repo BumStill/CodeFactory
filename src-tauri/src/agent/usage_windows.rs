@@ -489,18 +489,6 @@ pub(crate) mod model_wait {
         Ok(())
     }
 
-    /// 下一次该在什么时候重新检查模型可用性。
-    ///
-    /// 有恢复时间且还没到点 → 就是那个时间点；已经过点（刷新过但模型仍不可用）→
-    /// 立刻再试一次；完全没有恢复时间 → `FATAL_RETRY_MS` 窗口后继续。
-    pub(crate) fn next_at(wait: &ModelWait, now_ms: i64) -> i64 {
-        match wait.resume_at_ms {
-            Some(at) if at > now_ms + 1_000 => at,
-            Some(_) => now_ms + BLIND_RETRY_MS,
-            None => now_ms + FATAL_RETRY_MS,
-        }
-    }
-
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -525,15 +513,6 @@ pub(crate) mod model_wait {
             db.close().await;
         }
 
-        #[test]
-        fn next_at_follows_recovery_time_then_falls_back() {
-            let far = ModelWait { reason: "x".into(), resume_at_ms: Some(10_000), attempts: 1 };
-            assert_eq!(next_at(&far, 1_000), 10_000);
-            // 恢复时间已过但模型仍不可用：立刻再试，不无限等到旧时间点。
-            assert_eq!(next_at(&far, 20_000), 20_000 + BLIND_RETRY_MS);
-            let fatal = ModelWait { reason: "x".into(), resume_at_ms: None, attempts: 1 };
-            assert_eq!(next_at(&fatal, 1_000), 1_000 + FATAL_RETRY_MS);
-        }
     }
 }
 
