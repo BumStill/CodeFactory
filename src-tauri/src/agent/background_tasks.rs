@@ -1142,13 +1142,7 @@ async fn ensure_wakeup_schema(pool: &SqlitePool) -> sqlx::Result<()> {
     Ok(())
 }
 
-/// 系统模型等待不受用户工具的 60 秒/6 小时输入范围约束；绝对恢复时间直接落盘。
-///
-/// M210/R5：同一次等待续期时沿用仍在 pending 的那一行（避免同一等待出现两个唤醒）；
-/// 唤醒已经触发过、模型仍不可用时，重挂**新 id** 的唤醒，让会话保持
-/// `waiting_wake` 而不是被孤儿清理或升级成提问。
-// Historical model-wake rows are still needed by compatibility fixtures.
-// Production model recovery retains the recovery fact without arming a timer.
+/// Seed a legacy model timer for compatibility tests; production never schedules it.
 #[cfg(test)]
 pub(crate) async fn persist_model_wakeup(
     pool: &SqlitePool, session: &str, root: &str, at_ms: i64, notice: &str,
@@ -1156,55 +1150,13 @@ pub(crate) async fn persist_model_wakeup(
     ensure_wakeup_schema(pool).await?;
     super::thin_state::ensure(pool).await?;
     let base = format!("model-availability-{session}");
-    let mut tx = crate::storage::db::begin_write(pool).await?;
-    let wait_table: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_availability_waits'",
-    ).fetch_one(&mut *tx).await?;
-    let real_resume_at: Option<i64> = if wait_table > 0 {
-        sqlx::query_scalar(
-            "SELECT resume_at_ms FROM model_availability_waits WHERE session_id=?",
-        ).bind(session).fetch_optional(&mut *tx).await?.flatten()
-    } else { None };
-    // The durable wait is the truth. A caller may carry an earlier retry guess
-    // or a stale later restriction; neither may move the wake away from the
-    // earliest real recovery time recorded for this session.
-    let at_ms = real_resume_at.unwrap_or(at_ms);
-    let ended: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_session_state WHERE session_id=? AND state='ended'")
-        .bind(session).fetch_one(&mut *tx).await?;
-    if ended > 0 { return Ok(base); }
-    let pending: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM wakeup_schedules
-          WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%'
-          ORDER BY next_at ASC, created_at ASC LIMIT 1",
-    )
-    .bind(session)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let id = match pending {
-        Some(id) => id,
-        None => {
-            let seen: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND id LIKE 'model-availability-%'",
-            )
-            .bind(session)
-            .fetch_one(&mut *tx)
-            .await?;
-            if seen == 0 { base } else { format!("{base}-re{seen}") }
-        }
-    };
     sqlx::query(
-        "INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
-         VALUES (?,?,?,?,'agent_decided',?,'pending',?)
-         ON CONFLICT(id) DO UPDATE SET root_turn_id=excluded.root_turn_id,
-           prompt=excluded.prompt,next_at=excluded.next_at,status='pending',last_fired_at=NULL",
-    )
-    .bind(&id)
-    .bind(session).bind(root)
-    .bind(format!("{notice}。系统自动重试/自愈：模型可用时间已到，重新检查凭据、使用时段和用户额度硬上限，继续原任务。"))
-    .bind(at_ms.saturating_add(999).div_euclid(1000)).bind(now_secs())
-    .execute(&mut *tx).await?;
-    tx.commit().await?;
-    Ok(id)
+        "INSERT OR IGNORE INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
+         VALUES (?,?,?,?,'agent_decided',?,'pending',?)",
+    ).bind(&base).bind(session).bind(root).bind(notice)
+        .bind(at_ms.saturating_add(999).div_euclid(1000)).bind(now_secs())
+        .execute(pool).await?;
+    Ok(base)
 }
 
 /// R2：创建唤醒。时限、提示文本、上限都在落库前校验，因此被拒时不留任何行。
@@ -3429,34 +3381,6 @@ mod tests {
         assert_eq!(drain_pending_wakes(&reopened, sink(&Arc::new(Recorder::default()))).await, 0);
         reopened.close().await;
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[tokio::test]
-    async fn m287_model_wake_uses_real_persisted_earliest_recovery() {
-        let pool = memory_pool().await;
-        super::super::usage_windows::model_wait::ensure(&pool).await.unwrap();
-        sqlx::query(
-            "INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,attempts,updated_at)
-             VALUES ('m287-wake','真实路由数据',5000,1,1)",
-        ).execute(&pool).await.unwrap();
-
-        persist_model_wakeup(&pool, "m287-wake", "root", 1000, "caller too early")
-            .await.unwrap();
-        let early: i64 = sqlx::query_scalar(
-            "SELECT next_at FROM wakeup_schedules WHERE session_id='m287-wake' AND status='pending'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!(early, 5, "wake seconds must come from durable resume_at_ms");
-
-        persist_model_wakeup(&pool, "m287-wake", "root", 9000, "caller stale late")
-            .await.unwrap();
-        let late: i64 = sqlx::query_scalar(
-            "SELECT next_at FROM wakeup_schedules WHERE session_id='m287-wake' AND status='pending'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!(late, 5, "a stale later caller value must not delay earliest recovery");
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m287-wake' AND status='pending'",
-        ).fetch_one(&pool).await.unwrap();
-        assert_eq!(pending, 1);
     }
 
     #[tokio::test]
