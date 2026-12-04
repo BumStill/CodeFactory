@@ -430,12 +430,23 @@ pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeilin
         }
         tx.commit().await?;
     }
-    let mut metadata = json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps});
+    finish_result(result, ctx, json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps}), chrono::Utc::now().timestamp()).await
+}
+
+pub(in crate::tools) async fn finish_result(result: Result<Value, String>, ctx: &ExecCtx, mut metadata: Value, now: i64) -> crate::errors::Result<ToolOutput> {
     let output = match result {
         Ok(value) => {
             metadata["delivery"] = value.clone();
             if value["state"] == "waiting" { ToolOutput::waiting(value.to_string()) }
             else { ToolOutput::ok(value.to_string()) }
+        }
+        Err(error) if delivery::remote_error_is_rate_limited(&error) => {
+            let resume_at = crate::util::github_cli::delivery_resume_at(now)
+                .unwrap_or_else(|| now.saturating_add(300));
+            let waiting = super::delivery::wait_for_github_quota(ctx, now, resume_at).await?;
+            metadata["quota_wait"] = json!({"resume_at": resume_at});
+            tracing::info!(session_id=?ctx.session_id, evidence=%metadata, "thin_delivery deferred by GitHub");
+            return Ok(waiting);
         }
         Err(error) => { metadata["error"] = json!(error); ToolOutput::err(error) }
     };

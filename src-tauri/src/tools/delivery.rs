@@ -142,7 +142,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     }
 }
 
-async fn wait_for_github_quota(ctx: &ExecCtx, now: i64, resume_at: i64) -> Result<ToolOutput> {
+pub(super) async fn wait_for_github_quota(ctx: &ExecCtx, now: i64, resume_at: i64) -> Result<ToolOutput> {
     let (Some(db), Some(session)) = (&ctx.db, &ctx.session_id) else {
         return Ok(ToolOutput::waiting("GitHub 剩余额度不足，交付暂缓，额度重置后可继续。"));
     };
@@ -5421,6 +5421,21 @@ mod tests {
         let output = tool_output_for_outcome(&zero_delay_wait);
         assert_eq!(output.status, ToolExecutionStatus::Error);
         assert!(output.is_error);
+    }
+
+    #[tokio::test]
+    async fn m315b_thin_midflight_rate_limit_waits_without_reporting_failure() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        let mut ctx = ExecCtx::new(std::path::PathBuf::from("."), Some(db.clone()));
+        ctx.session_id = Some("synthetic-midflight".into());
+        let output = super::super::delivery_thin::finish_result(
+            Err("HTTP 429: API rate limit exceeded".into()), &ctx, json!({"gh_calls": 2}), 100,
+        ).await.unwrap();
+        assert_eq!(output.status, ToolExecutionStatus::Waiting);
+        let next: i64 = sqlx::query_scalar("SELECT next_at FROM wakeup_schedules WHERE session_id='synthetic-midflight' AND status='pending'")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(next, 400);
     }
 
     #[tokio::test]

@@ -1856,7 +1856,7 @@ fn retry_delivery_network<T>(step: &str, mut operation: impl FnMut() -> Result<T
 /// M114/R6: is this failure the shared GitHub quota rather than a transient
 /// network error? Kept separate from [`remote_error_is_retryable`] (which still
 /// classifies it as retryable) because the retry must be delayed, not immediate.
-fn remote_error_is_rate_limited(detail: &str) -> bool {
+pub(crate) fn remote_error_is_rate_limited(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     lower.contains("rate limit") || lower.contains("429")
 }
