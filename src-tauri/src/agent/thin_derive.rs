@@ -517,11 +517,11 @@ pub(crate) async fn retire_ownerless_repair_timers(db: &SqlitePool) -> sqlx::Res
                 (SELECT task.id FROM background_tasks task WHERE task.session_id=state.session_id AND task.wake_state='pending' ORDER BY task.id LIMIT 1)
            FROM thin_session_state state LEFT JOIN thin_delivery_refs pr ON pr.session_id=state.session_id AND pr.pr_number>0
           WHERE state.state='waiting_wake'
-            AND EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=state.session_id AND wake.status='pending' AND wake.source='agent_decided' AND (wake.id LIKE 'thin-source-repair-%' OR wake.id LIKE 'wk-%' OR wake.id LIKE 'thin-continue-%' OR wake.id LIKE 'local-store-retry-%'))",
+            AND EXISTS (SELECT 1 FROM wakeup_schedules wake WHERE wake.session_id=state.session_id AND wake.status='pending' AND wake.source='agent_decided')",
     ).fetch_all(&mut *tx).await?;
     let mut handoffs = Vec::new();
     for (session, what, pr, ceiling, task) in rows {
-        sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending' AND source='agent_decided' AND (id LIKE 'thin-source-repair-%' OR id LIKE 'wk-%' OR id LIKE 'thin-continue-%' OR id LIKE 'local-store-retry-%')")
+        sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending' AND source='agent_decided'")
             .bind(&session).execute(&mut *tx).await?;
         let source = if let (Some(number), Some(ceiling)) = (pr, ceiling) {
             sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO NOTHING")
@@ -3065,7 +3065,7 @@ mod tests {
             .execute(&db).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m314-pr','synthetic','/synthetic','model',1,1,'thin')")
             .execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('wk-m314-agent','m314','等本地构建','agent_decided',1,'pending',1),('wk-m314-reminder','m314','用户提醒','user_requested',1,'pending',1)")
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('wk-m314-agent','m314','等本地构建','agent_decided',1,'pending',1),('wk-m314-reminder','m314','用户提醒','user_requested',1,'pending',1),('unknown-m314-agent','m314','旧版未知自动计划','agent_decided',1,'pending',1)")
             .execute(&db).await.unwrap();
         m197_wait("m314-pr", &db, "PR #314").await;
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('m314-pr','synthetic',314,'PrOnly')").execute(&db).await.unwrap();
@@ -3086,6 +3086,8 @@ mod tests {
         assert_eq!(status, "cancelled");
         let rows: Vec<(String, String)> = sqlx::query_as("SELECT id,status FROM wakeup_schedules WHERE id IN ('wk-m314-agent','wk-m314-reminder') ORDER BY id").fetch_all(&db).await.unwrap();
         assert_eq!(rows, vec![("wk-m314-agent".into(), "cancelled".into()), ("wk-m314-reminder".into(), "pending".into())]);
+        let unknown: String = sqlx::query_scalar("SELECT status FROM wakeup_schedules WHERE id='unknown-m314-agent'").fetch_one(&db).await.unwrap();
+        assert_eq!(unknown, "cancelled", "an unknown legacy timer cannot own a wait");
         let refreshed = refresh(&db, "m314").await.unwrap();
         assert_eq!(refreshed.state, SessionState::WaitingUser, "{refreshed:?}");
         assert!(refreshed.question.unwrap().contains("本地构建环境恢复"));
