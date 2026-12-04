@@ -1208,7 +1208,16 @@ pub(crate) async fn persist_model_wakeup(
 }
 
 /// R2：创建唤醒。时限、提示文本、上限都在落库前校验，因此被拒时不留任何行。
-pub async fn schedule_wakeup_at(
+#[cfg(test)]
+pub(super) async fn schedule_wakeup_at(
+    pool: &SqlitePool,
+    request: WakeupRequest,
+    now: i64,
+) -> Result<WakeupSchedule, String> {
+    insert_wakeup_at(pool, request, now).await
+}
+
+async fn insert_wakeup_at(
     pool: &SqlitePool,
     request: WakeupRequest,
     now: i64,
@@ -1295,7 +1304,10 @@ pub async fn schedule_wakeup(
     pool: &SqlitePool,
     request: WakeupRequest,
 ) -> Result<WakeupSchedule, String> {
-    schedule_wakeup_at(pool, request, now_secs()).await
+    if request.source != TaskSource::UserRequested {
+        return Err("定时调度仅支持用户明确请求的提醒。".into());
+    }
+    insert_wakeup_at(pool, request, now_secs()).await
 }
 
 pub async fn list_wakeups(
@@ -3147,6 +3159,18 @@ mod tests {
             m310b_due(&pool, &format!("thin-source-repair-file-{i}"), at).await;
             assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), at).await, usize::from(i < 6), "attempt {i}");
         }
+    }
+
+    #[tokio::test]
+    async fn m314_scheduler_rejects_non_user_timer_sources() {
+        let pool = memory_pool().await;
+        for source in [TaskSource::AgentDecided, TaskSource::PrEvent] {
+            assert!(schedule_wakeup(&pool, WakeupRequest {
+                source,
+                ..wakeup_request("s1", "synthetic", None)
+            }).await.is_err());
+        }
+        assert!(list_wakeups(&pool, "s1").await.unwrap().is_empty());
     }
 
     #[tokio::test]

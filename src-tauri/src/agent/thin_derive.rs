@@ -3909,13 +3909,9 @@ mod tests {
     #[tokio::test]
     async fn m168_pending_wake_without_executor_is_not_running() {
         let db = fixture().await;
-        super::super::background_tasks::schedule_wakeup(&db,
-            super::super::background_tasks::WakeupRequest {
-                session_id: "derive".into(), root_turn_id: None, prompt: "synthetic".into(),
-                source: super::super::background_tasks::TaskSource::AgentDecided,
-                after_sec: Some(60), every_sec: None,
-            }).await.unwrap();
-        sqlx::query("UPDATE wakeup_schedules SET next_at=1").execute(&db).await.unwrap();
+        super::super::background_tasks::ensure_wake_schema(&db).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('legacy-m168','derive','synthetic','agent_decided',1,'pending',1)")
+            .execute(&db).await.unwrap();
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m168-user','derive','user','synthetic',1)")
             .execute(&db).await.unwrap();
         let state = derive_state(&db, "derive").await.unwrap();
