@@ -42,6 +42,7 @@ async fn manual_arm_removal(ctx: &ExecCtx, pr: &Value) -> crate::errors::Result<
     // The label snapshot alone cannot distinguish a human from the assistant
     // using the same gh credentials. Require a timeline event and local audit.
     let endpoint = format!("repos/{{owner}}/{{repo}}/issues/{number}/events?per_page=100");
+    crate::util::github_cli::admit("thin_arm_audit", true).map_err(crate::errors::AppError::ToolArgument)?;
     let raw = crate::agent::delivery::bounded_delivery_output(
         crate::agent::delivery::dev_command_in("gh", &ctx.cwd).current_dir(&ctx.cwd)
             .args(["api", "--paginate", "--slurp", &endpoint]),
@@ -83,6 +84,7 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
         Ok(branch) if !branch.trim().is_empty() => branch,
         _ => return Ok((guarded, false)),
     };
+    crate::util::github_cli::admit("thin_arm_guard", true).map_err(crate::errors::AppError::ToolArgument)?;
     let raw = match crate::agent::delivery::bounded_delivery_output(
         crate::agent::delivery::dev_command_in("gh", &ctx.cwd).current_dir(&ctx.cwd).args([
             "pr", "list", "--head", &branch, "--state", "open", "--json",
