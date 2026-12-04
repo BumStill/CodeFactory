@@ -1,0 +1,133 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>变更驱动</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.cols{display:grid;grid-template-columns:400px 1fr;gap:18px;align-items:start}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.msgs{padding:12px;display:flex;flex-direction:column;gap:10px}
+.m{display:flex;gap:8px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 11px;font-size:12.5px;max-width:320px}
+.me{flex-direction:row-reverse}.me .bub{background:#3E68F0;color:#fff;border-radius:12px 4px 12px 12px}
+.pc{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;width:320px}
+.pc .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:9px 12px;display:flex;align-items:center;gap:6px}
+.pc .bd{padding:9px 12px;display:flex;flex-direction:column;gap:5px;font-size:12px}
+.pc .ft{border-top:1px solid var(--line2);padding:8px 12px;display:flex;gap:6px;flex-wrap:wrap}
+.mail{padding:12px 14px;font-size:12.5px;line-height:1.7}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.pg{display:grid;grid-template-columns:1fr 400px}
+.rec{padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+.flow{display:flex;align-items:center;gap:0}
+.fs{display:flex;align-items:center;gap:6px;white-space:nowrap;font-size:12px;color:var(--muted)}
+.fs .c{width:20px;height:20px;border-radius:50%;border:2px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;background:#fff}
+.fs.done{color:var(--ink)}.fs.done .c{background:var(--ok);border-color:var(--ok);color:#fff}
+.fs.cur{color:#B54708;font-weight:600}.fs.cur .c{border-color:var(--warn);color:var(--warn)}
+.fl{flex:1;height:2px;background:var(--line);margin:0 8px;min-width:16px}.fl.done{background:var(--ok)}
+.fld{display:grid;grid-template-columns:84px 1fr;row-gap:8px;column-gap:10px;font-size:12.5px}
+.fld>span:nth-child(odd){color:var(--muted)}
+.vt{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line2);font-size:12.5px}
+.pp{padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.dim{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.dim div{border:1px solid var(--line);border-radius:8px;padding:6px 7px;font-size:10.5px;color:var(--muted)}
+.dim b{display:block;font-size:13px;color:var(--ink);white-space:nowrap}
+table.o{width:100%;border-collapse:collapse;font-size:12px}
+.o th{text-align:left;font-size:11px;color:var(--muted);font-weight:600;padding:6px;background:#F9FAFB;border-bottom:1px solid var(--line)}
+.o td{padding:7px 6px;border-bottom:1px solid var(--line2)}
+.o tr.r td{background:#F5F8FF}
+.fx{font-size:12px;padding:3px 0;display:flex;gap:6px}
+.ext{border:1px dashed #B9A8FF;background:#FAF8FF;border-radius:12px;padding:10px 14px}
+.ext .eg{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}
+.ext .eg div{font-size:11px;color:var(--muted)}
+.ext .eg b{display:block;font-size:13.5px;color:var(--ink);margin-top:2px;white-space:nowrap}
+</style></head><body>
+<div class="shot-title"><b>原型 10 · 项目变更驱动</b>PDH 从邮件里识别变更、在 IM 里澄清、在 PPM 里起草变更单并附影响分析；评审走 PPM 原有的变更流程，PDH 负责催表态，批准后同步下游</div>
+<div class="cols">
+ <div class="col g12">
+  <div>
+   <div class="lab"><span class="chan">邮件</span>刘洋 → 张伟（抄送 PDH）· 12/02 16:40</div>
+   <div class="win"><div class="mail"><b>主题：</b>混合支付能不能这期做？<br>张伟你好，市场反馈用户希望<span style="background:#FFF3C4">积分不够时可以补现金一起付</span>，竞品已经上了。<span style="background:#FFF3C4">这个能不能这期一起做？</span>双 12 前上最好。</div></div>
+  </div>
+  <div>
+   <div class="lab"><span class="chan">IM 私聊</span>PDH → 张伟 · 16:42</div>
+   <div class="win"><div class="msgs">
+    <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+     <div class="pc"><div class="hd"><b class="grow">这封邮件像是范围变更</b><span class="tag t-gray">不在基线 v3</span></div>
+      <div class="bd"><span>刘洋提出“积分 + 现金混合支付”，涉及支付和财务对账。要我先向刘洋澄清需求，然后在 PPM 起草变更单并附上影响分析吗？</span></div>
+      <div class="ft"><span class="btn p" style="height:26px">好，起草</span><span class="btn" style="height:26px">不是变更</span><span class="btn ghost" style="height:26px">我自己回</span></div></div></div>
+    <div class="m me"><div class="av" style="background:#0BA5EC;width:26px;height:26px">张</div><div class="bub">好，起草</div></div>
+   </div></div>
+  </div>
+  <div>
+   <div class="lab"><span class="chan">IM 私聊</span>PDH → 刘洋 · 澄清与催表态</div>
+   <div class="win"><div class="msgs">
+    <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div><div class="bub">为准确评估混合支付，想跟您确认 3 点：①现金部分走原支付渠道？②需要支持退款拆分吗？③双 12 是硬性要求吗？</div></div>
+    <div class="m me"><div class="av" style="background:#12B76A;width:26px;height:26px">刘</div><div class="bub">①是 ②不用 ③不是硬性</div></div>
+    <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+     <div class="pc"><div class="hd"><b class="grow">CR-007 等你表态</b><span class="tag t-warn">评审中</span></div>
+      <div class="bd"><span>推荐 <b>B：放到二期首项</b>。本期 12/20 不受影响，可以多拿 ¥11.1 万收益；混合支付的转化假设二期先灰度验证。张伟、周倩已同意。</span></div>
+      <div class="ft"><span class="btn p" style="height:26px">同意 B</span><span class="btn" style="height:26px">选 A / C</span><span class="btn ghost" style="height:26px">在 PPM 打开</span></div></div></div>
+   </div></div>
+  </div>
+ </div>
+ <div>
+  <div class="lab"><span class="chan" style="background:#14213D">PPM</span>变更管理 › CR-007 · 右侧为 PDH 面板</div>
+  <div class="app">
+   <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span>计划</span><span>风险</span><span class="on">变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab">✦ PDH 数字人</span></div></div>
+   <div class="pg">
+    <div class="rec">
+     <div class="row g8"><span class="xs muted">变更管理 /</span><b class="lg">CR-007 增加“积分 + 现金混合支付”</b></div>
+     <div class="row g6"><span class="native">PPM 原生变更流程</span><span class="pdhmark">PDH 起草 · 刘洋确认为申请人</span></div>
+     <div class="card" style="padding:12px 14px"><div class="flow">
+      <div class="fs done"><span class="c">✓</span>提交</div><div class="fl done"></div>
+      <div class="fs done"><span class="c">✓</span>影响评估</div><div class="fl done"></div>
+      <div class="fs cur"><span class="c">3</span>CCB 评审</div><div class="fl"></div>
+      <div class="fs"><span class="c">4</span>批准</div><div class="fl"></div>
+      <div class="fs"><span class="c">5</span>实施</div><div class="fl"></div>
+      <div class="fs"><span class="c">6</span>关闭</div></div></div>
+     <div class="card" style="padding:14px"><div class="fld">
+      <span>申请人</span><span>刘洋（业务负责人）</span>
+      <span>变更类型</span><span>范围 · 新增功能</span>
+      <span>描述</span><span>积分不足时支持“积分 + 现金”混合支付；现金走原支付渠道；不支持退款拆分 <span class="pdhmark">来自澄清</span></span>
+      <span>原始依据</span><span><span class="src">邮件 12/02 16:40</span> <span class="src">IM 澄清记录</span></span>
+      <span>影响评估</span><span>见附件“影响分析 v1” <span class="pdhmark">PDH 生成</span>　评估人：张伟（已复核）</span>
+     </div></div>
+     <div class="ext">
+      <div class="row g6"><b class="sm grow">PDH 扩展字段</b><span class="pdhmark">由 PDH 写入 · 只读 · 12/02 18:05 更新</span></div>
+      <div class="eg"><div>价值影响<b style="color:var(--ok)">+¥45 万/年</b>基于假设 H-6，待验证</div><div>进度影响<b style="color:var(--bad)">+13 天</b>若纳入本期</div><div>推荐方案<b>B · WSJF 8.2</b>二期首项</div><div>PDH 置信度<b>0.64</b>转化假设未验证</div></div>
+     </div>
+     <div class="card" style="padding:12px 14px">
+      <div class="row g6" style="margin-bottom:4px"><b class="sm grow">CCB 评审</b><span class="native">PPM 原生</span></div>
+      <div class="vt"><div class="av" style="background:#0BA5EC;width:24px;height:24px">张</div><span class="grow">张伟 · 项目经理</span><span class="tag t-ok">同意 B</span></div>
+      <div class="vt"><div class="av" style="background:#7A5AF8;width:24px;height:24px">周</div><span class="grow">周倩 · 财务</span><span class="tag t-ok">同意（附条件：对账规则先确认）</span></div>
+      <div class="vt" style="border:none"><div class="av" style="background:#12B76A;width:24px;height:24px">刘</div><span class="grow">刘洋 · 业务负责人</span><span class="tag t-warn">待表态</span><span class="pdhmark">PDH 已私聊提醒</span></div>
+     </div>
+    </div>
+    <div class="pdh-panel">
+     <div class="ph"><div class="pdh-av" style="width:24px;height:24px;font-size:11px">P</div><b class="grow">PDH · 影响分析</b><span class="tag t-gray">依赖图 · 速率 · 价值树</span></div>
+     <div class="pp">
+      <div class="dim"><div>范围<b>+5 故事</b></div><div>进度<b style="color:var(--bad)">+13 天</b></div><div>成本<b>+¥8.6万</b></div><div>价值<b style="color:var(--ok)">+¥45万/年</b></div><div>风险<b style="color:#B54708">+2</b></div></div>
+      <table class="o"><tr><th>方案</th><th>上线 P85</th><th>今年收益</th><th>WSJF</th></tr>
+       <tr class="r"><td><b>B 二期首项</b> <span class="tag t-pri">推荐</span></td><td>12/20</td><td>不受损</td><td><b>8.2</b></td></tr>
+       <tr><td><b>A 纳入本期</b></td><td style="color:var(--bad)">01/02</td><td style="color:var(--bad)">−¥11.1 万</td><td>4.1</td></tr>
+       <tr><td><b>C 本期最小版</b></td><td>12/26</td><td>−¥5.1 万</td><td>6.0</td></tr></table>
+      <div class="xs muted">“价值 +¥45 万/年”基于转化 +2.5% 的假设，尚未验证，已登记为 H-6</div>
+      <div class="card" style="padding:10px 12px;background:#FCFCFD"><b class="sm">批准后 PDH 将同步</b>
+       <div class="fx"><span class="tag t-gray">PPM 计划</span><span>二期 Backlog 置顶 5 个故事，重算预测</span></div>
+       <div class="fx"><span class="tag t-gray">PPM 基线</span><span>范围说明书 v4（需 PM 确认）</span></div>
+       <div class="fx"><span class="tag t-gray">价值树</span><span>新增“混合支付转化”收益节点</span></div>
+       <div class="fx"><span class="tag t-gray">IM / 邮件</span><span>群内通知；回复刘洋原邮件</span></div>
+       <div class="fx"><span class="tag t-gray">记忆</span><span>决策 D-050，关联 D-048</span></div></div>
+      <div class="row g6"><span class="btn" style="height:26px">问 PDH</span><span class="btn" style="height:26px">换个情景推演</span></div>
+     </div>
+    </div>
+   </div>
+  </div>
+ </div>
+</div>
+<div class="pin" style="left:12px;top:110px">1</div>
+<div class="pin" style="left:12px;top:250px">2</div>
+<div class="pin" style="left:12px;top:520px">3</div>
+<div class="pin" style="left:431px;top:150px">4</div>
+<div class="pin" style="left:431px;top:600px">5</div><div class="pin" style="left:431px;top:482px">7</div>
+<div class="pin" style="left:1410px;top:150px">6</div>
+<div class="legend"><span><i>1</i>从邮件识别“范围外”需求</span><span><i>2</i>先问 PM 要不要立变更，不擅自起单</span><span><i>3</i>在 IM 里向申请人澄清、向评审人催表态，并附要点</span><span><i>4</i>变更单与 CCB 流程是 PPM 原有的，PDH 负责起草并标注来源</span><span><i>5</i>投票在 PPM 中进行，PDH 只提醒，不代投</span><span><i>6</i>PDH 面板提供影响分析、方案对比，以及批准后会同步的内容</span><span><i>7</i>PDH 扩展字段把价值影响、推荐方案写在 PPM 变更单上，CCB 成员不用跳转</span></div>
+</body></html>

@@ -1,0 +1,79 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>需求排期</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.pg{display:grid;grid-template-columns:1fr 400px}
+.rec{padding:16px 18px;display:flex;flex-direction:column;gap:12px;position:relative}
+table.t{width:100%;border-collapse:collapse;font-size:12.5px}
+.t th{text-align:left;font-size:11.5px;color:var(--muted);font-weight:600;padding:7px 8px;background:#F9FAFB;border-bottom:1px solid var(--line);white-space:nowrap}
+.t th.x{background:#F6F3FF;color:var(--ai)}
+.t td{padding:8px;border-bottom:1px solid var(--line2);vertical-align:top}
+.t td.x{background:#FCFBFF}
+.t tr.cut td{border-top:2px dashed #FDB022}
+.id{font-size:11px;color:var(--muted)}
+.pp{padding:12px 14px;display:flex;flex-direction:column;gap:12px;position:relative}
+.stages{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.stg{border:1px solid var(--line);border-radius:8px;padding:7px 8px;font-size:11px;color:var(--muted);background:#fff}
+.stg b{display:block;font-size:13.5px;color:var(--ink);margin:1px 0}
+.stg.k{border-color:#FDB022;background:#FFFAEB}
+.stg.k b{color:#B54708}
+.cap{display:flex;align-items:center;gap:8px;font-size:11.5px}
+.cap .bar{flex:1}
+table.o{width:100%;border-collapse:collapse;font-size:12px}
+.o th{text-align:left;font-size:11px;color:var(--muted);font-weight:600;padding:5px 6px;border-bottom:1px solid var(--line)}
+.o td{padding:7px 6px;border-bottom:1px solid var(--line2);vertical-align:top}
+.o tr.r td{background:#F5F8FF}
+.below{display:grid;grid-template-columns:1fr 1fr;gap:18px;margin-top:18px}
+.wrap{position:relative}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line);position:relative}
+.msgs{padding:12px;display:flex;flex-direction:column;gap:10px}
+.m{display:flex;gap:8px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 11px;font-size:12.5px;max-width:560px}
+.me{flex-direction:row-reverse}.me .bub{background:#3E68F0;color:#fff;border-radius:12px 4px 12px 12px}
+.pc{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;width:560px}
+.pc .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:9px 12px;display:flex;align-items:center;gap:6px}
+.pc .bd{padding:9px 12px;display:flex;flex-direction:column;gap:6px;font-size:12px}
+.pc .ft{border-top:1px solid var(--line2);padding:8px 12px;display:flex;gap:6px;flex-wrap:wrap}
+.li{display:flex;gap:6px;align-items:flex-start}
+.li i{font-style:normal;color:var(--muted);flex:none}
+.cal{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;font-size:11px}
+.cal div{border:1px solid var(--line);border-radius:8px;padding:6px 8px;color:var(--muted)}
+.cal b{display:block;font-size:13px;color:var(--ink)}
+</style></head><body style="width:1440px">
+<div class="shot-title"><b>原型 12b · 需求开发排期 · IM</b>排期会前私聊推送草案；一周后在研发群里用实际进度校准</div>
+<div style="display:flex;gap:18px;align-items:flex-start"><div style="position: relative; width: 687px; flex: 0 0 auto;">
+  <div class="lab"><span class="chan">IM 私聊</span>PDH → 项目经理张伟 · 12/04 08:35</div>
+  <div class="wrap"><div class="win"><div class="msgs">
+   <div class="m"><div class="pdh-av">P</div><div class="col g6">
+    <div class="bub">今天 14:00 排期会。v2.1 的排期草案已放在 PPM 计划页，有一点要提前说：按团队估算排 5 项，按期概率只有 31%。原因不在编码，在评审。</div>
+    <div class="pc"><div class="hd"><b class="sm grow">v2.1 排期草案 · 要点</b><span class="tag t-ai">草案 · 未改计划</span></div>
+     <div class="bd">
+      <div class="li"><i>1</i><span>REQ-202 缺验收标准，且是测试覆盖 18% 的遗留模块，AI 辅助帮助有限，P85 要 27 天。建议先和刘洋把验收标准补齐，移到 v2.2。</span></div>
+      <div class="li"><i>2</i><span>近 6 周 MR 多了 41%，评审还是 3 个人，等待中位数从 1.2 天涨到 3.4 天。不处理评审，排进去的需求会在评审上排队。</span></div>
+      <div class="li"><i>3</i><span>方案 B：排 4 项 + 3 条评审措施，P85 01/13，按期概率 82%。</span></div>
+     </div>
+     <div class="ft"><span class="btn p" style="height:26px">在 PPM 打开</span><span class="btn" style="height:26px">把要点放进会议议程</span><span class="btn" style="height:26px">约刘洋补验收标准</span></div></div>
+   </div></div>
+   <div class="m me"><div class="av" style="background:#0BA5EC">张</div><div class="bub">按 B 准备，会上我来讲。评审措施你先问下陈工意见。</div></div>
+  </div></div><div class="pin" style="left:-10px;top:14px">1</div></div>
+ </div>
+<div style="position: relative; width: 687px; flex: 0 0 auto;">
+  <div class="lab"><span class="chan">IM 群聊</span>星河 · 研发组 · 12/11 周五 · 一周后校准</div>
+  <div class="wrap"><div class="win"><div class="msgs">
+   <div class="m"><div class="pdh-av">P</div><div class="col g6">
+    <div class="bub">@陈磊 v2.1 第一周校准：</div>
+    <div class="pc"><div class="hd"><b class="sm grow">周校准 · v2.1</b><span class="tag t-ok">P85 01/12 · 按期 85%</span></div>
+     <div class="bd">
+      <div class="li"><i>·</i><span>评审等待中位数 3.4 → 1.9 天；拆分后的 MR 平均 310 行</span></div>
+      <div class="li"><i>·</i><span>REQ-203 已合并，实际 4 天，落在 P50 和 P85 之间</span></div>
+      <div class="li"><i>·</i><span>MR-347（1,180 行）等待评审 2.5 天，建议拆成接口层和规则层两个 MR</span></div>
+      <div class="li"><i>·</i><span>REQ-202 验收标准已补齐，就绪度转为“就绪”，可进入 v2.2 首批</span></div>
+     </div>
+     <div class="ft"><span class="btn p" style="height:26px">打开 MR-347</span><span class="btn" style="height:26px">查看预测与实际对比</span></div></div>
+   </div></div>
+   <div class="m me"><div class="av" style="background:#F79009">陈</div><div class="bub">MR-347 下午拆。</div></div>
+  </div></div><div class="pin" style="left:-10px;top:14px">2</div></div>
+ </div></div>
+<div class="legend"><span><i>1</i>排期会前主动推送草案，只给建议，不改计划</span><span><i>2</i>每周用实际结果校准预测，并针对约束主动提醒</span></div>
+</body></html>

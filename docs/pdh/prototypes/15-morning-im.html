@@ -1,0 +1,95 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>晨间待办与项目脉搏</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.stage{display:flex;gap:24px;align-items:flex-start}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.phone{width:380px;height:700px;border-radius:44px;background:#0B0F17;padding:12px;box-shadow:0 18px 50px rgba(16,24,40,.25)}
+.scr{width:100%;height:100%;border-radius:34px;background:#F4F5F7;overflow:hidden;display:flex;flex-direction:column}
+.sb{height:44px;display:flex;align-items:center;justify-content:space-between;padding:0 26px;font-size:13px;font-weight:600}
+.nav{height:52px;display:flex;align-items:center;gap:10px;padding:0 16px;background:#fff;border-bottom:1px solid var(--line)}
+.body{flex:1;padding:14px 12px;display:flex;flex-direction:column;gap:12px;overflow:hidden}
+.m{display:flex;gap:8px;align-items:flex-start}
+.m.me{flex-direction:row-reverse}
+.bub{background:#fff;border-radius:4px 14px 14px 14px;padding:9px 12px;font-size:13px;max-width:270px}
+.me .bub{background:#3E68F0;color:#fff;border-radius:14px 4px 14px 14px}
+.card{border-radius:14px;overflow:hidden;width:296px;background:#fff;border:1px solid #E1E6F5}
+.card .hd{padding:10px 12px;background:linear-gradient(90deg,#EEF3FF,#F4F0FF);display:flex;align-items:center;gap:6px}
+.card .bd{padding:10px 12px;display:flex;flex-direction:column;gap:8px;font-size:12.5px}
+.card .ft{display:flex;gap:6px;padding:10px 12px;border-top:1px solid var(--line2);flex-wrap:wrap}
+.it{display:flex;gap:8px;align-items:flex-start}
+.it .n{width:18px;height:18px;border-radius:50%;background:var(--pri-50);color:var(--pri);font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;flex:none;margin-top:1px}
+.time{align-self:center;font-size:11px;color:var(--faint)}
+.input{height:56px;background:#fff;border-top:1px solid var(--line);display:flex;align-items:center;padding:0 16px;color:var(--faint);font-size:13px}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.msgs{padding:14px;display:flex;flex-direction:column;gap:12px}
+.gb{background:#F5F3FF;border-radius:4px 12px 12px 12px;padding:10px 12px;font-size:12.5px;display:flex;flex-direction:column;gap:8px;width:520px}
+.kp{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.kp div{background:#fff;border-radius:8px;padding:6px 8px;font-size:11px;color:var(--muted)}
+.kp b{display:block;font-size:14px;color:var(--ink);margin-top:1px}
+.wrap{position:relative}
+.cap{text-align:center;margin-top:10px;font-size:13px;color:#475467}
+</style></head><body>
+<div class="shot-title"><b>原型 15 · 晨间待办与项目脉搏 · IM</b>每个工作日早上：个人待办发私聊，项目简报发群里；每人每天的主动消息有上限</div>
+<div class="stage">
+ <div>
+  <div class="lab"><span class="chan">IM 私聊</span>PDH → 成员李娜</div>
+  <div class="wrap"><div class="phone"><div class="scr">
+   <div class="sb"><span>8:45</span><span>●●● 5G</span></div>
+   <div class="nav"><span class="faint">‹</span><div class="pdh-av" style="width:28px;height:28px">P</div><div class="col"><span class="b">PDH · 项目数字人</span><span class="xs muted">星河会员中台 2.0</span></div></div>
+   <div class="body">
+    <span class="time">12/03 周四 08:45</span>
+    <div class="m"><div class="pdh-av" style="width:28px;height:28px">P</div>
+     <div class="card">
+      <div class="hd"><span class="b grow">早上好，今天 3 件事</span><span class="tag t-ai">AI</span></div>
+      <div class="bd">
+       <div class="it"><span class="n">1</span><div class="col"><b>A-112 Mock 联调 · 今天 18:00 到期</b><span class="xs muted">CodeHub 显示已完成约 80%；王磊昨晚已确认字段</span></div></div>
+       <div class="it"><span class="n">2</span><div class="col"><b>合并请求 !482 等你评审 2 天</b><span class="xs muted">孙杰的对账补偿改动，阻塞 A-118</span></div></div>
+       <div class="it"><span class="n">3</span><div class="col"><b>明天排期会：你负责的 2 个需求缺验收标准</b><span class="xs muted">补齐后才能进入 v2.1 排期</span></div></div>
+       <span class="xs muted">昨天的变化：A-113 接口文档已更新 <span class="src">CodeHub</span></span>
+      </div>
+      <div class="ft"><span class="btn p">都能按时</span><span class="btn">有问题</span><span class="btn ghost">稍后提醒</span></div>
+     </div></div>
+    <div class="m me"><div class="av" style="background:#F79009;width:28px;height:28px">李</div><div class="bub">都能按时，!482 上午看</div></div>
+    <div class="m"><div class="pdh-av" style="width:28px;height:28px">P</div><div class="bub">好的，已在 PPM 更新状态，不用再在站会上重复说。<span class="xs" style="display:block;margin-top:6px;color:var(--muted)">今日对你的主动消息 1/3</span></div></div>
+   </div>
+   <div class="input">发消息…</div>
+  </div></div><div class="pin" style="left:-11px;top:120px">1</div><div class="pin" style="left:-11px;top:520px">2</div></div>
+ </div>
+ <div>
+  <div class="lab"><span class="chan">IM 私聊</span>PDH → 项目经理张伟</div>
+  <div class="wrap"><div class="phone"><div class="scr">
+   <div class="sb"><span>8:40</span><span>●●● 5G</span></div>
+   <div class="nav"><span class="faint">‹</span><div class="pdh-av" style="width:28px;height:28px">P</div><div class="col"><span class="b">PDH · 项目数字人</span><span class="xs muted">星河会员中台 2.0</span></div></div>
+   <div class="body">
+    <span class="time">12/03 周四 08:40</span>
+    <div class="m"><div class="pdh-av" style="width:28px;height:28px">P</div>
+     <div class="card">
+      <div class="hd"><span class="b grow">今天需要你的 2 件事</span><span class="tag t-ai">AI</span></div>
+      <div class="bd">
+       <div class="it"><span class="n">1</span><div class="col"><b>确认 v2.1 排期草案</b><span class="xs muted">明天排期会前；草案已写入 PPM，仅为提案</span></div></div>
+       <div class="it"><span class="n">2</span><div class="col"><b>R-021 覆盖率 76%，按趋势 12/09 达标</b><span class="xs muted">无需动作，周五前低于 78% 会再提醒</span></div></div>
+       <div class="divider"></div>
+       <span class="xs muted">团队今天到期的承诺 4 项，3 项已确认能按时；!482 评审已提醒李娜</span>
+      </div>
+      <div class="ft"><span class="btn p">看排期草案</span><span class="btn">打开驾驶舱</span></div>
+     </div></div>
+   </div>
+   <div class="input">发消息…</div>
+  </div></div><div class="pin" style="left:-11px;top:120px">3</div></div>
+ </div>
+ <div style="flex:1">
+  <div class="lab"><span class="chan">IM 项目群</span>星河会员中台 2.0 · 12/03 09:00</div>
+  <div class="wrap"><div class="win"><div class="msgs">
+   <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+    <div class="gb">
+     <div class="row"><b class="grow">项目脉搏 · 12/03 周四</b><span class="tag t-warn">关注</span></div>
+     <div class="kp"><div>上线日 P50 / P85<b>12/16 · 12/19</b></div><div>昨天完成<b>3 项</b></div><div>合并请求<b>7 个</b></div><div>评审等待中位数<b>1.8 天 ↑</b></div></div>
+     <div class="col g4"><b>今天</b><span>· 14:00 灰度方案过会（议程已发）</span><span>· A-112 Mock 联调今天收尾</span><span>· R-021 覆盖率 76%，距门禁还差 4 个点</span></div>
+     <div class="col g4"><b>需要留意</b><span>· 评审等待连续 3 天变长，明天排期会上讨论</span></div>
+     <span class="xs muted">群里只讲事，不点名；个人事项已分别私聊</span>
+    </div></div>
+  </div></div><div class="pin" style="left:-11px;top:14px">4</div></div>
+ </div>
+</div>
+<div class="legend"><span><i>1</i>个人晨报只列今天和自己相关的事，每条带依据</span><span><i>2</i>一键回复即更新 PPM，不必在站会重复汇报；显示当天打扰额度</span><span><i>3</i>PM 的晨报聚焦需要他决定的事，其余只给汇总</span><span><i>4</i>项目群里发项目简报：关键数字、今日事项与需要留意的趋势，不点名</span></div>
+</body></html>

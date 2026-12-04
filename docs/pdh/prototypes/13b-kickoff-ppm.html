@@ -1,0 +1,85 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>项目启动</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.cols{display:grid;grid-template-columns:400px 1fr;gap:18px;align-items:start}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.msgs{padding:12px;display:flex;flex-direction:column;gap:10px}
+.m{display:flex;gap:8px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 11px;font-size:12.5px;max-width:330px}
+.me{flex-direction:row-reverse}.me .bub{background:#3E68F0;color:#fff;border-radius:12px 4px 12px 12px}
+.pc{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;width:330px}
+.pc .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:9px 12px;display:flex;align-items:center;gap:6px}
+.pc .bd{padding:9px 12px;display:flex;flex-direction:column;gap:6px;font-size:12px}
+.pc .ft{border-top:1px solid var(--line2);padding:8px 12px;display:flex;gap:6px}
+.ck{display:flex;align-items:center;gap:8px}
+.ck i{font-style:normal;width:16px;height:16px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:10px;color:#fff;background:var(--ok);flex:none}
+.ck i.w{background:#fff;border:2px solid var(--warn);color:var(--warn)}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.main{padding:16px 18px;display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.sec{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.sec h4{font-size:14px;display:flex;align-items:center;gap:8px}
+.kv{display:grid;grid-template-columns:72px 1fr;row-gap:8px;column-gap:10px;font-size:12.5px}
+.kv>span:nth-child(odd){color:var(--muted)}
+.tree{display:flex;flex-direction:column;gap:6px;font-size:12.5px}
+.node{border:1px solid var(--line);border-radius:8px;padding:6px 10px;display:flex;align-items:center;gap:8px;background:#fff}
+.node.root{background:#F9FAFB;font-weight:600}
+.ind{margin-left:22px}.ind2{margin-left:44px}
+.exp{display:flex;gap:10px;padding:9px 0;border-top:1px solid var(--line2);align-items:flex-start;font-size:12.5px}
+.exp:first-of-type{border-top:none}
+.lv{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.lv div{white-space:nowrap;border:1px solid var(--line);border-radius:8px;padding:6px 4px;font-size:11px;color:var(--muted);text-align:center}
+.lv div.on{border-color:var(--pri);background:var(--pri-50);color:var(--pri);font-weight:600}
+.lv div.nx{border-style:dashed}
+</style></head><body style="width:1022px">
+<div class="shot-title"><b>原型 13b · 项目启动 · PPM</b>宪章、价值树、经验推荐与授权级别，PM 在两周内逐项确认</div>
+<div style="display:flex;gap:18px;align-items:flex-start"><div style="position: relative; width: 974px; flex: 0 0 auto;">
+  <div class="lab"><span class="chan" style="background:#14213D">PPM</span>PDH 数字人 › 项目启动</div>
+  <div class="app">
+   <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span>计划</span><span>风险</span><span>变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab on">✦ PDH 数字人</span></div></div>
+   <div class="ppm-sub"><span class="on">项目启动</span><span>驾驶舱</span><span>价值中心</span><span>记忆与决策</span><span>报告与推送</span><span>智能体任务</span><span>设置</span><span class="grow"></span><span class="xs muted">确认进度 2 / 4 · 剩余 13 天</span></div>
+   <div class="main">
+    <div class="sec">
+     <h4>项目宪章 <span class="tag t-warn">待确认</span><span class="grow"></span><span class="btn" style="height:26px">修改</span><span class="btn p" style="height:26px">确认</span></h4>
+     <div class="kv">
+      <span>目标</span><span>会员复购率提升 5 个百分点；积分可在下单时抵现</span>
+      <span>范围内</span><span>积分抵现、会员等级权益、积分对账</span>
+      <span>范围外</span><span>积分换券（放到二期）、线下门店</span>
+      <span>里程碑</span><span>11/27 方案评审 · 12/16 灰度 · 12/18 上线</span>
+      <span>干系人</span><span>刘洋（业务负责人）· 张伟（PM）· 支付中心王磊</span>
+     </div>
+     <div class="row g6"><span class="src">立项书 v3 · 第 2–4 页</span><span class="src">启动会转写 10/14</span></div>
+    </div>
+    <div class="sec">
+     <h4>价值树 <span class="tag t-warn">待确认</span><span class="grow"></span><span class="btn p" style="height:26px">确认</span></h4>
+     <div class="tree">
+      <div class="node root">会员复购率 +5pp <span class="grow"></span><span class="xs muted">负责人 刘洋</span></div>
+      <div class="node ind">积分抵现 <span class="grow"></span><span class="xs muted">预计 +3.2pp · BI：复购率</span></div>
+      <div class="node ind">会员等级权益 <span class="grow"></span><span class="xs muted">预计 +1.5pp</span></div>
+      <div class="node ind">积分对账 <span class="grow"></span><span class="tag t-gray">使能项</span></div>
+      <div class="node ind2" style="border-style:dashed;color:var(--muted)">假设 H-3：抵现后 30 天复购提升 ≥ 8%<span class="grow"></span><span class="tag t-warn">待验证</span></div>
+     </div>
+    </div>
+    <div class="sec">
+     <h4>经验库推荐 <span class="xs muted" style="font-weight:400">按项目画像：会员 / 支付对接 / 12 人 / 3 个月</span></h4>
+     <div>
+      <div class="exp"><span class="tag t-bad">风险</span><div class="grow col g4"><b>支付类外部依赖的接口平均晚 4 天</b><span class="xs muted">已加入风险清单初稿 R-001，建议第 2 周建好 Mock</span></div><span class="tag t-ok">已采纳</span></div>
+      <div class="exp"><span class="tag t-pri">估算</span><div class="grow col g4"><b>积分 / 账务类需求实际工作量约为估算的 1.3 倍</b><span class="xs muted">P85 上线日从 12/12 调整到 12/18</span></div><span class="tag t-ok">已采纳</span></div>
+      <div class="exp"><span class="tag t-ok">价值</span><div class="grow col g4"><b>同类“提升复购”假设历史兑现率约 60%</b><span class="xs muted">建议收益按 0.6 打折，并设 4 周复核点</span></div><div class="row g6"><span class="btn" style="height:24px">采纳</span><span class="btn ghost" style="height:24px">忽略</span></div></div>
+     </div>
+    </div>
+    <div class="sec">
+     <h4>授权与自主级别</h4>
+     <div class="lv"><div class="on">只观察<br>第 1–2 周</div><div class="nx">通知</div><div>建议，人确认</div><div>受限自主</div><div>委派</div></div>
+     <div class="kv">
+      <span>已开通</span><span>项目协作数据（随立项授权）</span>
+      <span>待审批</span><span>业务指标：复购率、积分核销率 · 刘洋审批中</span>
+      <span>不接入</span><span>个人与用户明细</span>
+     </div>
+     <span class="xs muted">两周后 PDH 会汇报影子期的准确率，由你决定是否升到“通知”。</span>
+    </div>
+   </div>
+  </div>
+ <div class="pin" style="left: 963px; top: 110px;">1</div><div class="pin" style="left: -11px; top: 410px;">2</div><div class="pin" style="left: 963px; top: 580px;">3</div></div></div>
+<div class="legend"><span><i>1</i>宪章与价值树由 PDH 起草，每条带出处，PM 确认后生效</span><span><i>2</i>按项目画像推荐经验，直接用到风险清单与估算，可采纳或忽略</span><span><i>3</i>从“只观察”开始，影子期后由 PM 决定是否放开</span></div>
+</body></html>
