@@ -10,11 +10,6 @@
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 
-/// R4: a `waiting_wake` row whose wake source disappeared is surfaced to the
-/// user after this long instead of waiting forever for a caller that is gone.
-pub const WAKE_EXPIRY_MS: i64 = 30 * 60 * 1_000;
-/// R4: the heartbeat cadence is the supervisor's own slow sweep interval.
-pub const HEARTBEAT_MS: i64 = 30 * 60 * 1_000;
 /// R5: the third identical real technical failure ends the task.
 pub const FAILURE_LIMIT: i64 = 3;
 
@@ -302,47 +297,6 @@ pub async fn clear_failure(db: &SqlitePool, session_id: &str) -> sqlx::Result<()
     state.consecutive_failures = 0;
     state.updated_at = now();
     save(db, session_id, &state).await
-}
-
-/// R4 heartbeat: a waiting_wake row keeps running while its wake source exists.
-/// Once the source is gone and the wait outlived [`WAKE_EXPIRY_MS`], the user
-/// is asked what to do instead of the session waiting invisibly.
-pub async fn sweep(db: &SqlitePool, now_ms: i64) -> sqlx::Result<usize> {
-    ensure(db).await?;
-    let rows: Vec<(String, Option<String>, String, Option<String>, Option<String>, i64)> =
-        sqlx::query_as(
-            "SELECT session_id, waiting_for, state, question, reason, updated_at
-             FROM thin_session_state WHERE state='waiting_wake'",
-        )
-        .fetch_all(db)
-        .await?;
-    let mut surfaced = 0;
-    for (session_id, waiting_for, _state, _question, _reason, updated_at) in rows {
-        let cover = super::background_tasks::wake_source_cover(db, &session_id).await;
-        if cover.is_covered() || now_ms.saturating_sub(updated_at) < WAKE_EXPIRY_MS {
-            continue;
-        }
-        let pending_result: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND wake_state='pending')")
-            .bind(&session_id).fetch_one(db).await?;
-        if pending_result { continue; }
-        // M210/R1：模型可用性等待有自己的恢复时间，不是「唤醒源失效」，
-        // 也不能被升级成让用户决定做法的问题。
-        if super::usage_windows::model_wait::load(db, &session_id).await?.is_some() {
-            continue;
-        }
-        let what = waiting_for.unwrap_or_else(|| "未命名事项".to_string());
-        let next = ThinState {
-            state: SessionState::WaitingUser,
-            waiting_for: Some(what.clone()),
-            question: Some(format!(
-                "你等的 {what} 已失效（唤醒源不存在或已过期）。需要你决定是否继续等待或结束。"
-            )),
-            ..ThinState::running()
-        };
-        save(db, &session_id, &next).await?;
-        surfaced += 1;
-    }
-    Ok(surfaced)
 }
 
 /// R7: thin settlement writes this one table plus the opaque turn projection.

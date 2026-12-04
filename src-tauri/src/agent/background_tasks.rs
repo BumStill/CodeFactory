@@ -2009,10 +2009,9 @@ pub fn start_runtime(app: tauri::AppHandle) {
             loop {
                 match crate::agent::thin_derive::reconcile_waiting_wake_sources(&guard_pool).await {
                     Ok(report) => {
-                        if report.swept > 0 || report.still_waiting != report.scanned {
+                        if report.still_waiting != report.scanned {
                             tracing::info!(
                                 scanned = report.scanned,
-                                swept = report.swept,
                                 still_waiting = report.still_waiting,
                                 "waiting_wake reconcile tick"
                             );

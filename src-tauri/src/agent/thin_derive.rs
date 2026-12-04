@@ -490,12 +490,11 @@ pub(crate) async fn reconcile_waiting_on_startup(db: &SqlitePool) -> sqlx::Resul
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WakeReconcileReport {
     pub scanned: usize,
-    pub swept: usize,
     pub still_waiting: usize,
 }
 
 /// M197/R1+R3：对账全部 `waiting_wake` 会话，把「无源等待」当场变成
-/// 有源等待 / 人话提问 / 已结束；最后跑一次失效守卫 sweep。
+/// 有源等待 / 人话提问 / 已结束。
 /// 全程只读本地持久事实（GH 观测由既有 ≥180s 心跳与配额策略负责），幂等。
 pub async fn reconcile_waiting_wake_sources(db: &SqlitePool) -> sqlx::Result<WakeReconcileReport> {
     reconcile_waiting_sources(db, false).await
@@ -526,11 +525,10 @@ async fn reconcile_waiting_sources(db: &SqlitePool, startup: bool) -> sqlx::Resu
         repair_waiting_wake_source(db, session).await?;
         refresh(db, session).await?;
     }
-    let swept = super::thin_state::sweep(db, chrono::Utc::now().timestamp_millis()).await?;
     let still_waiting: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM thin_session_state WHERE state='waiting_wake'",
     ).fetch_one(db).await.unwrap_or(0);
-    Ok(WakeReconcileReport { scanned: sessions.len(), swept, still_waiting: still_waiting.max(0) as usize })
+    Ok(WakeReconcileReport { scanned: sessions.len(), still_waiting: still_waiting.max(0) as usize })
 }
 
 /// M183/R3：等待投影不是唤醒源。持久补建只发生在没有执行者和真实来源时。
@@ -3139,7 +3137,7 @@ mod tests {
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
         assert_eq!(state.state, SessionState::WaitingWake);
         assert_eq!(state.wake_source.as_deref(), Some("后台任务：finished-m314"));
-        assert_eq!(super::super::thin_state::sweep(&db, i64::MAX / 4).await.unwrap(), 0);
+        patrol_waiting_wake_sources(&db).await.unwrap();
         assert_eq!(super::super::thin_state::load(&db, "derive").await.unwrap().unwrap(), state);
         assert!(state.question.is_none());
         assert!(super::super::background_tasks::list_wakeups(&db, "derive").await.unwrap().is_empty());
