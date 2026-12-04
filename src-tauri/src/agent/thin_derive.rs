@@ -550,7 +550,7 @@ pub(crate) fn no_actor_question(what: &str) -> String {
     format!("我原本在等「{what}」，但没有正在运行的任务或可跟踪的 PR 能推进这件事。请告诉我应换个办法继续，还是先结束？")
 }
 
-async fn ask_user_without_actor(db: &SqlitePool, session: &str, what: &str) -> sqlx::Result<ThinState> {
+pub(super) async fn ask_user_without_actor(db: &SqlitePool, session: &str, what: &str) -> sqlx::Result<ThinState> {
     let question = no_actor_question(what);
     let mut state = ThinState::running();
     state.state = SessionState::WaitingUser;
