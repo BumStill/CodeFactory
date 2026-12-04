@@ -211,6 +211,13 @@ fn completion_reason(pr: &serde_json::Value, ceiling: &str, released: bool, numb
     Some(format!("PR #{number} 已合并"))
 }
 
+fn published_release_tag(release: &serde_json::Value) -> Option<&str> {
+    if release["draft"] != false || !release["published_at"].is_string() {
+        return None;
+    }
+    release["tag_name"].as_str().filter(|tag| !tag.is_empty())
+}
+
 fn completed_release_run(runs: &serde_json::Value, tag: &str) -> Option<u64> {
     let title = format!("Release {tag}");
     let mut matching = runs.as_array()?.iter().filter(|run| run["displayTitle"].as_str() == Some(title.as_str()));
@@ -225,6 +232,11 @@ fn completed_release_run(runs: &serde_json::Value, tag: &str) -> Option<u64> {
 #[test]
 fn m314_release_wait_requires_a_single_completed_exact_run() {
     let tag = "v1.158.0";
+    let mut release = serde_json::json!({"tag_name":tag,"draft":true,"published_at":null});
+    assert_eq!(published_release_tag(&release), None);
+    release["draft"] = false.into();
+    release["published_at"] = "2026-12-03T04:00:00Z".into();
+    assert_eq!(published_release_tag(&release), Some(tag));
     let mut runs = serde_json::json!([
         {"databaseId":314,"displayTitle":"Release v1.158.0","status":"in_progress","conclusion":""},
         {"databaseId":315,"displayTitle":"Release v1.159.0","status":"completed","conclusion":"success"}
@@ -681,7 +693,7 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
                 let sha = pr["mergeCommit"]["oid"].as_str().filter(|sha| valid_merge_sha(sha))?;
                 let release = observe_command(&cwd, &["api", "repos/{owner}/{repo}/releases/latest"])?;
                 let release: serde_json::Value = serde_json::from_str(&release).ok()?;
-                let tag = release["tag_name"].as_str()?;
+                let Some(tag) = published_release_tag(&release) else { return Some((pr, false)); };
                 let comparison = observe_command(&cwd, &["api", &format!("repos/{{owner}}/{{repo}}/compare/{sha}...{tag}")])?;
                 let comparison: serde_json::Value = serde_json::from_str(&comparison).ok()?;
                 if !matches!(comparison["status"].as_str(), Some("ahead" | "identical")) { return Some((pr, false)); }
