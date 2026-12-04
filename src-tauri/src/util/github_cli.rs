@@ -11,8 +11,13 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const WINDOW: Duration = Duration::from_secs(3600);
-const TOTAL_LIMIT: usize = 280;
-const BACKGROUND_LIMIT: usize = 120;
+const TOTAL_LIMIT: usize = 1_000;
+const BACKGROUND_LIMIT: usize = 45;
+
+// User-requested verification is not an autonomous observation.
+fn is_background(caller: &str) -> bool {
+    caller != "verification_cli"
+}
 
 #[derive(Default)]
 struct Budget {
@@ -27,8 +32,8 @@ impl Budget {
             self.calls.pop_front();
         }
         if !critical && scarce { return Err("GitHub quota reserved for delivery (remaining < 500)"); }
-        if self.calls.len() >= TOTAL_LIMIT { return Err("GitHub CLI hourly budget exhausted"); }
-        if !critical && self.calls.iter().filter(|(_, _, critical)| !critical).count() >= BACKGROUND_LIMIT {
+        if !critical && self.calls.len() >= TOTAL_LIMIT { return Err("GitHub CLI hourly budget exhausted"); }
+        if !critical && is_background(caller) && self.calls.iter().filter(|(_, caller, critical)| !critical && is_background(caller)).count() >= BACKGROUND_LIMIT {
             return Err("GitHub CLI background budget exhausted");
         }
         self.calls.push_back((now, caller, critical));
@@ -42,8 +47,9 @@ impl Budget {
 /// Never log args: they may contain credentials or unpublished data.
 pub(crate) fn admit(caller: &'static str, critical: bool) -> Result<(), String> {
     static BUDGET: OnceLock<Mutex<Budget>> = OnceLock::new();
+    let now_secs = chrono::Utc::now().timestamp();
     let scarce = crate::agent::delivery::github_api_budget::rate_limit_snapshot()
-        .is_some_and(|snapshot| snapshot.remaining < 500);
+        .is_some_and(|snapshot| snapshot.remaining < 500 && snapshot.reset_at.is_none_or(|reset| reset > now_secs));
     let mut budget = BUDGET.get_or_init(|| Mutex::new(Budget::default())).lock()
         .map_err(|_| "GitHub CLI budget unavailable".to_owned())?;
     let now = Instant::now();
@@ -83,6 +89,15 @@ fn gh_command() -> Command {
 /// a second GitHub CLI process, including when no snapshot is available.
 pub fn cached_quota() -> Option<(u32, u32)> {
     quota_for_footer(crate::agent::delivery::github_api_budget::rate_limit_snapshot())
+}
+
+pub(crate) fn delivery_resume_at(now: i64) -> Option<i64> {
+    quota_resume_at(crate::agent::delivery::github_api_budget::rate_limit_snapshot()?, now)
+}
+
+fn quota_resume_at(snapshot: crate::agent::delivery::github_api_budget::RateLimitSnapshot, now: i64) -> Option<i64> {
+    if snapshot.limit <= 0 || snapshot.remaining >= 100 { return None; }
+    snapshot.reset_at.filter(|&reset| reset > now).map(|reset| reset.saturating_add(1))
 }
 
 fn quota_for_footer(snapshot: Option<crate::agent::delivery::github_api_budget::RateLimitSnapshot>) -> Option<(u32, u32)> {
@@ -131,7 +146,7 @@ mod tests {
     #[test]
     fn m315_shell_quota_footer_does_not_probe_when_no_snapshot_exists() {
         assert_eq!(quota_for_footer(None), None);
-        assert_eq!(quota_for_footer(Some(crate::agent::delivery::github_api_budget::RateLimitSnapshot { remaining: 487, limit: 5000 })), Some((487, 5000)));
+        assert_eq!(quota_for_footer(Some(crate::agent::delivery::github_api_budget::RateLimitSnapshot { remaining: 487, limit: 5000, reset_at: None })), Some((487, 5000)));
     }
 
     #[test]
@@ -146,11 +161,49 @@ mod tests {
         };
         run(&mut budget, now, false, true);
         for _ in 0..150 { run(&mut budget, now, false, false); }
-        assert_eq!(budget.totals.get("poll"), Some(&120));
+        assert_eq!(budget.totals.get("poll"), Some(&45));
         for _ in 0..200 { run(&mut budget, now, true, true); }
-        assert_eq!(budget.totals.get("delivery"), Some(&160));
+        assert_eq!(budget.totals.get("delivery"), Some(&200));
         run(&mut budget, now + WINDOW, false, false);
-        assert_eq!(executed, 281);
+        assert_eq!(executed, 246);
+    }
+
+    #[test]
+    fn m315b_delivery_admitted_after_local_saturation() {
+        let now = Instant::now();
+        let mut budget = Budget::default();
+        for _ in 0..1000 {
+            let _ = budget.admit(now, "poll", false, false);
+        }
+        for _ in 0..1000 {
+            let _ = budget.admit(now, "delivery", true, false);
+        }
+        assert!(budget.admit(now, "delivery", true, false).is_ok());
+    }
+
+    #[test]
+    fn m315b_background_defers_until_window_expires() {
+        let now = Instant::now();
+        let mut budget = Budget::default();
+        for _ in 0..45 {
+            assert!(budget.admit(now, "workspace_pr_batch", false, false).is_ok());
+        }
+        assert!(budget.admit(now, "thin_pr_observer", false, false).is_err());
+        for _ in 45..1000 {
+            assert!(budget.admit(now, "verification_cli", false, false).is_ok());
+        }
+        assert!(budget.admit(now, "verification_cli", false, false).is_err());
+        assert!(budget.admit(now, "delivery", true, false).is_ok());
+        assert!(budget.admit(now + WINDOW, "thin_pr_observer", false, false).is_ok());
+    }
+
+    #[test]
+    fn m315b_quota_wait_uses_future_reset_only_below_100() {
+        let mut snapshot = crate::agent::delivery::github_api_budget::RateLimitSnapshot { remaining: 99, limit: 5000, reset_at: Some(380) };
+        assert_eq!(quota_resume_at(snapshot, 100), Some(381));
+        assert_eq!(quota_resume_at(snapshot, 380), None);
+        snapshot.remaining = 100;
+        assert_eq!(quota_resume_at(snapshot, 100), None);
     }
 
     #[test]

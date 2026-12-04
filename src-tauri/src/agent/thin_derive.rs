@@ -1178,7 +1178,7 @@ async fn closeout_result(db: &SqlitePool, session: &str, reason: &str) -> String
 }
 
 pub(crate) async fn settle_closeout_result(db: &SqlitePool, session: &str, reason: &str) -> anyhow::Result<String> {
-    settle_closeout_result_with(db, session, reason, || crate::util::github_cli::admit("closeout", false)).await
+    settle_closeout_result_with(db, session, reason, || crate::util::github_cli::admit("closeout", true)).await
 }
 
 async fn settle_closeout_result_with(db: &SqlitePool, session: &str, reason: &str, admit: impl FnOnce() -> Result<(), String>) -> anyhow::Result<String> {
