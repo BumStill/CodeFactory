@@ -254,25 +254,32 @@ impl PermissionGateway for DesktopPermissionGateway {
             }
             return outcome;
         }
-        // M302-R2/R4: once the live runtime probe proves that this exact registered
-        // workspace will launch under Seatbelt, local command text no longer has
-        // to be unfolded. Keep the explicit shell deny/ask list and remote authority
-        // ahead of this exemption; only the filesystem-scope proof moves to the OS.
-        if policy.full_access
-            && tool_call.function.name == "bash"
-            && !remote
-            && bash_command.is_some_and(|command| {
-                matches!(
-                    crate::tools::shell_policy::classify_command(command),
-                    crate::tools::shell_policy::ShellCommandPolicy::Allow { .. }
-                )
-            })
-        {
-            if let Some(root) = self.managed_workspace_root().await {
-                if super::trusted_sandbox::is_enforced(&root, None) {
-                    self.record_gate_basis("sandbox", "allow", bash_command).await;
-                    return PermissionOutcome::Allow;
-                }
+        if policy.full_access && tool_call.function.name == "bash" && !remote {
+            let settings = self.settings.read().await.clone();
+            let gate = self.managed_workspace_root().await.map(|root| {
+                super::trusted_sandbox::resolve(&root, Some(&settings))
+            });
+            let reason = match gate {
+                Some(super::trusted_sandbox::SandboxGate::Enforced(_)) => {
+                    if bash_command.is_some_and(|command| matches!(
+                        crate::tools::shell_policy::classify_command(command),
+                        crate::tools::shell_policy::ShellCommandPolicy::Allow { .. }
+                    )) {
+                        self.record_gate_basis("sandbox", "allow", bash_command).await;
+                        return PermissionOutcome::Allow;
+                    }
+                    None
+                },
+                Some(super::trusted_sandbox::SandboxGate::Inherited(reason)) => Some(format!(
+                    "沙箱不可用，所以每步要你批准：无法确认外层沙箱符合本会话边界。{reason}"
+                )),
+                Some(super::trusted_sandbox::SandboxGate::FallbackApproval(reason)) => Some(format!(
+                    "沙箱不可用，所以每步要你批准。{reason}"
+                )),
+                None => Some("沙箱不可用，所以每步要你批准：当前任务缺少可验证的已登记工作区；系统自动重试/自愈，不会借用其他任务的工作区。".into()),
+            };
+            if let Some(reason) = reason {
+                self.record_sandbox_fallback_once(&reason).await;
             }
         }
         if policy.full_access && tool_call.function.name == "bash" {
@@ -402,14 +409,10 @@ impl PermissionGateway for DesktopPermissionGateway {
                     // M302-R2：沙箱生效时，本地命令的访问范围由内核保证，不再因为
                     // 文字形状进入审批；远端动作不受此豁免。沙箱不可用时完全退回
                     // 原有的文字证明 + 审批（R3/R4）。
+                    // M324: the single live-sandbox admission above is authoritative.
+                    // Re-entering via a disk setting here could bypass the live
+                    // Settings rollback switch or the explicit shell Ask list.
                     let rewrite = super::trusted_git::registered_rewrite(&roots, &root, command);
-                    if super::trusted_sandbox::covers_local_command(
-                        super::trusted_sandbox::is_enforced(&root, None),
-                        remote,
-                    ) {
-                        self.record_gate_basis("sandbox", "allow", bash_command).await;
-                        return PermissionOutcome::Allow;
-                    }
                     if rewrite {
                         match super::trusted_git::backup_registered(&roots, &root, command) {
                             Ok(_) => {
@@ -562,6 +565,26 @@ impl PermissionGateway for DesktopPermissionGateway {
 }
 
 impl DesktopPermissionGateway {
+    async fn record_sandbox_fallback_once(&self, reason: &str) {
+        use codefactory_agent_loop::journal::Persistence;
+        let persistence = super::persistence::SqlitePersistence {
+            db: self.db.clone(),
+            session_id: self.session_id.clone(),
+            anonymous: self.anonymous,
+        };
+        match persistence.persist_gate_message_once("m324-sandbox-unavailable", reason, "turn_notice").await {
+            Ok(true) => self.events.emit(StreamEvent::TransportRetry {
+                label: "沙箱不可用".into(),
+                attempt: 0,
+                max_attempts: 0,
+                delay_ms: 0,
+                reason: reason.into(),
+            }),
+            Ok(false) => {},
+            Err(error) => tracing::warn!(%error, "sandbox fallback notice could not be persisted"),
+        }
+    }
+
     /// M302-R5: persist the reason for automatic permission decisions without
     /// storing the command text. Older/synthetic databases may not have the
     /// side table; observability must never widen or block the permission result.
@@ -1082,16 +1105,21 @@ impl DesktopPermissionGateway {
     /// automatic-allow rule.
     async fn managed_workspace_root(&self) -> Option<std::path::PathBuf> {
         let scope = self.resolve_scope().await.ok()?;
-        let view = super::execution_workspace::latest_for_session(&self.db, &self.session_id)
-            .await
-            .ok()
-            .flatten()?;
-        if view.objective_id != scope.objective_id
-            || !matches!(view.state.as_str(), "active" | "delivering")
+        let (objective_id, worktree_path, state): (String, String, String) = sqlx::query_as(
+            "SELECT objective_id,worktree_path,state FROM execution_workspaces WHERE objective_id=? AND session_id=?",
+        )
+        .bind(&scope.objective_id)
+        .bind(&self.session_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten()?;
+        if objective_id != scope.objective_id
+            || !matches!(state.as_str(), "active" | "delivering")
         {
             return None;
         }
-        let path = std::path::PathBuf::from(view.worktree_path);
+        let path = std::path::PathBuf::from(worktree_path);
         super::execution_workspace::verify_objective_workspace(
             &self.db,
             &scope.objective_id,
@@ -1602,6 +1630,26 @@ mod tests {
             return;
         }
         let local_commands = [
+            "git add tracked.txt && git commit -m synthetic",
+            "git add tracked.txt",
+            "git commit -m synthetic",
+            "git add -A && git commit -m synthetic",
+            "git merge --ff-only origin/main && git add tracked.txt",
+            "git commit -F .codefactory-cache/message",
+            "git fetch origin main && git add tracked.txt",
+            "git status && git commit -m synthetic",
+            "git diff && git add tracked.txt",
+            "git status && git commit -F .codefactory-cache/message",
+            "cat \"$HOME/fixture.patch\" | git apply; git status",
+            "cat .codefactory-cache/fixture.patch | git apply; git diff && git status",
+            "git apply \"$HOME/fixture.patch\"; git status",
+            "git apply \"$HOME/fixture.patch\" && git status",
+            "cat \"$HOME/Library/Application Support/com.codefactory.app/background-tasks/own.log\"; git merge --ff-only origin/main",
+            "git worktree add .codefactory-cache/fixture-worktree -b fixture",
+            "git switch fixture && git merge --ff-only origin/main",
+            "cat \"$HOME/Library/Application Support/com.codefactory.app/background-tasks/own.log\"; grep result .codefactory-cache/result | head",
+            ".codefactory-cache/test-binary && git status",
+            "git worktree add .codefactory-cache/fixture-worktree -b fixture; git status",
             "git fetch --prune origin main && git merge-base --is-ancestor origin/main HEAD && git add -A && git -c core.hooksPath=.githooks commit -m synthetic",
             "git stash push -- tracked.txt && git merge --ff-only origin/main && git stash pop",
             "set -e\nfor f in tracked.txt; do git add \"$f\"; done\ngit commit -F - <<'MSG'\nsynthetic\nMSG",
@@ -1669,6 +1717,34 @@ mod tests {
                 super::super::PermissionDecision::Allow
             ), "R3 fence must not become an ordinary allow: {command}");
         }
+    }
+
+    #[tokio::test]
+    async fn m324_sandbox_fallback_notice_is_visible_and_persisted_once() {
+        let gateway = durable_test_gateway().await;
+        sqlx::raw_sql("CREATE TABLE gate_events(id TEXT PRIMARY KEY,session_id TEXT,kind TEXT,content TEXT,message_id TEXT,created_at INTEGER); CREATE TABLE messages(id TEXT PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,completion_state TEXT,created_at INTEGER);")
+            .execute(&gateway.db).await.unwrap();
+        let reason = "沙箱不可用，所以每步要你批准：synthetic failure";
+        gateway.record_sandbox_fallback_once(reason).await;
+        gateway.record_sandbox_fallback_once(reason).await;
+        let notices: Vec<(String,String,String)> = sqlx::query_as("SELECT role,content,completion_state FROM messages")
+            .fetch_all(&gateway.db).await.unwrap();
+        assert_eq!(notices, vec![("system".into(),reason.into(),"turn_notice".into())]);
+        let markers: i64 = sqlx::query_scalar("SELECT count(*) FROM gate_events WHERE kind='notice_marker'")
+            .fetch_one(&gateway.db).await.unwrap();
+        assert_eq!(markers,1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn m324_other_objective_latest_record_cannot_hide_current_workspace() {
+        let gateway = m302_registered_gateway().await;
+        let expected = gateway.managed_workspace_root().await.expect("current workspace");
+        sqlx::query("INSERT INTO objectives VALUES ('other-objective',1,'completed')")
+            .execute(&gateway.db).await.unwrap();
+        sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,branch_name,base_ref,base_sha,state,created_at,updated_at) VALUES ('m324-other','other-objective','permission-test','other','/synthetic','/synthetic/.git','/synthetic/closed','other','HEAD','other','closed',2,9999999999999)")
+            .execute(&gateway.db).await.unwrap();
+        assert_eq!(gateway.managed_workspace_root().await, Some(expected));
     }
 
     #[cfg(target_os = "macos")]
