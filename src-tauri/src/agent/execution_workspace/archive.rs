@@ -216,7 +216,7 @@ fn archive_workspace(
 
     // An empty scratch repository makes Git apply .gitignore rules even when
     // this directory has no Git metadata, without modifying the workspace.
-    let mut list = Command::new("git");
+    let mut list = Command::new("git").no_window();
     list.arg("-C").arg(external_path(path));
     if common.is_none() {
         let git_dir = scratch.path().join("git");
@@ -230,7 +230,6 @@ fn archive_workspace(
             .arg(external_path(path));
     }
     let output = list
-        .no_window()
         .args([
             "ls-files",
             "--cached",

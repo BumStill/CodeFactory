@@ -5060,10 +5060,10 @@ mod tests {
         assert_eq!(receipt["workspace_id"], orphan.id);
         assert!(receipt["size_bytes"].as_u64().unwrap() > 0);
         let tar = archive.join(receipt["path"].as_str().unwrap());
-        let outcome = Command::new("tar").arg("-xOf").arg(&tar).arg("local.txt").output().unwrap();
+        let outcome = Command::new("tar").no_window().arg("-xOf").arg(&tar).arg("local.txt").output().unwrap();
         assert!(outcome.status.success());
         assert_eq!(outcome.stdout, b"local work");
-        let listing = Command::new("tar").arg("-tf").arg(&tar).output().unwrap();
+        let listing = Command::new("tar").no_window().arg("-tf").arg(&tar).output().unwrap();
         assert!(listing.status.success());
         assert!(!String::from_utf8(listing.stdout).unwrap().contains("ignored.dat"));
         let old = archive.join("2000-01-01");
@@ -5113,7 +5113,7 @@ mod tests {
         let restored = container.parent().unwrap().join("restored");
         git(&root, &["clone", "--branch", &workspace.branch_name, bundle.to_str().unwrap(), restored.to_str().unwrap()]);
         assert_eq!(git(&restored, &["rev-parse", "HEAD"]), head);
-        assert!(Command::new("tar").arg("-xf").arg(tar).arg("-C").arg(&restored).status().unwrap().success());
+        assert!(Command::new("tar").no_window().arg("-xf").arg(tar).arg("-C").arg(&restored).status().unwrap().success());
         assert_eq!(text(&restored.join("unsaved.txt")), "uncommitted work\n");
         assert!(!restored.join("ignored.dat").exists());
         assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "closed");
@@ -5181,7 +5181,7 @@ mod tests {
                 git(&root, &["clone", "--branch", &workspace.branch_name, &bundle, &external_path_str(&restored).unwrap()]);
                 assert_eq!(git(&restored, &["rev-parse", "HEAD"]), head);
                 assert_eq!(text(&restored.join("local.txt")), "unpublished");
-                let listing = Command::new("tar").args(["-tf", receipt.strip_prefix("工作区归档： ").unwrap()]).output().unwrap();
+                let listing = Command::new("tar").no_window().args(["-tf", receipt.strip_prefix("工作区归档： ").unwrap()]).output().unwrap();
                 assert!(listing.status.success());
                 assert!(!String::from_utf8_lossy(&listing.stdout).contains("artifact"));
             }
@@ -6149,7 +6149,7 @@ mod tests {
     }
 
     fn read_archived_file(tar: &str, name: &str) -> String {
-        let output = Command::new("tar").args(["-xOf", tar, name]).output().unwrap();
+        let output = Command::new("tar").no_window().args(["-xOf", tar, name]).output().unwrap();
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
         String::from_utf8(output.stdout).unwrap().replace("\r\n", "\n")
     }
@@ -6187,7 +6187,7 @@ mod tests {
         assert_eq!(code, None);
         let detail = detail.unwrap();
         let tar = detail.strip_prefix("工作区归档： ").unwrap();
-        let recovered = Command::new("tar").args(["-xOf", tar, "uncommitted.txt"]).output().unwrap();
+        let recovered = Command::new("tar").no_window().args(["-xOf", tar, "uncommitted.txt"]).output().unwrap();
         assert!(recovered.status.success());
         assert_eq!(recovered.stdout, b"preserve\n");
         let deferred = run_cleanup_pass(&pool, &container, "cleanup-process").await.unwrap();
@@ -9246,7 +9246,7 @@ mod tests {
         assert_eq!(code, None);
         let detail = detail.unwrap();
         let tar = detail.strip_prefix("工作区归档： ").unwrap();
-        let recovered = Command::new("tar").args(["-xOf", tar, "change.txt"]).output().unwrap();
+        let recovered = Command::new("tar").no_window().args(["-xOf", tar, "change.txt"]).output().unwrap();
         assert!(recovered.status.success());
         assert_eq!(String::from_utf8(recovered.stdout).unwrap().replace("\r\n", "\n"), "delivered\n");
     }
