@@ -1386,9 +1386,22 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
     }
     // M251：升级重启会退休 objective，它不代表任务做完；PR 还开着就不能结束会话。
     if super::thin_derive::unfinished_delivery(pool, session).await?.is_some() { return Ok(false); }
-    let mut tx = crate::storage::db::begin_write(pool).await?;
-    let has_objectives: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='objectives'").fetch_one(&mut *tx).await?;
+    // Inspect Git outside the write transaction. The transaction still checks
+    // that the same retired objective owns the session before reopening it.
+    let has_objectives: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='objectives'").fetch_one(pool).await?;
     if has_objectives == 0 { return Ok(false); }
+    let retired: Option<String> = sqlx::query_scalar(
+        "SELECT o.id FROM objectives o JOIN thin_session_state t ON t.session_id=o.session_id
+         WHERE o.session_id=? AND t.state='waiting_wake' AND o.status='legacy_orphan'
+           AND o.id=(SELECT id FROM objectives WHERE session_id=o.session_id ORDER BY created_at DESC,rowid DESC LIMIT 1)",
+    ).bind(session).fetch_optional(pool).await?;
+    let continuation = if retired.is_some() {
+        let late: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wakeup_schedules WHERE session_id=? AND source='agent_decided' AND status='pending' AND id LIKE 'thin-continue-%' AND next_at<?)")
+            .bind(session).bind(now).fetch_one(pool).await?;
+        late || super::thin_derive::assistant_declared_unfinished(pool, session).await?.is_some()
+            || super::thin_derive::unpublished_workspace_commits(pool, session).await?
+    } else { false };
+    let mut tx = crate::storage::db::begin_write(pool).await?;
     // 极简历史库没有目标准入事实，不把未知当作已完成。
     let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objectives WHERE session_id=?").bind(session).fetch_one(&mut *tx).await?;
     if count == 0 { return Ok(false); }
@@ -1410,6 +1423,22 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
     // 用户新消息仍由正常入口处理；定时器不能结算正在执行的新回合。
     let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE session_id=? AND status IN ('active','cancel_requested')").bind(session).fetch_one(&mut *tx).await?;
     if active > 0 || crate::session_executor_alive(session) == Some(true) { return Ok(false); }
+    if let Some(id) = retired.filter(|_| continuation) {
+        let at = now.saturating_mul(1000);
+        let changed = super::objective::transition_objective_in_tx(
+            &mut tx, &id, "system", "restart_unfinished_continuation", at,
+            sqlx::query("UPDATE objectives SET status='active',revision=revision+1,completed_at=NULL,updated_at=?
+                WHERE id=? AND status='legacy_orphan'
+                  AND id=(SELECT id FROM objectives WHERE session_id=? ORDER BY created_at DESC,rowid DESC LIMIT 1)
+                  AND EXISTS(SELECT 1 FROM thin_session_state WHERE session_id=? AND state='waiting_wake')
+                  AND NOT EXISTS(SELECT 1 FROM chat_session_cancel_intents WHERE session_id=? AND requested_at>=COALESCE(objectives.completed_at,objectives.created_at))")
+                .bind(at).bind(&id).bind(session).bind(session).bind(session),
+        ).await?;
+        if changed == 1 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+    }
     let reason = "会话没有未结算的 objective；迟到系统唤醒已取消，未启动新回合";
     sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,outcome_location,updated_at) VALUES (?,'ended',?,'本会话记录',?) ON CONFLICT(session_id) DO UPDATE SET state='ended',reason=excluded.reason,waiting_for=NULL,wake_source=NULL,question=NULL,updated_at=excluded.updated_at")
         .bind(session).bind(reason).bind(now.saturating_mul(1000)).execute(&mut *tx).await?;

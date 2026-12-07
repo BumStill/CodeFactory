@@ -3287,15 +3287,32 @@ async fn enqueue_stale_active_workspaces(pool: &SqlitePool, now: i64) -> Result<
     if tables != 2 {
         return Ok(());
     }
-    sqlx::query(
+    // Old workspace rows may have a session_id without a bound chat objective.
+    // Preserve M309d rescue for those rows when there is no session authority.
+    let objective_has_session: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('objectives') WHERE name='session_id')",
+    ).fetch_one(pool).await?;
+    let bound = if objective_has_session {
+        "EXISTS(SELECT 1 FROM objectives o WHERE o.id=execution_workspaces.objective_id AND o.session_id=execution_workspaces.session_id)"
+    } else {
+        "0"
+    };
+    let statement = format!(
         "UPDATE execution_workspaces SET state='cleanup_pending',
              lease_owner=NULL, lease_expires_at=NULL, failure_code=NULL, failure_detail=NULL
          WHERE state='active' AND updated_at<? AND COALESCE(lease_expires_at,0)<=?
-           AND NOT EXISTS (
-               SELECT 1 FROM sessions s JOIN thin_session_state t ON t.session_id=s.id
-               WHERE s.id=execution_workspaces.session_id AND t.state<>'ended'
-           )",
-    ).bind(now - 24 * 60 * 60 * 1000).bind(now).execute(pool).await?;
+           AND (NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=execution_workspaces.session_id)
+                OR (NOT ({bound}) AND NOT EXISTS (
+                    SELECT 1 FROM thin_session_state t WHERE t.session_id=execution_workspaces.session_id AND t.state<>'ended'
+                ))
+                OR EXISTS (
+                    SELECT 1 FROM thin_session_state t JOIN objectives o ON o.id=execution_workspaces.objective_id
+                    WHERE t.session_id=execution_workspaces.session_id AND t.state='ended'
+                      AND o.status IN ('completed','cancelled','legacy_orphan')
+                      AND COALESCE(t.reason,'') NOT LIKE '会话没有未结算的 objective；%'
+                ))",
+    );
+    sqlx::query(&statement).bind(now - 24 * 60 * 60 * 1000).bind(now).execute(pool).await?;
     Ok(())
 }
 
@@ -3972,10 +3989,14 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<()> {
     .await?;
     if has_objective_status {
         let now = Utc::now().timestamp_millis();
-        let ended_clause = if has_thin_state != 0 {
-            " OR EXISTS (SELECT 1 FROM thin_session_state WHERE thin_session_state.session_id=execution_workspaces.session_id AND thin_session_state.state='ended')"
+        let thin_has_reason: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('thin_session_state') WHERE name='reason')").fetch_one(pool).await?;
+        let (ended_clause, live_guard) = if thin_has_reason {
+            (" OR EXISTS (SELECT 1 FROM thin_session_state t JOIN objectives o ON o.id=execution_workspaces.objective_id WHERE t.session_id=execution_workspaces.session_id AND t.state='ended' AND o.status='legacy_orphan' AND COALESCE(t.reason,'') NOT LIKE '会话没有未结算的 objective；%')",
+             " AND NOT EXISTS (SELECT 1 FROM thin_session_state t WHERE t.session_id=execution_workspaces.session_id AND t.state<>'ended')")
+        } else if has_thin_state != 0 {
+            (" OR EXISTS (SELECT 1 FROM thin_session_state WHERE thin_session_state.session_id=execution_workspaces.session_id AND thin_session_state.state='ended')", "")
         } else {
-            ""
+            ("", "")
         };
         let statement = format!(
             "UPDATE execution_workspaces
@@ -3989,7 +4010,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<()> {
                  SELECT 1 FROM objectives
                  WHERE objectives.id=execution_workspaces.objective_id
                    AND objectives.status IN ('completed', 'cancelled')
-               ){ended_clause})"
+               ){ended_clause}){live_guard}"
         );
         sqlx::query(&statement)
             .bind(now)
@@ -7231,6 +7252,36 @@ mod tests {
         assert!(workspace.worktree_path.exists());
         assert!(super::branch_exists(&root, &workspace.branch_name));
         assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "cleanup_pending");
+    }
+
+    #[tokio::test]
+    async fn m313_cleanup_does_not_accept_a_false_ended_projection_or_live_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("cleanup.db").display());
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        for (session, status, state, reason) in [
+            ("false-end", "legacy_orphan", "ended", "会话没有未结算的 objective；迟到系统唤醒已取消，未启动新回合"),
+            ("still-live", "completed", "waiting_wake", "synthetic live wait"),
+            ("done", "completed", "ended", "synthetic task receipt"),
+        ] {
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES (?,'synthetic','.','model',1,1,'thin')")
+                .bind(session).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO objectives(id,kind,session_id,status,decision_type,domain,requested_acceptance,created_at,updated_at,evidence_ref,reached_acceptance,completed_at) VALUES (?,'delivery',?, ?,CASE WHEN ?='completed' THEN 'complete' ELSE 'continue' END,'chat','delivery_receipt',1,1,'synthetic-receipt','delivery_receipt',1)")
+                .bind(session).bind(session).bind(status).bind(status).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,updated_at) VALUES (?,?,?,1)")
+                .bind(session).bind(state).bind(reason).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,branch_name,base_ref,base_sha,state,created_at,updated_at) VALUES (?,?,?,'repo','/repo','/repo/.git',?,?, 'HEAD','base','active',1,1)")
+                .bind(session).bind(session).bind(session).bind(format!("/managed/{session}")).bind(session).execute(&pool).await.unwrap();
+        }
+        ensure_schema(&pool).await.unwrap();
+        super::enqueue_stale_active_workspaces(&pool, chrono::Utc::now().timestamp_millis()).await.unwrap();
+        let states: Vec<(String, String)> = sqlx::query_as("SELECT id,state FROM execution_workspaces ORDER BY id")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(states, [
+            ("done".into(), "cleanup_pending".into()),
+            ("false-end".into(), "active".into()),
+            ("still-live".into(), "active".into()),
+        ]);
     }
 
     #[tokio::test]
