@@ -91,6 +91,16 @@ impl CommandSandbox {
         blocked: Vec<WritablePath>,
         network: NetworkPolicy,
     ) -> Result<Self, String> {
+        Self::build(workspace, writable, blocked, network, Path::new(MACOS_SANDBOX_EXEC))
+    }
+
+    fn build(
+        workspace: &Path,
+        writable: Vec<WritablePath>,
+        blocked: Vec<WritablePath>,
+        network: NetworkPolicy,
+        runtime: &Path,
+    ) -> Result<Self, String> {
         if !workspace.is_absolute() {
             return Err(format!(
                 "M224：工作区必须是绝对路径，收到 {}（系统自动重试也不会绕过该检查）",
@@ -98,7 +108,7 @@ impl CommandSandbox {
             ));
         }
         let canonical_workspace = canonical(workspace)?;
-        let runtime = probe_program(MACOS_SANDBOX_EXEC)?;
+        let runtime = probe_program(runtime.to_str().ok_or("沙箱运行时路径无效")?)?;
         let mut canonical_writable = Vec::with_capacity(writable.len());
         for entry in writable {
             canonical_writable.push(canonical_entry(&entry.path, entry.recursive)?);
@@ -121,6 +131,39 @@ impl CommandSandbox {
             runtime,
             profile,
         })
+    }
+
+    /// R7: distinguish profile construction from verified runtime enforcement.
+    pub fn new_with_runtime(
+        workspace: &Path,
+        writable: Vec<WritablePath>,
+        blocked: Vec<WritablePath>,
+        network: NetworkPolicy,
+        runtime: &Path,
+    ) -> Result<Self, String> {
+        let sandbox = Self::build(workspace, writable, blocked, network, runtime)?;
+        sandbox.verify_runtime(runtime)?;
+        Ok(sandbox)
+    }
+
+    pub fn verify_runtime(&self, runtime: &Path) -> Result<(), String> {
+        let runtime = probe_program(runtime.to_str().ok_or("沙箱运行时路径无效")?)?;
+        let mut probe = std::process::Command::new(&runtime);
+        probe.args(["-p", self.profile(), "/bin/sh", "-c", "exit 37"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            probe.creation_flags(0x08000000);
+        }
+        let output = probe.output().map_err(|error| format!("沙箱探测启动失败：{error}"))?;
+        if output.status.code() != Some(37) {
+            return Err(format!(
+                "沙箱探测失败（{}）：{}；退回审批，不视为已生效",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
     }
 
     /// 生成的 Seatbelt 策略文本（同时用于诊断与测试断言）。
@@ -456,6 +499,21 @@ fn build_profile(
     profile.push_str("(allow signal (target same-sandbox))\n");
     profile.push_str("(allow ipc-posix-sem)\n");
     profile.push_str("(allow file-read*)\n");
+    // M324-R4: unrestricted reads must not expose SSH credentials. Resolve the
+    // real home as well as its canonical spelling; never rely on shell text.
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        let ssh = home.join(".ssh");
+        let mut paths = vec![ssh.clone()];
+        if let Ok(real) = ssh.canonicalize() {
+            paths.push(real);
+        } else if let Ok(real_home) = home.canonicalize() {
+            paths.push(real_home.join(".ssh"));
+        }
+        for path in paths {
+            let path = escape(&path.to_string_lossy());
+            profile.push_str(&format!("(deny file-read* (literal \"{path}\") (subpath \"{path}\"))\n"));
+        }
+    }
     profile.push_str("(deny file-write*)\n");
     // R3：白名单先写"登记工作区"，再写调用方显式登记的支撑路径；写在 deny 之后才生效。
     let mut entries = vec![WritablePath::tree(workspace.to_path_buf())];
