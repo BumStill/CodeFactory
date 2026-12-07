@@ -2377,6 +2377,7 @@ mod tests {
         assert_eq!(std::fs::read(&index).unwrap(), index_before);
         m159_git(&root, &["update-ref", "-d", "refs/codefactory/backup"]);
         m159_git(&root, &["reset", "--mixed", "HEAD"]);
+        let branch = m159_git(&root, &["branch", "--show-current"]);
         m159_git(&root, &["branch", "m320-other"]);
         std::fs::write(root.join("tracked.txt"), "ours\n").unwrap();
         m159_git(&root, &["commit", "-qam", "ours"]);
