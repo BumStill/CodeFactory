@@ -1881,8 +1881,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn m159_gateway_session_identity_backup_and_remote_fence() {
+    async fn m159_registered_gateway() -> (Arc<DesktopPermissionGateway>, tempfile::TempDir, std::path::PathBuf) {
         let gateway = durable_test_gateway().await;
         sqlx::query("UPDATE sessions SET permission_mode='trusted'")
             .execute(&gateway.db)
@@ -1937,6 +1936,87 @@ mod tests {
         sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('synthetic-workspace','5eea633e-59f9-42bc-91f8-0a19a5c49711','permission-test',?,?,?,?,?,?, 'HEAD',?,?,'active',1,1)")
             .bind(repo_identity).bind(root.to_string_lossy().as_ref()).bind(common).bind(root.to_string_lossy().as_ref()).bind(worktree_identity).bind(branch).bind(&head).bind(&head).execute(&gateway.db).await.unwrap();
         assert!(!gitdir.is_empty());
+        (gateway, temp, root)
+    }
+
+    #[tokio::test]
+    async fn m320_trusted_dispatch() {
+        use codefactory_agent_loop::tool::{ToolBackend, ToolCtx, ToolExecutionStatus};
+        let (gateway, _temp, root) = m159_registered_gateway().await;
+        sqlx::query("ALTER TABLE sessions ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'thin'")
+            .execute(&gateway.db).await.unwrap();
+        let backend = super::super::tool_backend::DesktopToolBackend {
+            db: gateway.db.clone(),
+            mcp_manager: Arc::new(crate::mcp::McpManager::new()),
+            settings: gateway.settings.clone(),
+            mcp_tool_names: Default::default(),
+        };
+        let ctx = ToolCtx {
+            working_directory: root.clone(),
+            session_id: Some(gateway.session_id.clone()),
+            ..Default::default()
+        };
+        let call = |id: String, command: &str| {
+            let args = serde_json::json!({"command": command, "description": "synthetic conflict resolution"});
+            (ToolCall { id, r#type: "function".into(), function: FunctionCall {
+                name: "bash".into(), arguments: args.to_string(),
+            } }, args)
+        };
+        // A conflicting ref prevents Git from publishing a backup without
+        // invalidating the workspace identity or command proof.
+        m159_git(&root, &["update-ref", "refs/codefactory/backup", "HEAD"]);
+        let index = m159_git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        let index_before = std::fs::read(&index).unwrap();
+        let add = "git add -- tracked.txt";
+        let (tool_call, args) = call("m320-backup-auth".into(), add);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), gateway.authorize(&tool_call, &args, Some(add)))
+            .await.expect("backup error must not wait for approval");
+        assert!(matches!(outcome, PermissionOutcome::Deny(ref denial)
+            if denial.content.contains("trusted.git.backup_failed") && denial.content.contains("cannot lock ref"))
+            || (outcome == PermissionOutcome::Allow
+                && super::super::trusted_sandbox::is_enforced(&root, None)), "{outcome:?}");
+        for attempt in 0..3 {
+            let (tool_call, args) = call(format!("m320-backup-failure-{attempt}"), add);
+            let result = backend.execute(&tool_call, &args, &ctx).await.unwrap();
+            assert_eq!(result.status, ToolExecutionStatus::Blocked, "{result:?}");
+            assert!(result.content.contains("fatal:") && result.content.contains("cannot lock ref"));
+        }
+        assert_eq!(std::fs::read(&index).unwrap(), index_before);
+        m159_git(&root, &["update-ref", "-d", "refs/codefactory/backup"]);
+        let branch = m159_git(&root, &["branch", "--show-current"]);
+        m159_git(&root, &["branch", "m320-other"]);
+        std::fs::write(root.join("tracked.txt"), "ours\n").unwrap();
+        m159_git(&root, &["commit", "-qam", "ours"]);
+        m159_git(&root, &["checkout", "-q", "m320-other"]);
+        std::fs::write(root.join("tracked.txt"), "theirs\n").unwrap();
+        m159_git(&root, &["commit", "-qam", "theirs"]);
+        m159_git(&root, &["checkout", "-q", &branch]);
+        let merge = std::process::Command::new("git").no_window()
+            .current_dir(&root).args(["merge", "m320-other"]).output().unwrap();
+        assert!(!merge.status.success());
+        assert_eq!(m159_git(&root, &["ls-files", "-u"]).lines().count(), 3);
+        std::fs::write(root.join("tracked.txt"), "resolved\n").unwrap();
+        for command in [add, "git commit --no-edit"] {
+            let (tool_call, args) = call(format!("m320-{command}"), command);
+            let authorization = tokio::time::timeout(std::time::Duration::from_secs(10), gateway.authorize(&tool_call, &args, Some(command)))
+                .await.expect("conflict resolution must not wait for approval");
+            assert_eq!(authorization, PermissionOutcome::Allow);
+            let result = backend.execute(&tool_call, &args, &ctx).await.unwrap();
+            assert_eq!(result.status, ToolExecutionStatus::Done, "{result:?}");
+            let metadata = result.metadata.unwrap();
+            let reference = metadata["backup_ref"].as_str().unwrap();
+            assert_eq!(m159_git(&root, &["show", &format!("{reference}:tracked.txt")]), "resolved");
+        }
+        assert_eq!(m159_git(&root, &["show", "HEAD:tracked.txt"]), "resolved");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
+            .fetch_one(&gateway.db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn m159_gateway_session_identity_backup_and_remote_fence() {
+        let (gateway, temp, root) = m159_registered_gateway().await;
+        let head = m159_git(&root, &["rev-parse", "HEAD"]);
+        let remote = temp.path().join("remote.git");
         // M198 R4: real interpreter execution in an identity-verified synthetic
         // trusted session; no model/network/production database is involved.
         let local = "cd \"$(pwd)\"; python3 - <<'PY'\np='tracked.txt'\ns=open(p).read()\ns=s.replace('base', 'm198 rewritten')\nopen(p,'w').write(s)\nPY";
@@ -2312,101 +2392,6 @@ mod tests {
                 .unwrap(),
             intents_before
         );
-        // M204-R3 / M320: prevent Git from publishing a backup ref without
-        // invalidating repository identity or the command proof.
-        let backup_refs = m159_git(&root, &["for-each-ref", "--format=%(refname)", "refs/codefactory/backup/"]);
-        for reference in backup_refs.lines() {
-            m159_git(&root, &["update-ref", "-d", reference]);
-        }
-        m159_git(&root, &["update-ref", "refs/codefactory/backup", "HEAD"]);
-        let index = m159_git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
-        let index_before = std::fs::read(&index).unwrap();
-        let command = "git merge --no-edit origin/main; python3 check.py";
-        let args = serde_json::json!({"command":command});
-        let call = ToolCall {
-            id: "m204-backup-failure".into(),
-            r#type: "function".into(),
-            function: FunctionCall {
-                name: "bash".into(),
-                arguments: args.to_string(),
-            },
-        };
-        let outcome = gateway.authorize(&call, &args, Some(command)).await;
-        assert!(matches!(outcome, PermissionOutcome::Deny(ref denial)
-            if denial.content.contains("trusted.git.backup_failed")
-                && denial.content.contains("fatal:")
-                && denial.content.contains("cannot lock ref"))
-            || (outcome == PermissionOutcome::Allow
-                && super::super::trusted_sandbox::is_enforced(&root, None)), "{outcome:?}");
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
-                .fetch_one(&gateway.db)
-                .await
-                .unwrap(),
-            intents_before
-        );
-        // Exercise the exact dispatch path as well: sandbox authorization may
-        // skip the text-proof snapshot, but dispatch must still fail closed.
-        // Use the same dispatch mode as the affected trusted chat sessions.
-        sqlx::query("ALTER TABLE sessions ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'thin'")
-            .execute(&gateway.db).await.unwrap();
-        let backend = super::super::tool_backend::DesktopToolBackend {
-            db: gateway.db.clone(),
-            mcp_manager: Arc::new(crate::mcp::McpManager::new()),
-            settings: gateway.settings.clone(),
-            mcp_tool_names: Default::default(),
-        };
-        use codefactory_agent_loop::tool::{ToolBackend, ToolCtx, ToolExecutionStatus};
-        let ctx = ToolCtx {
-            working_directory: root.clone(),
-            session_id: Some(gateway.session_id.clone()),
-            ..Default::default()
-        };
-        let command = "git add -- tracked.txt";
-        let args = serde_json::json!({"command": command, "description": "synthetic staging"});
-        for attempt in 0..3 {
-            let call = ToolCall {
-                id: format!("m320-backup-failure-{attempt}"),
-                r#type: "function".into(),
-                function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
-            };
-            let result = backend.execute(&call, &args, &ctx).await.unwrap();
-            assert_eq!(result.status, ToolExecutionStatus::Blocked, "{result:?}");
-            assert!(result.content.contains("fatal:") && result.content.contains("cannot lock ref"));
-        }
-        assert_eq!(std::fs::read(&index).unwrap(), index_before);
-        m159_git(&root, &["update-ref", "-d", "refs/codefactory/backup"]);
-        m159_git(&root, &["reset", "--mixed", "HEAD"]);
-        let branch = m159_git(&root, &["branch", "--show-current"]);
-        m159_git(&root, &["branch", "m320-other"]);
-        std::fs::write(root.join("tracked.txt"), "ours\n").unwrap();
-        m159_git(&root, &["commit", "-qam", "ours"]);
-        m159_git(&root, &["checkout", "-q", "m320-other"]);
-        std::fs::write(root.join("tracked.txt"), "theirs\n").unwrap();
-        m159_git(&root, &["commit", "-qam", "theirs"]);
-        m159_git(&root, &["checkout", "-q", &branch]);
-        let merge = std::process::Command::new("git")
-            .current_dir(&root).args(["merge", "m320-other"]).output().unwrap();
-        assert!(!merge.status.success());
-        assert_eq!(m159_git(&root, &["ls-files", "-u"]).lines().count(), 3);
-        std::fs::write(root.join("tracked.txt"), "resolved\n").unwrap();
-        for command in ["git add -- tracked.txt", "git commit --no-edit"] {
-            let args = serde_json::json!({"command": command, "description": "synthetic conflict resolution"});
-            let call = ToolCall {
-                id: format!("m320-{command}"),
-                r#type: "function".into(),
-                function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
-            };
-            let authorization = tokio::time::timeout(std::time::Duration::from_secs(10), gateway.authorize(&call, &args, Some(command)))
-                .await.expect("conflict resolution must not wait for approval");
-            assert_eq!(authorization, PermissionOutcome::Allow);
-            let result = backend.execute(&call, &args, &ctx).await.unwrap();
-            assert_eq!(result.status, ToolExecutionStatus::Done, "{result:?}");
-            let metadata = result.metadata.unwrap();
-            let reference = metadata["backup_ref"].as_str().unwrap();
-            assert_eq!(m159_git(&root, &["show", &format!("{reference}:tracked.txt")]), "resolved");
-        }
-        assert_eq!(m159_git(&root, &["show", "HEAD:tracked.txt"]), "resolved");
         for command in [
             m204_original,
             "git fetch --prune origin main && git merge-base --is-ancestor origin/main HEAD; rg trusted src; cat docs/repo-governance-profile.md; ls src; git config core.hooksPath .githooks",
