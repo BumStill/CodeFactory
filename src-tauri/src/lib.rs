@@ -964,6 +964,33 @@ async fn backup_before_migrations_at_version(
     Ok(())
 }
 
+// M313c: the pre-upgrade snapshot is evidence of the original terminal reason.
+// Never reconstruct it from an assistant reply or overwrite subsequent work.
+async fn restore_m313c_ended_sessions(
+    pool: &sqlx::SqlitePool,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<u64> {
+    let backup = data_dir.join("codefactory.db.bak-1.163.0");
+    if !backup.try_exists()? {
+        return Ok(0);
+    }
+    let mut uri = url::Url::from_file_path(&backup)
+        .map_err(|()| anyhow::anyhow!("invalid pre-1.163 backup path"))?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    let mut conn = pool.acquire().await?;
+    // Do not return a connection with an attached snapshot to the pool, even
+    // if the repair fails or is interrupted.
+    conn.close_on_drop();
+    sqlx::query("ATTACH DATABASE ? AS m313c_before")
+        .bind(uri.as_str())
+        .execute(&mut *conn)
+        .await?;
+    Ok(sqlx::query(include_str!("storage/m313c_restore_ended.sql"))
+        .execute(&mut *conn)
+        .await?
+        .rows_affected())
+}
+
 async fn backup_db_daily_at_version(
     data_dir: &std::path::Path,
     db_path: &std::path::Path,
@@ -2453,6 +2480,11 @@ pub fn run() {
             let db_started = std::time::Instant::now();
             startup_recovery::record(&data_dir, "database", "started", std::time::Duration::ZERO);
             let pool = tauri::async_runtime::block_on(storage::db::connect_startup(&db_url))?;
+            match tauri::async_runtime::block_on(restore_m313c_ended_sessions(&pool, &data_dir)) {
+                Ok(restored) if restored > 0 => tracing::info!(restored, "M313c: restored ended session projections"),
+                Err(error) => tracing::warn!(%error, "M313c: session restore deferred to next startup"),
+                _ => {}
+            }
             record_successful_backup_version(&data_dir, &app_version)?;
             startup_recovery::record(&data_dir, "database", "completed", db_started.elapsed());
 
