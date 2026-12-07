@@ -42,7 +42,7 @@ impl OpenRouterClient {
             .header("X-Title", "CodeFactory")
             .send()
             .await?;
-        let response = crate::http_util::check_status(response).await?;
+        let response = response.error_for_status()?;
         let body = response.text().await?;
         let mut models = parse_models_from_body(&body)?;
         // R1: Only chat-capable models — filter known non-chat kinds by id hints.

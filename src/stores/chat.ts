@@ -7,6 +7,7 @@ import type {
   Session,
   StreamEvent,
   ModelInfo,
+  ModelCatalog,
   ReasoningEffort,
   PermissionMode,
   TurnPlanSnapshot,
@@ -178,6 +179,8 @@ interface ChatStore {
    *  can be present and streaming at the same time. */
   runtime: Record<string, SessionRuntime>;
   models: ModelInfo[];
+  modelsEndpoint: string | null;
+  modelCatalogWarning: string | null;
   activeModel: string;
 
   loadSessions: () => Promise<Session[]>;
@@ -299,6 +302,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   draftSession: null,
   runtime: {},
   models: [],
+  modelsEndpoint: null,
+  modelCatalogWarning: null,
   activeModel: "anthropic/claude-opus-4-7",
   _unlisten: {},
   _unlistenSessionUpdated: {},
@@ -979,14 +984,30 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   loadModels: async (endpoint) => {
     const requestId = get()._modelsRequestId + 1;
-    set({ _modelsRequestId: requestId, models: [] });
+    if (get().modelsEndpoint === endpoint) {
+      set({ _modelsRequestId: requestId });
+    } else {
+      set({ _modelsRequestId: requestId, modelsEndpoint: endpoint, models: [], modelCatalogWarning: null });
+    }
+    const current = () => get()._modelsRequestId === requestId;
+    const apply = (catalog: ModelCatalog | ModelInfo[]) => {
+      if (!current()) return;
+      if (Array.isArray(catalog)) set({ models: catalog, modelCatalogWarning: null });
+      else if (catalog) set({ models: catalog.models, modelCatalogWarning: catalog.warning ?? null });
+    };
     try {
-      const models = await invoke<ModelInfo[]>("list_models", { endpointName: endpoint });
-      if (get()._modelsRequestId !== requestId) return;
-      set({ models });
+      // Show the last successful catalog before waiting on credentials or the network.
+      const snapshot = await invoke<ModelCatalog | ModelInfo[]>("list_models", { endpointName: endpoint, cachedOnly: true });
+      if (!current()) return;
+      if (snapshot && !Array.isArray(snapshot)) {
+        set({ models: snapshot.models });
+      } else {
+        apply(snapshot);
+      }
+      if (Array.isArray(snapshot)) return;
+      apply(await invoke<ModelCatalog | ModelInfo[]>("list_models", { endpointName: endpoint, cachedOnly: false }));
     } catch {
-      if (get()._modelsRequestId !== requestId) return;
-      // silently ignore — user hasn't set key yet
+      if (current()) set({ modelCatalogWarning: "无法读取模型目录，请检查端点配置后重试" });
     }
   },
 
