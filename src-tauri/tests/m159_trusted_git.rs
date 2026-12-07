@@ -26,6 +26,8 @@ fn fixture() -> std::path::PathBuf {
     git(&root, &["init", "-q"]);
     git(&root, &["config", "user.name", "Synthetic"]);
     git(&root, &["config", "user.email", "synthetic@example.invalid"]);
+    // Compare exact snapshot bytes without inheriting the runner's EOL conversion.
+    git(&root, &["config", "core.autocrlf", "false"]);
     std::fs::write(root.join("tracked.txt"), "original").unwrap();
     git(&root, &["add", "."]);
     git(&root, &["commit", "-qm", "synthetic base"]);
