@@ -909,6 +909,28 @@ async fn unfinished_workspace_work(db: &SqlitePool, session: &str) -> sqlx::Resu
     })
 }
 
+/// Check the actual worktree, not the last head cached in SQLite. A clean
+/// checkout can still contain unpublished commits.
+pub(crate) async fn unpublished_workspace_commits(db: &SqlitePool, session: &str) -> sqlx::Result<bool> {
+    let workspace: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT w.worktree_path,w.branch_name,w.base_sha,w.canonical_pr_number
+         FROM execution_workspaces w JOIN objectives o ON o.id=w.objective_id
+         WHERE w.session_id=? AND o.status='legacy_orphan' AND w.state IN ('active','delivering')
+           AND o.id=(SELECT id FROM objectives WHERE session_id=w.session_id ORDER BY created_at DESC,rowid DESC LIMIT 1)",
+    ).bind(session).fetch_optional(db).await?;
+    let Some((path, branch, base, pr)) = workspace else { return Ok(false); };
+    tokio::task::spawn_blocking(move || {
+        let path = std::path::Path::new(&path);
+        if !path.exists() { return Ok(false); }
+        let git = |args: &[&str]| super::delivery::git(path, args).map_err(sqlx::Error::Protocol);
+        if git(&["symbolic-ref", "--short", "HEAD"])? != branch { return Ok(false); }
+        let local = format!("{base}..HEAD");
+        if git(&["rev-list", "--max-count=1", &local])?.is_empty() { return Ok(false); }
+        if pr.is_none() { return Ok(true); }
+        Ok(!git(&["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"] )?.is_empty())
+    }).await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+}
+
 /// M211/R2：助手回合自己声明「还没做完」时，结束前必须先有真实续接唤醒。
 fn declares_unfinished(content: &str) -> bool {
     const MARKERS: [&str; 7] = [
@@ -923,7 +945,8 @@ fn declares_unfinished(content: &str) -> bool {
     MARKERS.iter().any(|marker| text.contains(marker)) || declares_undelivered_work(text)
 }
 
-async fn assistant_declared_unfinished(db: &SqlitePool, session: &str) -> sqlx::Result<Option<(i64, String)>> {
+pub(crate) async fn assistant_declared_unfinished(db: &SqlitePool, session: &str) -> sqlx::Result<Option<(i64, String)>> {
+    if !has_column(db, "messages", "completion_state").await? { return Ok(None); }
     if !has_table(db, "messages").await? || !has_column(db, "messages", "role").await? { return Ok(None); }
     let row: Option<(i64, String)> = sqlx::query_as(
         "SELECT created_at,content FROM messages

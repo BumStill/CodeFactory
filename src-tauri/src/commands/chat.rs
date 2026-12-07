@@ -6706,6 +6706,89 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m313_upgrade_replays_late_wake_and_keeps_worktree() {
+        for (late_wake, assistant_intent, commits) in [(true, true, true), (true, false, false), (false, true, false), (false, false, true)] {
+            m313_restart_case(late_wake, assistant_intent, commits).await;
+        }
+    }
+
+    async fn m313_restart_case(late_wake: bool, assistant_intent: bool, commits: bool) {
+        use crate::agent::{background_tasks::{self, WakeFuture, WakeSink}, objective::TurnOrigin, thin_state};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(cwd).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&repo, &["init"]);
+        let commit = |cwd: &std::path::Path, message: &str| git(cwd, &[
+            "-c", "user.name=Synthetic", "-c", "user.email=synthetic@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", message,
+        ]);
+        commit(&repo, "base");
+        let base = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["worktree", "add", "-b", "synthetic-work", worktree.to_str().unwrap(), &base]);
+        if commits { commit(&worktree, "unpublished work"); }
+        let expected_ahead = if commits { "1" } else { "0" };
+        assert_eq!(git(&worktree, &["rev-list", "--count", &format!("{base}..HEAD")]), expected_ahead);
+        assert_eq!(git(&worktree, &["status", "--porcelain"]), "");
+        let url = format!("sqlite:{}", dir.path().join("restart.db").display());
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let session = "synthetic-m313";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES (?,'synthetic',?,'model',1,1,'thin')")
+            .bind(session).bind(repo.to_str().unwrap()).execute(&pool).await.unwrap();
+        let first = admit_persisted_chat_turn_with_origin(&pool, &crate::ChatRunControl::pending(), session, None, "synthetic task", TurnOrigin::User).await.unwrap();
+        sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=1 WHERE session_id=?").bind(session).execute(&pool).await.unwrap();
+        let objective: String = sqlx::query_scalar("SELECT id FROM objectives WHERE session_id=?").bind(session).fetch_one(&pool).await.unwrap();
+        let ticks = chrono::Utc::now().timestamp_millis();
+        sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,branch_name,base_ref,base_sha,state,created_at,updated_at) VALUES ('synthetic-workspace',?,?,'repo',?,?,?,'synthetic-work','HEAD',?,'active',?,?)")
+            .bind(&objective).bind(session).bind(repo.to_str().unwrap()).bind(repo.join(".git").to_str().unwrap()).bind(worktree.to_str().unwrap())
+            .bind(&base).bind(ticks).bind(ticks).execute(&pool).await.unwrap();
+        background_tasks::ensure_schema(&pool).await.unwrap();
+        sqlx::query("INSERT INTO background_tasks(id,session_id,root_turn_id,command,cwd,source,status,output_path,created_at,timeout_sec,wake_state) VALUES ('synthetic-test',?,?,'synthetic long test',?,'agent_decided','running',?,?,900,'none')")
+            .bind(session).bind(&first.root_turn_id).bind(worktree.to_str().unwrap()).bind(dir.path().join("test.log").to_str().unwrap()).bind(ticks).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,completion_state,created_at) VALUES ('synthetic-answer',?,'assistant',?,'final',?)")
+            .bind(session).bind(if assistant_intent { "测试未完成。我会继续重跑。" } else { "测试已启动。" }).bind(ticks).execute(&pool).await.unwrap();
+        thin_state::save(&pool, session, &thin_state::ThinState {
+            state: thin_state::SessionState::WaitingWake,
+            waiting_for: Some("后台测试".into()),
+            wake_source: Some("后台任务：synthetic-test".into()),
+            ..thin_state::ThinState::running()
+        }).await.unwrap();
+        let due = ticks / 1000 + 1;
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'核对原任务状态','agent_decided',?,'pending',?)")
+            .bind(if late_wake { "thin-continue-synthetic-m313" } else { "thin-source-repair-synthetic-m313" })
+            .bind(session).bind(&first.root_turn_id).bind(due).bind(due - 1).execute(&pool).await.unwrap();
+        // The migrated database can contain a retired control-plane row without a task receipt.
+        sqlx::query("UPDATE objectives SET status='legacy_orphan',completed_at=? WHERE id=?")
+            .bind(ticks).bind(&objective).execute(&pool).await.unwrap();
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        struct AdmissionSink(sqlx::SqlitePool);
+        impl WakeSink for AdmissionSink {
+            fn enqueue(&self, session: String, text: String) -> WakeFuture {
+                let pool = self.0.clone();
+                Box::pin(async move {
+                    assert!(text.contains("应用重启后补发"), "{text}");
+                    admit_persisted_chat_turn_with_origin(&pool, &crate::ChatRunControl::pending(), &session, None, &text, TurnOrigin::SystemWake).await.unwrap();
+                    true
+                })
+            }
+        }
+        let fired = background_tasks::drain_due_wakeups_at(&pool, &AdmissionSink(pool.clone()), due + 30).await;
+        crate::agent::execution_workspace::ensure_schema(&pool).await.unwrap();
+        let active_turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE session_id=? AND root_turn_id<>? AND status='active'")
+            .bind(session).bind(&first.root_turn_id).fetch_one(&pool).await.unwrap();
+        let state = thin_state::load(&pool, session).await.unwrap().unwrap();
+        let workspace: String = sqlx::query_scalar("SELECT state FROM execution_workspaces WHERE id='synthetic-workspace'").fetch_one(&pool).await.unwrap();
+        assert_eq!((fired, active_turns, state.state == thin_state::SessionState::Ended, workspace.as_str()), (1, 1, false, "active"), "{late_wake}/{assistant_intent}/{commits}: {state:?}");
+        assert_eq!(git(&worktree, &["rev-list", "--count", &format!("{base}..HEAD")]), expected_ahead);
+    }
+
+    #[tokio::test]
     async fn m312_startup_queue_precedes_wake_and_survives_interrupted_claim() {
         use super::super::queued_delivery as queue;
         use crate::agent::objective::TurnOrigin;
