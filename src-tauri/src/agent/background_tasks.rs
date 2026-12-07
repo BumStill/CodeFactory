@@ -1403,8 +1403,7 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
     let continuation = if retired.is_some() {
         let late: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wakeup_schedules WHERE session_id=? AND source='agent_decided' AND status='pending' AND id LIKE 'thin-continue-%' AND next_at<?)")
             .bind(session).bind(now).fetch_one(pool).await?;
-        late || super::thin_derive::assistant_declared_unfinished(pool, session).await?.is_some()
-            || super::thin_derive::unpublished_workspace_commits(pool, session).await?
+        late || super::thin_derive::unpublished_workspace_commits(pool, session).await?
     } else { false };
     let mut tx = crate::storage::db::begin_write(pool).await?;
     let model_recovery: bool = sqlx::query_scalar(

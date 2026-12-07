@@ -964,6 +964,50 @@ async fn backup_before_migrations_at_version(
     Ok(())
 }
 
+// M313c: the pre-upgrade snapshot is evidence of the original terminal reason.
+// Never reconstruct it from an assistant reply or overwrite subsequent work.
+async fn restore_m313c_ended_sessions(
+    pool: &sqlx::SqlitePool,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<u64> {
+    let backup = data_dir.join("codefactory.db.bak-1.163.0");
+    if !backup.try_exists()? {
+        return Ok(0);
+    }
+    let mut uri = url::Url::from_file_path(&backup)
+        .map_err(|()| anyhow::anyhow!("invalid pre-1.163 backup path"))?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    let mut conn = pool.acquire().await?;
+    // Do not return a connection with an attached snapshot to the pool, even
+    // if the repair fails or is interrupted.
+    conn.close_on_drop();
+    sqlx::query("ATTACH DATABASE ? AS m313c_before")
+        .bind(uri.as_str())
+        .execute(&mut *conn)
+        .await?;
+    Ok(sqlx::query("UPDATE main.thin_session_state AS current
+        SET (state, waiting_for, wake_source, question, reason, outcome_location,
+             failure_signature, consecutive_failures, updated_at) =
+            (prior.state, prior.waiting_for, prior.wake_source, prior.question, prior.reason,
+             prior.outcome_location, prior.failure_signature, prior.consecutive_failures, prior.updated_at)
+        FROM m313c_before.thin_session_state AS prior
+        WHERE current.session_id = prior.session_id
+          AND prior.state = 'ended' AND current.state = 'waiting_user'
+          AND current.updated_at >= prior.updated_at
+          AND current.waiting_for IN ('上一条回复还有工作没有做完', '工作区还有未提交的改动，或暂时无法核验改动')
+          AND current.question = '任务还不能结束：' || current.waiting_for || '。需要你决定下一步。'
+          AND current.reason = current.question
+          AND NOT EXISTS (SELECT 1 FROM main.messages m WHERE m.session_id = current.session_id AND m.created_at > prior.updated_at AND m.role = 'user')
+          AND NOT EXISTS (SELECT 1 FROM main.chat_run_controls r WHERE r.session_id = current.session_id AND r.status IN ('active', 'cancel_requested'))
+          AND NOT EXISTS (SELECT 1 FROM main.queued_dispatch_messages q WHERE q.session_id = current.session_id AND q.status = 'pending')
+          AND NOT EXISTS (SELECT 1 FROM main.pending_steer_messages p WHERE p.session_id = current.session_id AND p.status = 'pending')
+          AND NOT EXISTS (SELECT 1 FROM main.wakeup_schedules w WHERE w.session_id = current.session_id AND w.status = 'pending')
+          AND NOT EXISTS (SELECT 1 FROM main.background_tasks b WHERE b.session_id = current.session_id AND (b.status = 'running' OR (b.wake_state = 'pending' AND NOT EXISTS (SELECT 1 FROM m313c_before.background_tasks old_task WHERE old_task.id = b.id AND old_task.wake_state = 'pending'))))")
+        .execute(&mut *conn)
+        .await?
+        .rows_affected())
+}
+
 async fn backup_db_daily_at_version(
     data_dir: &std::path::Path,
     db_path: &std::path::Path,
@@ -2453,6 +2497,11 @@ pub fn run() {
             let db_started = std::time::Instant::now();
             startup_recovery::record(&data_dir, "database", "started", std::time::Duration::ZERO);
             let pool = tauri::async_runtime::block_on(storage::db::connect_startup(&db_url))?;
+            match tauri::async_runtime::block_on(restore_m313c_ended_sessions(&pool, &data_dir)) {
+                Ok(restored) if restored > 0 => tracing::info!(restored, "M313c: restored ended session projections"),
+                Err(error) => tracing::warn!(%error, "M313c: session restore deferred to next startup"),
+                _ => {}
+            }
             record_successful_backup_version(&data_dir, &app_version)?;
             startup_recovery::record(&data_dir, "database", "completed", db_started.elapsed());
 
