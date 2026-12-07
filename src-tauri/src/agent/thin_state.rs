@@ -419,7 +419,12 @@ pub async fn settle_final(
             return Ok(state);
         }
     }
-    let state = after_final(need, "本会话记录与工作区改动");
+    let mut state = after_final(need, "本会话记录与工作区改动");
+    if state.state == SessionState::Ended {
+        if let Some(reason) = super::thin_derive::session_end_blocker(db, session_id).await? {
+            state = super::thin_derive::unfinished_session_state(db, session_id, &reason).await?;
+        }
+    }
     save(db, session_id, &state).await?;
     project_turn(db, root_turn_id, &state).await?;
     Ok(state)

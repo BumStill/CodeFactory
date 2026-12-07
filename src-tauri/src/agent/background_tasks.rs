@@ -1374,7 +1374,8 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
         if crate::commands::queued_delivery::has_fresh_pending(pool, session, now.saturating_mul(1000), QUEUED_MESSAGE_PRECEDENCE_SECS * 1000).await { return Ok(false); }
         let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE session_id=? AND status IN ('active','cancel_requested')").bind(session).fetch_one(pool).await?;
         if active > 0 { return Ok(false); }
-        if super::thin_derive::closeout_has_unpublished_work(pool, session).await? { return Ok(false); }
+        if super::thin_derive::session_end_blocker(pool, session).await?.is_some()
+            || super::thin_derive::closeout_has_unpublished_work(pool, session).await? { return Ok(false); }
         let report = super::thin_derive::closeout_report(pool, session).await?;
         let result = if report.is_some() { format!("{reason}；收尾已完成，明细见本会话工具记录") }
             else { super::thin_derive::settle_closeout_result(pool, session, reason).await? };
@@ -1384,8 +1385,12 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
         sqlx::query("UPDATE background_tasks SET wake_state='cancelled' WHERE session_id=? AND wake_state='pending'").bind(session).execute(pool).await?;
         return Ok(true);
     }
-    // M251：升级重启会退休 objective，它不代表任务做完；PR 还开着就不能结束会话。
+    // Non-thin schedules and model/user recovery are admission paths, not completion probes.
+    if super::thin_state::load(pool, session).await?.is_none() { return Ok(false); }
+    if super::thin_derive::unanswered_user(pool, session).await? { return Ok(false); }
+    if crate::commands::queued_delivery::has_fresh_pending(pool, session, now.saturating_mul(1000), QUEUED_MESSAGE_PRECEDENCE_SECS * 1000).await { return Ok(false); }
     if super::thin_derive::unfinished_delivery(pool, session).await?.is_some() { return Ok(false); }
+    let blocker = super::thin_derive::session_end_blocker(pool, session).await?;
     // Inspect Git outside the write transaction. The transaction still checks
     // that the same retired objective owns the session before reopening it.
     let has_objectives: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='objectives'").fetch_one(pool).await?;
@@ -1402,24 +1407,22 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
             || super::thin_derive::unpublished_workspace_commits(pool, session).await?
     } else { false };
     let mut tx = crate::storage::db::begin_write(pool).await?;
-    // 极简历史库没有目标准入事实，不把未知当作已完成。
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objectives WHERE session_id=?").bind(session).fetch_one(&mut *tx).await?;
-    if count == 0 { return Ok(false); }
-    let unfinished: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objectives WHERE session_id=? AND status NOT IN ('completed','cancelled','legacy_orphan')").bind(session).fetch_one(&mut *tx).await?;
-    if unfinished > 0 || super::objective::open_delivery_objective_id_in_tx(&mut tx, session).await?.is_some() { return Ok(false); }
-    sqlx::query("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY)").execute(&mut *tx).await?;
-    let recovery: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM objectives objective WHERE objective.session_id=? AND objective.status IN ('completed','legacy_orphan') AND (
-          EXISTS (SELECT 1 FROM messages user JOIN chat_turn_state turn ON turn.root_turn_id=user.id AND turn.session_id=user.session_id
-            WHERE user.session_id=objective.session_id AND turn.objective_id=objective.id AND user.role='user'
-              AND NOT EXISTS (SELECT 1 FROM thin_system_wake_roots wake WHERE wake.root_turn_id=user.id)
-              AND NOT EXISTS (SELECT 1 FROM messages answer WHERE answer.session_id=user.session_id AND answer.role='assistant' AND answer.created_at>=user.created_at)
-              AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop WHERE stop.session_id=user.session_id AND stop.requested_at>=user.created_at))
-          OR EXISTS (SELECT 1 FROM wakeup_schedules wake JOIN chat_turn_state turn ON turn.root_turn_id=wake.root_turn_id AND turn.session_id=wake.session_id
-            JOIN thin_session_state thin ON thin.session_id=wake.session_id
-            WHERE wake.session_id=objective.session_id AND turn.objective_id=objective.id AND wake.status='pending' AND (wake.id LIKE 'model-availability-%' OR (wake.id LIKE 'delivery-quota-%' AND objective.status='legacy_orphan')) AND thin.state='waiting_wake'))")
+    let model_recovery: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM wakeup_schedules wake
+           WHERE wake.session_id=? AND wake.status='pending' AND wake.root_turn_id IS NOT NULL
+             AND (wake.id LIKE 'model-availability-%' OR wake.id LIKE 'delivery-quota-%'))")
         .bind(session).fetch_one(&mut *tx).await?;
-    if recovery > 0 { return Ok(false); }
+    if model_recovery { return Ok(false); }
+    // Restart reconciliation left a real background result for the next turn.
+    let recovering_background: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND status='lost' AND wake_state='pending')")
+        .bind(session).fetch_one(&mut *tx).await?;
+    if recovering_background { return Ok(false); }
+    // Older merge observations may lack merged_at but still own one closeout wake.
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_external_observations')").fetch_one(&mut *tx).await? {
+        let pending_closeout: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wakeup_schedules wake JOIN thin_external_observations obs ON obs.session_id=wake.session_id WHERE wake.session_id=? AND wake.status='pending' AND wake.id LIKE 'thin-closeout-%' AND obs.completed_reason LIKE '%已合并%')")
+            .bind(session).fetch_one(&mut *tx).await?;
+        if pending_closeout { return Ok(false); }
+    }
     // 用户新消息仍由正常入口处理；定时器不能结算正在执行的新回合。
     let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE session_id=? AND status IN ('active','cancel_requested')").bind(session).fetch_one(&mut *tx).await?;
     if active > 0 || crate::session_executor_alive(session) == Some(true) { return Ok(false); }
@@ -1439,7 +1442,20 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
             return Ok(false);
         }
     }
-    let reason = "会话没有未结算的 objective；迟到系统唤醒已取消，未启动新回合";
+    if let Some(reason) = blocker {
+        // Only obsolete due system repairs are discarded. Future, explicit
+        // user, background-completion, and PR-monitor sources remain intact.
+        let other_due: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM wakeup_schedules WHERE session_id=? AND status='pending' AND next_at<=? AND NOT (source='agent_decided' AND next_at<? AND (id LIKE 'thin-repair-%' OR id LIKE 'thin-source-repair-%')))")
+            .bind(session).bind(now).bind(now).fetch_one(&mut *tx).await?;
+        if other_due { return Ok(false); }
+        let cancelled = sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND source='agent_decided' AND status='pending' AND next_at<? AND (id LIKE 'thin-repair-%' OR id LIKE 'thin-source-repair-%')")
+            .bind(session).bind(now).execute(&mut *tx).await?.rows_affected();
+        if cancelled == 0 { return Ok(false); }
+        wait_after_wake_cancellation(&mut tx, session, &reason, now).await?;
+        tx.commit().await?;
+        return Ok(true);
+    }
+    let reason = "没有待处理的工作；迟到系统唤醒未启动新回合";
     sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,outcome_location,updated_at) VALUES (?,'ended',?,'本会话记录',?) ON CONFLICT(session_id) DO UPDATE SET state='ended',reason=excluded.reason,waiting_for=NULL,wake_source=NULL,question=NULL,updated_at=excluded.updated_at")
         .bind(session).bind(reason).bind(now.saturating_mul(1000)).execute(&mut *tx).await?;
     sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending'").bind(session).execute(&mut *tx).await?;
@@ -1467,12 +1483,7 @@ pub async fn cancel_session_wakeups(pool: &SqlitePool, session_id: &str) -> usiz
         let mut tx = crate::storage::db::begin_write(pool).await?;
         let done = sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending'")
             .bind(session_id).execute(&mut *tx).await?;
-        // 停止/回收是明确终态；不能留下等一个已被取消的来源。
-        let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_session_state'").fetch_one(&mut *tx).await?;
-        if exists > 0 {
-            sqlx::query("UPDATE thin_session_state SET state='ended',reason='cancelled：会话已停止，待触发唤醒已回收',waiting_for=NULL,wake_source=NULL,question=NULL,updated_at=? WHERE session_id=? AND state='waiting_wake'")
-                .bind(now_secs()*1000).bind(session_id).execute(&mut *tx).await?;
-        }
+        wait_after_wake_cancellation(&mut tx, session_id, "定时唤醒已取消", now_secs()).await?;
         tx.commit().await?;
         Ok::<_, sqlx::Error>(done)
     }.await;
@@ -1489,6 +1500,25 @@ pub async fn cancel_session_wakeups(pool: &SqlitePool, session_id: &str) -> usiz
             0
         }
     }
+}
+
+async fn wait_after_wake_cancellation(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str, reason: &str, now: i64) -> sqlx::Result<()> {
+    let has_projection: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_session_state')").fetch_one(&mut **tx).await?;
+    if !has_projection || crate::session_executor_alive(session) == Some(true) { return Ok(()); }
+    for (table, condition) in [
+        ("wakeup_schedules", "status='pending'"),
+        ("background_tasks", "status='running' OR wake_state='pending'"),
+        ("thin_external_observations", "completed_reason IS NULL"),
+    ] {
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)")
+            .bind(table).fetch_one(&mut **tx).await?;
+        if exists && sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE session_id=? AND ({condition}))"))
+            .bind(session).fetch_one(&mut **tx).await? { return Ok(()); }
+    }
+    let state = super::thin_derive::work_handoff(reason);
+    sqlx::query("UPDATE thin_session_state SET state='waiting_user',reason=?,waiting_for=?,question=?,wake_source=NULL,updated_at=? WHERE session_id=? AND state<>'ended'")
+        .bind(state.reason).bind(reason).bind(state.question).bind(now.saturating_mul(1000)).bind(session).execute(&mut **tx).await?;
+    Ok(())
 }
 
 /// R2 / D10：唤醒文本固定形状——id + 提示原文 + 节奏（周期唤醒带序号）。
@@ -2319,6 +2349,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m313b_late_wake_preserves_completed_objective_with_local_work() {
+        let pool = m241_fixture("completed", "thin-repair").await;
+        sqlx::query("DELETE FROM wakeup_schedules WHERE id='thin-repair-future'").execute(&pool).await.unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let git = |path: &std::path::Path, args: &[&str]| {
+            let output = std::process::Command::new("git").current_dir(path)
+                .args(args).output().unwrap();
+            assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        let root = repo.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        git(&root, &["init"]);
+        git(&root, &["config", "user.name", "Fixture"]);
+        git(&root, &["config", "user.email", "fixture@example.test"]);
+        git(&root, &["commit", "--allow-empty", "-m", "base"]);
+        let base = git(&root, &["rev-parse", "HEAD"]);
+        let worktree = repo.path().join("worktree");
+        git(&root, &["worktree", "add", "-b", "incident", worktree.to_str().unwrap()]);
+        for name in ["first", "second"] {
+            std::fs::write(worktree.join(name), name).unwrap();
+            git(&worktree, &["add", name]);
+            git(&worktree, &["commit", "-m", name]);
+        }
+        std::fs::write(worktree.join("first"), "modified").unwrap();
+        std::fs::write(worktree.join("draft"), "untracked").unwrap();
+        sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,branch_name,base_ref,base_sha,state,created_at,updated_at) SELECT 'm313b',id,'m241','fixture',?,?,?,'incident','main',?,'active',1,1 FROM objectives WHERE session_id='m241'")
+            .bind(root.to_str().unwrap()).bind(root.join(".git").to_str().unwrap())
+            .bind(worktree.to_str().unwrap()).bind(&base).execute(&pool).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 200).await, 0);
+        let state = super::super::thin_state::load(&pool, "m241").await.unwrap().unwrap();
+        assert_eq!(state.state, super::super::thin_state::SessionState::WaitingUser);
+        assert!(state.question.unwrap().contains("未提交"));
+        assert_eq!(get_wakeup(&pool, "thin-repair-due").await.unwrap().unwrap().status, "cancelled");
+        assert_eq!(git(&worktree, &["rev-list", "--count", &format!("{base}..HEAD")]), "2");
+        assert_eq!(std::fs::read_to_string(worktree.join("draft")).unwrap(), "untracked");
+    }
+
+    #[tokio::test]
     async fn m241_settled_objective_cancels_wake_family_without_admission() {
         for status in ["completed", "cancelled"] {
             for prefix in ["thin-repair", "thin-closeout", "thin-source-repair", "continue", "model-availability", "scheduled"] {
@@ -2329,7 +2399,7 @@ mod tests {
                 assert!(recorder.take().is_empty(), "no turn admission");
                 let state = super::super::thin_state::load(&pool, "m241").await.unwrap().unwrap();
                 assert_eq!(state.state, super::super::thin_state::SessionState::Ended);
-                assert!(state.reason.unwrap().contains("没有未结算"));
+                assert!(state.reason.unwrap().contains("没有待处理的工作"));
                 assert!(state.waiting_for.is_none() && state.wake_source.is_none());
                 assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM wakeup_schedules WHERE status='cancelled'").fetch_one(&pool).await.unwrap(), 2);
                 assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE role='user'").fetch_one(&pool).await.unwrap(), 0);
@@ -2407,8 +2477,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m241_unfinished_objective_delivers_normally() {
+    async fn m241_unanswered_user_delivers_normally() {
         let pool = m241_fixture("active", "thin-repair").await;
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('fresh-user','m241','user','继续处理',10)").execute(&pool).await.unwrap();
         let recorder = Arc::new(Recorder::default());
         assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 200).await, 1);
         assert_eq!(recorder.take().len(), 1);
@@ -3503,14 +3574,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m216_stopping_wait_cancels_without_replacement() {
+    async fn m313b_cancelling_all_wakes_does_not_stop_the_session() {
         let pool = memory_pool().await;
         super::super::thin_state::ensure(&pool).await.unwrap();
         schedule_wakeup_at(&pool, wakeup_request("fixture", "PR #42 检查失败", Some(60)), 100).await.unwrap();
         super::super::thin_state::save(&pool, "fixture", &super::super::thin_state::after_final(
             super::super::thin_state::WaitNeed::External { what: "PR #42 修复".into(), covered: true }, "")).await.unwrap();
         assert_eq!(cancel_session_wakeups(&pool, "fixture").await, 1);
-        assert_eq!(super::super::thin_state::load(&pool, "fixture").await.unwrap().unwrap().state, super::super::thin_state::SessionState::Ended);
+        assert_eq!(super::super::thin_state::load(&pool, "fixture").await.unwrap().unwrap().state, super::super::thin_state::SessionState::WaitingUser);
         assert!(!wake_source_cover(&pool, "fixture").await.is_covered());
         let recorder = Arc::new(Recorder::default());
         assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs() + 120).await, 0);
