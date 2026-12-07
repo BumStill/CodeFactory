@@ -1,0 +1,493 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Archive-first cleanup for stale managed workspaces. Delivery reconciliation
+//! is independent: the sweep never mutates a PR or a remote ref.
+
+use super::*;
+use std::fs::{self, OpenOptions};
+use std::io::{ErrorKind, Write};
+use std::process::Stdio;
+
+const STALE_MS: i64 = 24 * 60 * 60 * 1000;
+const RETENTION_DAYS: i64 = 30;
+
+#[derive(Clone, FromRow)]
+struct ArchiveCandidate {
+    id: String,
+    repo_identity: String,
+    repo_root: String,
+    git_common_dir: String,
+    worktree_path: String,
+    branch_name: String,
+    canonical_pr_number: Option<i64>,
+    updated_at: i64,
+}
+
+fn build_in_use(path: &Path) -> Result<bool> {
+    let entries = match fs::read_dir(path.join(".codefactory-cache")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        if crate::build_cache::is_in_use(
+            &entry?.path(),
+            crate::build_cache::now_unix(),
+            crate::build_cache::IN_USE_STALE_AFTER,
+        ) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn archive_dir(path: &Path) -> Result<()> {
+    fs::create_dir_all(path)?;
+    anyhow::ensure!(
+        fs::symlink_metadata(path)?.file_type().is_dir(),
+        "archive path is not a real directory"
+    );
+    Ok(())
+}
+
+fn expire_archives(root: &Path, today: chrono::NaiveDate) -> Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let Some(day) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| chrono::NaiveDate::parse_from_str(name, "%Y-%m-%d").ok())
+        else {
+            continue;
+        };
+        if entry.file_type()?.is_dir() && (today - day).num_days() >= RETENTION_DAYS {
+            for artifact in fs::read_dir(entry.path())? {
+                let artifact = artifact?;
+                if artifact.file_type()?.is_file()
+                    && artifact
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.ends_with(".bundle") || name.ends_with(".tar.zst"))
+                {
+                    fs::remove_file(artifact.path())?;
+                }
+            }
+            if fs::read_dir(entry.path())?.next().is_none() {
+                fs::remove_dir(entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_tar(args: &[&str], path: &Path) -> Result<()> {
+    let status = Command::new("tar")
+        .no_window()
+        .current_dir(path)
+        .args(args)
+        .stdout(Stdio::null())
+        .status()
+        .context("run workspace tar")?;
+    anyhow::ensure!(status.success(), "workspace tar failed: {status}");
+    Ok(())
+}
+
+fn git_directory(path: &Path) -> Result<Option<PathBuf>> {
+    match fs::symlink_metadata(path.join(".git")) {
+        Ok(_) => {
+            anyhow::ensure!(
+                Path::new(&git(path, &["rev-parse", "--show-toplevel"])?).canonicalize()? == path,
+                "Git worktree root does not match archive input"
+            );
+            Ok(Some(canonical_git_path(
+                path,
+                &git(path, &["rev-parse", "--git-common-dir"])?,
+            )?))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn archive_workspace(
+    candidate: &ArchiveCandidate,
+    path: &Path,
+    archive: &Path,
+    day: &Path,
+) -> Result<String> {
+    anyhow::ensure!(
+        !candidate.id.is_empty()
+            && candidate
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "unsafe workspace archive id"
+    );
+    let scratch = tempfile::tempdir_in(day)?;
+    let common = match git_directory(path) {
+        Ok(common) => common,
+        Err(error) => {
+            let marker = path.join(".git");
+            if !fs::symlink_metadata(&marker)?.file_type().is_file()
+                || Path::new(&candidate.git_common_dir).try_exists()?
+            {
+                return Err(error);
+            }
+            let content = fs::read_to_string(marker)?;
+            let pointer = content
+                .trim()
+                .strip_prefix("gitdir: ")
+                .context("invalid linked worktree marker")?;
+            if path.join(pointer).try_exists()? {
+                return Err(error);
+            }
+            None
+        }
+    };
+    let root = Path::new(&candidate.repo_root);
+    if common
+        .as_ref()
+        .is_some_and(|directory| directory.starts_with(path))
+    {
+        let worktrees = git(path, &["worktree", "list", "--porcelain", "-z"])?;
+        anyhow::ensure!(
+            worktrees
+                .split('\0')
+                .filter(|field| field.starts_with("worktree "))
+                .count()
+                == 1,
+            "workspace owns the Git object store for another checkout"
+        );
+    }
+    let branch = format!("refs/heads/{}", candidate.branch_name);
+    let repo = if common.is_some() {
+        Some(path)
+    } else if root.is_dir()
+        && git_directory(root)?.as_deref() == Some(Path::new(&candidate.git_common_dir))
+    {
+        Some(root)
+    } else {
+        None
+    };
+    let mut bundle = None;
+    if let Some(repo) = repo {
+        let branch_exists = branch_exists(repo, &candidate.branch_name);
+        let mut refs = Vec::new();
+        if branch_exists {
+            refs.push(branch.as_str());
+        }
+        let current_ref =
+            git(repo, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
+        if common.is_some()
+            && (!branch_exists
+                || git(repo, &["rev-parse", "HEAD"])? != git(repo, &["rev-parse", &branch])?)
+        {
+            refs.push(current_ref.as_str());
+        }
+        if !refs.is_empty() {
+            let mut range = vec!["rev-list", "--max-count=1"];
+            range.extend(&refs);
+            if git(repo, &["rev-parse", "--verify", "refs/remotes/origin/main"]).is_ok() {
+                range.push("^refs/remotes/origin/main");
+            }
+            if !git(repo, &range)?.is_empty() {
+                // Include ancestry so restoration can clone this bundle without
+                // fetching prerequisites or requiring the source repository.
+                let file = scratch.path().join("workspace.bundle");
+                let name = external_path_str(&file)?;
+                let mut args = vec!["bundle", "create", &name];
+                args.extend(refs);
+                git(repo, &args)?;
+                git(repo, &["bundle", "verify", &name])?;
+                fs::File::open(&file)?.sync_all()?;
+                bundle = Some(file);
+            }
+        }
+    }
+
+    // An empty scratch repository makes Git apply .gitignore rules even when
+    // this directory has no Git metadata, without modifying the workspace.
+    let mut list = Command::new("git");
+    list.arg("-C").arg(external_path(path));
+    if common.is_none() {
+        let git_dir = scratch.path().join("git");
+        git(
+            scratch.path(),
+            &["init", "--bare", &external_path_str(&git_dir)?],
+        )?;
+        list.arg("--git-dir")
+            .arg(external_path(&git_dir))
+            .arg("--work-tree")
+            .arg(external_path(path));
+    }
+    let output = list
+        .no_window()
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git file listing failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let list_path = scratch.path().join("files");
+    let mut list_file = fs::File::create(&list_path)?;
+    for name in output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+    {
+        #[cfg(unix)]
+        let relative =
+            Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name));
+        #[cfg(not(unix))]
+        let relative = Path::new(std::str::from_utf8(name)?);
+        anyhow::ensure!(
+            relative
+                .components()
+                .all(|p| matches!(p, Component::Normal(_))),
+            "non-relative archive entry"
+        );
+        if relative == Path::new(".git") {
+            continue;
+        }
+        let full = path.join(relative);
+        match fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                // A Git directory entry can be a submodule or a nested worktree;
+                // platform tar must not traverse it without a separate inventory.
+                anyhow::ensure!(
+                    !meta.is_dir(),
+                    "nested Git directory requires a separate archive: {}",
+                    full.display()
+                );
+                anyhow::ensure!(
+                    full.parent().unwrap().canonicalize()?.starts_with(path),
+                    "archive entry escapes through a linked parent"
+                );
+                list_file.write_all(name)?;
+                list_file.write_all(&[0])?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    drop(list_file);
+    let tar = scratch.path().join("workspace.tar.zst");
+    let tar_name = external_path_str(&tar)?;
+    run_tar(
+        &[
+            "-c",
+            "--zstd",
+            "-f",
+            &tar_name,
+            "--no-recursion",
+            "--null",
+            "-T",
+            &external_path_str(&list_path)?,
+        ],
+        path,
+    )?;
+    run_tar(&["-t", "-f", &tar_name], path)?;
+    fs::File::open(&tar)?.sync_all()?;
+
+    let index_path = archive.join("index.jsonl");
+    match fs::symlink_metadata(&index_path) {
+        Ok(meta) => anyhow::ensure!(
+            meta.file_type().is_file(),
+            "archive index is not a regular file"
+        ),
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let mut index = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(index_path)?;
+    let tar_path = day.join(format!("{}.tar.zst", candidate.id));
+    let bundle_path = day.join(format!("{}.bundle", candidate.id));
+    let mut bytes = fs::metadata(&tar)?.len();
+    // A retry may replace its same-day artifacts, but cannot treat a
+    // leftover bundle from an interrupted attempt as verified input.
+    if let Some(bundle) = bundle {
+        bytes += fs::metadata(&bundle)?.len();
+        fs::rename(bundle, &bundle_path)?;
+    } else {
+        match fs::remove_file(&bundle_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    fs::rename(tar, &tar_path)?;
+    #[cfg(unix)]
+    fs::File::open(day)?.sync_all()?;
+    let receipt = serde_json::json!({
+        "workspace_id": candidate.id, "branch": candidate.branch_name,
+        "pr_number": candidate.canonical_pr_number, "reason": "inactive_workspace_24h",
+        "size_bytes": bytes, "path": tar_path.strip_prefix(archive)?.to_string_lossy(),
+    });
+    let receipt = format!("{receipt}\n");
+    index.write_all(receipt.as_bytes())?;
+    index.sync_all()?;
+    #[cfg(unix)]
+    fs::File::open(archive)?.sync_all()?;
+    Ok(format!("工作区归档： {}", tar_path.display()))
+}
+
+pub(super) async fn sweep(
+    pool: &SqlitePool,
+    container: &Path,
+    process: &str,
+) -> Result<CleanupPassOutcome> {
+    let _guard = ALLOCATION_LOCK.lock().await;
+    ensure_schema(pool).await?;
+    let now = Utc::now();
+    let container = container.canonicalize()?;
+    let archive = container
+        .parent()
+        .context("workspace container has no parent")?
+        .join("workspace-archive");
+    archive_dir(&archive)?;
+    expire_archives(&archive, now.date_naive())?;
+    let day = archive.join(now.format("%Y-%m-%d").to_string());
+    let has_sessions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('sessions','thin_session_state')").fetch_one(pool).await?;
+    let has_reason: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thin_session_state') WHERE name='reason')",
+    )
+    .fetch_one(pool)
+    .await?;
+    // M313: the late-wake fallback is not an authoritative session end.
+    let live_state = if has_reason {
+        "(t.state<>'ended' OR COALESCE(t.reason,'') LIKE '会话没有未结算的 objective；%')"
+    } else {
+        "t.state<>'ended'"
+    };
+    let live_guard = match has_sessions {
+        2 => format!("AND NOT EXISTS (SELECT 1 FROM execution_workspaces other JOIN sessions s ON s.id=other.session_id JOIN thin_session_state t ON t.session_id=s.id WHERE other.worktree_path=execution_workspaces.worktree_path AND {live_state})"),
+        0 => String::new(),
+        _ => "AND session_id IS NULL".into(),
+    };
+    let candidate_scope = format!("state IN ('active','cleanup_pending','incident','delivering','allocating') AND COALESCE(lease_expires_at,0)<=? {live_guard}
+        AND NOT EXISTS (SELECT 1 FROM execution_workspaces other WHERE other.id<>execution_workspaces.id AND other.worktree_path=execution_workspaces.worktree_path AND other.state<>'closed' AND COALESCE(other.lease_expires_at,0)>?)");
+    let cutoff = now.timestamp_millis() - STALE_MS;
+    let pr_column = if sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='delivery_runs'",
+    )
+    .fetch_one(pool)
+    .await?
+        == 1
+    {
+        "COALESCE(canonical_pr_number, (SELECT r.canonical_pr_number FROM delivery_runs r WHERE r.objective_id=execution_workspaces.objective_id AND r.workspace_path=execution_workspaces.worktree_path AND r.head_branch=execution_workspaces.branch_name AND r.canonical_pr_number IS NOT NULL ORDER BY r.updated_at DESC, r.rowid DESC LIMIT 1))"
+    } else {
+        "canonical_pr_number"
+    };
+    let candidates: Vec<ArchiveCandidate> = sqlx::query_as(&format!("SELECT id, repo_identity, repo_root, git_common_dir, worktree_path, branch_name, {pr_column} AS canonical_pr_number, updated_at FROM execution_workspaces WHERE {candidate_scope} ORDER BY updated_at, id"))
+        .bind(now.timestamp_millis()).bind(now.timestamp_millis()).fetch_all(pool).await?;
+    let mut outcome = CleanupPassOutcome {
+        scanned: candidates.len(),
+        ..Default::default()
+    };
+    let owner = format!("workspace-cleanup:{process}");
+    for candidate in candidates {
+        if let Err(error) =
+            acquire_repo_allocation_lock(pool, &candidate.repo_identity, &owner).await
+        {
+            tracing::warn!(%error, id=%candidate.id, "workspace cleanup lock unavailable");
+            outcome.preserved += 1;
+            continue;
+        }
+        let result: Result<bool> = async {
+            let eligible = || async {
+                let check_at = Utc::now().timestamp_millis();
+                let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM execution_workspaces WHERE id=? AND updated_at=? AND {candidate_scope}"))
+                    .bind(&candidate.id).bind(candidate.updated_at).bind(check_at).bind(check_at).fetch_one(pool).await?;
+                Ok::<_, anyhow::Error>(count == 1)
+            };
+            let path = Path::new(&candidate.worktree_path);
+            validate_managed_path(path, &container)?;
+            let root = Path::new(&candidate.repo_root);
+            anyhow::ensure!(!root.starts_with(path) && !root.canonicalize().is_ok_and(|root| root.starts_with(path)), "workspace contains the source repository");
+            if !eligible().await? { return Ok(false); }
+            let receipt = match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => "工作区目录已不存在。".into(),
+                Err(error) => return Err(error.into()),
+                Ok(meta) => {
+                    anyhow::ensure!(meta.file_type().is_dir(), "workspace path is not a directory");
+                    if candidate.updated_at > cutoff || build_in_use(path)? { return Ok(false); }
+                    for entry in walkdir::WalkDir::new(path).follow_links(false).into_iter()
+                        .filter_entry(|entry| entry.file_name() != ".git") {
+                        let entry = entry?;
+                        if entry.depth() != 0 && entry.file_type().is_dir() && entry.path().join(".git").try_exists()? {
+                            bail!("workspace contains another Git checkout: {}", entry.path().display());
+                        }
+                    }
+                    let root = Path::new(&candidate.repo_root);
+                    let linked = root.is_dir() && git_directory(root)?.as_deref() == Some(Path::new(&candidate.git_common_dir));
+                    let common = git_directory(path);
+                    let registered_repo = common.as_ref().ok().and_then(|dir| dir.as_deref());
+                    let branch_ref = format!("refs/heads/{}", candidate.branch_name);
+                    let verified_tip = || -> Result<Option<String>> {
+                        if linked && candidate.branch_name.starts_with("codefactory/objective-")
+                            && matches!(&common, Ok(dir) if dir.as_deref().is_none_or(|dir| dir == Path::new(&candidate.git_common_dir)))
+                            && branch_exists(root, &candidate.branch_name)
+                        {
+                            Ok(Some(git(root, &["rev-parse", "--verify", &branch_ref])?))
+                        } else {
+                            Ok(None)
+                        }
+                    };
+                    let original_tip = verified_tip()?;
+                    archive_dir(&day)?;
+                    let archive_candidate = candidate.clone();
+                    let archive_path = path.to_owned();
+                    let archive_root = archive.clone();
+                    let archive_day = day.clone();
+                    let receipt = tokio::task::spawn_blocking(move || {
+                        archive_workspace(&archive_candidate, &archive_path, &archive_root, &archive_day)
+                    }).await??;
+                    // A large bundle can outlive the repository lease. Reacquire
+                    // it before considering any destructive operation.
+                    acquire_repo_allocation_lock(pool, &candidate.repo_identity, &owner).await?;
+                    if !eligible().await? || build_in_use(path)? { return Ok(false); }
+                    validate_managed_path(path, &container)?;
+                    anyhow::ensure!(verified_tip()? == original_tip, "managed branch moved during archiving");
+                    if linked && registered_repo == Some(Path::new(&candidate.git_common_dir))
+                        && worktree_is_registered(root, path)? {
+                        git(root, &["worktree", "remove", "--force", &external_path_str(path)?])?;
+                    } else {
+                        fs::remove_dir_all(path)?;
+                    }
+                    anyhow::ensure!(!path.try_exists()?, "workspace directory remains after deletion");
+                    if let Some(tip) = original_tip {
+                        let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+                        if !worktrees.split('\0').any(|field| field.strip_prefix("branch ") == Some(branch_ref.as_str()))
+                            && verified_tip()?.as_ref() == Some(&tip)
+                        {
+                            git(root, &["branch", "-D", "--", &candidate.branch_name])?;
+                        }
+                    }
+                    receipt
+                }
+            };
+            let now = Utc::now().timestamp_millis();
+            let closed = sqlx::query(&format!("UPDATE execution_workspaces SET state='closed', failure_code=NULL, failure_detail=?, lease_owner=NULL, lease_expires_at=NULL, updated_at=?, closed_at=? WHERE id=? AND updated_at=? AND {candidate_scope}"))
+                .bind(receipt).bind(now).bind(now).bind(&candidate.id).bind(candidate.updated_at).bind(now).bind(now).execute(pool).await?;
+            Ok(closed.rows_affected() == 1)
+        }.await;
+        release_repo_allocation_lock(pool, &candidate.repo_identity, &owner).await;
+        match result {
+            Ok(true) => outcome.closed += 1,
+            Ok(false) => outcome.preserved += 1,
+            Err(error) => {
+                tracing::warn!(id=%candidate.id, %error, "workspace archive cleanup could not complete");
+                outcome.preserved += 1;
+            }
+        }
+    }
+    Ok(outcome)
+}
