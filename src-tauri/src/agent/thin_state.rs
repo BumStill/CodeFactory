@@ -199,7 +199,8 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     sqlx::query("CREATE TRIGGER IF NOT EXISTS thin_ended_cancel_wakes AFTER UPDATE OF state ON thin_session_state WHEN NEW.state='ended' BEGIN UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=NEW.session_id AND status='pending'; END").execute(db).await?;
     sqlx::query("CREATE TRIGGER IF NOT EXISTS thin_ended_insert_cancel_wakes AFTER INSERT ON thin_session_state WHEN NEW.state='ended' BEGIN UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=NEW.session_id AND status='pending'; END").execute(db).await?;
     let guarded;
-    let state = if state.state == SessionState::Ended
+    let handoff;
+    let mut state = if state.state == SessionState::Ended
         && super::thin_derive::unanswered_user(db, session_id).await?
         && !state.reason.as_deref().is_some_and(|reason| reason.starts_with("cancelled")) {
         guarded = ThinState::running();
@@ -225,18 +226,14 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
                 covered |= count > 0;
             }
         }
-        if !covered && state.waiting_for.as_deref().is_some_and(super::thin::is_external_object) {
-            // An external wait without a monitor is system-owned. Install the
-            // continuation before admitting its projection (same transaction).
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,'pending',?)")
-                .bind(format!("thin-source-repair-{session_id}-{}", uuid::Uuid::new_v4()))
-                .bind(session_id).bind("系统自动重试/自愈：为当前外部等待核对事实，使用 background_task_start 或 schedule_wakeup 挂持久监视，继续原任务。")
-                .bind(chrono::Utc::now().timestamp() + 5).bind(chrono::Utc::now().timestamp())
-                .execute(&mut *tx).await?;
-            covered = true;
-        }
         if !covered {
-            return Err(sqlx::Error::Protocol("waiting_wake requires a durable pending wake or external observer".into()));
+            handoff = ThinState {
+                state: SessionState::WaitingUser,
+                question: Some("这一步没有可用的自动恢复来源。请告诉我是否继续，或换一种做法。".into()),
+                reason: state.reason.clone(),
+                ..ThinState::running()
+            };
+            state = &handoff;
         }
     }
     sqlx::query(
@@ -430,6 +427,14 @@ pub async fn settle_final(
     Ok(state)
 }
 
+async fn persist_technical_handoff(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str, signature: &str, attempt: i64, question: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO thin_session_state(session_id,state,question,reason,failure_signature,consecutive_failures,updated_at) VALUES (?,'waiting_user',?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=NULL,wake_source=NULL,question=excluded.question,reason=excluded.reason,failure_signature=excluded.failure_signature,consecutive_failures=excluded.consecutive_failures,updated_at=excluded.updated_at")
+        .bind(session).bind(question).bind(question).bind(signature).bind(attempt).bind(now()).execute(&mut **tx).await?;
+    Ok(())
+}
+
 pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str, error_text: &str) -> sqlx::Result<ThinState> {
     if let Some(state) = load(db, session_id).await?.filter(|state| {
         state.state == SessionState::Ended
@@ -454,13 +459,12 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
         sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending' AND id LIKE 'workspace-retry-%'")
             .bind(session_id).execute(&mut *tx).await?;
         if !terminal {
-            let delay = if attempt == 1 { 5 } else { 30 };
-            let at = chrono::Utc::now().timestamp() + delay;
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,?,'agent_decided',?,'pending',?)")
-                .bind(format!("workspace-retry-{session_id}-{}", uuid::Uuid::new_v4()))
-                .bind(session_id).bind(root_turn_id)
-                .bind("工作区分配忙后的恢复：系统自动重试/自愈，继续原任务；用户消息已保存，不要重复发送。")
-                .bind(at).bind(at - delay).execute(&mut *tx).await?;
+            let question = "另一个进程还占用着工作区。请求和已有改动已保留；请告诉我是否改用其他工作区。";
+            persist_technical_handoff(&mut tx, session_id, "workspace_busy", attempt, question).await?;
+            tx.commit().await?;
+            let state = load(db, session_id).await?.unwrap();
+            project_turn(db, root_turn_id, &state).await?;
+            return Ok(state);
         }
         sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,reason,failure_signature,consecutive_failures,updated_at) VALUES (?,?,?,?,?,'workspace_busy',?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=excluded.waiting_for,wake_source=excluded.wake_source,reason=excluded.reason,question=NULL,failure_signature=excluded.failure_signature,consecutive_failures=excluded.consecutive_failures,updated_at=excluded.updated_at")
             .bind(session_id).bind(if terminal { "ended" } else { "waiting_wake" })
@@ -496,12 +500,12 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
         sqlx::query("UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending' AND id LIKE 'local-store-retry-%'")
             .bind(session_id).execute(&mut *tx).await?;
         if attempt < FAILURE_LIMIT {
-            let at = chrono::Utc::now().timestamp() + 5;
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,?,'agent_decided',?,'pending',?)")
-                .bind(format!("local-store-retry-{session_id}-{}", uuid::Uuid::new_v4()))
-                .bind(session_id).bind(root_turn_id)
-                .bind("本地数据库忙后的恢复：系统自动重试/自愈。先核对工具持久收据与工作区事实，已执行的副作用不得重复执行；继续原任务。")
-                .bind(at).bind(at - 5).execute(&mut *tx).await?;
+            let question = "本地数据库仍繁忙，当前步骤没有完成。请告诉我是否稍后继续。";
+            persist_technical_handoff(&mut tx, session_id, "local_store_contended", attempt, question).await?;
+            tx.commit().await?;
+            let state = load(db, session_id).await?.unwrap();
+            project_turn(db, root_turn_id, &state).await?;
+            return Ok(state);
         }
         let next_state = if attempt >= FAILURE_LIMIT { "ended" } else { "waiting_wake" };
         sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,reason,failure_signature,consecutive_failures,updated_at) VALUES (?,?,? ,?,?, 'local_store_contended',?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=excluded.waiting_for,wake_source=excluded.wake_source,reason=excluded.reason,question=NULL,failure_signature=excluded.failure_signature,consecutive_failures=excluded.consecutive_failures,updated_at=excluded.updated_at")
@@ -519,24 +523,36 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
             project_turn(db, root_turn_id, &state).await?;
             return Ok(state);
         }
-        let at = unavailable.resume_at_ms.unwrap_or_else(|| now().saturating_add(60_000));
-        let wake = super::background_tasks::persist_model_wakeup(db, session_id, root_turn_id, at, &unavailable.notice).await?;
-        // M210/R1：模型可用性等待是一等事实，与「自动重试次数」分开记账——
-        // 它不该把会话推进到「自动重试 2 次仍未推进，请决定」。
-        super::usage_windows::model_wait::record(db, session_id, &unavailable.notice, unavailable.resume_at_ms).await?;
-        ThinState {
-            waiting_for: Some(unavailable.notice.clone()),
-            reason: Some(unavailable.notice),
-            wake_source: Some(format!("模型可用性唤醒 {wake}")),
-            ..after_no_model(at.saturating_sub(now()))
+        let at = if let Some((_, payload)) = error_text.split_once("MODEL_UNAVAILABLE:") {
+            let details = serde_json::Deserializer::from_str(payload).into_iter::<serde_json::Value>().next().and_then(Result::ok);
+            match details {
+                Some(details) if details["transient_endpoints"].is_array() => details["restriction_resume_at_ms"].as_i64(),
+                _ => unavailable.resume_at_ms,
+            }
+        } else { unavailable.resume_at_ms };
+        if let Some(at) = at.filter(|at| *at > now()) {
+            super::usage_windows::model_wait::record(db, session_id, &unavailable.notice, Some(at)).await?;
+            let wake = super::background_tasks::persist_model_wakeup(db, session_id, root_turn_id, at, &unavailable.notice).await?;
+            ThinState {
+                waiting_for: Some(unavailable.notice.clone()),
+                reason: Some(unavailable.notice),
+                wake_source: Some(format!("模型可用性唤醒 {wake}")),
+                ..after_no_model(at.saturating_sub(now()))
+            }
+        } else {
+            ThinState {
+                state: SessionState::WaitingUser,
+                question: Some("当前没有可用模型，也没有已知恢复时间。请选择其他模型或确认稍后再试。".into()),
+                reason: Some(unavailable.notice),
+                ..ThinState::running()
+            }
         }
     } else if error_text.contains("no_model_available") {
-        let at = now().saturating_add(60_000);
-        let wake = super::background_tasks::persist_model_wakeup(db, session_id, root_turn_id, at, "模型暂不可用").await?;
-        super::usage_windows::model_wait::record(db, session_id, "当前没有可用模型；系统自动重试/自愈，到点自动继续。", None).await?;
         ThinState {
-            wake_source: Some(format!("模型可用性唤醒 {wake}")),
-            ..after_no_model(60_000)
+            state: SessionState::WaitingUser,
+            question: Some("当前没有可用模型，也没有已知恢复时间。请选择其他模型或确认稍后再试。".into()),
+            reason: Some("模型暂不可用。".into()),
+            ..ThinState::running()
         }
     } else {
         record_technical_failure(db, session_id, &first_line(error_text)).await?
@@ -580,25 +596,7 @@ pub async fn settle_outcome(
              AND terminal_reason IN ('permission_channel_closed','permission_timed_out'))",
         ).bind(root_turn_id).bind(session_id).fetch_one(db).await?;
         if permission_wait {
-            // list_wakeups initializes the durable scheduler schema as well.
-            super::background_tasks::list_wakeups(db, session_id).await
-                .map_err(sqlx::Error::Protocol)?;
-            let wake_id = format!("permission-reconcile-{session_id}");
-            let notice = "权限请求与当前任务暂未对齐，未执行操作；系统自动重试/自愈，工作区和改动保留";
-            sqlx::query(
-                "INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
-                 VALUES (?,?,?,?,'agent_decided',?,'pending',?)
-                 ON CONFLICT(id) DO UPDATE SET root_turn_id=excluded.root_turn_id,
-                   prompt=excluded.prompt,next_at=excluded.next_at,status='pending',last_fired_at=NULL",
-            ).bind(&wake_id).bind(session_id).bind(root_turn_id)
-                .bind(format!("{notice}。重新核对当前会话 Objective 及最新 revision，继续原任务；不得重放已执行操作或沿用失效授权。"))
-                .bind(now().div_euclid(1000) + 60).bind(now().div_euclid(1000)).execute(db).await?;
-            let state = ThinState {
-                state: SessionState::WaitingWake,
-                waiting_for: Some(notice.into()), wake_source: Some(wake_id),
-                reason: Some(notice.into()), ..ThinState::running()
-            };
-            save(db, session_id, &state).await?;
+            let state = ask_user(db, session_id, "本次权限请求已失效，操作没有执行。请告诉我是否重新发起权限请求。 ").await?;
             project_turn(db, root_turn_id, &state).await?;
             return Ok(state);
         }
@@ -760,15 +758,18 @@ mod settle_tests {
         let db = crate::storage::db::connect(&url).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m231','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         let uncovered = ThinState { state: SessionState::WaitingWake, waiting_for: Some("本地数据库".into()), wake_source: Some("invented source".into()), ..ThinState::running() };
-        assert!(save(&db, "m231", &uncovered).await.is_err(), "R4: prose is not a durable wake source");
+        save(&db, "m231", &uncovered).await.unwrap();
+        let handoff = load(&db, "m231").await.unwrap().unwrap();
+        assert_eq!(handoff.state, SessionState::WaitingUser);
+        assert!(handoff.wake_source.is_none());
         for attempt in 1..=FAILURE_LIMIT {
             let state = settle_error(&db, "m231", "m231-root", "Database error (code: 5) database is locked").await.unwrap();
             assert_eq!(state.consecutive_failures, attempt);
             assert!(!state.reason.as_deref().unwrap_or_default().contains("database is locked"));
             if attempt < FAILURE_LIMIT {
-                assert_eq!(state.state, SessionState::WaitingWake);
-                assert!(state.reason.as_deref().unwrap().contains("本地数据库忙"));
-                assert!(super::super::background_tasks::wake_source_cover(&db, "m231").await.is_covered());
+                assert_eq!(state.state, SessionState::WaitingUser);
+                assert!(state.reason.as_deref().unwrap().contains("本地数据库"));
+                assert!(!super::super::background_tasks::wake_source_cover(&db, "m231").await.is_covered());
             } else {
                 assert_eq!(state.state, SessionState::Ended);
                 assert!(state.reason.as_deref().unwrap().contains("3"));
@@ -863,10 +864,10 @@ mod settle_tests {
         sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,status,phase,revision,started_at,updated_at,terminal_reason,waiting_reason) VALUES ('m179-root','m179','waiting','waiting',1,1,1,'permission_channel_closed','系统正在核对权限绑定')").execute(&db).await.unwrap();
         for _ in 0..3 {
             let state = settle_outcome(&db, "m179", "m179-root", false, false, "", "PlatformIncident", None).await.unwrap();
-            assert_eq!(state.state, SessionState::WaitingWake);
+            assert_eq!(state.state, SessionState::WaitingUser);
             assert_eq!(state.consecutive_failures, 0);
-            assert!(state.waiting_for.as_deref().unwrap().contains("系统自动重试/自愈"));
-            assert_eq!(super::super::background_tasks::list_wakeups(&db, "m179").await.unwrap().len(), 1);
+            assert!(state.question.as_deref().unwrap().contains("权限请求"));
+            assert!(super::super::background_tasks::list_wakeups(&db, "m179").await.unwrap().is_empty());
         }
         let completed: Option<i64> = sqlx::query_scalar("SELECT completed_at FROM chat_turn_state WHERE root_turn_id='m179-root'").fetch_one(&db).await.unwrap();
         assert!(completed.is_none());
@@ -909,7 +910,7 @@ mod settle_tests {
         impl super::super::background_tasks::WakeSink for Sink {
             fn enqueue(&self, session: String, text: String) -> super::super::background_tasks::WakeFuture {
                 assert_eq!(session, "m164");
-                assert!(text.contains("系统自动重试/自愈"));
+                assert!(text.contains("模型恢复时间已到"));
                 self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Box::pin(async { true })
             }
@@ -1015,7 +1016,8 @@ mod settle_tests {
         // A fresh admitted turn, rather than a late error, may resume a terminal task.
         save(&db, "s-1", &ThinState::running()).await.unwrap();
         let model = settle_error(&db, "s-1", "root-1", "no endpoints are available: no_model_available").await.unwrap();
-        assert_eq!(model.state, SessionState::WaitingWake);
+        assert_eq!(model.state, SessionState::WaitingUser);
+        assert!(model.wake_source.is_none());
     }
 }
 
@@ -1106,20 +1108,21 @@ mod m210_tests {
             "notice": "当前没有可用模型：DeepSeek 连接出错，1 分钟后重试；系统自动重试/自愈",
             "transient_endpoints": ["deepseek"]
         }));
-        for (attempt, minutes) in [1, 2, 5, 10, 30, 30, 30, 30, 30, 30, 30, 30].into_iter().enumerate() {
-            let before = now();
+        for attempt in 1..=12 {
             let state = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
-            assert_eq!(state.state, SessionState::WaitingWake, "attempt {}: {state:?}", attempt + 1);
-            let wait = super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().unwrap();
-            assert!(wait.resume_at_ms.unwrap() >= before + minutes * 60_000, "{wait:?}");
-            assert!(wait.reason.contains(&format!("{minutes} 分钟后重试")), "{wait:?}");
+            assert_eq!(state.state, SessionState::WaitingUser, "attempt {attempt}: {state:?}");
+            assert!(state.wake_source.is_none());
+            let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM model_transient_retries WHERE session_id='m210' AND endpoint='deepseek'")
+                .fetch_one(&db).await.unwrap();
+            assert_eq!(attempts, attempt);
+            assert!(super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().is_none());
             assert_eq!(state.consecutive_failures, 0);
         }
         let state = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
         assert_eq!(state.state, SessionState::Ended, "{state:?}");
         assert!(state.reason.as_deref().unwrap().contains("12 次"));
         assert!(super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().is_none());
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m210' AND status='pending'").fetch_one(&db).await.unwrap();
+        let pending: i64 = super::super::background_tasks::list_wakeups(&db, "m210").await.unwrap().iter().filter(|wake| wake.is_pending()).count() as i64;
         assert_eq!(pending, 0);
         // A successful response resets only that endpoint; another endpoint keeps its budget.
         let unavailable = super::super::failover::ModelUnavailable::parse(&error).unwrap();
@@ -1196,13 +1199,13 @@ mod m210_tests {
         for attempt in 1..=3 {
             let state = settle_error(&db, "s-1", "root-1", error).await.unwrap();
             assert_eq!(state.consecutive_failures, attempt);
-            assert_eq!(state.state, if attempt < 3 { SessionState::WaitingWake } else { SessionState::Ended });
-            assert!(state.question.is_none());
-            assert!(state.reason.as_deref().unwrap().contains("用户消息"));
+            assert_eq!(state.state, if attempt < 3 { SessionState::WaitingUser } else { SessionState::Ended });
+            assert_eq!(state.question.is_some(), attempt < 3);
+            assert!(state.reason.as_deref().unwrap().contains(if attempt < 3 { "工作区" } else { "用户消息" }));
             assert!(!state.reason.as_deref().unwrap().contains("凭据"));
             let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='s-1' AND status='pending' AND id LIKE 'workspace-retry-%'")
                 .fetch_one(&db).await.unwrap();
-            assert_eq!(pending, if attempt < 3 { 1 } else { 0 });
+            assert_eq!(pending, 0, "actual failures are counted without scheduling retries");
         }
     }
 

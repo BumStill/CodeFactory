@@ -2451,12 +2451,12 @@ mod m200_receipt_tests {
         super::super::background_tasks::ensure_wake_schema(&db)
             .await
             .unwrap();
-        sqlx::raw_sql(
+        crate::agent::wake::legacy_wake_raw!(
             "CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL);
             CREATE TABLE chat_turn_state (root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
             INSERT INTO messages VALUES ('root-1','synthetic','user','synthetic task');
             INSERT INTO chat_turn_state VALUES ('root-1','synthetic');
-            INSERT INTO wakeup_schedules (id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
+            {legacy_wake_row} (id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
               VALUES ('model-availability-synthetic','synthetic','root-1','retry','model_availability',2000000000,'pending',1);",
         )
         .execute(&db)
