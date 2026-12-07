@@ -6785,7 +6785,10 @@ mod tests {
             .bind(session).bind(&first.root_turn_id).fetch_one(&pool).await.unwrap();
         let state = thin_state::load(&pool, session).await.unwrap().unwrap();
         let workspace: String = sqlx::query_scalar("SELECT state FROM execution_workspaces WHERE id='synthetic-workspace'").fetch_one(&pool).await.unwrap();
-        assert_eq!((fired, active_turns, state.state == thin_state::SessionState::Ended, workspace.as_str()), (1, 1, false, "active"), "{late_wake}/{assistant_intent}/{commits}: {state:?}");
+        // Without a durable continuation or unpublished commits, prose alone
+        // must not authorize replay of a retired objective.
+        let expected_fires = if late_wake || commits { 1 } else { 0 };
+        assert_eq!((fired, active_turns, state.state == thin_state::SessionState::Ended, workspace.as_str()), (expected_fires, expected_fires as i64, false, "active"), "{late_wake}/{assistant_intent}/{commits}: {state:?}");
         assert_eq!(git(&worktree, &["rev-list", "--count", &format!("{base}..HEAD")]), expected_ahead);
     }
 

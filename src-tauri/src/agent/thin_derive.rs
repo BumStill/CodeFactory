@@ -827,9 +827,6 @@ pub(crate) async fn delivery_closeout_may_end(db: &SqlitePool, session: &str) ->
 /// M313b: check session-owned work even when no Objective exists or the latest
 /// Objective already settled. A failed Git probe is not proof of completion.
 pub(crate) async fn session_end_blocker(db: &SqlitePool, session: &str) -> sqlx::Result<Option<String>> {
-    if assistant_declared_unfinished(db, session).await?.is_some() {
-        return Ok(Some("上一条回复还有工作没有做完".into()));
-    }
     if let Some(number) = unfinished_delivery(db, session).await? {
         let terminal: bool = if has_column(db, "thin_external_observations", "merged_at").await? {
             sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_external_observations WHERE session_id=? AND pr_number=? AND (merged_at IS NOT NULL OR completed_reason LIKE '%已合并%' OR completed_reason LIKE '%已关闭但未合并%'))")
@@ -995,119 +992,6 @@ pub(crate) async fn unpublished_workspace_commits(db: &SqlitePool, session: &str
         if pr.is_none() { return Ok(true); }
         Ok(!git(&["rev-list", "--max-count=1", "HEAD", "--not", "--remotes"] )?.is_empty())
     }).await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?
-}
-
-/// M211/R2：助手回合自己声明「还没做完」时，结束前必须先有真实续接唤醒。
-fn declares_unfinished(content: &str) -> bool {
-    const MARKERS: [&str; 7] = [
-        "尚未完成", "还没有完成", "还没完成", "任务未完成", "将继续", "会继续", "自动继续",
-    ];
-    let text = content.trim();
-    if text.is_empty() {
-        return false;
-    }
-    // M276/R2: `尚未提交、未开 PR` declares the same thing as `尚未完成` — the
-    // work is not delivered yet — and the incident wording used exactly this.
-    MARKERS.iter().any(|marker| text.contains(marker)) || declares_undelivered_work(text)
-}
-
-pub(crate) async fn assistant_declared_unfinished(db: &SqlitePool, session: &str) -> sqlx::Result<Option<(i64, String)>> {
-    if !has_column(db, "messages", "completion_state").await? { return Ok(None); }
-    if !has_table(db, "messages").await? || !has_column(db, "messages", "role").await? { return Ok(None); }
-    let row: Option<(i64, String)> = sqlx::query_as(
-        "SELECT created_at,content FROM messages
-          WHERE session_id=? AND role='assistant' AND TRIM(content)<>''
-            AND (tool_calls IS NULL OR tool_calls='' OR tool_calls='[]')
-            AND (completion_state IS NULL OR completion_state='' OR completion_state='final')
-          ORDER BY created_at DESC LIMIT 1",
-    ).bind(session).fetch_optional(db).await?;
-    Ok(row.filter(|(_, content)| declares_unfinished(content)))
-}
-
-/// M269/R3: wording that marks a turn as a blocker summary rather than a finish.
-///
-/// Only explicit stop/blocked phrases count; an ordinary "done" summary carries
-/// none of them, so finished work is never resurrected by the guard below.
-const BLOCKED_SUMMARY_MARKERS: &[&str] = &[
-    "任务已停止",
-    "已停止本次",
-    "整单停",
-    "无法继续",
-    "不能继续",
-    "无法推进",
-    "被阻塞",
-    "审批被拒绝",
-    "blocked",
-    // M276：会话 afc40ac6 的真实措辞（M269 的清单一个都没命中）。
-    "阻塞总结",
-    "停在哪一步",
-    "需要人工介入",
-];
-
-/// M276/R2: how a turn says the work is still un-delivered. `尚未提交、未开 PR`
-/// is the incident wording; it declares unfinished work just as plainly as
-/// `尚未完成` does, and two separate settlement paths read it.
-const UNDELIVERED_WORK_MARKERS: &[&str] = &[
-    "尚未提交",
-    "没有提交",
-    "未提交",
-    "尚未开 pr",
-    "未开 pr",
-    "没有开 pr",
-    "未创建 pr",
-    "尚未交付",
-    "未交付",
-    "未完成",
-    "尚未完成",
-    "还没完成",
-];
-
-fn mentions_refusal(text: &str) -> bool {
-    ["被拒绝", "被拒", "拒绝执行", "拦下"]
-        .iter()
-        .any(|marker| text.contains(marker))
-}
-
-fn declares_undelivered_work(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    UNDELIVERED_WORK_MARKERS
-        .iter()
-        .any(|marker| lower.contains(marker))
-}
-
-fn is_blocked_summary(text: &str) -> bool {
-    let lower = text.to_lowercase();
-    if BLOCKED_SUMMARY_MARKERS
-        .iter()
-        .any(|marker| lower.contains(&marker.to_lowercase()))
-    {
-        return true;
-    }
-    // M276/R2: `那次调用被拒绝` alone is not a blocker — a finished task can
-    // mention a refusal it routed around. It only marks a blocker when the same
-    // turn also says the work is still un-delivered; the caller already proved
-    // nothing was delivered before this is consulted.
-    mentions_refusal(&lower) && declares_undelivered_work(&lower)
-}
-
-/// M269/R3: the newest assistant message, read only by the terminal guard.
-async fn latest_assistant_text(db: &SqlitePool, session: &str) -> sqlx::Result<Option<String>> {
-    if !has_table(db, "messages").await? {
-        return Ok(None);
-    }
-    sqlx::query_scalar(
-        "SELECT content FROM messages WHERE session_id=? AND role='assistant' ORDER BY created_at DESC LIMIT 1",
-    )
-    .bind(session)
-    .fetch_optional(db)
-    .await
-}
-
-/// M211/R2：为「声明未完成」的助手回合落一条真实 pending 续接唤醒。
-/// 同一轮只挂一条（id 带消息时间戳），已存在的行不重排；连续续接按 60s 起的
-/// 指数退避，既不做 60 秒无限重排，也不把系统恢复改问成用户决定。
-async fn continue_state(db: &SqlitePool, session: &str, at: i64, why: &str) -> sqlx::Result<Option<ThinState>> {
-    continue_state_after(db, session, at, why, None).await
 }
 
 /// M278/R1：同一条续接，但不再等 60 秒。只用于「审批刚被拒、任务未交付」——用户
@@ -1979,22 +1863,26 @@ pub(crate) async fn reconcile_running_liveness(db: &SqlitePool) -> sqlx::Result<
         tracing::warn!(session, "running without executor; automatic recovery rederives projection");
         refresh(db, &session).await?;
     }
-    // M211/R4：被上一单 PR 合并误判结束的续接会话重新开张，并挂一条新的续接唤醒。
-    // 只碰「交付范围已过期 + 最新助手回答声明未完成」的 ended 会话，真收尾不受影响。
-    let ended: Vec<String> = sqlx::query_scalar("SELECT session_id FROM thin_session_state WHERE state='ended' AND reason LIKE '%已合并%'")
-        .fetch_all(db).await?;
-    for session in ended {
-        if current_process_admission(db, &session).await? { continue; }
-        if crate::session_executor_alive(&session) != Some(false) { continue; }
-        if !stale_delivery_scope(db, &session).await? { continue; }
-        if assistant_declared_unfinished(db, &session).await?.is_none() { continue; }
-        tracing::warn!(session, "reopening continuation mis-ended by a previous objective PR merge");
-        refresh(db, &session).await?;
-    }
     Ok(())
 }
 
 pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> {
+    // Reconciliation is not admission. Only a live executor or genuinely new
+    // human input can supersede a persisted terminal projection.
+    if let Some(previous) = super::thin_state::load(db, session).await?
+        .filter(|state| state.state == SessionState::Ended) {
+        if crate::session_executor_alive(session) != Some(true) {
+            let human_input = if has_table(db, "messages").await? {
+                let query = if has_table(db, "thin_system_wake_roots").await? {
+                    "SELECT EXISTS(SELECT 1 FROM messages m WHERE m.session_id=? AND m.role='user' AND m.created_at>? AND NOT EXISTS(SELECT 1 FROM thin_system_wake_roots w WHERE w.root_turn_id=m.id))"
+                } else {
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND role='user' AND created_at>?)"
+                };
+                sqlx::query_scalar(query).bind(session).bind(previous.updated_at).fetch_one(db).await?
+            } else { false };
+            if !human_input { return Ok(previous); }
+        }
+    }
     let mut state = derive_candidate(db, session).await?;
     if state.state == SessionState::Ended
         && !state.reason.as_deref().is_some_and(|reason| reason.starts_with("cancelled"))
@@ -2068,30 +1956,6 @@ pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
 }
 
 async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> {
-    // M230/R3: re-reading historical delivery receipts is not new input. Preserve
-    // the entire ended projection until a newer message/objective/observation or
-    // an explicitly admitted executor/wake exists. observed_at is only a poll time.
-    if let Some(previous) = super::thin_state::load(db, session).await?
-        .filter(|state| state.state == SessionState::Ended
-            && !state.reason.as_deref().is_some_and(|reason| reason.starts_with("cancelled"))) {
-        let mut fresh = crate::session_executor_alive(session) == Some(true);
-        for (table, query) in [
-            ("messages", "SELECT COUNT(*) FROM messages WHERE session_id=? AND created_at>?"),
-            ("objectives", "SELECT COUNT(*) FROM objectives WHERE session_id=? AND created_at>? AND status NOT IN ('completed','cancelled','failed','legacy_orphan')"),
-            ("thin_external_observations", "SELECT COUNT(*) FROM thin_external_observations WHERE session_id=? AND merged_at>?"),
-            ("wakeup_schedules", "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND created_at*1000>?"),
-        ] {
-            if has_table(db, table).await? {
-                let count: i64 = sqlx::query_scalar(query).bind(session).bind(previous.updated_at).fetch_one(db).await?;
-                fresh |= count > 0;
-            }
-        }
-        // Preserve M211's narrowly scoped recovery of a proven mis-ended
-        // continuation, not a generic reopening based on an old PR receipt.
-        let interrupted_continuation = stale_delivery_scope(db, session).await?
-            && assistant_declared_unfinished(db, session).await?.is_some();
-        if !fresh && !interrupted_continuation { return Ok(previous); }
-    }
     clear_text_pr_association(db, session).await?;
     super::workspace_recovery_budget::ensure(db).await?;
     // M211/R1：上一单 objective 的 PR 与收尾结算不代表本单做完。
@@ -2183,10 +2047,6 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
                 return Ok(wait);
             }
         }
-    }
-    // M211/R2：回合自己说「还没做完」不能被翻译成「任务结束」；必须有真实续接唤醒。
-    if let Some((at_answer, why)) = assistant_declared_unfinished(db, session).await? {
-        if let Some(state) = continue_state(db, session, at_answer, &why).await? { return Ok(state); }
     }
     let pending_background: i64 = if has_table(db, "background_tasks").await? {
         sqlx::query_scalar("SELECT COUNT(*) FROM background_tasks WHERE session_id=? AND wake_state='pending'")
@@ -2365,29 +2225,6 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
             return Ok(executor_missing_state());
         }
     } else if let Some((_, reason)) = &terminal {
-        // M269/R3：被拒/受阻后模型写的「阻断总结」不是终态事实。会话 833ac8cb 里一次
-        // 审批拒绝让模型写下「任务已停止」，派生随即把会话结成 ended，尽管改动已回滚、
-        // 只差读测试结果与提交。未交付（无真实完成事实）、没有停止意图、最新回合是
-        // 阻断措辞时，挂一条真实续接唤醒，让系统自己把剩余工作接回来。
-        if reason == "最终回答已完成"
-            && stopped_at == 0
-            && completed.as_deref().is_none_or(is_external_failure)
-            && latest_assistant_text(db, session)
-                .await?
-                .is_some_and(|text| is_blocked_summary(&text))
-        {
-            let at = terminal.as_ref().map_or(0, |end| end.0);
-            if let Some(state) = continue_state(
-                db,
-                session,
-                at,
-                "上一回合以阻断总结结束，任务尚未交付：接续剩余工作",
-            )
-            .await?
-            {
-                return Ok(state);
-            }
-        }
         if completed.as_deref().is_some_and(|value| !is_external_failure(value))
             && unfinished_delivery(db, session).await?.is_none() {
             return Ok(ThinState::ended(reason, "本会话记录"));
@@ -2514,6 +2351,9 @@ pub async fn refresh(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> 
     let mut state = derive_state(db, session).await?;
     if let Some(previous) = super::thin_state::load(db, session).await? {
         if state.state == previous.state {
+            if state.state == SessionState::Ended && state.updated_at == previous.updated_at {
+                return Ok(previous);
+            }
             state.updated_at = previous.updated_at;
         }
     }
@@ -2567,8 +2407,10 @@ mod tests {
         let db = fixture().await;
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m269-task','derive','user','修复 M269',100),('m269-blocked','derive','assistant','任务已停止：审批被拒绝，改动已回滚，需要你先看后台测试结果。',200)")
             .execute(&db).await.unwrap();
+        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents(session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, tool_name TEXT, prompt_args_json TEXT);").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO permission_intents(session_id,tool_name,prompt_args_json,status,created_at,expires_at) VALUES ('derive','bash','{}','denied',150,1000)").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_ne!(state.state, SessionState::Ended, "blocked summary must not end undelivered work");
+        assert_ne!(state.state, SessionState::Ended, "a recorded denial must protect undelivered work");
         assert_eq!(state.state, SessionState::WaitingWake);
         assert!(
             state.wake_source.unwrap_or_default().contains("thin-continue-"),
@@ -2611,8 +2453,10 @@ mod tests {
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m276-task','derive','user','修复 M274',100),('m276-blocked','derive','assistant',?,200)")
             .bind(summary)
             .execute(&db).await.unwrap();
+        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents(session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, tool_name TEXT, prompt_args_json TEXT);").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO permission_intents(session_id,tool_name,prompt_args_json,status,created_at,expires_at) VALUES ('derive','deliver_changes','{}','denied',150,1000)").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_ne!(state.state, SessionState::Ended, "a denied operation must not end undelivered work");
+        assert_ne!(state.state, SessionState::Ended, "a recorded denial must not end undelivered work");
         assert_eq!(state.state, SessionState::WaitingWake);
         assert!(
             state.wake_source.unwrap_or_default().contains("thin-continue-"),
@@ -2620,19 +2464,14 @@ mod tests {
         );
     }
 
-    /// M276/R2: the two independent settlement paths both recognise the incident
-    /// wording. M211's declared-unfinished check must read `尚未提交、未开 PR` as
-    /// unfinished work, not only `尚未完成`.
+    /// M313c: undelivered wording without a denial or actual work is not a blocker.
     #[tokio::test]
-    async fn m276_undelivered_wording_counts_as_declared_unfinished() {
+    async fn m313c_undelivered_wording_without_work_does_not_block_completion() {
         let db = fixture().await;
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m276-task','derive','user','修复 M274',100),('m276-blocked','derive','assistant','代码已改完并验证，但尚未提交、未开 PR。',200)")
             .execute(&db).await.unwrap();
-        let declared = assistant_declared_unfinished(&db, "derive").await.unwrap();
-        assert!(
-            declared.as_ref().is_some_and(|(_, text)| text.contains("未开 PR")),
-            "undelivered wording must count as unfinished: {declared:?}"
-        );
+        assert!(session_end_blocker(&db, "derive").await.unwrap().is_none());
+        assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::Ended);
     }
 
     /// M276/R2: a refusal that did not leave work undelivered is not a blocker.
@@ -2767,6 +2606,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m313c_merged_completion_report_cannot_reopen_an_ended_session() {
+        let db = m230_legacy_fixture().await;
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('report','derive','assistant','PR 已合并，工作区干净。停在哪一步：仅待编排方验收，无需你操作；尚未完成的是下一批验收。',150)").execute(&db).await.unwrap();
+        let original = ThinState::ended("PR #42 已合并；原收尾原因", "本会话记录");
+        super::super::thin_state::save(&db, "derive", &original).await.unwrap();
+        reconcile_running_liveness(&db).await.unwrap();
+        let state = refresh(&db, "derive").await.unwrap();
+        assert_eq!(state.state, SessionState::Ended);
+        assert_eq!(state.reason, original.reason);
+        assert_eq!(state.updated_at, original.updated_at);
+        assert!(session_end_blocker(&db, "derive").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn m230_legacy_orphan_is_not_current_work_even_when_newer_than_merge() {
         let db = m230_legacy_fixture().await;
         for created_at in [1, 200] {
@@ -2838,14 +2691,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m313b_closeout_uses_unfinished_reply_not_objective_status() {
+    async fn m313c_closeout_ignores_unfinished_reply_and_objective_status() {
         let db = m211_fixture().await;
         m211_workspace(&db, "current", "feat/current", "closed", false).await;
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','feat/current',42,'ThroughMerge')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling,observed_at,completed_reason,closeout_queued,merged_at) VALUES ('derive',42,'ThroughMerge',100,'PR #42 已合并',1,100)").execute(&db).await.unwrap();
         assert!(super::delivery_closeout_may_end(&db, "derive").await.unwrap(), "an active objective alone is not unfinished work");
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('unfinished','derive','assistant','尚未完成，将继续验证',101)").execute(&db).await.unwrap();
-        assert!(!super::delivery_closeout_may_end(&db, "derive").await.unwrap(), "unfinished reply must protect the session");
+        assert!(super::delivery_closeout_may_end(&db, "derive").await.unwrap(), "reply wording is not evidence of unfinished work");
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('finished','derive','assistant','验证完成',201)").execute(&db).await.unwrap();
         sqlx::query("UPDATE objectives SET status='completed', decision_type='complete', evidence_ref='synthetic:m226', reached_acceptance='validated_change', completed_at=200 WHERE session_id='derive'").execute(&db).await.unwrap();
         assert!(super::delivery_closeout_may_end(&db, "derive").await.unwrap());
@@ -2884,15 +2737,15 @@ mod tests {
         m211_merged_previous_objective(&db).await;
         let state = refresh(&db, "derive").await.unwrap();
         assert_eq!(state.state, SessionState::WaitingWake, "reason={:?}", state.reason);
-        assert!(state.wake_source.as_deref().is_some_and(|source| source.contains("thin-continue-")), "source={:?}", state.wake_source);
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND id LIKE 'thin-continue-%' AND status='pending'").fetch_one(&db).await.unwrap();
+        assert!(state.wake_source.as_deref().is_some_and(|source| source.starts_with("pending wakeup：")), "source={:?}", state.wake_source);
+        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND status='pending'").fetch_one(&db).await.unwrap();
         assert_eq!(pending, 1);
         // A stale PR fact must never resurrect an "等 PR #917" wait either.
         assert!(!state.waiting_for.as_deref().unwrap_or_default().contains("PR #917"));
     }
 
     #[tokio::test]
-    async fn m211_reconcile_reopens_session_mis_ended_by_previous_merge() {
+    async fn m313c_reconcile_preserves_ended_session_with_stale_delivery_scope() {
         let db = m211_fixture().await;
         m211_merged_previous_objective(&db).await;
         super::super::thin_state::ensure(&db).await.unwrap();
@@ -2900,20 +2753,21 @@ mod tests {
             .execute(&db).await.unwrap();
         super::reconcile_running_liveness(&db).await.unwrap();
         let state = super::super::thin_state::load(&db, "derive").await.unwrap().unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "reason={:?}", state.reason);
+        assert_eq!(state.state, SessionState::Ended, "reason={:?}", state.reason);
+        assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::Ended);
     }
 
     #[tokio::test]
-    async fn m211_unfinished_answer_self_continues_without_any_pr() {
+    async fn m313c_unfinished_wording_alone_never_schedules_a_wake() {
         let db = fixture().await;
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('task','derive','user','做三件事',100),('answer','derive','assistant','第一件事做完，其余尚未完成，我会继续。',200)")
             .execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "reason={:?}", state.reason);
+        assert_eq!(state.state, SessionState::Ended, "reason={:?}", state.reason);
         let again = refresh(&db, "derive").await.unwrap();
-        assert_eq!(again.state, SessionState::WaitingWake);
+        assert_eq!(again.state, SessionState::Ended);
         let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND id LIKE 'thin-continue-%'").fetch_one(&db).await.unwrap();
-        assert_eq!(wakes, 1, "same assistant message must map to exactly one continuation wake");
+        assert_eq!(wakes, 0, "assistant wording must not schedule a wake");
     }
 
     #[tokio::test]
@@ -4352,7 +4206,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::Ended);
         }
-        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new-user','derive','user','新任务',300)")
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new-user','derive','user','新任务',(SELECT updated_at+1 FROM thin_session_state WHERE session_id='derive'))")
             .execute(&db).await.unwrap();
         assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::WaitingWake);
     }
