@@ -79,6 +79,16 @@ fn expire_archives(root: &Path, today: chrono::NaiveDate) -> Result<()> {
     Ok(())
 }
 
+/// Windows FlushFileBuffers requires a handle opened for writing, even
+/// when all the bytes were written by a child process.
+fn sync_artifact(path: &Path) -> Result<()> {
+    OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
+        .with_context(|| format!("sync workspace archive {}", path.display()))
+}
+
 fn run_tar(args: &[&str], path: &Path) -> Result<()> {
     let status = Command::new("tar")
         .no_window()
@@ -198,7 +208,7 @@ fn archive_workspace(
                 args.extend(refs);
                 git(repo, &args)?;
                 git(repo, &["bundle", "verify", &name])?;
-                fs::File::open(&file)?.sync_all()?;
+                sync_artifact(&file)?;
                 bundle = Some(file);
             }
         }
@@ -293,7 +303,7 @@ fn archive_workspace(
         path,
     )?;
     run_tar(&["-t", "-f", &tar_name], path)?;
-    fs::File::open(&tar)?.sync_all()?;
+    sync_artifact(&tar)?;
 
     let index_path = archive.join("index.jsonl");
     match fs::symlink_metadata(&index_path) {
@@ -307,7 +317,7 @@ fn archive_workspace(
     let mut index = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(index_path)?;
+        .open(&index_path)?;
     let tar_path = day.join(format!("{}.tar.zst", candidate.id));
     let bundle_path = day.join(format!("{}.bundle", candidate.id));
     let mut bytes = fs::metadata(&tar)?.len();
@@ -333,10 +343,11 @@ fn archive_workspace(
     });
     let receipt = format!("{receipt}\n");
     index.write_all(receipt.as_bytes())?;
-    index.sync_all()?;
+    drop(index);
+    sync_artifact(&index_path)?;
     #[cfg(unix)]
     fs::File::open(archive)?.sync_all()?;
-    Ok(format!("工作区归档： {}", tar_path.display()))
+    Ok(format!("工作区归档： {}", external_path_str(&tar_path)?))
 }
 
 pub(super) async fn sweep(
@@ -484,7 +495,12 @@ pub(super) async fn sweep(
             Ok(true) => outcome.closed += 1,
             Ok(false) => outcome.preserved += 1,
             Err(error) => {
-                tracing::warn!(id=%candidate.id, %error, "workspace archive cleanup could not complete");
+                tracing::warn!(id=%candidate.id, error=%format_args!("{error:#}"), "workspace archive cleanup could not complete");
+                #[cfg(test)]
+                eprintln!(
+                    "workspace archive cleanup failed ({}): {error:#}",
+                    candidate.id
+                );
                 outcome.preserved += 1;
             }
         }
