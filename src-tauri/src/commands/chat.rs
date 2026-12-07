@@ -6714,12 +6714,13 @@ mod tests {
 
     async fn m313_restart_case(late_wake: bool, assistant_intent: bool, commits: bool) {
         use crate::agent::{background_tasks::{self, WakeFuture, WakeSink}, objective::TurnOrigin, thin_state};
+        use crate::util::no_window::NoWindow;
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         let worktree = dir.path().join("worktree");
         std::fs::create_dir(&repo).unwrap();
         let git = |cwd: &std::path::Path, args: &[&str]| {
-            let out = std::process::Command::new("git").current_dir(cwd).args(args).output().unwrap();
+            let out = std::process::Command::new("git").no_window().current_dir(cwd).args(args).output().unwrap();
             assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
             String::from_utf8(out.stdout).unwrap().trim().to_owned()
         };
