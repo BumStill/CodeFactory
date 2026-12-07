@@ -2690,6 +2690,7 @@ mod tests {
         .unwrap();
         println!("M182-R6 fixture command[5] executed; owned worktree removed; dirty content recovered from snapshot; approvals=[]");
         std::fs::write(root.join("tracked.txt"), "uncommitted").unwrap();
+        let before = m159_git(&root, &["for-each-ref", "--format=%(refname)", "refs/codefactory/backup/"]);
         let command = "git reset --hard HEAD";
         let args = serde_json::json!({"command": command});
         let call = ToolCall {
@@ -2704,16 +2705,10 @@ mod tests {
             gateway.authorize(&call, &args, Some(command)).await,
             PermissionOutcome::Allow
         );
-        let references = m159_git(
-            &root,
-            &[
-                "for-each-ref",
-                "--sort=refname",
-                "--format=%(refname)",
-                "refs/codefactory/backup/",
-            ],
-        );
-        let reference = references.lines().last().expect("snapshot exists");
+        let after = m159_git(&root, &["for-each-ref", "--format=%(refname)", "refs/codefactory/backup/"]);
+        let reference = after.lines()
+            .find(|reference| !before.lines().any(|previous| previous == *reference))
+            .expect("authorization created a new snapshot");
         assert_eq!(
             m159_git(&root, &["show", &format!("{reference}:tracked.txt")]),
             "uncommitted"
