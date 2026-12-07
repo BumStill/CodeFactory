@@ -2757,8 +2757,20 @@ impl ToolBackend for DesktopToolBackend {
                 match roots {
                     Some(roots) if super::trusted_git::registered_rewrite(&roots, &ctx.working_directory, args["command"].as_str().unwrap_or_default()) => {
                         // Repeat the same identity proof and snapshots at dispatch.
-                        Some(super::trusted_git::backup_registered(&roots, &ctx.working_directory, args["command"].as_str().unwrap_or_default())
-                            .ok_or_else(|| ToolError { message: "Workspace backup failed; local rewrite was not executed".into() })?)
+                        match super::trusted_git::backup_registered(&roots, &ctx.working_directory, args["command"].as_str().unwrap_or_default()) {
+                            Ok(reference) => Some(reference),
+                            Err(error) => {
+                                let result = invocation_from_output(
+                                    crate::tools::ToolOutput::blocked(super::trusted_git::backup_failure_message(&error)),
+                                    command,
+                                    kind,
+                                );
+                                if let Some(receipt_id) = receipt_id.as_deref() {
+                                    self.settle_mutation_receipt(receipt_id, Some(&result), ctx).await?;
+                                }
+                                return Ok(result);
+                            }
+                        }
                     }
                     _ => None,
                 }
