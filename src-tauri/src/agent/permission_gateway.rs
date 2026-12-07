@@ -2312,10 +2312,15 @@ mod tests {
                 .unwrap(),
             intents_before
         );
-        // M204-R3 / M320: corrupt the index rather than using ordinary
-        // conflict stages, which are valid and must now be backed up.
+        // M204-R3 / M320: prevent Git from publishing a backup ref without
+        // invalidating repository identity or the command proof.
+        let backup_refs = m159_git(&root, &["for-each-ref", "--format=%(refname)", "refs/codefactory/backup/"]);
+        for reference in backup_refs.lines() {
+            m159_git(&root, &["update-ref", "-d", reference]);
+        }
+        m159_git(&root, &["update-ref", "refs/codefactory/backup", "HEAD"]);
         let index = m159_git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
-        std::fs::write(index, b"not a Git index").unwrap();
+        let index_before = std::fs::read(&index).unwrap();
         let command = "git merge --no-edit origin/main; python3 check.py";
         let args = serde_json::json!({"command":command});
         let call = ToolCall {
@@ -2330,7 +2335,7 @@ mod tests {
         assert!(matches!(outcome, PermissionOutcome::Deny(ref denial)
             if denial.content.contains("trusted.git.backup_failed")
                 && denial.content.contains("fatal:")
-                && denial.content.contains("index"))
+                && denial.content.contains("cannot lock ref"))
             || (outcome == PermissionOutcome::Allow
                 && super::super::trusted_sandbox::is_enforced(&root, None)), "{outcome:?}");
         assert_eq!(
@@ -2342,6 +2347,9 @@ mod tests {
         );
         // Exercise the exact dispatch path as well: sandbox authorization may
         // skip the text-proof snapshot, but dispatch must still fail closed.
+        // Use the same dispatch mode as the affected trusted chat sessions.
+        sqlx::query("ALTER TABLE sessions ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'thin'")
+            .execute(&gateway.db).await.unwrap();
         let backend = super::super::tool_backend::DesktopToolBackend {
             db: gateway.db.clone(),
             mcp_manager: Arc::new(crate::mcp::McpManager::new()),
@@ -2364,11 +2372,10 @@ mod tests {
             };
             let result = backend.execute(&call, &args, &ctx).await.unwrap();
             assert_eq!(result.status, ToolExecutionStatus::Blocked, "{result:?}");
-            assert!(result.content.contains("fatal:") && result.content.contains("index"));
+            assert!(result.content.contains("fatal:") && result.content.contains("cannot lock ref"));
         }
-        let index = m159_git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
-        assert_eq!(std::fs::read(&index).unwrap(), b"not a Git index");
-        std::fs::remove_file(index).unwrap();
+        assert_eq!(std::fs::read(&index).unwrap(), index_before);
+        m159_git(&root, &["update-ref", "-d", "refs/codefactory/backup"]);
         m159_git(&root, &["reset", "--mixed", "HEAD"]);
         m159_git(&root, &["branch", "m320-other"]);
         std::fs::write(root.join("tracked.txt"), "ours\n").unwrap();
@@ -2389,7 +2396,9 @@ mod tests {
                 r#type: "function".into(),
                 function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
             };
-            assert_eq!(gateway.authorize(&call, &args, Some(command)).await, PermissionOutcome::Allow);
+            let authorization = tokio::time::timeout(std::time::Duration::from_secs(10), gateway.authorize(&call, &args, Some(command)))
+                .await.expect("conflict resolution must not wait for approval");
+            assert_eq!(authorization, PermissionOutcome::Allow);
             let result = backend.execute(&call, &args, &ctx).await.unwrap();
             assert_eq!(result.status, ToolExecutionStatus::Done, "{result:?}");
             let metadata = result.metadata.unwrap();
