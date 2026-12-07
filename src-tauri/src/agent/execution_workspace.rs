@@ -3287,20 +3287,32 @@ async fn enqueue_stale_active_workspaces(pool: &SqlitePool, now: i64) -> Result<
     if tables != 2 {
         return Ok(());
     }
-    // Known sessions must have a legitimate terminal projection. Missing
-    // sessions still go through the orphan rescue path.
-    sqlx::query(
+    // Old workspace rows may have a session_id without a bound chat objective.
+    // Preserve M309d rescue for those rows when there is no session authority.
+    let objective_has_session: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('objectives') WHERE name='session_id')",
+    ).fetch_one(pool).await?;
+    let bound = if objective_has_session {
+        "EXISTS(SELECT 1 FROM objectives o WHERE o.id=execution_workspaces.objective_id AND o.session_id=execution_workspaces.session_id)"
+    } else {
+        "0"
+    };
+    let statement = format!(
         "UPDATE execution_workspaces SET state='cleanup_pending',
              lease_owner=NULL, lease_expires_at=NULL, failure_code=NULL, failure_detail=NULL
          WHERE state='active' AND updated_at<? AND COALESCE(lease_expires_at,0)<=?
            AND (NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id=execution_workspaces.session_id)
+                OR (NOT ({bound}) AND NOT EXISTS (
+                    SELECT 1 FROM thin_session_state t WHERE t.session_id=execution_workspaces.session_id AND t.state<>'ended'
+                ))
                 OR EXISTS (
                     SELECT 1 FROM thin_session_state t JOIN objectives o ON o.id=execution_workspaces.objective_id
                     WHERE t.session_id=execution_workspaces.session_id AND t.state='ended'
                       AND o.status IN ('completed','cancelled','legacy_orphan')
                       AND COALESCE(t.reason,'') NOT LIKE '会话没有未结算的 objective；%'
                 ))",
-    ).bind(now - 24 * 60 * 60 * 1000).bind(now).execute(pool).await?;
+    );
+    sqlx::query(&statement).bind(now - 24 * 60 * 60 * 1000).bind(now).execute(pool).await?;
     Ok(())
 }
 
