@@ -18,6 +18,25 @@
 
 use std::path::{Path, PathBuf};
 
+// This module also compiles directly with rustc in host-side acceptance tests,
+// without the desktop crate or Tokio. Keep the probe's extension std-only.
+trait SandboxProbeNoWindow {
+    fn no_window(self) -> Self;
+}
+impl SandboxProbeNoWindow for std::process::Command {
+    fn no_window(self) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut command = self;
+            command.creation_flags(0x0800_0000);
+            command
+        }
+        #[cfg(not(windows))]
+        { self }
+    }
+}
+
 /// Seatbelt 运行时在 macOS 上的固定路径。
 pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -148,13 +167,8 @@ impl CommandSandbox {
 
     pub fn verify_runtime(&self, runtime: &Path) -> Result<(), String> {
         let runtime = probe_program(runtime.to_str().ok_or("沙箱运行时路径无效")?)?;
-        let mut probe = std::process::Command::new(&runtime);
+        let mut probe = std::process::Command::new(&runtime).no_window();
         probe.args(["-p", self.profile(), "/bin/sh", "-c", "exit 37"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            probe.creation_flags(0x08000000);
-        }
         let output = probe.output().map_err(|error| format!("沙箱探测启动失败：{error}"))?;
         if output.status.code() != Some(37) {
             return Err(format!(
