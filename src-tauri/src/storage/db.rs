@@ -336,7 +336,15 @@ async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<(
         sqlx::query("CREATE TABLE IF NOT EXISTS wake_migration_receipts(version INTEGER PRIMARY KEY)").execute(&mut *tx).await?;
         let first = sqlx::query("INSERT OR IGNORE INTO wake_migration_receipts VALUES (30)").execute(&mut *tx).await?.rows_affected() == 1;
         if first {
-            sqlx::raw_sql(include_str!("single_wake_upgrade.sql")).execute(&mut *tx).await?;
+            // Each statement uses a concrete SQLite query. Keeping RawSql out of
+            // the startup future avoids its higher-ranked Executor bound when
+            // the desktop recovery worker is spawned on Tokio.
+            // This migration contains only top-level statements (no triggers).
+            for statement in include_str!("single_wake_upgrade.sql").split_terminator(';') {
+                if !statement.trim().is_empty() {
+                    sqlx::query(statement).execute(&mut *tx).await?;
+                }
+            }
         }
         tx.commit().await?;
     }
