@@ -805,9 +805,8 @@ pub(crate) async fn stale_delivery_scope(db: &SqlitePool, session: &str) -> sqlx
     Ok(rows.iter().any(|(name, state)| state != "closed" && name != &branch))
 }
 
-/// M226/R1：一条交付事实（PR 合并/关闭）只结算它自己那一单。要结束会话本身，
-/// 必须同时满足三条：当前 objective 已到终态、没有正在运行的回合、没有排队的消息；
-/// 另外磁盘上还存在未提交/未推送的工作时同样不得结束——那是在等继续，不是在等收尾。
+/// An old delivery receipt must not close a newer task. Also require no live
+/// execution, pending input or unfinished work before applying the receipt.
 pub(crate) async fn delivery_closeout_may_end(db: &SqlitePool, session: &str) -> sqlx::Result<bool> {
     if stale_delivery_scope(db, session).await? { return Ok(false); }
     if crate::session_executor_alive(session) == Some(true) { return Ok(false); }
@@ -822,17 +821,82 @@ pub(crate) async fn delivery_closeout_may_end(db: &SqlitePool, session: &str) ->
         if queued > 0 { return Ok(false); }
     }
     if delivery_fact_belongs_to_earlier_objective(db, session).await? { return Ok(false); }
-    if has_table(db, "objectives").await?
-        && has_column(db, "objectives", "session_id").await? {
-        let status: Option<String> = sqlx::query_scalar(
-            "SELECT status FROM objectives WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        ).bind(session).fetch_optional(db).await?;
-        if status.is_some_and(|status| !matches!(status.as_str(), "completed" | "cancelled" | "failed" | "legacy_orphan")) {
-            return Ok(false);
+    Ok(session_end_blocker(db, session).await?.is_none())
+}
+
+/// M313b: check session-owned work even when no Objective exists or the latest
+/// Objective already settled. A failed Git probe is not proof of completion.
+pub(crate) async fn session_end_blocker(db: &SqlitePool, session: &str) -> sqlx::Result<Option<String>> {
+    if assistant_declared_unfinished(db, session).await?.is_some() {
+        return Ok(Some("上一条回复还有工作没有做完".into()));
+    }
+    if let Some(number) = unfinished_delivery(db, session).await? {
+        let terminal: bool = if has_column(db, "thin_external_observations", "merged_at").await? {
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_external_observations WHERE session_id=? AND pr_number=? AND (merged_at IS NOT NULL OR completed_reason LIKE '%已合并%' OR completed_reason LIKE '%已关闭但未合并%'))")
+                .bind(session).bind(number).fetch_one(db).await?
+        } else if has_column(db, "thin_external_observations", "completed_reason").await? {
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_external_observations WHERE session_id=? AND pr_number=? AND (completed_reason LIKE '%已合并%' OR completed_reason LIKE '%已关闭但未合并%'))")
+                .bind(session).bind(number).fetch_one(db).await?
+        } else { false };
+        if !terminal { return Ok(Some(format!("PR #{number} 尚未合并或关闭"))); }
+    }
+    if has_table(db, "background_tasks").await? {
+        let running: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND status='running')")
+            .bind(session).fetch_one(db).await?;
+        if running { return Ok(Some("还有后台任务正在运行".into())); }
+    }
+    if unfinished_workspace_work(db, session).await? {
+        return Ok(Some("工作区还有未提交的改动，或暂时无法核验改动".into()));
+    }
+    if has_table(db, "execution_workspaces").await? {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT worktree_path,base_sha FROM execution_workspaces WHERE session_id=? AND state<>'closed'",
+        ).bind(session).fetch_all(db).await?;
+        if !rows.is_empty() {
+            let probe = tokio::task::spawn_blocking(move || {
+                for (path, base) in rows {
+                    let path = std::path::Path::new(&path);
+                    if std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) { continue; }
+                    let result = super::delivery::git(path, &["rev-list", "--max-count=1", "HEAD", "--not", "--remotes", &base]);
+                    match result {
+                        Ok(commits) if commits.is_empty() => {},
+                        Ok(_) => return Some("工作区还有未推送的提交".into()),
+                        Err(_) => return Some("暂时无法核验工作区是否有未推送的提交".into()),
+                    }
+                }
+                None
+            });
+            return Ok(tokio::time::timeout(std::time::Duration::from_secs(35), probe).await
+                .ok().and_then(Result::ok).unwrap_or_else(|| Some("暂时无法核验工作区的提交".into())));
         }
     }
-    if unfinished_workspace_work(db, session).await? { return Ok(false); }
-    Ok(true)
+    Ok(None)
+}
+
+pub(crate) async fn unfinished_session_state(db: &SqlitePool, session: &str, reason: &str) -> sqlx::Result<ThinState> {
+    let cover = super::background_tasks::wake_source_cover(db, session).await;
+    if cover.is_covered() {
+        if let Some(previous) = super::thin_state::load(db, session).await?.filter(|state| state.state != SessionState::Ended) {
+            return Ok(previous);
+        }
+        return Ok(super::thin_state::after_final(super::thin_state::WaitNeed::External {
+            what: reason.into(), covered: true,
+        }, "本会话记录"));
+    }
+    Ok(work_handoff(reason))
+}
+
+pub(crate) const WORK_HANDOFF_PREFIX: &str = "任务还不能结束：";
+
+pub(crate) fn work_handoff(reason: &str) -> ThinState {
+    let question = format!("{WORK_HANDOFF_PREFIX}{reason}。需要你决定下一步。");
+    ThinState {
+        state: SessionState::WaitingUser,
+        reason: Some(question.clone()),
+        question: Some(question),
+        waiting_for: Some(reason.into()),
+        ..ThinState::running()
+    }
 }
 
 /// M226/R1：判断「这条 PR 事实属于当前这一单吗」。会话里存在比 PR 合并时间更新的
@@ -1932,6 +1996,13 @@ pub(crate) async fn reconcile_running_liveness(db: &SqlitePool) -> sqlx::Result<
 
 pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> {
     let mut state = derive_candidate(db, session).await?;
+    if state.state == SessionState::Ended
+        && !state.reason.as_deref().is_some_and(|reason| reason.starts_with("cancelled"))
+    {
+        if let Some(reason) = session_end_blocker(db, session).await? {
+            return Ok(unfinished_session_state(db, session, &reason).await?);
+        }
+    }
     if state.state != SessionState::WaitingWake { return Ok(state); }
     let previous = super::thin_state::load(db, session).await?;
     if let Some(old) = previous.as_ref().filter(|old| old.state == state.state) {
@@ -2767,12 +2838,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m226_active_current_objective_blocks_terminal_delivery_even_before_merge() {
+    async fn m313b_closeout_uses_unfinished_reply_not_objective_status() {
         let db = m211_fixture().await;
         m211_workspace(&db, "current", "feat/current", "closed", false).await;
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','feat/current',42,'ThroughMerge')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling,observed_at,completed_reason,closeout_queued,merged_at) VALUES ('derive',42,'ThroughMerge',100,'PR #42 已合并',1,100)").execute(&db).await.unwrap();
-        assert!(!super::delivery_closeout_may_end(&db, "derive").await.unwrap(), "R1: current objective is active, even though it predates merge");
+        assert!(super::delivery_closeout_may_end(&db, "derive").await.unwrap(), "an active objective alone is not unfinished work");
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('unfinished','derive','assistant','尚未完成，将继续验证',101)").execute(&db).await.unwrap();
+        assert!(!super::delivery_closeout_may_end(&db, "derive").await.unwrap(), "unfinished reply must protect the session");
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('finished','derive','assistant','验证完成',201)").execute(&db).await.unwrap();
         sqlx::query("UPDATE objectives SET status='completed', decision_type='complete', evidence_ref='synthetic:m226', reached_acceptance='validated_change', completed_at=200 WHERE session_id='derive'").execute(&db).await.unwrap();
         assert!(super::delivery_closeout_may_end(&db, "derive").await.unwrap());
     }
