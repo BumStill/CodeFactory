@@ -2354,7 +2354,7 @@ mod tests {
         sqlx::query("DELETE FROM wakeup_schedules WHERE id='thin-repair-future'").execute(&pool).await.unwrap();
         let repo = tempfile::tempdir().unwrap();
         let git = |path: &std::path::Path, args: &[&str]| {
-            let output = std::process::Command::new("git").current_dir(path)
+            let output = std::process::Command::new("git").no_window().current_dir(path)
                 .args(args).output().unwrap();
             assert!(output.status.success(), "{args:?}: {}", String::from_utf8_lossy(&output.stderr));
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
