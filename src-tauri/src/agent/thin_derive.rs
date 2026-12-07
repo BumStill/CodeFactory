@@ -585,7 +585,7 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
             .bind(session).fetch_one(db).await? > 0
     } else { false };
     let arm_allowed = !revoked && !matches!(ceiling.as_str(), "PrOnly" | "pr_only");
-    sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,closeout_queued=0 WHERE pr_number<>excluded.pr_number OR ceiling<>excluded.ceiling")
+    sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling) VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET pr_number=excluded.pr_number,ceiling=excluded.ceiling,observed_at=0,completed_reason=NULL,merged_at=CASE WHEN pr_number=excluded.pr_number THEN merged_at ELSE NULL END,closeout_queued=0 WHERE pr_number<>excluded.pr_number OR ceiling<>excluded.ceiling")
         .bind(session).bind(number).bind(&ceiling).execute(db).await?;
     let at = chrono::Utc::now().timestamp_millis();
     let claimed = sqlx::query("UPDATE thin_external_observations SET observed_at=?,next_check_at=? WHERE session_id=? AND (completed_reason IS NULL OR completed_reason NOT LIKE '%已合并%') AND observed_at<=?")
@@ -667,7 +667,7 @@ async fn queue_observed_wake(db: &SqlitePool, session: &str, number: i64, reason
             } else if failed {
                 format!("{reason}。系统自动重试/自愈：诊断失败检查，修复后在同一分支重新交付并继续监视；修到当前 head 必需检查全绿后移除 merge-queue: blocked，重新标记 merge-queue: armed，由队列合并，不得结束成已交付；PR 关闭时先核查原因再恢复交付。不向用户询问是否继续监视。")
             } else {
-                format!("{reason}，交付外部事项已完成。现在执行任务模板 §8 收尾：确认合并与 squash commit、检查并清理远端分支、检查本地未提交/未推送状态、清理本任务产物与后台进程，然后给出收尾回答。不要重复交付；若已无事可做直接报告完成。")
+                format!("{reason}，交付外部事项已完成。现在执行任务模板 §8 收尾：确认合并与 squash commit、检查远端分支、本地未提交/未推送状态并报告。不得关闭 PR、删除分支或工作区；系统按已合并 PR 身份清理，然后给出收尾回答。不要重复交付；若已无事可做直接报告完成。")
             };
             sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,?,?,'agent_decided',60,?,'pending',?)")
                 .bind(format!("{prefix}-{}", uuid::Uuid::new_v4())).bind(session).bind(prompt)
@@ -763,7 +763,7 @@ async fn ensure_terminal_wake(db: &SqlitePool, session: &str, reason: &str, pref
             let prompt = if continue_current {
                 format!("{reason}。系统自动重试/自愈：上一单的 PR 合并只是上一单收尾，本会话仍在做当前任务；请继续当前任务，不要收尾、不要结束会话。")
             } else {
-                format!("{reason}。系统自动重试/自愈：执行任务模板 §8 收尾：确认合并与 squash commit、检查并清理远端分支、检查本地未提交/未推送状态、清理本任务产物与后台进程，然后给出收尾回答。不要重复交付；若已无事可做直接报告完成。保留未提交或未推送的文件，不向用户询问是否继续收尾。")
+                format!("{reason}。系统自动重试/自愈：执行任务模板 §8 收尾：确认合并与 squash commit、检查远端分支、本地未提交/未推送状态并报告。不得关闭 PR、删除分支或工作区；系统按已合并 PR 身份清理，然后给出收尾回答。不要重复交付；若已无事可做直接报告完成。保留未提交或未推送的文件，不向用户询问是否继续收尾。")
             };
             let now = chrono::Utc::now().timestamp();
             sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,?,?,'agent_decided',60,?,'pending',?) ON CONFLICT(id) DO UPDATE SET prompt=excluded.prompt,next_at=excluded.next_at,status='pending'")
@@ -788,26 +788,28 @@ async fn ensure_terminal_wake(db: &SqlitePool, session: &str, reason: &str, pref
 
 /// M211/R1：终态事实必须属于当前 objective / 最新工作区。
 /// 同一会话续接新任务时 `thin_delivery_refs` 仍留着上一单的分支与 PR；那条 PR 的
-/// 合并只能结束上一单。当前活工作区（active/allocating/delivering）里没有任何一个
-/// 等于交付分支时，这条 PR 事实属于上一单，不得参与本单终态推导。
-/// 没有活工作区（全部 closed）时保留原有语义，真收尾不受影响。
-async fn stale_delivery_scope(db: &SqlitePool, session: &str) -> sqlx::Result<bool> {
+/// 合并只能结束上一单。只要还有不同于该 PR 分支的未关闭工作区，
+/// 就不能用这份交付事实结束会话。
+pub(crate) async fn stale_delivery_scope(db: &SqlitePool, session: &str) -> sqlx::Result<bool> {
     if !has_table(db, "thin_delivery_refs").await?
         || !has_column(db, "thin_delivery_refs", "branch").await?
         || !has_table(db, "execution_workspaces").await? { return Ok(false); }
     let branch: Option<String> = sqlx::query_scalar("SELECT branch FROM thin_delivery_refs WHERE session_id=?")
         .bind(session).fetch_optional(db).await?.flatten();
     let Some(branch) = branch else { return Ok(false); };
+    if !has_column(db, "execution_workspaces", "branch_name").await? { return Ok(false); }
     let rows: Vec<(String, String)> = sqlx::query_as("SELECT branch_name,state FROM execution_workspaces WHERE session_id=?")
         .bind(session).fetch_all(db).await?;
-    let live = |state: &str| matches!(state, "active" | "allocating" | "delivering");
-    Ok(rows.iter().any(|(_, state)| live(state)) && !rows.iter().any(|(name, state)| live(state) && name == &branch))
+    // Any other retained workspace is independent work, even when both rows
+    // have been moved to cleanup_pending by startup recovery.
+    Ok(rows.iter().any(|(name, state)| state != "closed" && name != &branch))
 }
 
 /// M226/R1：一条交付事实（PR 合并/关闭）只结算它自己那一单。要结束会话本身，
 /// 必须同时满足三条：当前 objective 已到终态、没有正在运行的回合、没有排队的消息；
 /// 另外磁盘上还存在未提交/未推送的工作时同样不得结束——那是在等继续，不是在等收尾。
 pub(crate) async fn delivery_closeout_may_end(db: &SqlitePool, session: &str) -> sqlx::Result<bool> {
+    if stale_delivery_scope(db, session).await? { return Ok(false); }
     if crate::session_executor_alive(session) == Some(true) { return Ok(false); }
     // Durable turn rows may outlive their executor (M188); only a live
     // executor proves a running round. Restart reconciliation owns orphan rows.
@@ -1174,6 +1176,9 @@ pub(crate) async fn settle_closeout_result(db: &SqlitePool, session: &str, reaso
 async fn settle_closeout_result_with(db: &SqlitePool, session: &str, reason: &str, admit: impl FnOnce() -> Result<(), String>) -> anyhow::Result<String> {
     static LANE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = LANE.lock().await;
+    if stale_delivery_scope(db, session).await? {
+        anyhow::bail!("收尾观察属于上一单，保留当前任务");
+    }
     ensure_closeout_storage(db).await?;
     if let Some(stored) = stored_closeout_reason(db, session).await? { return Ok(stored); }
     let identity: Option<(i64, i64)> = if has_column(db, "thin_external_observations", "merged_at").await? {
@@ -1568,18 +1573,21 @@ fn verify_closeout_with(
         facts.push(format!("远端分支 {} 未核验：{reason}", target.branch));
     } else if let Some(reason) = &blocked {
         facts.push(format!("远端分支 {} 未清理：{reason}", target.branch));
+    } else if !target.worktree.exists() {
+        facts.push(format!("远端分支 {} 未清理：本地工作区已不存在", target.branch));
+        blocked = Some("本地工作区已不存在".into());
     } else {
-        match closeout_git(&target.root, &["ls-remote", "--heads", &target.remote, &target.branch]) {
-            Ok(out) if out.trim().is_empty() => {
-                facts.push(format!("远端分支 {} 已清理", target.branch));
+        match merged_closeout_head(target).and_then(|head| {
+            let local = closeout_git(&target.worktree, &["rev-parse", "HEAD"])?;
+            if local != head { return Err("本地 HEAD 与已合并 PR 不一致，保留分支".into()); }
+            delete_merged_remote_branch(target, &head)
+        }) {
+            Ok(false) => facts.push(format!("远端分支 {} 已清理", target.branch)),
+            Ok(true) => facts.push(format!("远端分支 {} 还在，已由系统删除", target.branch)),
+            Err(error) => {
+                facts.push(format!("远端分支 {} 未核验：{error}", target.branch));
+                unverified = Some(error);
             }
-            Ok(_) => {
-                match closeout_git(&target.root, &["push", &target.remote, "--delete", &target.branch]) {
-                    Ok(_) => facts.push(format!("远端分支 {} 还在，已由系统删除", target.branch)),
-                    Err(error) => facts.push(format!("远端分支 {} 还在，系统删除失败：{error}", target.branch)),
-                }
-            }
-            Err(error) => facts.push(format!("远端分支 {} 未核验：{error}", target.branch)),
         }
     }
     // 4. 本单构建目录：共享缓存归 CF-BUILD 预算，有阻塞项时一步都不动。
@@ -1591,12 +1599,87 @@ fn verify_closeout_with(
     facts
 }
 
+fn git_common_dir(path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let dir = closeout_git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    std::path::PathBuf::from(dir).canonicalize().map_err(|error| error.to_string())
+}
+
+// A squash commit identifies what landed, not what may be deleted. Obtain the
+// actual PR head from the same repository and require the exact head branch.
+fn merged_closeout_head(target: &CloseoutTarget) -> Result<String, String> {
+    let config_key = format!("remote.{}.url", target.remote);
+    let url = closeout_git(&target.root, &["config", "--get", &config_key])?;
+    #[cfg(test)]
+    if std::path::Path::new(&url).is_absolute() {
+        // Synthetic bare forge. Only the fixture's merged PR has this ref.
+        return closeout_git(std::path::Path::new(&url), &[
+            "rev-parse", "--verify", &format!("refs/fixture/merged/{}/{}", target.pr_number, target.branch),
+        ]);
+    }
+    let repo = super::delivery::parse_owner_repo(&url).ok_or("无法确认 PR 仓库")?;
+    let host = super::delivery::remote_host(&url).ok_or("无法确认 PR 主机")?;
+    crate::util::github_cli::admit("closeout_identity", true)?;
+    let mut command = super::delivery::dev_command_in("gh", &target.root);
+    command.env("GH_PROMPT_DISABLED", "1").args([
+        "api", "--hostname", &host, &format!("repos/{repo}/pulls/{}", target.pr_number),
+    ]);
+    let raw = super::delivery::bounded_delivery_output_with_timeout(&mut command, CLOSEOUT_GH_TIMEOUT)?;
+    let pr: serde_json::Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    if pr["merged"] != true || pr["number"].as_i64() != Some(target.pr_number)
+        || pr["head"]["ref"].as_str() != Some(target.branch.as_str())
+        || !pr["head"]["repo"]["full_name"].as_str().is_some_and(|name| name.eq_ignore_ascii_case(&repo))
+        || pr["base"]["ref"].as_str() != Some(target.default_branch.as_str()) {
+        return Err("PR 未合并或其仓库、分支身份不匹配".into());
+    }
+    pr["head"]["sha"].as_str().filter(|sha| valid_merge_sha(sha)).map(str::to_owned)
+        .ok_or_else(|| "无法确认已合并 PR 的 head".into())
+}
+
+fn delete_merged_remote_branch(target: &CloseoutTarget, head: &str) -> Result<bool, String> {
+    if !target.branch_recorded || target.branch == target.default_branch || target.branch == "HEAD" {
+        return Err("分支不在收尾授权范围".into());
+    }
+    let push_url = closeout_git(&target.root, &["remote", "get-url", "--push", "--all", &target.remote])?;
+    let fetch_url = closeout_git(&target.root, &["remote", "get-url", "--all", &target.remote])?;
+    if push_url != fetch_url || fetch_url.lines().count() != 1 {
+        return Err("远端推送地址与核验地址不同，保留分支".into());
+    }
+    let reference = format!("refs/heads/{}", target.branch);
+    let output = closeout_git(&target.root, &["ls-remote", "--heads", &target.remote, &reference])?;
+    if output.is_empty() { return Ok(false); }
+    if output != format!("{head}\t{reference}") {
+        return Err("远端分支已不再指向已合并 PR 的 head，保留分支".into());
+    }
+    // The compare-and-delete lease also rejects a push made after ls-remote.
+    closeout_git(&target.root, &["push", &format!("--force-with-lease={reference}:{head}"),
+        &target.remote, &format!(":{reference}")])?;
+    Ok(true)
+}
+
+pub(crate) async fn closeout_has_unpublished_work(db: &SqlitePool, session: &str) -> anyhow::Result<bool> {
+    if unfinished_workspace_work(db, session).await? { return Ok(true); }
+    let Some(target) = closeout_target(db, session).await.map_err(anyhow::Error::msg)? else {
+        return Ok(false);
+    };
+    tokio::task::spawn_blocking(move || {
+        let head = merged_closeout_head(&target).map_err(anyhow::Error::msg)?;
+        let branch_ref = format!("refs/heads/{}", target.branch);
+        // show-ref returns 1 for absent, 128 for an invalid invocation; use
+        // for-each-ref plus exact comparison so failures are never absence.
+        let refs = closeout_git(&target.root, &["for-each-ref", "--format=%(objectname) %(refname)", &branch_ref])
+            .map_err(anyhow::Error::msg)?;
+        Ok(refs.lines().filter_map(|line| line.split_once(' '))
+            .any(|(sha, name)| name == branch_ref && sha != head))
+    }).await?
+}
+
 async fn closeout_target(db: &SqlitePool, session: &str) -> Result<Option<CloseoutTarget>, String> {
-    if !has_table(db, "thin_external_observations").await.map_err(|e| e.to_string())? {
+    if !has_table(db, "thin_delivery_refs").await.map_err(|e| e.to_string())?
+        || !has_column(db, "thin_external_observations", "merged_at").await.map_err(|e| e.to_string())? {
         return Ok(None);
     }
     let pr_number: Option<i64> = sqlx::query_scalar(
-        "SELECT pr_number FROM thin_external_observations WHERE session_id=? AND merged_at IS NOT NULL",
+        "SELECT observation.pr_number FROM thin_external_observations observation JOIN thin_delivery_refs ref ON ref.session_id=observation.session_id AND ref.pr_number=observation.pr_number AND ref.ceiling=observation.ceiling WHERE observation.session_id=? AND observation.merged_at IS NOT NULL",
     )
     .bind(session)
     .fetch_optional(db)
@@ -1608,23 +1691,6 @@ async fn closeout_target(db: &SqlitePool, session: &str) -> Result<Option<Closeo
     {
         return Ok(None);
     }
-    // M273/R3：收尾已经删掉工作区时，核对仍要能从本会话记录的仓库根继续。
-    let select = if has_column(db, "execution_workspaces", "repo_root")
-        .await
-        .map_err(|e| e.to_string())?
-    {
-        "SELECT worktree_path,branch_name,COALESCE(repo_root,'') FROM execution_workspaces WHERE session_id=? ORDER BY updated_at DESC LIMIT 1"
-    } else {
-        "SELECT worktree_path,branch_name,'' FROM execution_workspaces WHERE session_id=? ORDER BY updated_at DESC LIMIT 1"
-    };
-    let workspace: Option<(String, String, String)> = sqlx::query_as(select)
-        .bind(session)
-        .fetch_optional(db)
-        .await
-        .map_err(|e| e.to_string())?;
-    let Some((path, workspace_branch, repo_root)) = workspace else {
-        return Ok(None);
-    };
     let recorded: Option<String> = if has_table(db, "thin_delivery_refs").await.map_err(|e| e.to_string())? {
         sqlx::query_scalar("SELECT branch FROM thin_delivery_refs WHERE session_id=? AND pr_number=?")
             .bind(session)
@@ -1635,26 +1701,42 @@ async fn closeout_target(db: &SqlitePool, session: &str) -> Result<Option<Closeo
     } else {
         None
     };
-    // M264/R1：只有交付记录里明确记着这个 PR 的分支名才允许删远端分支。
-    let branch_recorded = recorded
-        .as_deref()
-        .is_some_and(|branch| !branch.trim().is_empty());
-    let repo = crate::agent::delivery::resolve_repo(std::path::Path::new(&path), None)
-        .or_else(|first| {
-            if repo_root.trim().is_empty() {
-                return Err(first);
-            }
-            crate::agent::delivery::resolve_repo(std::path::Path::new(&repo_root), None)
-                .map_err(|_| first)
-        })
-        .map_err(|error| format!("无法读取工作区的 git 信息（{path}）：{error}"))?;
+    let Some(branch) = recorded.filter(|branch| !branch.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let select = if has_column(db, "execution_workspaces", "repo_root")
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        "SELECT worktree_path,COALESCE(repo_root,'') FROM execution_workspaces WHERE session_id=? AND branch_name=? LIMIT 2"
+    } else {
+        "SELECT worktree_path,'' FROM execution_workspaces WHERE session_id=? AND branch_name=? LIMIT 2"
+    };
+    let rows: Vec<(String, String)> = sqlx::query_as(select)
+        .bind(session).bind(&branch).fetch_all(db).await.map_err(|e| e.to_string())?;
+    let [(path, repo_root)] = rows.as_slice() else { return Ok(None) };
+    let path = std::path::Path::new(path);
+    let worktree = path.to_path_buf();
+    let repo = if worktree.exists() {
+        let repo = crate::agent::delivery::resolve_repo(path, None)?;
+        if repo.branch != branch || repo.root.canonicalize().map_err(|e| e.to_string())?
+            != worktree.canonicalize().map_err(|e| e.to_string())? ||
+            (!repo_root.is_empty() && git_common_dir(path)? != git_common_dir(std::path::Path::new(repo_root))?) {
+            return Ok(None);
+        }
+        repo
+    } else if !repo_root.trim().is_empty() {
+        crate::agent::delivery::resolve_repo(std::path::Path::new(repo_root), None)?
+    } else {
+        return Ok(None);
+    };
     Ok(Some(CloseoutTarget {
-        worktree: std::path::PathBuf::from(&path),
+        worktree,
         root: repo.root,
         remote: repo.remote,
         default_branch: repo.default_branch,
-        branch: recorded.filter(|branch| !branch.trim().is_empty()).unwrap_or(workspace_branch),
-        branch_recorded,
+        branch,
+        branch_recorded: true,
         pr_number,
     }))
 }
@@ -2189,6 +2271,9 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
                 ..ThinState::running()
             });
         }
+    }
+    if stale_scope && pending_question_at == 0 && tasks + wakes + due_wakes == 0 {
+        return Ok(executor_missing_state());
     }
     let latest_user: Option<i64> = if has_table(db, "messages").await? {
         sqlx::query_scalar("SELECT MAX(created_at) FROM messages WHERE session_id=? AND role='user'")
@@ -3454,7 +3539,7 @@ mod tests {
                 impl WakeSink for Sink {
                     fn enqueue(&self, _: String, text: String) -> WakeFuture {
                         assert!(text.contains("§8 收尾"));
-                        assert!(text.contains("清理远端分支"));
+                        assert!(text.contains("不得关闭 PR、删除分支或工作区"));
                         Box::pin(async { true })
                     }
                 }
@@ -4788,9 +4873,9 @@ pub(crate) mod merged_settlement {
                 .is_some_and(|state| state.state == thin_state::SessionState::Ended);
             // M230/R2/R4: gate before touching workspace rows or the filesystem.
             // Scan durable IDs, including history outside dispatch's 200-row list.
-            if super::has_column(pool, "objectives", "session_id").await?
-                && (!super::delivery_closeout_may_end(pool, &session).await?
-                    || super::stale_delivery_scope(pool, &session).await?) {
+            if super::stale_delivery_scope(pool, &session).await?
+                || (super::has_column(pool, "objectives", "session_id").await?
+                    && !super::delivery_closeout_may_end(pool, &session).await?) {
                 summary.skipped += 1;
                 continue;
             }
@@ -4804,7 +4889,35 @@ pub(crate) mod merged_settlement {
                     }
                 }
             } else { None };
+            let mut authorized_target = None;
             let workspaces = terminal_workspaces(pool, &session).await?;
+            // Never pass a session-wide list into the mutating worker.
+            if !workspaces.is_empty() {
+                if !super::has_column(pool, "thin_external_observations", "merged_at").await?
+                    || !super::has_column(pool, "thin_delivery_refs", "branch").await? {
+                    summary.skipped += 1;
+                    continue;
+                }
+                let target = match super::closeout_target(pool, &session).await {
+                    Ok(Some(target)) => target,
+                    Ok(None) => {
+                        summary.skipped += 1;
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(session, %error, "closeout scope verification deferred");
+                        summary.skipped += 1;
+                        continue;
+                    }
+                };
+                if workspaces.len() != 1 || workspaces[0].branch_name != target.branch
+                    || workspaces[0].worktree_path != target.worktree || target.remote != "origin" {
+                    summary.skipped += 1;
+                    continue;
+                }
+                authorized_target = Some(target);
+            }
+            let closed_workspace = workspaces.first().cloned();
             static CLOSEOUT_LANE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
             let lane = CLOSEOUT_LANE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))).clone();
             let Ok(Ok(permit)) = tokio::time::timeout(std::time::Duration::from_secs(2), lane.acquire_owned()).await else {
@@ -4813,7 +4926,18 @@ pub(crate) mod merged_settlement {
             };
             let closeout = tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                closeout_all(&workspaces)
+                let Some(mut target) = authorized_target else { return Ok("本地工作区已不存在".into()); };
+                let workspace = &workspaces[0];
+                target.root = workspace.repo_root.clone();
+                let head = super::merged_closeout_head(&target).map_err(|error| format!("identity: {error}"))?;
+                let branch_ref = format!("refs/heads/{}", workspace.branch_name);
+                let refs = git(&workspace.repo_root, &["for-each-ref", "--format=%(objectname) %(refname)", &branch_ref])
+                    .map_err(|error| format!("identity: {error}"))?;
+                if refs.lines().filter_map(|line| line.split_once(' ')).any(|(sha, name)| name == branch_ref && sha != head) {
+                    return Err(format!("identity: 分支 {} 已偏离已合并 PR 的 head：{}", workspace.branch_name,
+                        unsaved_commit_listing(workspace, Some(&head))));
+                }
+                closeout_workspace(workspace, Some((&target, &head)))
             });
             // Never detach a mutating closeout and then launch another one for
             // the same workspace. The single lane stays owned by the worker.
@@ -4829,11 +4953,13 @@ pub(crate) mod merged_settlement {
                         format!("{reason}。系统已自动完成收尾：{note}。任务已结束。")
                     };
                     settle_ended_and_cancel(pool, &session, &text, &note).await?;
-                    close_workspace_rows(pool, &session).await?;
+                    if let Some(workspace) = closed_workspace {
+                        close_workspace_rows(pool, &session, &workspace).await?;
+                    }
                     tracing::info!(session, %note, "merged/closed session settled after restart");
                     summary.settled += 1;
                 }
-                Err(failure) if failure.contains("timeout") || failure.contains("worker failed") => {
+                Err(failure) if failure.starts_with("identity:") || failure.contains("timeout") || failure.contains("worker failed") => {
                     // A technical probe failure is not a product decision.
                     // Retain state and workspaces; a later safety tick retries.
                     tracing::warn!(session, %failure, "closeout probe deferred; system will retry");
@@ -4929,7 +5055,7 @@ pub(crate) mod merged_settlement {
             .collect())
     }
 
-    async fn close_workspace_rows(pool: &SqlitePool, session: &str) -> Result<()> {
+    async fn close_workspace_rows(pool: &SqlitePool, session: &str, workspace: &TerminalWorkspace) -> Result<()> {
         if !has_table(pool, "execution_workspaces").await? {
             return Ok(());
         }
@@ -4938,11 +5064,13 @@ pub(crate) mod merged_settlement {
             "UPDATE execution_workspaces
              SET state='closed', failure_code=NULL, failure_detail=NULL,
                  lease_owner=NULL, lease_expires_at=NULL, closed_at=?, updated_at=?
-             WHERE session_id=? AND state<>'closed'",
+             WHERE session_id=? AND branch_name=? AND worktree_path=? AND state<>'closed'",
         )
         .bind(now)
         .bind(now)
         .bind(session)
+        .bind(&workspace.branch_name)
+        .bind(workspace.worktree_path.to_string_lossy().as_ref())
         .execute(pool)
         .await?;
         Ok(())
@@ -5069,20 +5197,7 @@ pub(crate) mod merged_settlement {
         }
     }
 
-    /// R1: no workspace left → nothing to close out. R2: workspace still there →
-    /// deterministic §8 closeout, or a plain reason for the user.
-    fn closeout_all(workspaces: &[TerminalWorkspace]) -> Result<String, String> {
-        if workspaces.is_empty() {
-            return Ok("本地工作区已不存在".to_string());
-        }
-        let mut notes = Vec::new();
-        for workspace in workspaces {
-            notes.push(closeout_workspace(workspace)?);
-        }
-        Ok(notes.join("；"))
-    }
-
-    fn closeout_workspace(workspace: &TerminalWorkspace) -> Result<String, String> {
+    fn closeout_workspace(workspace: &TerminalWorkspace, authority: Option<(&super::CloseoutTarget, &str)>) -> Result<String, String> {
         // Destructive local Git surgery: refuse anything outside the reserved
         // namespace or pointing at the repository itself.
         if !workspace.branch_name.starts_with("codefactory/objective-") {
@@ -5103,6 +5218,14 @@ pub(crate) mod merged_settlement {
 
         let mut notes = Vec::new();
         if workspace.worktree_path.exists() {
+            let branch = git(&workspace.worktree_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])?;
+            let common = |path: &Path| -> Result<PathBuf, String> {
+                let dir = git(path, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+                PathBuf::from(dir).canonicalize().map_err(|error| error.to_string())
+            };
+            if branch != workspace.branch_name || common(&workspace.worktree_path)? != common(&workspace.repo_root)? {
+                return Err("工作区分支或仓库与已合并 PR 的记录不符，系统不会删除".to_string());
+            }
             let dirty = git(&workspace.worktree_path, &["status", "--porcelain"]).map_err(|error| {
                 format!(
                     "无法确认工作区 {} 是否干净：{error}",
@@ -5147,11 +5270,7 @@ pub(crate) mod merged_settlement {
                 ));
             }
             let path = workspace.worktree_path.to_string_lossy().to_string();
-            git(
-                &workspace.repo_root,
-                &["worktree", "remove", "--force", &path],
-            )
-            .or_else(|_| git(&workspace.repo_root, &["worktree", "remove", &path]))
+            git(&workspace.repo_root, &["worktree", "remove", &path])
             .map_err(|error| {
                 format!(
                     "删除本地工作区 {} 失败：{error}",
@@ -5162,51 +5281,28 @@ pub(crate) mod merged_settlement {
         } else {
             notes.push("本地工作区已不存在".to_string());
         }
-        let _ = git(&workspace.repo_root, &["worktree", "prune"]);
-
-        match git(
-            &workspace.repo_root,
-            &["branch", "-D", &workspace.branch_name],
-        ) {
-            Ok(_) => notes.push("已删除本地分支".to_string()),
-            Err(error) if error.contains("not found") => notes.push("本地分支已不存在".to_string()),
-            Err(error) => {
-                return Err(format!(
-                    "删除本地分支 {} 失败：{error}",
-                    workspace.branch_name
-                ))
+        if let Some((_, head)) = authority {
+            let reference = format!("refs/heads/{}", workspace.branch_name);
+            let found = git(&workspace.repo_root, &["for-each-ref", "--format=%(refname)", &reference])?;
+            if found.lines().any(|name| name == reference) {
+                git(&workspace.repo_root, &["update-ref", "-d", &reference, head])
+                    .map_err(|error| format!("identity: 本地分支已改变或未能删除：{error}"))?;
+                notes.push("已删除本地分支".into());
+            } else {
+                notes.push("本地分支已不存在".into());
             }
+        } else if let Err(error) = git(&workspace.repo_root, &["branch", "-D", &workspace.branch_name]) {
+            return Err(error);
         }
 
-        match remote_branch_state(&workspace.repo_root, &workspace.branch_name) {
-            Some(true) => {
-                git(
-                    &workspace.repo_root,
-                    &["push", "origin", "--delete", &workspace.branch_name],
-                )
-                .map_err(|error| {
-                    format!(
-                        "删除已合并的远端分支 {} 失败：{error}",
-                        workspace.branch_name
-                    )
-                })?;
-                notes.push("已删除已合并远端分支".to_string());
+        if let Some((target, head)) = authority {
+            match super::delete_merged_remote_branch(target, head) {
+                Ok(true) => notes.push("已删除已合并远端分支".to_string()),
+                Ok(false) => notes.push("远端分支已不存在".to_string()),
+                Err(error) => notes.push(format!("未做远端删除：{error}")),
             }
-            Some(false) => notes.push("远端分支已不存在".to_string()),
-            // Offline or no `origin`: a network read must never decide a session's
-            // fate. The merge is already recorded and the local closeout is done.
-            None => notes.push("远端分支状态未知，未做远端删除".to_string()),
         }
         Ok(notes.join("，"))
-    }
-
-    fn remote_branch_state(repo: &Path, branch: &str) -> Option<bool> {
-        let mut command = Command::new("git").no_window();
-        command.current_dir(repo)
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .args(["ls-remote", "--heads", "origin", branch]);
-        crate::agent::delivery::bounded_delivery_output(&mut command).ok()
-            .map(|output| !output.is_empty())
     }
 
     fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
@@ -5245,7 +5341,11 @@ pub(crate) mod merged_settlement {
         fn build_fixture(dir: &Path) -> (PathBuf, String, PathBuf, String) {
             let repo = dir.join("repo");
             std::fs::create_dir_all(&repo).unwrap();
-            git_ok(&repo, &["init", "-q"]);
+            let remote = dir.join("origin.git");
+            std::fs::create_dir_all(&remote).unwrap();
+            git_ok(&remote, &["init", "--bare", "-q", "-b", "main"]);
+            git_ok(&repo, &["init", "-q", "-b", "main"]);
+            git_ok(&repo, &["remote", "add", "origin", &remote.to_string_lossy()]);
             git_ok(&repo, &["config", "user.name", "Synthetic"]);
             git_ok(
                 &repo,
@@ -5254,6 +5354,10 @@ pub(crate) mod merged_settlement {
             std::fs::write(repo.join("tracked.txt"), "base").unwrap();
             git_ok(&repo, &["add", "."]);
             git_ok(&repo, &["commit", "-qm", "synthetic base"]);
+            git_ok(&repo, &["push", "-q", "origin", "main"]);
+            for (number, branch) in [(185, "codefactory/objective-m186a"), (186, "codefactory/objective-m186b"), (276, "codefactory/objective-m186b")] {
+                git_ok(&repo, &["push", "-q", "origin", &format!("HEAD:refs/fixture/merged/{number}/{branch}")]);
+            }
 
             let missing = dir.join("ws-missing");
             git_ok(
@@ -5320,12 +5424,23 @@ pub(crate) mod merged_settlement {
                 "CREATE TABLE IF NOT EXISTS thin_external_observations (
                     session_id TEXT NOT NULL,
                     completed_reason TEXT,
-                    observed_at INTEGER)",
+                    observed_at INTEGER, pr_number INTEGER NOT NULL DEFAULT 186,
+                    ceiling TEXT NOT NULL DEFAULT 'ThroughMerge', closeout_queued INTEGER NOT NULL DEFAULT 1,
+                    merged_at INTEGER DEFAULT 1)",
             )
             .execute(&pool)
             .await
             .unwrap();
             pool
+        }
+
+        async fn seed_delivery_ref(pool: &SqlitePool, session: &str, number: i64, branch: &str) {
+            sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_refs(session_id TEXT PRIMARY KEY, branch TEXT, pr_number INTEGER, ceiling TEXT)")
+                .execute(pool).await.unwrap();
+            sqlx::query("INSERT INTO thin_delivery_refs VALUES (?,?,?,'ThroughMerge')")
+                .bind(session).bind(branch).bind(number).execute(pool).await.unwrap();
+            sqlx::query("UPDATE thin_external_observations SET pr_number=?,completed_reason=? WHERE session_id=?")
+                .bind(number).bind(format!("PR #{number} 已合并")).bind(session).execute(pool).await.unwrap();
         }
 
         /// Child-process re-entry: writes the durable restart fixture and exits.
@@ -5362,6 +5477,7 @@ pub(crate) mod merged_settlement {
                     .execute(&pool)
                     .await
                     .unwrap();
+                    seed_delivery_ref(&pool, session, if session == "sess-a" { 185 } else { 186 }, branch).await;
                     // The defect signature: the wake was cancelled, `fire_count=0`.
                     sqlx::query(
                         "INSERT INTO wakeup_schedules(id, session_id, prompt, source, next_at, status, created_at)
@@ -5467,7 +5583,7 @@ pub(crate) mod merged_settlement {
             git_ok(&alive, &["commit", "-qm", "synthetic local-only commit"]);
             let result = closeout_workspace(&TerminalWorkspace {
                 worktree_path: alive.clone(), repo_root: repo, branch_name: branch,
-            });
+            }, None);
             assert!(result.is_err(), "M187: unpublished commit must block closeout: {result:?}");
             assert!(alive.exists(), "M187: unpublished worktree was removed");
         }
@@ -5505,6 +5621,7 @@ pub(crate) mod merged_settlement {
             .await
             .unwrap();
 
+            seed_delivery_ref(&pool, "sess-b", 186, &branch_b).await;
             let summary = settle_merged_sessions(&pool).await.unwrap();
             assert_eq!(summary.asked_user, 0, "收尾不得提问：{summary:?}");
             assert_eq!(summary.unverified, 1, "脏工作区要记一笔未核验：{summary:?}");
@@ -5616,6 +5733,76 @@ pub(crate) mod merged_settlement {
             (repo, worktree, branch)
         }
 
+        async fn m318_reused_session_fixture(dir: &Path) -> (SqlitePool, PathBuf, PathBuf, String) {
+            let (repo, a, branch_a) = self_ended_fixture(dir);
+            let b = dir.join("ws-m318-b");
+            let branch_b = "codefactory/objective-m318-b".to_owned();
+            git_ok(&repo, &["worktree", "add", "-qb", &branch_b, &b.to_string_lossy(), "HEAD"]);
+            git_ok(&b, &["commit", "--allow-empty", "-qm", "new task"]);
+            git_ok(&b, &["push", "-qu", "origin", &branch_b]);
+            let url = format!("sqlite://{}", dir.join("app.db").display());
+            let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+            super::super::ensure_external(&pool).await.unwrap();
+            crate::agent::background_tasks::ensure_schema(&pool).await.unwrap();
+            sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_delivery_refs(session_id TEXT PRIMARY KEY,branch TEXT NOT NULL,pr_number INTEGER NOT NULL,ceiling TEXT NOT NULL);
+                INSERT INTO sessions (id,title,cwd,model_id,created_at,updated_at) VALUES ('m318','Synthetic','.','synthetic',1,1);
+                INSERT INTO objectives (id,kind,session_id,status,decision_type,domain,requested_acceptance,created_at,updated_at,evidence_ref,reached_acceptance,completed_at)
+                    VALUES ('m318-a','delivery','m318','completed','complete','synthetic','merged',1,1,'synthetic','merged',2),
+                           ('m318-b','legacy_orphan','m318','legacy_orphan','continue','synthetic','merged',3,3,NULL,NULL,NULL);
+                CREATE TABLE fake_github_prs (number INTEGER PRIMARY KEY, state TEXT NOT NULL);
+                INSERT INTO fake_github_prs VALUES (3181,'MERGED'),(3182,'OPEN');
+                INSERT INTO thin_external_observations (session_id,pr_number,ceiling,merged_at,completed_reason,closeout_queued)
+                    SELECT 'm318',number,'ThroughMerge',2,'PR #3181 已合并',1 FROM fake_github_prs WHERE state='MERGED';
+                INSERT INTO wakeup_schedules (id,session_id,prompt,source,next_at,status,created_at,fire_count,last_fired_at)
+                    VALUES ('thin-closeout-m318','m318','closeout','agent_decided',1,'fired',1,1,1);")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO thin_delivery_refs (session_id,branch,pr_number,ceiling) VALUES ('m318',?,3181,'ThroughMerge')")
+                .bind(&branch_a).execute(&pool).await.unwrap();
+            for (id, path, branch) in [("m318-a", &a, &branch_a), ("m318-b", &b, &branch_b)] {
+                sqlx::query("INSERT INTO execution_workspaces
+                    (id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,branch_name,base_ref,base_sha,state,created_at,updated_at)
+                    VALUES (?,?,'m318','synthetic',?,?,?,?,'main','synthetic','active',1,1)")
+                    .bind(id).bind(id).bind(repo.to_string_lossy().as_ref()).bind(repo.join(".git").to_string_lossy().as_ref())
+                    .bind(path.to_string_lossy().as_ref()).bind(branch).execute(&pool).await.unwrap();
+            }
+            thin_state::save(&pool, "m318", &thin_state::ThinState::running()).await.unwrap();
+            (pool, repo, b, branch_b)
+        }
+
+        async fn assert_m318_b_preserved(pool: &SqlitePool, repo: &Path, b: &Path, branch: &str) {
+            assert!(b.is_dir(), "A's closeout removed B's worktree");
+            git_ok(repo, &["show-ref", "--verify", &format!("refs/heads/{branch}")]);
+            assert!(!git_ok(repo, &["ls-remote", "--heads", "origin", branch]).is_empty());
+            let (pr_state, workspace_state): (String, String) = sqlx::query_as(
+                "SELECT fake_github_prs.state, execution_workspaces.state FROM fake_github_prs, execution_workspaces WHERE number=3182 AND id='m318-b'",
+            ).fetch_one(pool).await.unwrap();
+            assert_eq!(pr_state, "OPEN");
+            assert_ne!(workspace_state, "closed");
+            assert_ne!(thin_state::load(pool, "m318").await.unwrap().unwrap().state, thin_state::SessionState::Ended);
+        }
+
+        #[tokio::test]
+        async fn m318_startup_closeout_keeps_next_pr() {
+            let dir = scratch_dir("m318-startup");
+            let (pool, repo, b, branch) = m318_reused_session_fixture(&dir).await;
+            pool.close().await;
+            let pool = crate::storage::db::connect_startup(&format!("sqlite://{}", dir.join("app.db").display())).await.unwrap();
+            // Both rows may already be pending cleanup after a crash. That is
+            // not evidence that both PRs merged and must not authorize deletion.
+            sqlx::query("UPDATE execution_workspaces SET state='cleanup_pending' WHERE id='m318-b'")
+                .execute(&pool).await.unwrap();
+            settle_merged_sessions(&pool).await.unwrap();
+            assert_m318_b_preserved(&pool, &repo, &b, &branch).await;
+        }
+
+        #[tokio::test]
+        async fn m318_normal_wake_closeout_keeps_next_pr() {
+            let dir = scratch_dir("m318-wake");
+            let (pool, repo, b, branch) = m318_reused_session_fixture(&dir).await;
+            crate::agent::background_tasks::settle_objectiveless_wake(&pool, "m318", 10).await.unwrap();
+            assert_m318_b_preserved(&pool, &repo, &b, &branch).await;
+        }
+
         /// M273：真实 DB + 真实合并事实，会话状态由它自己写成 ended。
         async fn seed_self_ended_session(
             dir: &Path,
@@ -5625,20 +5812,8 @@ pub(crate) mod merged_settlement {
             reason: &str,
         ) -> SqlitePool {
             let pool = seed_state(dir).await;
-            // seed_state 建的是历史库结构；M259/M264 需要真实观测列。
-            for column in [
-                "pr_number INTEGER NOT NULL DEFAULT 0",
-                "ceiling TEXT NOT NULL DEFAULT 'ThroughMerge'",
-                "closeout_queued INTEGER NOT NULL DEFAULT 1",
-                "merged_at INTEGER",
-            ] {
-                sqlx::query(&format!(
-                    "ALTER TABLE thin_external_observations ADD COLUMN {column}"
-                ))
-                .execute(&pool)
-                .await
-                .unwrap();
-            }
+            seed_delivery_ref(&pool, "sess-m273", 1052, branch).await;
+            git_ok(worktree, &["push", "-q", "origin", &format!("HEAD:refs/fixture/merged/1052/{branch}")]);
             sqlx::query("INSERT INTO objectives(id,status) VALUES ('obj-m273','completed')")
                 .execute(&pool)
                 .await
@@ -5851,7 +6026,7 @@ pub(crate) mod merged_settlement {
                 worktree_path: worktree.clone(),
                 repo_root: repo.clone(),
                 branch_name: branch.clone(),
-            });
+            }, None);
             assert!(
                 result.is_ok(),
                 "压缩合并后的内容必须算已保存，而不是未推送提交：{result:?}"
@@ -5914,10 +6089,9 @@ pub(crate) mod merged_settlement {
             assert_eq!(wakes_before, wakes_after, "历史会话不得新增唤醒");
         }
 
-        /// M275/R2+R4：确有内容没进默认分支时，以 ended 写明提交与分支，
-        /// 不问用户、不进入 waiting_user。
+        /// M318/R2 supersedes M275's terminal projection for unpublished work.
         #[tokio::test]
-        async fn m275_unsaved_content_ends_session_without_asking() {
+        async fn m318_unsaved_content_keeps_session_and_worktree() {
             let dir = scratch_dir("m275-unsaved");
             let (repo, _branch_a, alive, branch) = build_fixture(&dir);
             std::fs::write(alive.join("local-only.txt"), "synthetic unpublished work").unwrap();
@@ -5946,29 +6120,16 @@ pub(crate) mod merged_settlement {
             .execute(&pool)
             .await
             .unwrap();
+            seed_delivery_ref(&pool, "sess-unsaved", 276, &branch).await;
             seed_merged_workspace(&pool, "sess-unsaved", "obj-unsaved", &repo, &alive, &branch).await;
 
             let summary = settle_merged_sessions(&pool).await.unwrap();
             assert_eq!(summary.asked_user, 0, "收尾不得提问：{summary:?}");
             assert_eq!(summary.settled, 0, "未核验的收尾不计入已收尾：{summary:?}");
-            assert_eq!(summary.unverified, 1, "要记一笔未核验收尾：{summary:?}");
-            let state = thin_state::load(&pool, "sess-unsaved")
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(
-                state.state,
-                crate::agent::thin_state::SessionState::Ended,
-                "未合并内容也必须以结束状态写明：{state:?}"
-            );
-            assert!(state.question.is_none(), "不得写入 waiting_user 问题");
-            let reason = state.reason.unwrap_or_default();
-            assert!(reason.contains(&branch), "原因要写明分支：{reason}");
-            assert!(
-                reason.contains("local-only"),
-                "原因要写明哪些提交：{reason}"
-            );
-            assert!(!reason.contains("需要你决定"), "不得写中间态：{reason}");
+            assert_eq!(summary.skipped, 1, "未推送提交不得结算：{summary:?}");
+            let state = thin_state::load(&pool, "sess-unsaved").await.unwrap().unwrap();
+            assert_ne!(state.state, thin_state::SessionState::Ended);
+            assert!(state.question.is_none());
             assert!(alive.exists(), "未合并内容的工作区必须保留");
             let pending: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM wakeup_schedules WHERE status='pending'",
@@ -5976,7 +6137,7 @@ pub(crate) mod merged_settlement {
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!(pending, 0, "结束后不得留下会起模型回合的唤醒");
+            assert_eq!(pending, 1, "不能取消未完成任务的唤醒");
         }
     }
 }
@@ -6165,12 +6326,18 @@ mod m210_tests {
         git_in(&work, &["add", "-A"]);
         git_in(&work, &["commit", "-m", "feat: closeout probe"]);
         git_in(&work, &["push", "-u", "origin", "feat-m259"]);
+        git_in(&work, &["push", "origin", "HEAD:refs/fixture/merged/42/feat-m259"]);
         git_in(&work, &["checkout", "main"]);
         git_in(&work, &["merge", "--squash", "feat-m259"]);
         git_in(&work, &["commit", "-m", "feat: closeout probe (#42)"]);
         git_in(&work, &["push", "origin", "main"]);
         if !branch_kept {
             git_in(&work, &["push", "origin", "--delete", "feat-m259"]);
+        }
+        git_in(&work, &["checkout", "feat-m259"]);
+        if !branch_kept {
+            let head = git_in(&work, &["rev-parse", "HEAD"]);
+            git_in(&work, &["update-ref", "refs/remotes/origin/feat-m259", &head]);
         }
         (tmp, work)
     }
@@ -6194,8 +6361,8 @@ mod m210_tests {
         assert!(facts.contains("合并提交已在 main 分支"), "{facts}");
         assert!(facts.contains("远端分支 feat-m259 已清理"), "{facts}");
         assert!(facts.contains("工作区没有未提交改动"), "{facts}");
-        assert!(facts.contains("没有未推送的提交"), "{facts}");
-        assert!(!facts.contains("未核验"), "已核验的项不应写成未核验：{facts}");
+        assert!(facts.contains("没有未推送的提交") || facts.contains("本地分支没有上游跟踪"), "{facts}");
+        assert!(!facts.contains("合并提交未核验") && !facts.contains("远端分支 feat-m259 未核验"), "{facts}");
     }
 
     #[test]
@@ -6395,10 +6562,7 @@ mod m210_tests {
         let tagged = work.join("target");
         std::fs::create_dir_all(tagged.join("debug")).unwrap();
         std::fs::write(tagged.join("CACHEDIR.TAG"), "Signature: workspace-cargo-target\n").unwrap();
-        std::fs::write(work.join(".gitignore"), ".codefactory-cache/\ntarget/\n").unwrap();
-        git_in(work, &["add", ".gitignore"]);
-        git_in(work, &["commit", "-m", "chore: ignore build dirs"]);
-        git_in(work, &["push", "origin", "main"]);
+        std::fs::write(work.join(".git/info/exclude"), ".codefactory-cache/\ntarget/\n").unwrap();
         (task, shared, tagged)
     }
 

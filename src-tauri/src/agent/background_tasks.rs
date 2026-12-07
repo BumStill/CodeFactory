@@ -1358,13 +1358,14 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
     if retry_at.is_some_and(|at| at > now) { anyhow::bail!("objective wake probe is waiting for bounded retry"); }
     // M255/R3-R5: the merge is independent of Objective retirement and of a
     // historical release ceiling. One admitted wake owns §8 for this PR.
+    if super::thin_derive::stale_delivery_scope(pool, session).await? { return Ok(false); }
     let merged = super::thin_derive::merged_closeout_fact(pool, session).await?;
     if let Some((reason, fires)) = merged.as_ref() {
         if fires == &0 {
             // Repair a legacy release-ceiling projection before admission.
             sqlx::query("UPDATE thin_external_observations SET completed_reason=?,closeout_queued=1 WHERE session_id=?").bind(reason).bind(session).execute(pool).await?;
             sqlx::query("UPDATE wakeup_schedules SET prompt=? WHERE session_id=? AND status='pending' AND (id LIKE 'thin-closeout-%' OR id LIKE 'thin-source-repair-%' OR id LIKE 'thin-repair-%' OR id LIKE 'thin-continue-%' OR id LIKE 'continue-%')")
-                .bind(format!("{reason}。系统自动重试/自愈：只执行任务模板 §8 收尾，核验 squash commit、远端分支、本地状态并清理本任务产物与后台进程，然后报告真实结果；不要重复交付。"))
+                .bind(format!("{reason}。系统自动重试/自愈：只执行任务模板 §8 收尾，检查合并提交、远端分支、本地状态并报告；不得关闭 PR、删除分支或工作区，系统按已合并 PR 身份清理，然后报告真实结果；不要重复交付。"))
                 .bind(session).execute(pool).await?;
             return Ok(false);
         }
@@ -1373,6 +1374,7 @@ pub(crate) async fn settle_objectiveless_wake(pool: &SqlitePool, session: &str, 
         if crate::commands::queued_delivery::has_fresh_pending(pool, session, now.saturating_mul(1000), QUEUED_MESSAGE_PRECEDENCE_SECS * 1000).await { return Ok(false); }
         let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE session_id=? AND status IN ('active','cancel_requested')").bind(session).fetch_one(pool).await?;
         if active > 0 { return Ok(false); }
+        if super::thin_derive::closeout_has_unpublished_work(pool, session).await? { return Ok(false); }
         let report = super::thin_derive::closeout_report(pool, session).await?;
         let result = if report.is_some() { format!("{reason}；收尾已完成，明细见本会话工具记录") }
             else { super::thin_derive::settle_closeout_result(pool, session, reason).await? };
@@ -1772,7 +1774,7 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
                 return 0;
             }
             let text = if let Ok(Some((reason, _))) = super::thin_derive::merged_closeout_fact(pool, &session).await {
-                format!("{reason}。系统自动重试/自愈：现在只执行任务模板 §8 收尾，确认 squash commit、检查并清理远端分支、检查本地未提交/未推送状态并清理本任务构建产物与后台进程；报告真实结果，不重复交付。")
+                format!("{reason}。系统自动重试/自愈：现在只执行任务模板 §8 收尾，核对合并提交、远端分支和本地未提交/未推送状态。不得关闭 PR、删除分支或工作区；系统按已合并 PR 身份清理。报告真实结果，不重复交付。")
             } else {
                 wakes.iter().map(|wake| {
                     wakeup_text(wake, wake.fire_count + 1, now.saturating_sub(wake.next_at) >= wake.every_sec.unwrap_or(1).max(1) as i64)
