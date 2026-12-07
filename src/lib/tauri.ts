@@ -290,6 +290,11 @@ export interface ModelInfo {
   is_custom?: boolean;
 }
 
+export interface ModelCatalog {
+  models: ModelInfo[];
+  warning?: string | null;
+}
+
 export type ApiStyle = "openai" | "anthropic" | "chatgpt";
 
 export type ReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
