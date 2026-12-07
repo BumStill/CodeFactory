@@ -32,6 +32,62 @@ fn fixture() -> std::path::PathBuf {
     root
 }
 #[test]
+fn m320_merge_conflict_keeps_snapshot_and_allows_resolution() {
+    m320_conflict(false);
+}
+
+#[test]
+fn m320_rebase_conflict_keeps_snapshot_and_allows_resolution() {
+    m320_conflict(true);
+}
+
+fn m320_conflict(rebase: bool) {
+    let root = fixture();
+    git(&root, &["branch", "other"]);
+    std::fs::write(root.join("tracked.txt"), "main\n").unwrap();
+    git(&root, &["commit", "-qam", "main edit"]);
+    let main = git(&root, &["rev-parse", "HEAD"]);
+    git(&root, &["checkout", "-q", "other"]);
+    std::fs::write(root.join("tracked.txt"), "other\n").unwrap();
+    git(&root, &["commit", "-qam", "other edit"]);
+    let operation = if rebase { "rebase" } else { "merge" };
+    let output = Command::new("git").current_dir(&root).args([operation, &main]).output().unwrap();
+    assert!(!output.status.success());
+    let stages = git(&root, &["ls-files", "-u"]);
+    assert_eq!(stages.lines().count(), 3);
+    let stages_raw = Command::new("git").current_dir(&root).args(["ls-files", "-u", "-z"]).output().unwrap();
+    assert!(stages_raw.status.success());
+    let index = root.join(".git/index");
+    let original_index = std::fs::read(&index).unwrap();
+    std::fs::write(root.join(".gitignore"), "ignored.txt\n").unwrap();
+    std::fs::write(root.join("ignored.txt"), "must not enter snapshot").unwrap();
+    let markers = std::fs::read_to_string(root.join("tracked.txt")).unwrap();
+    let add = "git add -- tracked.txt";
+    assert!(trusted_git::local_rewrite(&root, add));
+    let before = trusted_git::backup(&root, add).expect("conflicted index must not block backup");
+    assert_eq!(git(&root, &["show", &format!("{before}:tracked.txt")]), markers.trim());
+    let saved_stages = Command::new("git").current_dir(&root).args(["show", &format!("{before}^3:ls-files-u")]).output().unwrap();
+    assert!(saved_stages.status.success());
+    assert_eq!(saved_stages.stdout, stages_raw.stdout);
+    assert_eq!(git(&root, &["ls-tree", "--name-only", &before]), ".gitignore\ntracked.txt");
+    assert_eq!(std::fs::read(&index).unwrap(), original_index);
+    assert_eq!(git(&root, &["ls-files", "-u"]), stages);
+    std::fs::write(root.join("tracked.txt"), "resolved\n").unwrap();
+    let resolved = trusted_git::backup(&root, add).expect("backup before staging the resolution");
+    assert_eq!(git(&root, &["show", &format!("{resolved}:tracked.txt")]), "resolved");
+    assert_eq!(git(&root, &["ls-files", "-u"]), stages);
+    git(&root, &["add", "--", "tracked.txt"]);
+    let finish = if rebase { "git rebase --continue" } else { "git commit --no-edit" };
+    assert!(trusted_git::local_rewrite(&root, finish));
+    trusted_git::backup(&root, finish).expect("backup before completing the resolution");
+    let args = if rebase { ["rebase", "--continue"] } else { ["commit", "--no-edit"] };
+    let output = Command::new("git").current_dir(&root).env("GIT_EDITOR", "true").args(args).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(git(&root, &["show", "HEAD:tracked.txt"]), "resolved");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn m159_r1_four_incident_shapes_and_backup_restore() {
     for shape in 0..4 {
         let root = fixture();

@@ -2798,95 +2798,140 @@ pub(super) fn backup_registered(
     roots: &[std::path::PathBuf],
     cwd: &Path,
     command: &str,
-) -> Option<String> {
-    let targets = prove(roots, cwd, command)?;
+) -> Result<String, String> {
+    let targets = prove(roots, cwd, command)
+        .ok_or_else(|| "registered workspace proof no longer holds".to_string())?;
     let mut refs = Vec::new();
     for (root, paths) in targets {
-        refs.push(snapshot(&root, &paths)?);
+        refs.push(snapshot(&root, &paths).map_err(|error| format!("{}: {error}", root.display()))?);
     }
-    // An empty target set means the command contains only proved queries.
-    // Do not turn an unrelated conflicted index into a read-only approval.
-    Some(if refs.is_empty() {
+    Ok(if refs.is_empty() {
         "read-only".into()
     } else {
         refs.join(",")
     })
 }
 
-/// Snapshot via a private index; never stash away or rewrite the live index.
-/// Parent 1 retains all unpublished commits; parent 2 retains staged content.
-pub(super) fn backup(root: &Path, command: &str) -> Option<String> {
-    backup_registered(&[root.into()], root, command)
+pub(super) fn backup_failure_message(error: &str) -> String {
+    format!("trusted.git.backup_failed: Git 快照未创建，命令未执行。具体原因：{error}")
 }
-fn snapshot(root: &Path, paths: &[String]) -> Option<String> {
-    let head = git(root, &["rev-parse", "HEAD"])?;
-    let index_tree = git(root, &["write-tree"])?;
-    let nonce = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_nanos()
-    );
-    let dir = std::env::temp_dir().join(format!("cf-git-backup-{nonce}"));
-    std::fs::create_dir(&dir).ok()?;
-    let index = dir.join("index");
-    let result = (|| {
-        let run = |args: &[&str], input: Option<&str>| -> Option<String> {
-            let mut child = Command::new("git")
-                .no_window()
-                .current_dir(root)
-                .env("GIT_INDEX_FILE", &index)
-                .env("GIT_AUTHOR_NAME", "CodeFactory backup")
-                .env("GIT_AUTHOR_EMAIL", "backup@codefactory.invalid")
-                .env("GIT_COMMITTER_NAME", "CodeFactory backup")
-                .env("GIT_COMMITTER_EMAIL", "backup@codefactory.invalid")
-                .args(args)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .ok()?;
-            if let Some(input) = input {
-                child.stdin.take()?.write_all(input.as_bytes()).ok()?;
-            }
-            let out = child.wait_with_output().ok()?;
-            out.status
-                .success()
-                .then(|| String::from_utf8_lossy(&out.stdout).trim().into())
+
+#[cfg(test)]
+pub(super) fn backup(root: &Path, command: &str) -> Option<String> {
+    backup_registered(&[root.into()], root, command).ok()
+}
+
+fn snapshot(root: &Path, paths: &[String]) -> Result<String, String> {
+    let dir = tempfile::Builder::new()
+        .prefix("cf-git-backup-")
+        .tempdir()
+        .map_err(|error| format!("create private Git index directory: {error}"))?;
+    let index = dir.path().join("index");
+    let run = |args: &[&str], private: bool, input: &[u8]| -> Result<Vec<u8>, String> {
+        let describe = |error: &dyn std::fmt::Display| format!("git {}: {error}", args.join(" "));
+        let stdin = if input.is_empty() {
+            Stdio::null()
+        } else {
+            // Git may emit stderr while reading a large index. A file avoids
+            // blocking on a full pipe, and preserves raw NUL-delimited paths.
+            let mut file = tempfile::tempfile_in(dir.path()).map_err(|e| describe(&e))?;
+            file.write_all(input).map_err(|e| describe(&e))?;
+            std::io::Seek::rewind(&mut file).map_err(|e| describe(&e))?;
+            Stdio::from(file)
         };
-        run(&["read-tree", &head], None)?;
-        run(&["add", "-A", "--", "."], None)?;
-        // Include ignored files explicitly targeted by rm (clean -x is not allowed).
-        for path in paths {
-            if root.join(path).exists() {
-                run(&["add", "-f", "--", path], None)?;
+        let mut command = Command::new("git");
+        if private {
+            command.env("GIT_INDEX_FILE", &index);
+        }
+        let output = command
+            .no_window()
+            .current_dir(root)
+            .env("GIT_AUTHOR_NAME", "CodeFactory backup")
+            .env("GIT_AUTHOR_EMAIL", "backup@codefactory.invalid")
+            .env("GIT_COMMITTER_NAME", "CodeFactory backup")
+            .env("GIT_COMMITTER_EMAIL", "backup@codefactory.invalid")
+            .args(args)
+            .stdin(stdin)
+            .output()
+            .map_err(|e| describe(&e))?;
+        if !output.status.success() {
+            return Err(format!("git {} ({}): {}", args.join(" "), output.status,
+                String::from_utf8_lossy(&output.stderr).trim_end()));
+        }
+        Ok(output.stdout)
+    };
+    let oid = |args: &[&str], private, input: &[u8]| -> Result<String, String> {
+        Ok(String::from_utf8_lossy(&run(args, private, input)?).trim().into())
+    };
+    let head = oid(&["rev-parse", "HEAD"], false, b"")?;
+    let entries = run(&["ls-files", "--stage", "-z"], false, b"")?;
+    let mut staged = Vec::new();
+    let mut tracked = Vec::new();
+    let mut conflicts = Vec::new();
+    let mut conflict_objects = std::collections::BTreeSet::new();
+    for entry in entries.split(|&byte| byte == 0).filter(|entry| !entry.is_empty()) {
+        let tab = entry.iter().position(|&byte| byte == b'\t')
+            .ok_or("unexpected git ls-files --stage record")?;
+        let (header, path) = entry.split_at(tab);
+        let (mode_and_oid, stage) = header.split_last()
+            .map(|(stage, rest)| (rest, *stage)).ok_or("empty Git index record")?;
+        if stage == b'0' {
+            staged.extend_from_slice(entry);
+            staged.push(0);
+        } else {
+            conflicts.extend_from_slice(entry);
+            conflicts.push(0);
+            let header = String::from_utf8_lossy(mode_and_oid);
+            let (mode, object) = header.trim_end().split_once(' ')
+                .ok_or("unexpected Git conflict stage")?;
+            if mode != "160000" {
+                conflict_objects.insert(object.to_owned());
             }
         }
-        let tree = run(&["write-tree"], None)?;
-        let staged = run(
-            &["commit-tree", &index_tree, "-p", &head],
-            Some("M159 staged backup\n"),
-        )?;
-        let commit = run(
-            &["commit-tree", &tree, "-p", &head, "-p", &staged],
-            Some("M159 workspace backup\n"),
-        )?;
-        let reference = format!("refs/codefactory/backup/{nonce}");
-        run(
-            &[
-                "update-ref",
-                &reference,
-                &commit,
-                "0000000000000000000000000000000000000000",
-            ],
-            None,
-        )?;
-        (git(root, &["rev-parse", &reference])? == commit).then_some(reference)
-    })();
-    let _ = std::fs::remove_dir_all(dir);
-    result
+        // Seed even ignored-but-tracked paths, including paths introduced by
+        // the other side of a conflict. git add will replace these entries
+        // with the worktree bytes (or remove them if absent).
+        tracked.extend_from_slice(mode_and_oid);
+        tracked.push(b'0');
+        tracked.extend_from_slice(path);
+        tracked.push(0);
+    }
+    run(&["read-tree", "--empty"], true, b"")?;
+    run(&["update-index", "-z", "--index-info"], true, &staged)?;
+    let index_tree = oid(&["write-tree"], true, b"")?;
+    run(&["read-tree", &head], true, b"")?;
+    run(&["update-index", "-z", "--index-info"], true, &tracked)?;
+    run(&["add", "-A", "--", "."], true, b"")?;
+    // Include ignored files explicitly targeted by a proved rm, as before.
+    for path in paths {
+        if root.join(path).exists() {
+            run(&["add", "-f", "--", path], true, b"")?;
+        }
+    }
+    let tree = oid(&["write-tree"], true, b"")?;
+    let staged_commit = oid(&["commit-tree", &index_tree, "-p", &head], true, b"M159 staged backup\n")?;
+    let mut args = vec!["commit-tree", &tree, "-p", &head, "-p", &staged_commit];
+    // A third parent stores the exact NUL-delimited conflict stages and
+    // anchors their blobs against GC, without polluting the worktree tree.
+    let conflict_commit;
+    if !conflicts.is_empty() {
+        let listing = oid(&["hash-object", "-w", "--stdin"], true, &conflicts)?;
+        let mut metadata = format!("100644 blob {listing}\tls-files-u\n");
+        for object in conflict_objects {
+            metadata.push_str(&format!("100644 blob {object}\tstage-{object}\n"));
+        }
+        let metadata_tree = oid(&["mktree"], true, metadata.as_bytes())?;
+        conflict_commit = oid(&["commit-tree", &metadata_tree], true, b"M320 conflict index backup\n")?;
+        args.extend(["-p", &conflict_commit]);
+    }
+    let commit = oid(&args, true, b"M159 workspace backup\n")?;
+    let reference = format!("refs/codefactory/backup/{}", dir.path().file_name()
+        .and_then(|name| name.to_str()).ok_or("invalid private index directory name")?);
+    run(&["update-ref", &reference, &commit, &"0".repeat(head.len())], true, b"")?;
+    if oid(&["rev-parse", &reference], false, b"")? != commit {
+        return Err(format!("backup ref {reference} does not point to {commit}"));
+    }
+    Ok(reference)
 }
 
 #[cfg(test)]

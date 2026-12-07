@@ -411,15 +411,19 @@ impl PermissionGateway for DesktopPermissionGateway {
                         return PermissionOutcome::Allow;
                     }
                     if rewrite {
-                        if super::trusted_git::backup_registered(&roots, &root, command).is_some() {
-                            self.record_gate_basis("text-proof", "allow", bash_command).await;
-                            return PermissionOutcome::Allow;
+                        match super::trusted_git::backup_registered(&roots, &root, command) {
+                            Ok(_) => {
+                                self.record_gate_basis("text-proof", "allow", bash_command).await;
+                                return PermissionOutcome::Allow;
+                            }
+                            Err(error) => {
+                                return PermissionOutcome::Deny(PermissionDenial {
+                                    content: super::trusted_git::backup_failure_message(&error),
+                                    reason: PermissionDenialReason::PolicyDenied,
+                                    duration_ms: 0,
+                                });
+                            }
                         }
-                        return PermissionOutcome::Deny(PermissionDenial {
-                            content: "trusted.git.backup_failed：工作区命令已证明，但无法创建可恢复 Git 备份（请检查冲突索引、磁盘空间或 Git 写权限）；命令未执行，系统自动重试/自愈，不转为用户审批。".into(),
-                            reason: PermissionDenialReason::PolicyDenied,
-                            duration_ms: 0,
-                        });
                     }
                 }
             }
@@ -2308,19 +2312,10 @@ mod tests {
                 .unwrap(),
             intents_before
         );
-        // M204-R3: a real unmerged index makes write-tree fail. This is a
-        // technical backup failure, not a decision that approval can repair.
-        let blob = m159_git(&root, &["rev-parse", "HEAD:tracked.txt"]);
-        let mut child = std::process::Command::new("git")
-            .no_window()
-            .current_dir(&root)
-            .args(["update-index", "--index-info"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(format!("0 0000000000000000000000000000000000000000\ttracked.txt\n100644 {blob} 1\ttracked.txt\n100644 {blob} 2\ttracked.txt\n100644 {blob} 3\ttracked.txt\n").as_bytes()).unwrap();
-        assert!(child.wait().unwrap().success());
+        // M204-R3 / M320: corrupt the index rather than using ordinary
+        // conflict stages, which are valid and must now be backed up.
+        let index = m159_git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        std::fs::write(index, b"not a Git index").unwrap();
         let command = "git merge --no-edit origin/main; python3 check.py";
         let args = serde_json::json!({"command":command});
         let call = ToolCall {
@@ -2332,10 +2327,12 @@ mod tests {
             },
         };
         let outcome = gateway.authorize(&call, &args, Some(command)).await;
-        assert!(
-            matches!(outcome, PermissionOutcome::Deny(ref denial) if denial.content.contains("trusted.git.backup_failed")),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, PermissionOutcome::Deny(ref denial)
+            if denial.content.contains("trusted.git.backup_failed")
+                && denial.content.contains("fatal:")
+                && denial.content.contains("index"))
+            || (outcome == PermissionOutcome::Allow
+                && super::super::trusted_sandbox::is_enforced(&root, None)), "{outcome:?}");
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
                 .fetch_one(&gateway.db)
@@ -2343,7 +2340,63 @@ mod tests {
                 .unwrap(),
             intents_before
         );
+        // Exercise the exact dispatch path as well: sandbox authorization may
+        // skip the text-proof snapshot, but dispatch must still fail closed.
+        let backend = super::super::tool_backend::DesktopToolBackend {
+            db: gateway.db.clone(),
+            mcp_manager: Arc::new(crate::mcp::McpManager::new()),
+            settings: gateway.settings.clone(),
+            mcp_tool_names: Default::default(),
+        };
+        use codefactory_agent_loop::tool::{ToolBackend, ToolCtx, ToolExecutionStatus};
+        let ctx = ToolCtx {
+            working_directory: root.clone(),
+            session_id: Some(gateway.session_id.clone()),
+            ..Default::default()
+        };
+        let command = "git add -- tracked.txt";
+        let args = serde_json::json!({"command": command, "description": "synthetic staging"});
+        for attempt in 0..3 {
+            let call = ToolCall {
+                id: format!("m320-backup-failure-{attempt}"),
+                r#type: "function".into(),
+                function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
+            };
+            let result = backend.execute(&call, &args, &ctx).await.unwrap();
+            assert_eq!(result.status, ToolExecutionStatus::Blocked, "{result:?}");
+            assert!(result.content.contains("fatal:") && result.content.contains("index"));
+        }
+        let index = m159_git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        assert_eq!(std::fs::read(&index).unwrap(), b"not a Git index");
+        std::fs::remove_file(index).unwrap();
         m159_git(&root, &["reset", "--mixed", "HEAD"]);
+        m159_git(&root, &["branch", "m320-other"]);
+        std::fs::write(root.join("tracked.txt"), "ours\n").unwrap();
+        m159_git(&root, &["commit", "-qam", "ours"]);
+        m159_git(&root, &["checkout", "-q", "m320-other"]);
+        std::fs::write(root.join("tracked.txt"), "theirs\n").unwrap();
+        m159_git(&root, &["commit", "-qam", "theirs"]);
+        m159_git(&root, &["checkout", "-q", &branch]);
+        let merge = std::process::Command::new("git")
+            .current_dir(&root).args(["merge", "m320-other"]).output().unwrap();
+        assert!(!merge.status.success());
+        assert_eq!(m159_git(&root, &["ls-files", "-u"]).lines().count(), 3);
+        std::fs::write(root.join("tracked.txt"), "resolved\n").unwrap();
+        for command in ["git add -- tracked.txt", "git commit --no-edit"] {
+            let args = serde_json::json!({"command": command, "description": "synthetic conflict resolution"});
+            let call = ToolCall {
+                id: format!("m320-{command}"),
+                r#type: "function".into(),
+                function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
+            };
+            assert_eq!(gateway.authorize(&call, &args, Some(command)).await, PermissionOutcome::Allow);
+            let result = backend.execute(&call, &args, &ctx).await.unwrap();
+            assert_eq!(result.status, ToolExecutionStatus::Done, "{result:?}");
+            let metadata = result.metadata.unwrap();
+            let reference = metadata["backup_ref"].as_str().unwrap();
+            assert_eq!(m159_git(&root, &["show", &format!("{reference}:tracked.txt")]), "resolved");
+        }
+        assert_eq!(m159_git(&root, &["show", "HEAD:tracked.txt"]), "resolved");
         for command in [
             m204_original,
             "git fetch --prune origin main && git merge-base --is-ancestor origin/main HEAD; rg trusted src; cat docs/repo-governance-profile.md; ls src; git config core.hooksPath .githooks",
