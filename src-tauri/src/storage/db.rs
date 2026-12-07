@@ -329,6 +329,17 @@ async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<(
     // `pool_connect_options` turns them on for every connection in the pool,
     // including the four the previous single-shot `PRAGMA foreign_keys = ON`
     // could never reach.
+    if startup {
+        crate::agent::background_tasks::ensure_wake_schema(pool).await?;
+        crate::agent::thin_state::ensure(pool).await?;
+        let mut tx = begin_write(pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS wake_migration_receipts(version INTEGER PRIMARY KEY)").execute(&mut *tx).await?;
+        let first = sqlx::query("INSERT OR IGNORE INTO wake_migration_receipts VALUES (30)").execute(&mut *tx).await?.rows_affected() == 1;
+        if first {
+            sqlx::raw_sql(include_str!("single_wake_upgrade.sql")).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+    }
     Ok(())
 }
 

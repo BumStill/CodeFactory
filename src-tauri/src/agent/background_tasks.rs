@@ -287,20 +287,29 @@ async fn settle(
     notify: bool,
 ) -> bool {
     let now = now_millis();
-    let wake_state = if notify { "pending" } else { "none" };
-    let result = sqlx::query(
-        "UPDATE background_tasks
-            SET status = ?, exit_code = ?, finished_at = ?, wake_state = ?
-          WHERE id = ? AND status = 'running'",
-    )
-    .bind(status.as_str())
-    .bind(exit_code.map(|code| code as i64))
-    .bind(now)
-    .bind(wake_state)
-    .bind(id)
-    .execute(pool)
-    .await;
-    matches!(result, Ok(done) if done.rows_affected() == 1)
+    let result: sqlx::Result<bool> = async {
+        if notify {
+            ensure_wakeup_schema(pool).await?;
+            super::thin_state::ensure(pool).await?;
+        }
+        let mut tx = crate::storage::db::begin_write(pool).await?;
+        let row = sqlx::query("UPDATE background_tasks SET status=?,exit_code=?,finished_at=?,wake_state='none' WHERE id=? AND status='running' RETURNING *")
+            .bind(status.as_str()).bind(exit_code).bind(now).bind(id)
+            .fetch_optional(&mut *tx).await?;
+        let Some(row) = row else { return Ok(false) };
+        if notify {
+            let task = row_to_task(&row);
+            let text = wake_text(&task);
+            super::wake::schedule(&mut tx, &task.session_id, task.root_turn_id.as_deref(),
+                super::wake::WakeReason::BackgroundTaskFinished { task_id: id, text: &text }, now.div_euclid(1000)).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }.await;
+    match result {
+        Ok(done) => done,
+        Err(error) => { tracing::warn!(task = id, %error, "background task settlement failed"); false }
+    }
 }
 
 // ── 输出与唤醒文本 ────────────────────────────────────────────────────────────
@@ -943,6 +952,17 @@ pub async fn drain_pending_wakes(pool: &SqlitePool, sink: &dyn WakeSink) -> usiz
     for row in rows {
         let task = row_to_task(&row);
         pending.push(async move {
+            if super::thin_state::ensure(pool).await.is_err() { return 0; }
+            let Ok(mut conn) = pool.acquire().await else { return 0; };
+            match super::wake::session_closed(&mut conn, &task.session_id).await {
+                Ok(false) => drop(conn),
+                Ok(true) => {
+                    let _ = sqlx::query("UPDATE background_tasks SET wake_state='cancelled' WHERE id=? AND wake_state='pending'")
+                        .bind(&task.id).execute(&mut *conn).await;
+                    return 0;
+                }
+                Err(_) => return 0,
+            }
             match settle_objectiveless_wake(pool, &task.session_id, now_secs()).await {
                 Ok(true) => return 0,
                 Ok(false) => {},
@@ -1017,31 +1037,16 @@ pub fn validate_wakeup_delay(
     after_sec: Option<u64>,
     every_sec: Option<u64>,
 ) -> Result<(Option<u64>, Option<u64>), String> {
-    // M149 R1：模型习惯一次把两个字段都写上，不用的那个填 0 表示「没有」。
-    // 0 与缺失、null 同义；否则一次性的等待会被判成二选一冲突，本回合就没有唤醒源。
-    let after_sec = after_sec.filter(|value| *value > 0);
-    let every_sec = every_sec.filter(|value| *value > 0);
-    if after_sec.is_some() && every_sec.is_some() {
-        return Err(
-            "after_sec 与 every_sec 只能二选一：要一次性唤醒用 after_sec，要周期性唤醒用 every_sec；\
-             不想用的那个字段省略或传 0/null。例：\
-             {\"prompt\":\"检查 PR #123 的 CI 是否全绿\",\"after_sec\":180}"
-                .to_string(),
-        );
+    if let Some(value) = after_sec.filter(|value| *value > 0) {
+        return validate_single_delay(value).map(|delay| (Some(delay), None));
     }
-    let value = match (after_sec, every_sec) {
-        (Some(value), None) => value,
-        (None, Some(value)) => value,
-        // 上面已拒绝两者同时给出，这里保持穷尽。
-        (Some(_), Some(_)) => unreachable!("after_sec 与 every_sec 已在前面互斥校验"),
-        (None, None) => {
-            return Err(format!(
-                "必须给出唤醒时间：after_sec（{MIN_WAKEUP_SECS} 秒后唤醒一次）或 every_sec\
-                 （每 N 秒唤醒一次），范围 {MIN_WAKEUP_SECS}–{MAX_WAKEUP_SECS} 秒。例：\
-                 {{\"prompt\":\"检查 PR #123 的 CI 是否全绿\",\"after_sec\":180}}"
-            ))
-        }
-    };
+    let value = every_sec.filter(|value| *value > 0).ok_or_else(|| format!(
+        "必须给出 after_sec，范围 {MIN_WAKEUP_SECS}–{MAX_WAKEUP_SECS} 秒。"
+    ))?;
+    validate_single_delay(value).map(|delay| (Some(delay), None))
+}
+
+fn validate_single_delay(value: u64) -> Result<u64, String> {
     if value < MIN_WAKEUP_SECS {
         return Err(format!(
             "唤醒间隔 {value} 秒低于下限 {MIN_WAKEUP_SECS} 秒。请用 ≥{MIN_WAKEUP_SECS} 秒的间隔\
@@ -1055,7 +1060,7 @@ pub fn validate_wakeup_delay(
              或挂一个带截止时间的后台命令。"
         ));
     }
-    Ok((after_sec, every_sec))
+    Ok(value)
 }
 
 fn row_to_wakeup(row: &sqlx::sqlite::SqliteRow) -> WakeupSchedule {
@@ -1129,7 +1134,6 @@ pub(crate) async fn persist_model_wakeup(
 ) -> sqlx::Result<String> {
     ensure_wakeup_schema(pool).await?;
     super::thin_state::ensure(pool).await?;
-    let base = format!("model-availability-{session}");
     let mut tx = crate::storage::db::begin_write(pool).await?;
     let wait_table: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='model_availability_waits'",
@@ -1143,40 +1147,10 @@ pub(crate) async fn persist_model_wakeup(
     // or a stale later restriction; neither may move the wake away from the
     // earliest real recovery time recorded for this session.
     let at_ms = real_resume_at.unwrap_or(at_ms);
-    let ended: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_session_state WHERE session_id=? AND state='ended'")
-        .bind(session).fetch_one(&mut *tx).await?;
-    if ended > 0 { return Ok(base); }
-    let pending: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM wakeup_schedules
-          WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%'
-          ORDER BY next_at ASC, created_at ASC LIMIT 1",
-    )
-    .bind(session)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let id = match pending {
-        Some(id) => id,
-        None => {
-            let seen: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND id LIKE 'model-availability-%'",
-            )
-            .bind(session)
-            .fetch_one(&mut *tx)
-            .await?;
-            if seen == 0 { base } else { format!("{base}-re{seen}") }
-        }
-    };
-    sqlx::query(
-        "INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
-         VALUES (?,?,?,?,'agent_decided',?,'pending',?)
-         ON CONFLICT(id) DO UPDATE SET root_turn_id=excluded.root_turn_id,
-           prompt=excluded.prompt,next_at=excluded.next_at,status='pending',last_fired_at=NULL",
-    )
-    .bind(&id)
-    .bind(session).bind(root)
-    .bind(format!("{notice}。系统自动重试/自愈：模型可用时间已到，重新检查凭据、使用时段和用户额度硬上限，继续原任务。"))
-    .bind(at_ms.saturating_add(999).div_euclid(1000)).bind(now_secs())
-    .execute(&mut *tx).await?;
+    let id = format!("model-availability-{session}-at-{at_ms}");
+    let text = format!("{notice}。模型恢复时间已到，重新检查可用性并继续原任务。");
+    super::wake::schedule(&mut tx, session, Some(root),
+        super::wake::WakeReason::ModelAvailableAt { at_ms, text: &text }, now_secs()).await?;
     tx.commit().await?;
     Ok(id)
 }
@@ -1222,24 +1196,13 @@ pub async fn schedule_wakeup_at(
     let delay = every_sec.or(after_sec).unwrap_or(MIN_WAKEUP_SECS);
     let id = format!("wk-{}", uuid::Uuid::new_v4().simple());
     let next_at = now + delay as i64;
-    sqlx::query(
-        "INSERT INTO wakeup_schedules
-            (id, session_id, root_turn_id, prompt, source, after_sec, every_sec, next_at,
-             status, fire_count, created_at, last_fired_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL)",
-    )
-    .bind(&id)
-    .bind(&request.session_id)
-    .bind(&request.root_turn_id)
-    .bind(&prompt)
-    .bind(request.source.as_str())
-    .bind(after_sec.map(|value| value as i64))
-    .bind(every_sec.map(|value| value as i64))
-    .bind(next_at)
-    .bind(now)
-    .execute(pool)
-    .await
-    .map_err(|error| error.to_string())?;
+    super::thin_state::ensure(pool).await.map_err(|error| error.to_string())?;
+    let mut tx = crate::storage::db::begin_write(pool).await.map_err(|error| error.to_string())?;
+    super::wake::schedule(&mut tx, &request.session_id, request.root_turn_id.as_deref(),
+        super::wake::WakeReason::UserReminder { id: &id, at: next_at, text: &prompt }, now)
+        .await.map_err(|error| error.to_string())?
+        .ok_or_else(|| "会话已结束或停止，不能创建提醒。".to_owned())?;
+    tx.commit().await.map_err(|error| error.to_string())?;
     tracing::info!(
         wakeup = %id,
         session = %request.session_id,
@@ -1339,12 +1302,9 @@ async fn preserve_cancelled_wait(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, s
     let Some(what) = waiting else { return Ok(()); };
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending'").bind(session).fetch_one(&mut **tx).await?;
     if pending > 0 { return Ok(()); }
-    let id = format!("thin-source-repair-{}", uuid::Uuid::new_v4());
-    sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'agent_decided',?,'pending',?)")
-        .bind(&id).bind(session).bind(format!("系统自动重试/自愈：继续处理{what}，核对当前事实并接续原任务。"))
-        .bind(now_secs()).bind(now_secs()).execute(&mut **tx).await?;
-    sqlx::query("UPDATE thin_session_state SET wake_source=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
-        .bind(format!("pending wakeup：{id}")).bind(now_secs()*1000).bind(session).execute(&mut **tx).await?;
+    sqlx::query("UPDATE thin_session_state SET state='waiting_user',waiting_for=NULL,wake_source=NULL,question=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
+        .bind(format!("「{what}」的提醒已取消。请告诉我是否继续处理。"))
+        .bind(now_secs()*1000).bind(session).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -1713,9 +1673,18 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
     let mut pending = FuturesUnordered::new();
     for (session, wakes) in sessions {
         pending.push(async move {
-            if let Ok(Some(state)) = super::thin_state::load(pool, &session).await {
-                if state.state == super::thin_state::SessionState::Ended {
+            if super::thin_state::ensure(pool).await.is_err() { return 0; }
+            let Ok(mut conn) = pool.acquire().await else { return 0; };
+            let closed = super::wake::session_closed(&mut conn, &session).await;
+            drop(conn);
+            match closed {
+                Ok(false) => {},
+                Ok(true) => {
                     cancel_session_wakeups(pool, &session).await;
+                    return 0;
+                }
+                Err(error) => {
+                    tracing::warn!(session, %error, "wake stop fence check failed");
                     return 0;
                 }
             }
@@ -1737,12 +1706,14 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
                     }
                 }
             } else { None };
-            match settle_objectiveless_wake(pool, &session, now).await {
-                Ok(true) => return 0,
-                Ok(false) => {},
-                Err(error) => {
-                    defer_objective_probe(pool, &session, now, &error.to_string()).await;
-                    return 0;
+            if !wakes.iter().any(|wake| wake.source == TaskSource::UserRequested || wake.id.starts_with("background-task-finished-") || wake.id.starts_with("pr-state-changed-")) {
+                match settle_objectiveless_wake(pool, &session, now).await {
+                    Ok(true) => return 0,
+                    Ok(false) => {},
+                    Err(error) => {
+                        defer_objective_probe(pool, &session, now, &error.to_string()).await;
+                        return 0;
+                    }
                 }
             }
             // M237：模型恢复前投递只会写一条无人回答的消息。顺延到模型唤醒，到点合并为一个回合。
@@ -1835,9 +1806,7 @@ pub async fn drain_due_wakeups_at(pool: &SqlitePool, sink: &dyn WakeSink, now: i
             // 至少一次：成功入队才推进；崩溃前未推进仍可重试，不丢失原因。
             let mut advanced = false;
             for wake in wakes {
-                let result = sqlx::query("UPDATE wakeup_schedules SET status=?,next_at=?,fire_count=fire_count+1,last_fired_at=? WHERE id=? AND status='pending' AND next_at=?")
-                    .bind(if wake.every_sec.is_some() { "pending" } else { "done" })
-                    .bind(wake.every_sec.map_or(wake.next_at, |every| now.saturating_add(every as i64)))
+                let result = sqlx::query("UPDATE wakeup_schedules SET status='done',fire_count=fire_count+1,last_fired_at=? WHERE id=? AND status='pending' AND next_at=?")
                     .bind(now).bind(&wake.id).bind(wake.next_at).execute(pool).await;
                 match result {
                     Ok(done) => advanced |= done.rows_affected() == 1,
@@ -2257,7 +2226,7 @@ mod tests {
         }
         let pool = memory_pool().await;
         ensure_wakeup_schema(&pool).await.unwrap();
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('synthetic-retry','s1','retry','agent_decided',1,'pending',1)").execute(&pool).await.unwrap();
+        crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES ('synthetic-retry','s1','retry','agent_decided',1,'pending',1)").execute(&pool).await.unwrap();
         let sink = Reject(std::sync::atomic::AtomicUsize::new(0));
         for at in 1000..1060 { drain_due_wakeups_at(&pool, &sink, at).await; }
         assert_eq!(sink.0.load(std::sync::atomic::Ordering::SeqCst), 1, "at most one failure/log per minute per session");
@@ -2341,7 +2310,7 @@ mod tests {
         sqlx::query("UPDATE objectives SET status=?,decision_type=CASE WHEN ?='completed' THEN 'complete' WHEN ?='cancelled' THEN 'cancelled' ELSE decision_type END,cancellation_provenance=CASE WHEN ?='cancelled' THEN 'explicit_cancel' ELSE NULL END,evidence_ref='synthetic-receipt',reached_acceptance='delivery_receipt',completed_at=1,recovery_owner=NULL,remediation_id=NULL,lease_owner=NULL,lease_expires_at=NULL WHERE id=?").bind(status).bind(status).bind(status).bind(status).bind(objective.id).execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,updated_at) VALUES ('m241','waiting_wake','PR repair','pending wake',1)").execute(&pool).await.unwrap();
         for (suffix, at) in [("due", 100_i64), ("future", 10000)] {
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'m241','synthetic wake','agent_decided',?,'pending',1)")
+            crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'m241','synthetic wake','agent_decided',?,'pending',1)")
                 .bind(format!("{prefix}-{suffix}")).bind(at).execute(&pool).await.unwrap();
         }
         pool
@@ -2507,7 +2476,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m315b_quota_wake_survives_retired_objective_and_dispatches_once() {
+    async fn m322_github_quota_handoff_does_not_create_a_timer() {
         let pool = m241_fixture("legacy_orphan", "synthetic").await;
         sqlx::query("DELETE FROM wakeup_schedules WHERE session_id='m241'").execute(&pool).await.unwrap();
         sqlx::query("UPDATE chat_turn_state SET objective_id=(SELECT id FROM objectives WHERE session_id='m241') WHERE root_turn_id='original'")
@@ -2519,11 +2488,9 @@ mod tests {
         let recorder = Arc::new(Recorder::default());
         assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 399).await, 0);
         assert!(recorder.take().is_empty());
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 400).await, 1);
-        let messages = recorder.take();
-        assert_eq!(messages.len(), 1);
-        assert_eq!(messages[0].0, "m241");
-        assert!(messages[0].1.contains("继续原交付"));
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 400).await, 0);
+        assert!(recorder.take().is_empty());
+        assert!(list_wakeups(&pool, "m241").await.unwrap().is_empty());
         assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 401).await, 0);
     }
 
@@ -2597,7 +2564,7 @@ mod tests {
         assert_eq!(task.source.as_str(), "agent_decided");
 
         let recorder = Arc::new(Recorder::default());
-        assert_eq!(drain_pending_wakes(&pool, sink(&recorder)).await, 1);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs()).await, 1);
         let delivered = recorder.take();
         assert_eq!(delivered.len(), 1);
         assert_eq!(delivered[0].0, "s1");
@@ -2605,8 +2572,8 @@ mod tests {
         assert!(delivered[0].1.contains("bg-tail-ok"), "{}", delivered[0].1);
         assert!(delivered[0].1.contains(&task.id));
         assert_eq!(
-            get(&pool, &started.id).await.unwrap().unwrap().wake_state,
-            "enqueued"
+            get_wakeup(&pool, &format!("background-task-finished-{}", started.id)).await.unwrap().unwrap().status,
+            "done"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2626,7 +2593,7 @@ mod tests {
         assert_eq!(task.exit_code, Some(7));
 
         let recorder = Arc::new(Recorder::default());
-        drain_pending_wakes(&pool, sink(&recorder)).await;
+        drain_due_wakeups_at(&pool, sink(&recorder), now_secs()).await;
         let delivered = recorder.take();
         assert_eq!(delivered.len(), 1);
         assert!(delivered[0].1.contains("失败"), "{}", delivered[0].1);
@@ -3044,7 +3011,7 @@ mod tests {
         let pool = memory_pool().await;
         super::super::thin_state::ask_user(&pool, "s1", "请确认是否授权交付").await.unwrap();
         for (id, prefix) in [("repair", "thin-source-repair"), ("model", "model-availability")] {
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?, 's1', 'synthetic automatic wake', 'agent_decided', 1000, 'pending', 1)")
+            crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES (?, 's1', 'synthetic automatic wake', 'agent_decided', 1000, 'pending', 1)")
                 .bind(format!("{prefix}-s1-{id}"))
                 .execute(&pool).await.unwrap();
         }
@@ -3070,7 +3037,7 @@ mod tests {
 
         for claim in 1..=4 {
             let at = 1_000 + claim;
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?, 's1', 'synthetic automatic wake', 'agent_decided', ?, 'pending', ?)")
+            crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES (?, 's1', 'synthetic automatic wake', 'agent_decided', ?, 'pending', ?)")
                 .bind(format!("thin-source-repair-s1-{claim}"))
                 .bind(at).bind(at).execute(&pool).await.unwrap();
             let delivered = drain_due_wakeups_at(&pool, sink(&recorder), at).await;
@@ -3103,7 +3070,7 @@ mod tests {
     }
 
     async fn m310b_due(pool: &SqlitePool, id: &str, at: i64) {
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'incident','synthetic recovery','agent_decided',?,'pending',?)")
+        crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'incident','synthetic recovery','agent_decided',?,'pending',?)")
             .bind(id).bind(at).bind(at).execute(pool).await.unwrap();
     }
 
@@ -3231,34 +3198,93 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_repeating_wakeup_advances_its_schedule_and_fires_again() {
-        let pool = memory_pool().await;
-        let schedule = schedule_wakeup_at(
-            &pool,
-            wakeup_request("s1", "每小时检查线上状态", Some(60)),
-            1_000,
-        )
-        .await
-        .unwrap();
-        assert_eq!(schedule.every_sec, Some(60));
-        assert_eq!(schedule.next_at, 1_060);
+    async fn m322_upgrade_cancels_legacy_polling_and_preserves_explicit_reminders() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("upgrade.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        ensure_schema(&db).await.unwrap();
+        super::super::thin_state::ensure(&db).await.unwrap();
+        crate::agent::wake::legacy_wake_raw!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES
+            ('thin-repair-old','legacy','poll','agent_decided',600,'pending',1),
+            ('one-shot','reminder','user reminder','user_requested',600,'pending',1),
+            ('stopped-reminder','stopped','user reminder','user_requested',600,'pending',1);
+            INSERT INTO thin_session_state(session_id,state,waiting_for,updated_at) VALUES ('legacy','waiting_wake','poll',1);
+            INSERT INTO delivery_stop_fences(session_id,reason,stopped_at_ms) VALUES ('stopped','user stop',1);")
+            .execute(&db).await.unwrap();
+        db.close().await;
+        let db = crate::storage::db::connect_startup(&url).await.unwrap();
+        assert_eq!(get_wakeup(&db, "thin-repair-old").await.unwrap().unwrap().status, "cancelled");
+        assert_eq!(get_wakeup(&db, "stopped-reminder").await.unwrap().unwrap().status, "cancelled");
+        assert_eq!(get_wakeup(&db, "one-shot").await.unwrap().unwrap().status, "pending");
+        let handoff = super::super::thin_state::load(&db, "legacy").await.unwrap().unwrap();
+        assert_eq!(handoff.state, super::super::thin_state::SessionState::WaitingUser);
+        assert!(handoff.question.unwrap().contains("已取消"));
+    }
 
+    #[tokio::test]
+    async fn m322_background_result_survives_startup_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("background.db").display());
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let started = start(&pool, request("m322-background", dir.path(), "echo completion-receipt", None)).await.unwrap();
+        let result = wait_terminal(&pool, &started.id, 30).await;
+        assert_eq!(result.exit_code, Some(0));
+        let id = format!("background-task-finished-{}", started.id);
+        assert_eq!(get_wakeup(&pool, &id).await.unwrap().unwrap().status, "pending");
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        assert!(!settle(&pool, &started.id, TaskStatus::Exited, Some(0), true).await);
         let recorder = Arc::new(Recorder::default());
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 1_060).await, 1);
-        let first = list_wakeups(&pool, "s1").await.unwrap();
-        assert_eq!(first[0].status, "pending");
-        assert_eq!(first[0].fire_count, 1);
-        assert_eq!(first[0].next_at, 1_120);
-        assert_eq!(first[0].last_fired_at, Some(1_060));
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs()).await, 1);
+        assert!(recorder.take()[0].1.contains("completion-receipt"));
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs()).await, 0);
+        assert_eq!(get_wakeup(&pool, &id).await.unwrap().unwrap().fire_count, 1);
+    }
 
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 1_119).await, 0);
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 1_120).await, 1);
-        let delivered = recorder.take();
-        assert_eq!(delivered.len(), 2);
-        assert!(delivered[1].1.contains("第 2 次"), "{}", delivered[1].1);
-        let second = list_wakeups(&pool, "s1").await.unwrap();
-        assert_eq!(second[0].fire_count, 2);
-        assert_eq!(second[0].next_at, 1_180);
+    #[tokio::test]
+    async fn m322_model_deadline_fires_at_t_once_across_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("model.db").display());
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let deadline_ms = (now_secs() + 600) * 1000 + 1;
+        let due = (deadline_ms + 999) / 1000;
+        let id = persist_model_wakeup(&pool, "m322-model", "root", deadline_ms, "额度恢复").await.unwrap();
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), due - 1).await, 0);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), due).await, 1);
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        assert_eq!(persist_model_wakeup(&pool, "m322-model", "root", deadline_ms, "额度恢复").await.unwrap(), id);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), due + 1).await, 0);
+        assert_eq!(get_wakeup(&pool, &id).await.unwrap().unwrap().fire_count, 1);
+        assert_eq!(recorder.take().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn m322_both_delay_fields_schedule_one_reminder_across_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("reminder.db").display());
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let mut request = wakeup_request("s1", "提醒我检查报告", Some(300));
+        request.after_sec = Some(60);
+        request.source = TaskSource::UserRequested;
+        let schedule = schedule_wakeup_at(&pool, request, 1_000).await.unwrap();
+        assert_eq!((schedule.after_sec, schedule.every_sec, schedule.next_at), (Some(60), None, 1_060));
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 1_059).await, 0);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 1_060).await, 1);
+        pool.close().await;
+        let pool = crate::storage::db::connect_startup(&url).await.unwrap();
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), 2_000).await, 0);
+        assert_eq!(recorder.take().len(), 1);
+        let stored = get_wakeup(&pool, &schedule.id).await.unwrap().unwrap();
+        assert_eq!((stored.status.as_str(), stored.fire_count), ("done", 1));
     }
 
     #[tokio::test]
@@ -3416,9 +3442,10 @@ mod tests {
         watch_orphan(pool.clone(), task).await;
         let settled = get(&pool, "orphan").await.unwrap().unwrap();
         assert_eq!(settled.status, TaskStatus::Lost);
-        assert_eq!(settled.wake_state, "pending");
+        assert_eq!(settled.wake_state, "none");
         let recorder = Arc::new(Recorder::default());
-        assert_eq!(drain_pending_wakes(&pool, sink(&recorder)).await, 1);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs()).await, 1);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs() + 60).await, 0);
         assert!(recorder.take()[0].1.contains("无法确认结果"));
         pool.close().await;
         std::fs::remove_dir_all(dir).unwrap();
@@ -3566,10 +3593,13 @@ mod tests {
         super::super::thin_state::save(&pool, "fixture", &super::super::thin_state::after_final(
             super::super::thin_state::WaitNeed::External { what: "PR #42 修复".into(), covered: true }, "")).await.unwrap();
         cancel_wakeup(&pool, "fixture", &wake.id).await.unwrap();
-        assert!(wake_source_cover(&pool, "fixture").await.is_covered(), "cancellation must commit a replacement with waiting state");
+        let state = super::super::thin_state::load(&pool, "fixture").await.unwrap().unwrap();
+        assert_eq!(state.state, super::super::thin_state::SessionState::WaitingUser);
+        assert!(state.question.unwrap().contains("已取消"));
+        assert!(!wake_source_cover(&pool, "fixture").await.is_covered());
         let recorder = Arc::new(Recorder::default());
-        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs() + 120).await, 1);
-        assert_eq!(recorder.take().len(), 1);
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs() + 120).await, 0);
+        assert!(recorder.take().is_empty());
     }
 
     #[tokio::test]
@@ -3595,7 +3625,7 @@ mod tests {
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('fixture','fixture','/synthetic','model',1,1,'thin')").execute(&pool).await.unwrap();
         // A previously answered task: M209's unanswered-user escape must not hide the defect.
         for (id, prompt, at) in [("thin-repair-ci", "PR #42 检查失败：check-rust", 100), ("thin-repair-blocked", "PR #42 被合并队列退回（merge-queue: blocked）", 110)] {
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'fixture',?,'agent_decided',?,'pending',1)")
+            crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'fixture',?,'agent_decided',?,'pending',1)")
                 .bind(id).bind(prompt).bind(at).execute(&pool).await.unwrap();
         }
         struct Busy;
@@ -3624,7 +3654,7 @@ mod tests {
             INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new-intent','synthetic-reopen','user','continue interrupted task',200);
             INSERT INTO workspace_recovery_budget(session_id,attempts,next_at,settled_reason) VALUES ('synthetic-reopen',3,999999,'old task settled');").execute(&pool).await.unwrap();
         for count in [0_i64, 1, 4] {
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,fire_count,created_at) VALUES (?,'synthetic-reopen','resume','agent_decided',100,'pending',?,1)")
+            crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,fire_count,created_at) VALUES (?,'synthetic-reopen','resume','agent_decided',100,'pending',?,1)")
                 .bind(format!("thin-source-repair-synthetic-{count}")).bind(count).execute(&pool).await.unwrap();
         }
         let recorder = Arc::new(Recorder::default());
@@ -3643,7 +3673,7 @@ mod tests {
         super::super::thin_state::ensure(&pool).await.unwrap();
         ensure_wakeup_schema(&pool).await.unwrap();
         for (id, at) in [("permission-m252", 100), ("model-availability-m252", 5_000)] {
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'m252','synthetic','agent_decided',?,'pending',1)")
+            crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,'m252','synthetic','agent_decided',?,'pending',1)")
                 .bind(id).bind(at).execute(&pool).await.unwrap();
         }
         super::super::usage_windows::model_wait::record(&pool, "m252", "过期原因", Some(5_000_000)).await.unwrap();
@@ -3666,7 +3696,7 @@ mod tests {
             INSERT INTO sessions VALUES ('m237','thin');").execute(&pool).await.unwrap();
         ensure_wakeup_schema(&pool).await.unwrap();
         for (id, at) in [("thin-closeout-m237-42", 100), ("model-availability-m237", 5_000)] {
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,'m237','PR #42 已合并，执行收尾','agent_decided',60,?,'pending',1)")
+            crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,after_sec,next_at,status,created_at) VALUES (?,'m237','PR #42 已合并，执行收尾','agent_decided',60,?,'pending',1)")
                 .bind(id).bind(at).execute(&pool).await.unwrap();
         }
         let recorder = Arc::new(Recorder::default());
@@ -3703,7 +3733,7 @@ mod tests {
                 .bind(&session).bind(if index == 0 { 0 } else { 3 })
                 .bind(if index == 4 { Some("登记工作区已删除") } else { None }).execute(&pool).await.unwrap();
             let prefix = if index < 3 { "thin-closeout" } else { "thin-repair" };
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?, 'PR #42 已合并，执行收尾','agent_decided',100,'pending',1)")
+            crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?, 'PR #42 已合并，执行收尾','agent_decided',100,'pending',1)")
                 .bind(format!("{prefix}-{index}")).bind(&session).execute(&pool).await.unwrap();
         }
         pool.close().await;
@@ -3777,7 +3807,9 @@ mod tests {
         );
         let after = list_wakeups(&reopened, "s1").await.unwrap();
         assert_eq!(after[0].fire_count, 1, "a missed schedule catches up once");
-        assert_eq!(after[0].next_at, late + 300);
+        assert_eq!(after[0].next_at, 1_300);
+        assert_eq!(after[0].status, "done");
+        assert_eq!(drain_due_wakeups_at(&reopened, sink(&recorder), late + 300).await, 0);
 
         // 同一次到点不会被重复投递（幂等）。
         assert_eq!(drain_due_wakeups_at(&reopened, sink(&recorder), late).await, 0);
@@ -3801,7 +3833,7 @@ mod tests {
         assert!(too_late.contains("6 小时"), "{too_late}");
         assert!(validate_wakeup_delay(None, Some(0)).is_err());
         assert!(validate_wakeup_delay(None, None).is_err());
-        assert!(validate_wakeup_delay(Some(600), Some(600)).is_err());
+        assert_eq!(validate_wakeup_delay(Some(600), Some(600)).unwrap(), (Some(600), None));
     }
 
     #[test]
@@ -3814,14 +3846,11 @@ mod tests {
         );
         assert_eq!(
             validate_wakeup_delay(Some(0), Some(600)).unwrap(),
-            (None, Some(600))
+            (Some(600), None)
         );
         let nothing_usable = validate_wakeup_delay(None, Some(0)).unwrap_err();
         assert!(nothing_usable.contains("after_sec"), "{nothing_usable}");
-        assert!(nothing_usable.contains("180"), "{nothing_usable}");
-        let conflict = validate_wakeup_delay(Some(180), Some(600)).unwrap_err();
-        assert!(conflict.contains("\"after_sec\":180"), "{conflict}");
-        assert!(conflict.contains("0"), "{conflict}");
+        assert_eq!(validate_wakeup_delay(Some(180), Some(600)).unwrap(), (Some(180), None));
     }
 
     #[tokio::test]
@@ -3928,6 +3957,8 @@ mod tests {
         assert!(with_task.missing_hint().is_none());
 
         stop(&pool, "s1", &started.id).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        assert_eq!(drain_due_wakeups_at(&pool, sink(&recorder), now_secs()).await, 1);
         assert!(!wake_source_cover(&pool, "s1").await.is_covered());
 
         schedule_wakeup_at(&pool, wakeup_request("s1", "巡检", Some(60)), 1_000)

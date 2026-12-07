@@ -142,18 +142,9 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     }
 }
 
-pub(crate) async fn wait_for_github_quota(ctx: &ExecCtx, now: i64, resume_at: i64) -> Result<ToolOutput> {
-    let (Some(db), Some(session)) = (&ctx.db, &ctx.session_id) else {
-        return Ok(ToolOutput::waiting("GitHub 剩余额度不足，交付暂缓，额度重置后可继续。"));
-    };
-    crate::agent::background_tasks::ensure_wake_schema(db).await?;
-    let id = format!("delivery-quota-{session}-{resume_at}");
-    let notice = "GitHub 剩余额度不足，交付已暂缓，系统将在额度重置后自动续接。";
-    sqlx::query("INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,?,'agent_decided',?,'pending',?) ON CONFLICT(id) DO NOTHING")
-        .bind(&id).bind(session).bind(&ctx.root_turn_id)
-        .bind(format!("{notice} 系统自动重试/自愈：先核对当前工作区和交付授权，再继续原交付，不重复已完成的副作用。"))
-        .bind(resume_at).bind(now).execute(db).await?;
-    Ok(ToolOutput::waiting(notice).with_metadata(json!({"wakeup_id": id, "resume_at": resume_at})))
+pub(crate) async fn wait_for_github_quota(_ctx: &ExecCtx, _now: i64, resume_at: i64) -> Result<ToolOutput> {
+    let notice = "GitHub 剩余额度不足，交付暂缓。请在额度重置后继续交付。";
+    Ok(ToolOutput::waiting(notice).with_metadata(json!({"resume_at": resume_at})))
 }
 
 async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
@@ -5433,13 +5424,12 @@ mod tests {
             Err("HTTP 429: API rate limit exceeded".into()), &ctx, json!({"gh_calls": 2}), 100, Some(381),
         ).await.unwrap();
         assert_eq!(output.status, ToolExecutionStatus::Waiting);
-        let next: i64 = sqlx::query_scalar("SELECT next_at FROM wakeup_schedules WHERE session_id='synthetic-midflight' AND status='pending'")
-            .fetch_one(&db).await.unwrap();
-        assert_eq!(next, 381);
+        assert_eq!(output.metadata.unwrap()["resume_at"], 381);
+        assert!(crate::agent::background_tasks::list_wakeups(&db, "synthetic-midflight").await.unwrap().is_empty());
     }
 
     #[tokio::test]
-    async fn m315b_quota_wait_is_persisted_and_deduplicated() {
+    async fn m322_quota_wait_reports_reset_without_a_wake() {
         let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
             .connect("sqlite::memory:").await.unwrap();
         let mut ctx = ExecCtx::new(std::path::PathBuf::from("."), Some(db.clone()));
@@ -5449,9 +5439,7 @@ mod tests {
             let output = wait_for_github_quota(&ctx, now, 381).await.unwrap();
             assert_eq!(output.status, ToolExecutionStatus::Waiting);
         }
-        let rows: Vec<(String, i64, String)> = sqlx::query_as("SELECT root_turn_id,next_at,status FROM wakeup_schedules WHERE session_id='synthetic-quota'")
-            .fetch_all(&db).await.unwrap();
-        assert_eq!(rows, vec![("synthetic-turn".into(), 381, "pending".into())]);
+        assert!(crate::agent::background_tasks::list_wakeups(&db, "synthetic-quota").await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -5535,7 +5535,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m252_busy_setup_preserves_message_and_wakes_once() {
+    async fn m252_busy_setup_preserves_message_without_a_timer() {
         use crate::agent::{thin_state, background_tasks};
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("workspace.db").display());
@@ -5546,33 +5546,19 @@ mod tests {
         let error = setup_failure_reason(&AppError::Other("MANAGED_WORKSPACE_UNAVAILABLE: repository workspace allocation is owned by another live process".into()));
         converge_aborted_chat_setup(&pool, &control, "m252", Some(&error)).await.unwrap();
         let state = thin_state::load(&pool, "m252").await.unwrap().unwrap();
-        assert_eq!(state.state, thin_state::SessionState::WaitingWake);
-        assert!(state.question.is_none());
+        assert_eq!(state.state, thin_state::SessionState::WaitingUser);
+        assert!(state.question.is_some());
         assert!(!state.reason.unwrap().contains("凭据"));
         let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id='m252' AND role='user' AND content='synthetic retained request'").fetch_one(&pool).await.unwrap();
         assert_eq!(messages, 1);
-        let wakes = background_tasks::list_wakeups(&pool, "m252").await.unwrap();
-        assert_eq!(wakes.len(), 1);
-        struct Sink(std::sync::atomic::AtomicUsize);
-        impl background_tasks::WakeSink for Sink {
-            fn enqueue(&self, session: String, text: String) -> background_tasks::WakeFuture {
-                assert_eq!(session, "m252");
-                assert!(text.contains("继续原任务"));
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Box::pin(async { true })
-            }
-        }
-        let sink = Sink(std::sync::atomic::AtomicUsize::new(0));
-        assert_eq!(background_tasks::drain_due_wakeups_at(&pool, &sink, wakes[0].next_at).await, 1);
-        assert_eq!(background_tasks::drain_due_wakeups_at(&pool, &sink, wakes[0].next_at).await, 0);
-        assert_eq!(sink.0.load(Ordering::SeqCst), 1);
+        assert!(background_tasks::list_wakeups(&pool, "m252").await.unwrap().is_empty());
         for attempt in 2..=3 {
             let next = crate::ChatRunControl::pending();
-            admit_persisted_chat_turn_with_origin(&pool, &next, "m252", None, "系统自动重试/自愈，继续原任务", crate::agent::objective::TurnOrigin::SystemWake).await.unwrap();
+            admit_persisted_chat_turn_with_origin(&pool, &next, "m252", None, "请重试工作区分配", crate::agent::objective::TurnOrigin::User).await.unwrap();
             converge_aborted_chat_setup(&pool, &next, "m252", Some(&error)).await.unwrap();
             let state = thin_state::load(&pool, "m252").await.unwrap().unwrap();
             assert_eq!(state.consecutive_failures, attempt);
-            assert_eq!(state.state, if attempt == 3 { thin_state::SessionState::Ended } else { thin_state::SessionState::WaitingWake });
+            assert_eq!(state.state, if attempt == 3 { thin_state::SessionState::Ended } else { thin_state::SessionState::WaitingUser });
         }
         let completed: Option<i64> = sqlx::query_scalar("SELECT completed_at FROM chat_turn_state WHERE session_id='m252' ORDER BY updated_at DESC LIMIT 1").fetch_one(&pool).await.unwrap();
         assert!(completed.is_some(), "bounded workspace failure must terminalize its turn receipt");
@@ -5686,7 +5672,7 @@ mod tests {
             }).await.unwrap();
             crate::agent::background_tasks::wake_source_cover(&pool, "synthetic-settle").await;
             if waiting {
-                sqlx::query("INSERT INTO wakeup_schedules (id,session_id,prompt,source,every_sec,next_at,status,created_at) VALUES ('synthetic-watch','synthetic-settle','check PR','agent_decided',180,9999999999999,'pending',1)")
+                crate::agent::wake::legacy_wake_query!("{legacy_wake_row} (id,session_id,prompt,source,every_sec,next_at,status,created_at) VALUES ('synthetic-watch','synthetic-settle','check PR','agent_decided',180,9999999999999,'pending',1)")
                     .execute(&pool).await.unwrap();
             }
             let outcome = RunOutcome {
@@ -5708,12 +5694,9 @@ mod tests {
         }
     }
 
-    /// R5: 外部事项（PR/CI/发版）是模型自己能挂监视的对象。没有唤醒源时，
-    /// 提示发生在工具结果层面，结算停在 `waiting_wake`——绝不升级成给用户的
-    /// 问题（v1.91.1 会话 6f5e87a2：03:33 停在 waiting_user，问「我在等交付
-    /// PR / CI，但这不是我能自己确认的对象」）。
+    /// Without a recorded PR or task, prose must not create a timer.
     #[tokio::test]
-    async fn thin_external_wait_settles_waiting_wake_instead_of_asking_the_user() {
+    async fn thin_unwatched_external_wait_hands_off_without_a_timer() {
         use crate::agent::objective::{CreateObjective, ObjectiveKind, ObjectiveStore, RecoveryDomain};
         use codefactory_agent_loop::run::{RunOutcome, StopReason};
         let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
@@ -5732,18 +5715,10 @@ mod tests {
         };
         let settled = apply_chat_objective_outcome(&pool, &current.id, current.revision, "unwatched-root", &outcome, None).await.unwrap();
         let thin = crate::agent::thin_state::load(&pool, "unwatched").await.unwrap().unwrap();
-        assert_eq!(
-            thin.state,
-            crate::agent::thin_state::SessionState::WaitingWake,
-            "等 PR/CI 是模型能自己监视的外部事项，不能变成等用户"
-        );
-        assert!(thin.question.is_none(), "不得向用户发问：{:?}", thin.question);
-        assert_eq!(thin.waiting_for.as_deref(), Some("交付 PR / CI"));
-        assert!(
-            thin.reason.as_deref().unwrap_or_default().contains("background_task_start"),
-            "外部事项无唤醒源时必须指明挂监视的做法：{:?}",
-            thin.reason
-        );
+        assert_eq!(thin.state, crate::agent::thin_state::SessionState::WaitingUser);
+        assert!(thin.question.is_some());
+        assert!(thin.wake_source.is_none());
+        assert!(crate::agent::background_tasks::list_wakeups(&pool, "unwatched").await.unwrap().is_empty());
         assert!(settled.failure_code.is_none());
         assert!(settled.remediation_id.is_none());
     }
@@ -6760,7 +6735,7 @@ mod tests {
             ..thin_state::ThinState::running()
         }).await.unwrap();
         let due = ticks / 1000 + 1;
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'核对原任务状态','agent_decided',?,'pending',?)")
+        crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) VALUES (?,?,?,'核对原任务状态','agent_decided',?,'pending',?)")
             .bind(if late_wake { "thin-continue-synthetic-m313" } else { "thin-source-repair-synthetic-m313" })
             .bind(session).bind(&first.root_turn_id).bind(due).bind(due - 1).execute(&pool).await.unwrap();
         // The migrated database can contain a retired control-plane row without a task receipt.
@@ -6802,7 +6777,7 @@ mod tests {
         let session = "synthetic-m312";
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES (?,'synthetic','/synthetic','model',1,1,'thin')").bind(session).execute(&pool).await.unwrap();
         crate::agent::background_tasks::ensure_wake_schema(&pool).await.unwrap();
-        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('thin-source-repair-synthetic',?,'synthetic wake','agent_decided',1,'pending',1)").bind(session).execute(&pool).await.unwrap();
+        crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES ('thin-source-repair-synthetic',?,'synthetic wake','agent_decided',1,'pending',1)").bind(session).execute(&pool).await.unwrap();
         let waiting = crate::agent::thin_state::ThinState {
             state: crate::agent::thin_state::SessionState::WaitingWake,
             waiting_for: Some("synthetic repair".into()),

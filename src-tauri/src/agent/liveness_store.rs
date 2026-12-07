@@ -254,8 +254,8 @@ pub(crate) async fn unfinished_work_reason(
 pub(crate) async fn preserve_for_continuation(
     tx: &mut Transaction<'_, Sqlite>,
     objective_id: &str,
-    session_id: &str,
-    root_turn_id: Option<&str>,
+    _session_id: &str,
+    _root_turn_id: Option<&str>,
     actor: &str,
     reason: &str,
     now_ms: i64,
@@ -265,12 +265,6 @@ pub(crate) async fn preserve_for_continuation(
     let Some(previous) = previous else { return Ok(()); };
     sqlx::query("UPDATE objectives SET status='active',revision=revision+1,requires_user_action=0,completed_at=NULL,updated_at=? WHERE id=?")
         .bind(now_ms).bind(objective_id).execute(&mut **tx).await?;
-    sqlx::query(
-        "INSERT OR IGNORE INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,after_sec,next_at,status,fire_count,created_at)
-         VALUES (?,?,?,'检测到未完成的工作，系统自动重试/自愈：继续原任务并完成交付。','agent_decided',60,?,'pending',0,?)",
-    ).bind(format!("objective-continuation-{objective_id}"))
-     .bind(session_id).bind(root_turn_id).bind(now_ms.div_euclid(1000).saturating_add(60))
-     .bind(now_ms.div_euclid(1000)).execute(&mut **tx).await?;
     let detail = serde_json::json!({"actor":actor,"reason":reason,"previous_status":previous}).to_string();
     sqlx::query(
         "INSERT INTO objective_events(id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
@@ -997,7 +991,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn m306_rejected_delivery_with_dirty_workspace_stays_active_and_gets_one_wake() {
+    async fn m306_rejected_delivery_preserves_dirty_workspace_without_a_timer() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("m306.db");
         let url = format!("sqlite://{}?mode=rwc", db_path.display());
@@ -1029,10 +1023,12 @@ mod tests {
 
         run_supervision_cycle(&pool, STALE_OBJECTIVE_AGE_MS + 2).await.unwrap();
         let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE id='m306-objective'").fetch_one(&pool).await.unwrap();
+        crate::agent::background_tasks::ensure_wake_schema(&pool).await.unwrap();
         let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m306' AND status='pending'").fetch_one(&pool).await.unwrap();
         let orphan_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_events WHERE objective_id='m306-objective' AND status='legacy_orphan'").fetch_one(&pool).await.unwrap();
         assert_eq!(status, "active");
-        assert_eq!(wakes, 1, "unfinished delivery must receive exactly one continuation wake");
+        assert_eq!(wakes, 0, "unfinished delivery must not create a synthetic continuation timer");
+        assert!(repo.join("uncommitted.txt").is_file());
         assert_eq!(orphan_events, 0);
     }
 

@@ -7723,7 +7723,7 @@ mod tests {
             if mode == "clean" {
                 assert_eq!((status.as_str(), events, wakes), ("legacy_orphan", 1, 0));
             } else {
-                assert_eq!((status.as_str(), events, wakes), ("active", 0, 1), "{mode}");
+                assert_eq!((status.as_str(), events, wakes), ("active", 0, 0), "{mode}: preserve ownership without scheduling a timer");
             }
         }
     }
