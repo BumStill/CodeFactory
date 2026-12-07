@@ -11,6 +11,8 @@
 //! only) user message; the agent then runs to completion just like a normal
 //! chat would.
 
+#![deny(clippy::string_slice)]
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -443,6 +445,31 @@ mod model_routing_tests {
 #[cfg(test)]
 mod outcome_integrity_tests {
     use super::*;
+
+    #[test]
+    fn m323_shared_project_brief_does_not_split_unicode() {
+        let directory = std::env::temp_dir().join(format!("cf-m323-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("_codefactory_brief.md");
+        let prefix = "a".repeat(2999);
+        std::fs::write(&path, format!("{prefix}中文")).unwrap();
+        let brief = SubagentBrief {
+            task_id: "m323".into(),
+            title: "Synthetic task".into(),
+            description: "Read the shared brief".into(),
+            cwd: directory.to_string_lossy().into_owned(),
+            parent_summary: None,
+            allowed_tools: Vec::new(),
+            acceptance_criteria: None,
+            read_only: true,
+            connector_context: None,
+        };
+        let result = std::panic::catch_unwind(|| render_brief(&brief));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+        let prompt = result.unwrap();
+        assert!(prompt.contains(&format!("## Shared Project Brief\n{prefix}\n\n")));
+    }
     use codefactory_agent_core::CompletionEvidence;
     use codefactory_agent_loop::run::{RunOutcome, StopReason};
 
@@ -650,12 +677,8 @@ fn render_brief(brief: &SubagentBrief) -> String {
     let brief_file = format!("{}/_codefactory_brief.md", brief.cwd);
     if let Ok(content) = std::fs::read_to_string(&brief_file) {
         if content.len() > 100 {
-            // Cap at 3000 chars to avoid token bloat
-            let capped = if content.len() > 3000 {
-                &content[..3000]
-            } else {
-                &content
-            };
+            // Keep the byte budget without splitting a UTF-8 scalar.
+            let capped = truncate(&content, 3000);
             out.push_str("\n## Shared Project Brief\n");
             out.push_str(capped);
             out.push_str(
@@ -673,15 +696,7 @@ fn render_brief(brief: &SubagentBrief) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> &str {
-    // Char-boundary safe truncation.
-    if s.len() <= max {
-        return s;
-    }
-    let mut end = max;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    s.get(..s.floor_char_boundary(max)).unwrap_or_default()
 }
 
 /// Ask the model to self-check the acceptance criteria.
