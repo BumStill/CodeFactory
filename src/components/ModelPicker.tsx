@@ -21,6 +21,8 @@ interface ModelPickerProps {
 export function ModelPicker({ portal = false, prominent = false }: ModelPickerProps) {
   const {
     models,
+    modelsEndpoint,
+    modelCatalogWarning,
     activeModel,
     activeSession,
     updateActiveSessionModel,
@@ -181,19 +183,30 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
   const activePolicy =
     activeSession?.model_policy ?? settings?.default_model_policy ?? "prefer";
   const endpointKeys = settings ? Object.keys(settings.endpoints).sort() : [];
-  const modelListLoading = loadingEndpoint !== null;
-  const filtered = models
-    .filter(
-      (m) =>
-        !query ||
-        m.id.toLowerCase().includes(query.toLowerCase()) ||
-        m.name.toLowerCase().includes(query.toLowerCase())
-    )
-    .sort((a, b) => {
-      // Custom models first, then alphabetical by id
-      if (!!a.is_custom !== !!b.is_custom) return a.is_custom ? -1 : 1;
-      return a.id.localeCompare(b.id);
-    });
+  const endpointConfig = settings?.endpoints[activeEndpoint];
+  const catalogIsCurrent = !modelsEndpoint || modelsEndpoint === activeEndpoint;
+  const changingEndpoint = loadingEndpoint !== null && loadingEndpoint !== activeEndpoint;
+  const byId = new Map((catalogIsCurrent ? models : []).map((model) => [model.id, model]));
+  const pinnedIds = new Set<string>();
+  for (const custom of endpointConfig?.custom_models ?? []) {
+    pinnedIds.add(custom.id);
+    byId.set(custom.id, { ...byId.get(custom.id), id: custom.id, name: custom.name ?? custom.id, context_length: custom.context_length ?? 0, is_custom: true });
+  }
+  for (const id of [endpointConfig?.active_model, activeSession?.model_id]) {
+    if (!id) continue;
+    pinnedIds.add(id);
+    if (!byId.has(id)) byId.set(id, { id, name: id, context_length: 0 });
+  }
+  const filtered = [...byId.values()].filter((model) =>
+    pinnedIds.has(model.id) || model.is_custom ||
+    model.id.toLowerCase().includes(query.trim().toLowerCase()) ||
+    model.name.toLowerCase().includes(query.trim().toLowerCase()),
+  ).sort((a, b) => a.id.localeCompare(b.id));
+  const pinned = filtered.filter((model) => model.is_custom || pinnedIds.has(model.id));
+  const remote = filtered.filter((model) => !model.is_custom && !pinnedIds.has(model.id));
+  const visible = [...pinned, ...remote.slice(0, 50)];
+  const modelListLoading = changingEndpoint || (loadingEndpoint !== null && visible.length === 0);
+  const warning = !changingEndpoint && catalogIsCurrent ? modelCatalogWarning : null;
   const policyLabel =
     activePolicy === "fixed" ? "固定" : activePolicy === "auto" ? "自动" : "首选";
   const showEndpoint = activeEndpoint !== (settings?.default_endpoint ?? activeEndpoint);
@@ -236,6 +249,8 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
           </>
         )}
         {endpointKeys.length > 1 && (
+          <label className="block text-label text-gray-300">
+          更换模型端点
           <select
             aria-label="模型端点"
             value={activeEndpoint}
@@ -277,6 +292,7 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
               <option key={key} value={key}>{key}</option>
             ))}
           </select>
+          </label>
         )}
         <input
           autoFocus
@@ -303,10 +319,15 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
           </button>
         )}
       </div>
+      {warning && (
+        <p role="status" className="break-words border-b border-border/35 px-3 py-2 text-label text-gray-300">
+          模型目录暂时没刷新到（{warning}），以下是已配置或上次获取的模型。
+        </p>
+      )}
       <ul className="max-h-64 overflow-y-auto py-1">
         {modelListLoading ? (
           <li className="px-3 py-2 text-label text-gray-600">正在加载模型…</li>
-        ) : filtered.slice(0, 50).map((m) => (
+        ) : visible.map((m) => (
           <li key={m.id}>
             <button
               className={`flex min-h-[44px] w-full items-center gap-1.5 px-3 py-1.5 text-left text-label transition-colors hover:bg-surface-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-accent lg:min-h-[36px] ${
@@ -334,7 +355,10 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
             </button>
           </li>
         ))}
-        {!modelListLoading && filtered.length === 0 && (
+        {!modelListLoading && remote.length > 50 && (
+          <li className="px-3 py-2 text-label text-gray-400">输入以搜索更多模型</li>
+        )}
+        {!modelListLoading && visible.length === 0 && (
           <li className="px-3 py-2 text-label text-gray-600">未找到模型</li>
         )}
       </ul>

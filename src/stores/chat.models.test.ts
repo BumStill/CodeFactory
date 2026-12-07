@@ -13,10 +13,26 @@ vi.mock("../lib/tauri", () => ({
   sendMessageAnonymous: vi.fn(),
 }));
 
+type CatalogState = typeof useChatStore.getState extends () => infer State
+  ? State & { modelCatalogWarning?: string | null }
+  : never;
+
 describe("chat store model loading", () => {
   beforeEach(() => {
     mocks.invoke.mockReset();
     useChatStore.setState({ models: [] });
+  });
+
+  it("M321 retains same-endpoint rows and explains an IPC catalog failure", async () => {
+    const model = { id: "configured-model", name: "Configured Model", context_length: 32768 };
+    mocks.invoke.mockResolvedValueOnce([model]).mockRejectedValueOnce("MODEL_CATALOG_UNAVAILABLE: fixture failure");
+    await useChatStore.getState().loadModels("fixture");
+    await useChatStore.getState().loadModels("fixture");
+    const { models, modelCatalogWarning } = useChatStore.getState() as CatalogState;
+    expect({ models, modelCatalogWarning }).toEqual({
+      models: [model],
+      modelCatalogWarning: "无法读取模型目录，请检查端点配置后重试",
+    });
   });
 
   it("does not let an older endpoint response replace the latest endpoint models", async () => {

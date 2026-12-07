@@ -118,6 +118,32 @@ describe("ModelPicker", () => {
     );
   });
 
+  it("M321 pins the endpoint's active model even when it sorts 100th in the remote catalog", async () => {
+    const user = userEvent.setup();
+    const previousModels = chatState.models;
+    const previousActive = settingsState.settings.endpoints.chatgpt.active_model;
+    chatState.models = Array.from({ length: 120 }, (_, i) => {
+      const id = `vendor/model-${String(i + 1).padStart(3, "0")}`;
+      return { id, name: id, context_length: 32768 };
+    });
+    settingsState.settings.endpoints.chatgpt.active_model = "vendor/model-100";
+    mocks.loadModels.mockResolvedValue(undefined);
+    try {
+      render(<ModelPicker />);
+      await user.click(screen.getByRole("button", { name: /选择下一回合模型/ }));
+      const panel = screen.getByRole("dialog", { name: "选择下一回合模型" });
+      const pinned = await within(panel).findByRole("button", { name: "vendor/model-100" });
+      const firstRemote = within(panel).getByRole("button", { name: "vendor/model-001" });
+      expect(pinned.compareDocumentPosition(firstRemote) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+      expect(within(panel).getByRole("button", { name: "vendor/model-050" })).toBeInTheDocument();
+      expect(within(panel).queryByRole("button", { name: "vendor/model-051" })).not.toBeInTheDocument();
+      expect(within(panel).getByText("输入以搜索更多模型")).toBeVisible();
+    } finally {
+      chatState.models = previousModels;
+      settingsState.settings.endpoints.chatgpt.active_model = previousActive;
+    }
+  });
+
   it("promotes a non-default fixed policy beside the model", async () => {
     mocks.loadModels.mockResolvedValue(undefined);
     chatState.activeSession.model_policy = "fixed";
