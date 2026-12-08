@@ -113,6 +113,9 @@
     { "pattern": "src-tauri/src/agent/wake.rs", "scenario_id": "HLT-004" },
     { "pattern": "src-tauri/src/agent/wake.rs", "scenario_id": "RTE-005" },
     { "pattern": "src-tauri/src/storage/single_wake_upgrade.sql", "scenario_id": "HLT-004" },
-    { "pattern": "src-tauri/src/tools/wakeup.rs", "scenario_id": "HLT-004" }
+    { "pattern": "src-tauri/src/tools/wakeup.rs", "scenario_id": "HLT-004" },
+    { "pattern": "src-tauri/src/agent/events.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/agent/turn_view.rs", "scenario_id": "HLT-004" },
+    { "pattern": "src/lib/turnView.ts", "scenario_id": "UI-014" }
   ]
 }
