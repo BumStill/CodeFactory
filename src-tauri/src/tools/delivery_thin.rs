@@ -281,7 +281,8 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
     let requested_body = args.get("body").and_then(Value::as_str).unwrap_or("");
     let (warnings, elapsed_ms) = commands.precheck_governance()?;
     log.step("governance_precheck", &format!("{elapsed_ms} ms"));
-    let mut checked_body = requested_body.to_string();
+    let (mut checked_body, reason) = super::delivery::release_decision_body(requested_body, args, urgency);
+    log.step("release_decision", &format!("{}: {reason}", urgency.map(|value| value.as_str()).unwrap_or("routine")));
     if !warnings.is_empty() {
         let warning = format!("治理预检警告（校验器不可用，未执行部分校验）：\n{}", warnings.join("\n"));
         log.step("governance_warning", &warning);
