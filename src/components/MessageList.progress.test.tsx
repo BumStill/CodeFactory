@@ -56,7 +56,7 @@ function messages(terminal: boolean): UIMessage[] {
 
 describe("MessageList structured progress and result", () => {
   it("keeps the current and next step visible while the turn runs", () => {
-    render(<MessageList messages={messages(false)} streaming cwd={null} />);
+    render(<MessageList messages={messages(false)} streaming turnView={{ status: "running", detail: "正在执行计划", started_at: Date.now() }} cwd={null} />);
 
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "33");
     expect(screen.getByText(/当前 · 验证真实应用/)).toBeInTheDocument();
@@ -90,20 +90,21 @@ describe("MessageList structured progress and result", () => {
           },
         ]}
         streaming
+        turnView={{ status: "running", detail: "正在补跑检查", started_at: Date.now() }}
         cwd={null}
       />,
     );
 
-    expect(screen.getByTestId("turn-activity-progress")).toHaveTextContent(
+    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
       "正在补跑检查",
     );
     // M37: the completion gate rerunning its checks is normal background work.
     // It must not read as a fault, and its internal wording must stay off screen.
-    expect(screen.getByTestId("turn-activity-progress")).toHaveAttribute(
+    expect(screen.getByTestId("inline-turn-status")).toHaveAttribute(
       "data-status-tone",
       "progress",
     );
-    expect(screen.getByTestId("turn-activity-progress")).not.toHaveTextContent(
+    expect(screen.getByTestId("inline-turn-status")).not.toHaveTextContent(
       "验证证据不足",
     );
   });
@@ -134,11 +135,12 @@ describe("MessageList structured progress and result", () => {
           },
         ]}
         streaming
+        turnView={{ status: "running", detail: "正在补跑检查", started_at: Date.now() }}
         cwd={null}
       />,
     );
 
-    const pill = screen.getByTestId("turn-activity-progress");
+    const pill = screen.getByTestId("inline-turn-status");
     expect(pill).toHaveAttribute("data-status-tone", "progress");
     expect(pill).not.toHaveTextContent("验证证据不足");
   });
@@ -181,18 +183,19 @@ describe("MessageList structured progress and result", () => {
           },
         ]}
         streaming={false}
+        turnView={{ status: "waiting", on: "自动重试：模型连接暂时中断", actor: "system", until: nextObservationAt, started_at: Date.now() }}
         cwd={null}
       />,
     );
 
-    const progress = screen.getByTestId("turn-activity-progress");
+    const progress = screen.getByTestId("inline-turn-status");
     // CF-RSB-R1/R5: the banner no longer names an internal recovery owner or
     // echoes a raw backend label ("… route"); it states the plain state.
     expect(progress).not.toHaveTextContent("系统恢复监督器");
     expect(progress).not.toHaveTextContent("route");
     // CF-RSB-R3: waiting is shown with a truthful estimate, not "0ms".
-    expect(progress).toHaveTextContent("等待");
-    expect(progress).toHaveTextContent("约 30 秒后重试");
+    expect(progress).toHaveTextContent("自动重试：模型连接暂时中断");
+    expect(progress).toHaveTextContent("截止");
     for (const forbiddenAction of [
       /继续执行/,
       /重试/,
@@ -238,12 +241,13 @@ describe("MessageList structured progress and result", () => {
           },
         ]}
         streaming
+        turnView={{ status: "ended", reason: "自动恢复已达到安全上限" }}
         cwd={null}
       />,
     );
 
     expect(screen.queryByTestId("turn-progress")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("turn-activity-progress")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("inline-turn-status")).not.toBeInTheDocument();
     expect(screen.queryByText(/下一步 · /)).not.toBeInTheDocument();
     expect(screen.queryByText(/预计还需/)).not.toBeInTheDocument();
   });
@@ -307,7 +311,7 @@ describe("MessageList structured progress and result", () => {
     );
 
     expect(screen.queryByTestId("turn-progress")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("turn-activity-progress")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("inline-turn-status")).not.toBeInTheDocument();
     expect(screen.queryByText(/等待中/)).not.toBeInTheDocument();
     expect(screen.getAllByTestId("settled-turn-status")).toHaveLength(1);
   });
@@ -366,7 +370,7 @@ describe("MessageList structured progress and result", () => {
     );
 
     expect(screen.queryByTestId("turn-progress")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("turn-activity-progress")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("inline-turn-status")).not.toBeInTheDocument();
     expect(screen.queryByText("旧任务仍在处理")).not.toBeInTheDocument();
   });
 
@@ -388,9 +392,9 @@ describe("MessageList structured progress and result", () => {
       },
     };
 
-    render(<MessageList messages={running} streaming cwd={null} />);
+    render(<MessageList messages={running} streaming turnView={{ status: "running", detail: "命令已连续运行约 1 分钟", started_at: Date.now() - 60000 }} cwd={null} />);
 
-    expect(screen.getByTestId("turn-progress")).toHaveTextContent(
+    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
       "命令已连续运行约 1 分钟",
     );
     expect(screen.getByTestId("turn-progress")).not.toHaveTextContent(

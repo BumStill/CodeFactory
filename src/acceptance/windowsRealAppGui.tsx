@@ -4,6 +4,7 @@ import { useState } from "react";
 import "../styles/globals.css";
 import { ContextUsageBar } from "../components/ContextUsageBar";
 import { MessageInput } from "../components/MessageInput";
+import { MessageList } from "../components/MessageList";
 import { freshRuntime, useChatStore } from "../stores/chat";
 
 useChatStore.setState((state) => ({ runtime: { ...state.runtime, "m296-session": { ...freshRuntime(), contextUsage: { used: 42000, limit: 100000, maxLimit: 100000 } } } }));
@@ -22,6 +23,12 @@ function Acceptance() {
         <p data-testid="project-state">{projectOpen ? "项目已打开：C:\\synthetic\\m296" : "尚未打开项目"}</p>
         <button type="button" data-testid="m296-add-synthetic-attachments" onClick={() => setAttachmentsAdded(true)} className="mt-3 rounded-lg border border-border px-3 py-2">添加附件（合成）</button>
         {attachmentsAdded && <div data-testid="m296-attachments" className="mt-3 flex gap-2"><span>image.png</span><span>40mb.bin · 40 MB</span></div>}
+        {projectOpen && <div data-testid="m325-ended-fixture" className="relative h-24">
+          <MessageList streaming turnView={{ status: "ended", reason: "会话已结束，结果已保留" }} messages={[{
+            id: "m325-stale", role: "assistant", content: "合成历史结果", createdAt: 1,
+            turnActivity: { rootTurnId: "m325-root", revision: 1, phase: "working", status: "active", kind: "thin_running", label: "旧快照", waitingReason: null, updatedAt: 1, terminalReason: null, objectiveStatus: "active" },
+          }]} />
+        </div>}
         {reply && <article aria-label="助手回复" className="mt-4 rounded-xl border border-border bg-surface-2 p-4">{reply}</article>}
         <p data-testid="turn-state">{reply ? "已结束" : "待发送"}</p>
       </section>

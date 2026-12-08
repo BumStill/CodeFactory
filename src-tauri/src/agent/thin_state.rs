@@ -264,6 +264,7 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    super::turn_view::changed(session_id);
     if state.state == SessionState::Ended {
         crate::commands::pm_runtime::worker_transition(
             db,

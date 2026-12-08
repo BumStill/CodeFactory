@@ -762,6 +762,23 @@
       "remaining_gaps": ["L2 独立二进制 hard-kill smoke 尚未接入 nightly", "L3 isolated CodeFactoryDev canary 尚未自动化；PR 阶段由 11 个 rust 集成测试覆盖", "L4 exact release 安装版单消息 canary 待本次 release 执行"]
     },
     {
+      "id": "E2E-012",
+      "name": "回合状态只反映当前执行和有主等待",
+      "priority": "P0",
+      "covers": ["UI-014"],
+      "change_patterns": ["src-tauri/src/agent/turn_view.rs", "src/lib/turnView*", "src/pages/Workspace/WorkspacePage.tsx", "src/components/MessageList.tsx"],
+      "must_remain_unattended": false,
+      "fixture": {"synthetic": true, "shape": "旧回合投影、上个进程的运行记录、审批请求、无首包直至超时"},
+      "steps": ["打开残留 active 投影的已结束会话", "启动后读取旧进程的遗留记录", "给出具体审批及其截止时间", "显示模型及已等时间，随后用终态替换"],
+      "fault_injection": ["过期 active 投影", "上一个进程的控制记录", "模型无首包"],
+      "oracles": {"ui": ["旧快照没有进度状态；等待有明确对象、时长和截止"], "durable_state": ["合成未结算投影由 2 到 0，重跑保持 0"], "process": ["旧进程的运行记录不能充当新进程的执行者"], "side_effects": ["不新增轮询、唤醒计划或授权"], "delivery": ["Windows GUI 记录旧快照与终态显示"]},
+      "execution": {"pull_request": "Rust SQLite 夹具、前端 IPC 集成测试"},
+      "automation_status": "partially_implemented",
+      "automated_by": ["rust:stale_projection_does_not_resurrect_and_reconciliation_is_idempotent", "rust:waiting_requires_an_object_owner_and_future_deadline", "path:src/lib/turnView.integration.test.tsx", "path:src/lib/turnView.contract.test.ts"],
+      "pull_request_gate": {"status": "implemented", "required_targets": ["rust:stale_projection_does_not_resurrect_and_reconciliation_is_idempotent", "rust:waiting_requires_an_object_owner_and_future_deadline", "path:src/lib/turnView.integration.test.tsx", "path:src/lib/turnView.contract.test.ts"], "remaining_gaps": []},
+      "remaining_gaps": ["真实 macOS 进程重启、Windows 用户机器回填及真实模型超时链路待验证"]
+    },
+    {
       "id": "E2E-011",
       "name": "DeliveryRun 本地提交掉线续接与外来身份有界停泊",
       "priority": "P0",

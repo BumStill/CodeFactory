@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { FileLinkScope, openFileLinkVisible } from "./MessageFileLinks";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import type { UrlTransform } from "react-markdown";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -16,8 +16,6 @@ import {
   ChevronDown,
   ChevronUp,
   LoaderCircle,
-  Sparkles,
-  SquareTerminal,
 } from "lucide-react";
 import { ToolCallCard } from "./ToolCallCard";
 import { ImagePreview } from "./ImagePreview";
@@ -36,7 +34,7 @@ import {
 } from "../lib/turnOwnership";
 import { statusBannerView } from "../lib/statusBanner";
 import { invoke } from "../lib/tauri";
-import { sessionTurnState } from "../lib/sessionTurnState";
+import type { TurnView } from "../lib/turnView";
 import {
   summarizeTurnEvidence,
   TurnResultSnapshot,
@@ -56,16 +54,10 @@ import {
 interface Props {
   messages: UIMessage[];
   streaming: boolean;
-  /** The session still owns the current turn, including durable recovery
-   * between provider stream segments. Defaults to `streaming` for standalone
-   * acceptance fixtures and older call sites. */
+  turnView?: TurnView | null;
+  /** Legacy standalone fixture inputs; not turn ownership. */
   turnActive?: boolean;
-  /** A live frontend stream or backend chat owner is currently executing the
-   * turn. Kept separate from durable ownership so stale activity snapshots do
-   * not look live after a restart. */
   turnExecutionActive?: boolean;
-  /** CF-HDE-R11：服务器权威的"这个会话此刻真的在跑"（`sessions.is_running`）。
-   *  顶部提示必须和 status（R9）同源，不能停在过期的"等待自动重试"（M53）。 */
   sessionIsRunning?: boolean;
   /** Working directory of the active session. */
   cwd?: string | null;
@@ -364,9 +356,7 @@ export function MessageList({
   cwd,
   messages,
   streaming,
-  turnActive = streaming,
-  turnExecutionActive = streaming,
-  sessionIsRunning = false,
+  turnView,
   onUsePrompt,
   onOpenUsage,
   onOpenSession,
@@ -384,12 +374,7 @@ export function MessageList({
   externalJobs = [],
 }: Props) {
   const resolvedConversationKey = conversationKey ?? messages[0]?.id ?? null;
-  // CF-HDE-R11（M53）：顶部提示与派单 status（R9）读**同一个**真实来源，所以
-  // 不可能一个说"正在执行"、另一个还停在"等待自动重试"。
-  const turnState = useMemo(
-    () => sessionTurnState({ streaming, sessionIsRunning, messages }),
-    [streaming, sessionIsRunning, messages],
-  );
+  const turnActive = turnView != null && turnView.status !== "ended";
   const tailMessage = messages[messages.length - 1];
   const tailSegment = tailMessage?.segments?.[tailMessage.segments.length - 1];
   const tailTool = tailMessage?.toolCalls?.[tailMessage.toolCalls.length - 1];
@@ -476,12 +461,7 @@ export function MessageList({
         </div>
         {turnActive && (
           <div className="absolute bottom-3 left-1/2 w-[calc(100%-2rem)] max-w-[var(--reading-column)] -translate-x-1/2">
-            <InlineTurnStatus
-              message={undefined}
-              streaming={streaming}
-              turnExecutionActive={turnExecutionActive}
-              startedAt={Date.now()}
-            />
+            <AuthoritativeTurnStatus view={turnView} />
           </div>
         )}
       </div>
@@ -528,36 +508,6 @@ export function MessageList({
       }
       return systemOwnsObjective(message.turnActivity?.objectiveStatus);
     });
-  const activeTurnMessage = turnActive
-    ? [...visible]
-        .reverse()
-        .find((message) => message.role === "assistant")
-    : undefined;
-  const projectedActiveTurnMessage =
-    activeTurnMessage?.rootTurnId ||
-    activeTurnMessage?.turnActivity?.rootTurnId ||
-    activeTurnMessage?.plan?.rootTurnId
-      ? activeTurnMessage
-      : [...visible]
-          .reverse()
-          .find(
-            (message) =>
-              message.role === "assistant" &&
-              Boolean(message.turnActivity?.rootTurnId) &&
-              !message.turnActivity?.terminalReason &&
-              systemOwnsObjective(message.turnActivity?.objectiveStatus),
-          );
-  const activeRootTurnId =
-    projectedActiveTurnMessage?.rootTurnId ??
-    projectedActiveTurnMessage?.turnActivity?.rootTurnId ??
-    projectedActiveTurnMessage?.plan?.rootTurnId;
-  const activeRootMessage = activeRootTurnId
-    ? visible.find(
-        (message) => message.role === "user" && message.id === activeRootTurnId,
-      )
-    : [...visible].reverse().find((message) => message.role === "user");
-  const activeTurnStartedAt =
-    activeRootMessage?.createdAt ?? activeTurnMessage?.createdAt ?? Date.now();
   const lastAssistantIdByRootTurn = new Map<string, string>();
   const turnTokenTotalsByAssistantId = new Map<string, number>();
   const turnStartedAtByAssistantId = new Map<string, number>();
@@ -620,7 +570,7 @@ export function MessageList({
           data-testid="conversation-reading-column"
           className="mx-auto w-full max-w-[var(--reading-column)] pb-2"
         >
-        {activeProgressMessage && (
+        {turnView?.status === "running" && activeProgressMessage?.plan && (
           <div className="sticky top-0 z-20 mb-3 flex justify-center">
             <ActiveTurnProgress
               plan={activeProgressMessage.plan}
@@ -628,7 +578,7 @@ export function MessageList({
               startedAt={activeProgressMessage.createdAt}
               timingProfile={timingProfile}
               externalJobs={externalJobs}
-              systemRunning={turnState.running}
+              systemRunning
             />
           </div>
         )}
@@ -679,14 +629,10 @@ export function MessageList({
             <MessageRow
               msg={msg}
               isStreamingTail={streaming && msg.id === currentAssistantId}
-              isTurnActive={
-                msg.id === currentAssistantId &&
-                !msg.turnActivity?.terminalReason &&
-                (turnActive || systemOwnsObjective(msg.turnActivity?.objectiveStatus))
-              }
+              isTurnActive={turnActive && msg.id === currentAssistantId}
               isCurrentAssistant={msg.id === currentAssistantId}
               isLastAssistantInUserTurn={lastAssistantIdsByUserTurn.has(msg.id)}
-              isLatestAssistant={msg.id === latestAssistantId}
+              isLatestAssistant={turnView === undefined && msg.id === latestAssistantId}
               turnTokenTotal={turnTokenTotalsByAssistantId.get(msg.id) ?? 0}
               turnStartedAt={turnStartedAtByAssistantId.get(msg.id) ?? msg.createdAt}
               conversationKey={resolvedConversationKey}
@@ -698,15 +644,7 @@ export function MessageList({
           </div>
           );
         })}
-        {turnActive && (
-          <InlineTurnStatus
-            message={activeTurnMessage}
-            activity={activeProgressMessage?.turnActivity ?? activeTurnMessage?.turnActivity}
-            streaming={streaming}
-            turnExecutionActive={turnExecutionActive}
-            startedAt={activeTurnStartedAt}
-          />
-        )}
+        {turnView && <AuthoritativeTurnStatus view={turnView} />}
         </div>
       </div>
 
@@ -733,87 +671,19 @@ export function MessageList({
   );
 }
 
-type InlineTurnPhase = "thinking" | "executing" | "waiting" | "finalizing";
-
-function inlineTurnPhase(
-  message: UIMessage | undefined,
-  streaming: boolean,
-  turnExecutionActive: boolean,
-  activity: UIMessage["turnActivity"] | undefined,
-): InlineTurnPhase {
-  const phase = activity?.phase;
-  const kind = activity?.kind;
-  if (phase === "finalizing" || kind === "finalizing") return "finalizing";
-
-  const toolStatuses = (message?.toolCalls ?? []).map((tool) => tool.status);
-  if (
-    toolStatuses.some((status) => status === "waiting" || status === "waiting_permission")
-  ) {
-    return "waiting";
+function AuthoritativeTurnStatus({ view }: { view: TurnView }) {
+  const nowMs = useNowTick(view.status !== "ended");
+  if (view.status === "ended") {
+    return view.reason ? <p role="status" className="mt-2 break-words text-caption text-gray-500">{view.reason}</p> : null;
   }
-  if (turnExecutionActive && toolStatuses.includes("running")) return "executing";
-  // `tool_wait` is the long-tool heartbeat emitted while the tool future is
-  // still running. After a real wait result the runtime projects a distinct
-  // waiting activity such as `tool_recovery_waiting`, so do not let a durable
-  // stream gap relabel active delivery/build work as waiting.
-  if (
-    turnExecutionActive &&
-    activity?.status === "active" &&
-    (kind === "tool" || kind === "tool_wait")
-  ) {
-    return "executing";
-  }
-  if (
-    activity?.objectiveStatus === "waiting_system" ||
-    !streaming
-  ) {
-    return "waiting";
-  }
-  return "thinking";
-}
-
-const INLINE_TURN_PHASE = {
-  thinking: { label: "Thinking", Icon: LoaderCircle },
-  executing: { label: "执行中", Icon: SquareTerminal },
-  waiting: { label: "等待推进", Icon: Clock3 },
-  finalizing: { label: "整理结果", Icon: Sparkles },
-} satisfies Record<InlineTurnPhase, { label: string; Icon: typeof LoaderCircle }>;
-
-function InlineTurnStatus({
-  message,
-  activity = message?.turnActivity,
-  streaming,
-  turnExecutionActive,
-  startedAt,
-}: {
-  message: UIMessage | undefined;
-  activity?: UIMessage["turnActivity"];
-  streaming: boolean;
-  turnExecutionActive: boolean;
-  startedAt: number;
-}) {
-  const nowMs = useNowTick(true);
-  const phase = inlineTurnPhase(message, streaming, turnExecutionActive, activity);
-  const { label, Icon } = INLINE_TURN_PHASE[phase];
-  const animated = phase === "thinking" || phase === "finalizing";
-
+  const waiting = view.status === "waiting";
+  const Icon = waiting ? Clock3 : LoaderCircle;
   return (
-    <div
-      data-testid="inline-turn-status"
-      role="status"
-      aria-live="polite"
-      className="mt-1.5 inline-flex items-center gap-1.5 text-caption text-gray-500"
-    >
-      <Icon
-        size={14}
-        aria-hidden="true"
-        className={`shrink-0 text-status-progress ${
-          animated ? "animate-spin motion-reduce:animate-none" : ""
-        }`}
-      />
-      <span>{label}</span>
-      <span aria-hidden="true" className="tabular-nums text-gray-600 select-none">
-        {" · "}{formatElapsedClock(Math.max(0, nowMs - startedAt))}
+    <div data-testid="inline-turn-status" data-status-tone={waiting && view.actor === "user" ? "warning" : "progress"} role="status" className="mt-1.5 flex items-start gap-1.5 break-words text-caption text-gray-500">
+      <Icon size={14} aria-hidden="true" className={waiting ? "shrink-0" : "shrink-0 animate-spin motion-reduce:animate-none"} />
+      <span>{waiting ? view.on : view.detail}
+        {waiting && <> · {view.actor === "user" ? "审批截止" : "截止"} {new Date(view.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</>}
+        <span aria-hidden="true" className="tabular-nums"> · 已 {formatElapsedClock(Math.max(0, nowMs - view.started_at))}</span>
       </span>
     </div>
   );

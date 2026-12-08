@@ -60,6 +60,9 @@ impl EventSink for TauriEventSink {
     fn emit(&self, event: StreamEvent) {
         use tauri::Emitter;
         let root = self.root_turn_id.read().expect("stream root lock");
+        if let Some(session) = self.event_name.strip_prefix("stream:") {
+            super::turn_view::observe_event(session, &event);
+        }
         let payload = scoped_payload(&event, root.as_deref());
         self.app.emit(&self.event_name, payload).ok();
     }

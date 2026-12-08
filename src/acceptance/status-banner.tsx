@@ -9,7 +9,7 @@ import { createRoot } from "react-dom/client";
 
 import "../styles/globals.css";
 import { MessageList } from "../components/MessageList";
-import { statusBannerView } from "../lib/statusBanner";
+import type { TurnView } from "../lib/turnView";
 import type { UIMessage } from "../stores/chatEvents";
 
 type Activity = NonNullable<UIMessage["turnActivity"]>;
@@ -153,6 +153,15 @@ function Panel({ title, children }: { title: string; children: React.ReactNode }
   );
 }
 
+function fixtureView(id: string): TurnView {
+  const now = Date.now();
+  if (id === "waiting") return { status: "waiting", on: "自动重试：模型连接中断", actor: "system", until: now + 45000, started_at: now };
+  if (id === "authorization") return { status: "waiting", on: "等你批准：git status", actor: "user", until: now + 120000, started_at: now };
+  if (id === "unknown" || id === "overdue") return { status: "ended", reason: "本轮执行已停；没有可确认的恢复时间" };
+  if (id === "completed") return { status: "ended", reason: "任务已结束" };
+  return { status: "running", detail: id === "running" ? "正在执行命令" : "正在调用模型", started_at: now };
+}
+
 function AcceptanceApp() {
   const selected = new URLSearchParams(window.location.search).get("fixture");
   const visibleFixtures = selected
@@ -173,26 +182,10 @@ function AcceptanceApp() {
               <MessageList
                 messages={fixture.messages}
                 streaming={fixture.streaming ?? fixture.id === "running"}
-                sessionIsRunning={fixture.sessionIsRunning === true}
+                turnView={fixtureView(fixture.id)}
                 cwd={null}
                 conversationKey={`status-banner-${fixture.id}`}
               />
-              {(() => {
-                const act = fixture.messages.find((m) => m.role === "assistant")?.turnActivity as Activity | undefined;
-                const view = act
-                  ? statusBannerView({
-                      activity: act,
-                      nowMs: Date.now(),
-                      startedAt: (fixture.messages[0]?.createdAt as number) ?? Date.now() - 25_000,
-                      systemRunning: fixture.streaming === true || fixture.sessionIsRunning === true,
-                    })
-                  : null;
-                return (
-                  <div data-proof="status-text" className="mt-2 text-body text-gray-100">
-                    {view?.text ?? ""}
-                  </div>
-                );
-              })()}
             </div>
           </Panel>
         ))}

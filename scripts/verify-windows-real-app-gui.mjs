@@ -86,6 +86,10 @@ async function runAcceptance() {
 
     await execute(session, "[...document.querySelectorAll('button')].find((b)=>b.textContent?.includes('打开合成项目'))?.click()");
     await waitFor(session, "return document.querySelector('[data-testid=\"project-state\"]')?.textContent?.includes('项目已打开')", "synthetic project");
+    await waitFor(session, "return document.querySelector('[data-testid=\"m325-ended-fixture\"]')?.textContent?.includes('会话已结束，结果已保留')", "M325 ended session with stale active snapshot");
+    assert.equal(await execute(session, "return document.querySelector('[data-testid=\"m325-ended-fixture\"] [data-testid=\"inline-turn-status\"]') === null"), true, "M325 stale snapshot must not show an active turn");
+    await screenshot(session, "m325-ended-stale-snapshot");
+    results.push({ case: "m325-ended-stale-snapshot", status: "pass" });
     const attachmentOpened = await execute(session, "const b=document.querySelector('[data-testid=\"m296-add-synthetic-attachments\"]'); if(!b)return false; b.click(); return true;");
     assert.equal(attachmentOpened, true, "add attachment entry was not available");
     await waitFor(session, "return document.body.innerText.includes('image.png') && document.body.innerText.includes('40mb.bin')", "synthetic attachments");
