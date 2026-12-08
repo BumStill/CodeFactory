@@ -1,0 +1,32 @@
+name: Trusted sandbox acceptance
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'src-tauri/src/command_sandbox.rs'
+      - 'src-tauri/src/agent/trusted_sandbox.rs'
+      - 'src-tauri/src/agent/permission_gateway.rs'
+      - 'src-tauri/tests/m324_sandbox_runtime.rs'
+      - '.github/workflows/trusted-sandbox-acceptance.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  macos-seatbelt:
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Require host Seatbelt enforcement
+        run: /usr/bin/sandbox-exec -p '(version 1)(allow default)' /usr/bin/true
+      - name: Execute real commands and kernel denial acceptance
+        run: |
+          rustc --edition 2021 --test src-tauri/tests/m324_sandbox_runtime.rs -o "$RUNNER_TEMP/m324-sandbox-runtime"
+          "$RUNNER_TEMP/m324-sandbox-runtime" --nocapture

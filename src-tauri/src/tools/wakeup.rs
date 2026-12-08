@@ -29,10 +29,7 @@ fn definition(name: &str, description: &str, parameters: Value) -> ToolDefinitio
 pub fn schedule_definition() -> ToolDefinition {
     definition(
         "schedule_wakeup",
-        "Wake this session later: after_sec (once) or every_sec (repeating), with one sentence of \
-         guidance as the prompt. Use it for waits with no process to finish — CI queues, merge \
-         queues, releases, periodic status checks. The wake arrives as a new input to this session \
-         and the schedule survives an app restart. Minimum 60s, maximum 6h, cancel with wakeup_cancel.",
+        "Create a one-shot reminder only when the user explicitly asks for it. Use after_sec (60s–6h); legacy every_sec is a one-shot fallback. Do not use this tool to monitor CI, PRs, or retries. The reminder survives restart; cancel with wakeup_cancel.",
         json!({
             "type": "object",
             "properties": {
@@ -50,15 +47,15 @@ pub fn schedule_definition() -> ToolDefinition {
                     "type": "integer",
                     "minimum": MIN_WAKEUP_SECS,
                     "maximum": MAX_WAKEUP_SECS,
-                    "description": "Wake every this many seconds"
+                    "description": "Legacy fallback for a single reminder when after_sec is absent; never repeats"
                 },
                 "source": {
                     "type": "string",
-                    "enum": ["agent_decided", "user_requested"],
-                    "description": "agent_decided when you chose the schedule; user_requested when the user asked you to watch something"
+                    "enum": ["user_requested"],
+                    "description": "Required: the user explicitly asked for the reminder"
                 }
             },
-            "required": ["prompt"]
+            "required": ["prompt", "source"]
         }),
     )
 }
@@ -140,10 +137,10 @@ pub async fn execute_schedule(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> 
         Ok(pool) => pool,
         Err(message) => return Ok(ToolOutput::err(message)),
     };
-    let source = match args.source.as_deref() {
-        Some("user_requested") => TaskSource::UserRequested,
-        _ => TaskSource::AgentDecided,
-    };
+    if args.source.as_deref() != Some("user_requested") {
+        return Ok(ToolOutput::err("只有用户明确要求的提醒才能安排；PR、CI 和后台任务由各自的事件通知。".to_string()));
+    }
+    let source = TaskSource::UserRequested;
     let request = WakeupRequest {
         session_id,
         root_turn_id: ctx.root_turn_id.clone(),

@@ -259,7 +259,13 @@ pub fn resolve(workspace: &Path, settings: Option<&Settings>) -> SandboxGate {
         );
     }
     let (writable, blocked) = sandbox_paths(&absolute);
-    match CommandSandbox::new(&absolute, writable, blocked, NetworkPolicy::Enabled) {
+    match CommandSandbox::new_with_runtime(
+        &absolute,
+        writable,
+        blocked,
+        NetworkPolicy::Enabled,
+        Path::new(crate::command_sandbox::MACOS_SANDBOX_EXEC),
+    ) {
         Ok(sandbox) => SandboxGate::Enforced(sandbox),
         Err(reason) => SandboxGate::FallbackApproval(reason),
     }

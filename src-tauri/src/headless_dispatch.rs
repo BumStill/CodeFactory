@@ -1639,13 +1639,17 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+#[path = "../tests/support/short_socket.rs"]
+mod short_socket;
+
+#[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
 
     fn private_dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_socket::short_socket_dir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }

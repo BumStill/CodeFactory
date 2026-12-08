@@ -14865,10 +14865,20 @@ Release-Urgency: hold"
         assert_eq!(descriptor.repo, "platform/app");
     }
 
+    // HookRemote runs the test command through the platform shell, so paths
+    // must remain individual arguments even inside a checkout with spaces.
+    fn hook_arg(path: &Path) -> String {
+        let path = path.to_str().expect("UTF-8 hook fixture path");
+        #[cfg(unix)]
+        return format!("'{}'", path.replace('\'', "'\\''"));
+        #[cfg(windows)]
+        return format!("\"{}\"", path.replace('`', "``").replace('$', "`$"));
+    }
+
     #[tokio::test]
     async fn delivery_provider_hook_remote_executes_json_protocol() {
-        let root = make_repo("hook-remote");
-        let hook = root.join("provider.py");
+        let root = make_repo("hook remote");
+        let hook = root.join("provider script.py");
         std::fs::write(
             &hook,
             r#"#!/usr/bin/env python3
@@ -14918,7 +14928,7 @@ else:
         .unwrap();
         let remote = HookRemote::new(
             "corp-mr".into(),
-            format!("python3 {}", hook.display()),
+            format!("python3 {}", hook_arg(&hook)),
             root.clone(),
         );
 
@@ -15011,8 +15021,8 @@ else:
             "test-hook".into(),
             format!(
                 "python3 {} {} {}",
-                hook.display(),
-                mutation_log.display(),
+                hook_arg(&hook),
+                hook_arg(&mutation_log),
                 head
             ),
             root.clone(),
@@ -15094,8 +15104,8 @@ else:
             "test-hook".into(),
             format!(
                 "python3 {} {} {}",
-                hook.display(),
-                mutation_log.display(),
+                hook_arg(&hook),
+                hook_arg(&mutation_log),
                 head
             ),
             root.clone(),
@@ -15202,7 +15212,7 @@ else:
         .unwrap();
         let remote = HookRemote::new(
             "corp-mr".into(),
-            format!("python3 {}", hook.display()),
+            format!("python3 {}", hook_arg(&hook)),
             root.clone(),
         );
 
@@ -16230,7 +16240,7 @@ else:
         let expected_head = git(&root, &["rev-parse", "HEAD"]).unwrap();
         let remote = HookRemote::new(
             "post-observe".into(),
-            format!("python3 {}", hook.display()),
+            format!("python3 {}", hook_arg(&hook)),
             root.clone(),
         );
         let recorder = Arc::new(RecordingMutationPermit::default());
@@ -16298,8 +16308,8 @@ else:
             "post-observe".into(),
             format!(
                 "python3 {} {} {}",
-                hook.display(),
-                counter.display(),
+                hook_arg(&hook),
+                hook_arg(&counter),
                 expected_head
             ),
             root.clone(),
@@ -16361,7 +16371,7 @@ else:
         let expected_head = git(&root, &["rev-parse", "HEAD"]).unwrap();
         let remote = HookRemote::new(
             "post-observe".into(),
-            format!("python3 {}", hook.display()),
+            format!("python3 {}", hook_arg(&hook)),
             root.clone(),
         );
         let recorder = Arc::new(RecordingMutationPermit::default());
@@ -17436,7 +17446,7 @@ Release-Urgency: hold"
             std::fs::write(&hook, format!(
                 "import json,sys\nr=json.load(sys.stdin)\nprint(json.dumps({{'status':'open','number':7,'url':'https://example/pr/7','title':'fix: synthetic','body':'body','head_sha':'{actual}'}}))\n"
             )).unwrap();
-            let adapter = HookRemote::new("synthetic".into(), format!("python3 {}", hook.display()), root.clone());
+            let adapter = HookRemote::new("synthetic".into(), format!("python3 {}", hook_arg(&hook)), root.clone());
             let expected = kind != "foreign";
             assert_eq!(adapter.head_is_explained(&persisted.head_sha, &actual), expected, "policy {kind}");
             let metadata = adapter.observe_explained_open_pr("feat/x", "main", &persisted.head_sha).await.unwrap();

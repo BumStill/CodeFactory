@@ -2086,11 +2086,9 @@ const TURN_WORDING_CONSTRAINT_INSERT: &str = "INSERT INTO objective_events
             decision_type, domain, NULL, ?, ? FROM objectives WHERE id=?";
 
 fn turn_wording_constraint_detail(payload: &serde_json::Value) -> String {
-    const TURN_CONSTRAINT_DETAIL_MAX_CHARS: usize = 2048;
+    const TURN_CONSTRAINT_DETAIL_MAX_BYTES: usize = 2048;
     let mut detail = payload.to_string();
-    if detail.len() > TURN_CONSTRAINT_DETAIL_MAX_CHARS {
-        detail.truncate(TURN_CONSTRAINT_DETAIL_MAX_CHARS);
-    }
+    detail.truncate(detail.floor_char_boundary(TURN_CONSTRAINT_DETAIL_MAX_BYTES));
     detail
 }
 
@@ -9978,6 +9976,13 @@ CREATE TABLE objectives (
                 .await
                 .unwrap();
         assert_eq!(bound, objective.id);
+    }
+
+    #[test]
+    fn m323_wording_audit_detail_respects_utf8_boundary() {
+        let prefix = "a".repeat(2046);
+        let payload = serde_json::Value::String(format!("{prefix}中文"));
+        assert_eq!(turn_wording_constraint_detail(&payload), format!("\"{prefix}"));
     }
 
     /// β fixture 6 — the wording constraint is audited durably, and the record

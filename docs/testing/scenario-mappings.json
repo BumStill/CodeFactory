@@ -1,6 +1,7 @@
 {
   "schema_version": 1,
   "mappings": [
+    { "pattern": "src-tauri/src/agent/execution_workspace/archive.rs", "scenario_id": "RTE-004" },
     { "pattern": "src-tauri/src/unattended_smoke_cli.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/commands/models.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/openrouter/client.rs", "scenario_id": "HLT-001" },
@@ -105,6 +106,13 @@
     { "pattern": "src-tauri/src/util/github_cli.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/agent/verification.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/util/github_cli_shell.rs", "scenario_id": "CXD-002" },
-    { "pattern": "src-tauri/src/commands/chat_attachment_staging.rs", "scenario_id": "UI-007" }
+    { "pattern": "src-tauri/src/commands/chat_attachment_staging.rs", "scenario_id": "UI-007" },
+    { "pattern": "src-tauri/src/commands/evidence.rs", "scenario_id": "CXD-002" },
+    { "pattern": "src-tauri/src/git_remote/client.rs", "scenario_id": "CXD-002" },
+    { "pattern": "src-tauri/src/http_util.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/agent/wake.rs", "scenario_id": "HLT-004" },
+    { "pattern": "src-tauri/src/agent/wake.rs", "scenario_id": "RTE-005" },
+    { "pattern": "src-tauri/src/storage/single_wake_upgrade.sql", "scenario_id": "HLT-004" },
+    { "pattern": "src-tauri/src/tools/wakeup.rs", "scenario_id": "HLT-004" }
   ]
 }

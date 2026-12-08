@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "codefactory"
-version = "1.162.0"
+version = "1.169.0"
 dependencies = [
  "anyhow",
  "async-trait",
