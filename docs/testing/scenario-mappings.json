@@ -1,6 +1,10 @@
 {
   "schema_version": 1,
   "mappings": [
+    { "pattern": "src-tauri/src/commands/tasks.rs", "scenario_id": "KB-001" },
+    { "pattern": "src-tauri/src/tools/delegate_tasks.rs", "scenario_id": "KB-001" },
+    { "pattern": "src-tauri/src/tools/knowledge.rs", "scenario_id": "KB-001" },
+    { "pattern": "src-tauri/src/tools/pdf_text.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/agent/execution_workspace/archive.rs", "scenario_id": "RTE-004" },
     { "pattern": "src-tauri/src/unattended_smoke_cli.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/commands/models.rs", "scenario_id": "HLT-001" },
