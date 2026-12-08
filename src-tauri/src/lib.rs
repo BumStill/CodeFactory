@@ -41,8 +41,6 @@ pub fn run_headless_dispatch_cli() -> bool {
 
 mod agent;
 mod ai_text;
-mod benchmark;
-mod benchmark_consistency;
 mod browser;
 mod build_cache;
 mod codex_auth;
@@ -2902,12 +2900,6 @@ pub fn run() {
             commands::backup::export_user_data,
             commands::backup::import_user_data,
             commands::backup::get_data_dir,
-            commands::benchmark::list_benchmark_profiles,
-            commands::benchmark::probe_benchmark_environment,
-            commands::benchmark::preview_benchmark_provider_bridge,
-            commands::benchmark::start_benchmark_provider_run,
-            commands::benchmark::import_benchmark_results,
-            commands::benchmark::benchmark_consistency_report,
             commands::browser_sessions::list_browser_sessions,
             commands::build_cache::build_cache_report,
             commands::build_cache::build_cache_cleanup,

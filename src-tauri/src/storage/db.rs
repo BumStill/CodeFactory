@@ -358,6 +358,8 @@ async fn retire_unused_feature_tables(pool: &SqlitePool) -> Result<(), sqlx::Err
     // Child-first. If a child has data, its populated parent cannot be dropped
     // (but an empty parent may still be referenced by an empty legacy schema).
     const TABLES: &[(&str, &[&str])] = &[
+        ("benchmark_trials", &[]),
+        ("benchmark_runs", &["benchmark_trials"]),
         ("knowledge_fts", &[]),
         ("knowledge_chunks", &[]),
         ("knowledge_documents", &["knowledge_chunks"]),
@@ -1763,8 +1765,6 @@ async fn ensure_schema_inner(pool: &SqlitePool, startup: bool) -> crate::errors:
         Err(e) => tracing::warn!("session activity backfill failed (non-fatal): {e}"),
     }
 
-    crate::benchmark::ensure_schema(pool).await?;
-
     Ok(())
 }
 
@@ -2010,6 +2010,8 @@ mod tests {
         let url = format!("sqlite://{}", dir.path().join("synthetic-upgrade.sqlite").display());
         let legacy = super::pool_builder().connect_with(super::pool_connect_options(&url).unwrap()).await.unwrap();
         sqlx::migrate!("./migrations").run(&legacy).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE benchmark_runs (id TEXT PRIMARY KEY); CREATE TABLE benchmark_trials (run_id TEXT REFERENCES benchmark_runs(id) ON DELETE CASCADE);")
+            .execute(&legacy).await.unwrap();
         sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000) INSERT INTO sessions (id,title,cwd,model_id,created_at,updated_at) SELECT 'session-'||i,'Synthetic','.','synthetic',i,i FROM n")
             .execute(&legacy).await.unwrap();
         sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000) INSERT INTO messages (id,session_id,role,content,created_at) SELECT 'message-'||i,'session-'||(1+(i%1000)),'user','Synthetic',i FROM n")
@@ -2017,7 +2019,7 @@ mod tests {
         super::close_and_release_files(legacy).await;
         for _ in 0..2 {
             let upgraded = super::connect_startup(&url).await.unwrap();
-            let retired: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_schema WHERE type='table' AND (name IN ('knowledge_libraries','knowledge_documents','knowledge_chunks','retrieval_events','memories','memory_settings') OR name GLOB 'knowledge_fts*') ORDER BY name")
+            let retired: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_schema WHERE type='table' AND (name IN ('knowledge_libraries','knowledge_documents','knowledge_chunks','retrieval_events','memories','memory_settings','benchmark_runs','benchmark_trials') OR name GLOB 'knowledge_fts*') ORDER BY name")
                 .fetch_all(&upgraded).await.unwrap();
             assert!(retired.is_empty(), "retired tables still present: {retired:?}");
             for (table, expected) in [("sessions", 1000), ("messages", 10000)] {
@@ -2759,8 +2761,6 @@ mod tests {
             "task_runs",
             "task_dependencies",
             "tool_calls",
-            "benchmark_runs",
-            "benchmark_trials",
             "learning_events",
             "evolution_jobs",
             "evolution_job_events",

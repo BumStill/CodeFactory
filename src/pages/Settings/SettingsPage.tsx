@@ -3,7 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft, Plus, Trash2, Eye, EyeOff, Check, AlertCircle, ChevronDown,
   RefreshCw, Download, Package, LogIn, LogOut, Sparkles, Github, ExternalLink,
-  ArrowRight, UserRound, GitPullRequestArrow, Gauge, Puzzle, ShieldCheck,
+  ArrowRight, UserRound, GitPullRequestArrow, Puzzle, ShieldCheck,
   PanelTop,
 } from "lucide-react";
 import {
@@ -52,7 +52,6 @@ interface Props {
   onOpenJobLog?: (sessionId: string, taskId: string) => void;
   onOpenProfile?: () => void;
   onOpenEvolution?: () => void;
-  onOpenBenchmarks?: () => void;
   onOpenResources?: () => void;
   onOpenControlPlane?: () => void;
 }
@@ -424,7 +423,6 @@ export function SettingsPage({
   onOpenJobLog,
   onOpenProfile,
   onOpenEvolution,
-  onOpenBenchmarks,
   onOpenResources,
   onOpenControlPlane,
 }: Props) {
@@ -712,10 +710,9 @@ export function SettingsPage({
           <section className="max-w-3xl space-y-4" aria-labelledby="settings-page-title">
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
               {([
-                { label: "我的画像", description: "查看偏好、长期记忆与可撤销建议", Icon: UserRound, action: onOpenProfile },
+                { label: "我的画像", description: "查看偏好与可撤销建议", Icon: UserRound, action: onOpenProfile },
                 { label: "进化审查", description: "审核会话学习结果与激活候选", Icon: GitPullRequestArrow, action: onOpenEvolution },
-                { label: "能力评测", description: "查看 Evals、能力基线和验证记录", Icon: Gauge, action: onOpenBenchmarks },
-                { label: "资源中心", description: "管理可复用知识、技能与连接器", Icon: Puzzle, action: onOpenResources },
+                { label: "资源中心", description: "管理技能与构建缓存", Icon: Puzzle, action: onOpenResources },
                 { label: "AI Coding OS", description: "检查本地控制平面与同步状态", Icon: ShieldCheck, action: onOpenControlPlane },
               ] as const).map(({ label, description, Icon, action }) => (
                 <button
