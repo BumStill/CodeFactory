@@ -61,8 +61,6 @@ mod desktop_context;
 mod errors;
 mod git_remote;
 mod http_util;
-mod knowledge;
-mod knowledge_watch;
 mod mcp;
 mod menu;
 mod clipboard_attachments;
@@ -2567,7 +2565,6 @@ pub fn run() {
             let objective_pool = pool.clone();
             // M191: knowledge libraries maintain themselves — the clone keeps a
             // handle for the watcher/reconciler before the pool moves into state.
-            let knowledge_pool = pool.clone();
             app.manage(AppState {
                 db: Arc::new(RwLock::new(pool)),
                 settings: Arc::new(RwLock::new(settings)),
@@ -2602,16 +2599,6 @@ pub fn run() {
             tauri::async_runtime::spawn(async move { agent::daily_spend_live::refresh(&spend_settings, true).await; });
             // Recovery may run long after window readiness. Only publish the
             // background wake runtime once settlement has closed admission.
-            // M191: 启动知识库自动更新（崩溃修复 + 全库对账 + 文件监听 + 定时兜底）。
-            // M192 FTS upgrade may scan every chunk. Never run it on the
-            // native setup thread; failed transactions remain retryable.
-            let index_pool = knowledge_pool.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Err(error) = crate::knowledge::ensure_schema(&index_pool).await {
-                    tracing::warn!(%error, "knowledge search index upgrade deferred");
-                }
-            });
-            crate::knowledge_watch::start(knowledge_pool);
             tauri::async_runtime::block_on(agent::journal::recover_orphaned_tasks(
                 &objective_pool, agent::journal::OrphanScope::All,
             ))?;
@@ -2945,10 +2932,6 @@ pub fn run() {
             commands::session::session_diagnostics,
             commands::session::reset_session_state,
             commands::document::read_document,
-            commands::long_term_memory::list_long_term_memories,
-            commands::long_term_memory::edit_long_term_memory,
-            commands::long_term_memory::delete_long_term_memory,
-            commands::long_term_memory::set_long_term_memory_enabled,
             commands::memory::read_project_memory,
             commands::memory::write_project_memory,
             commands::learning::list_learning_events,
@@ -2985,12 +2968,6 @@ pub fn run() {
             commands::queued_delivery::fail_pending_queued_dispatch_messages,
             commands::queued_delivery::dispatch_message_status,
             commands::queued_delivery::list_sessions_with_queued_dispatch_messages,
-            commands::knowledge::register_knowledge_library,
-            commands::knowledge::list_knowledge_libraries,
-            commands::knowledge::scan_knowledge_library,
-            commands::knowledge::set_knowledge_library_enabled,
-            commands::knowledge::delete_knowledge_library,
-            commands::knowledge::list_knowledge_library_failures,
             commands::models::list_models,
             commands::session::list_sessions,
             commands::background::list_session_background_activity,

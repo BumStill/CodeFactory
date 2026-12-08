@@ -17,15 +17,14 @@ pub mod edit;
 pub mod file_lock;
 pub mod glob;
 pub mod grep;
-pub mod knowledge;
 pub mod parallel;
 pub mod pm_runtime;
 pub mod path_sanity;
+mod pdf_text;
 pub mod pptx;
 pub mod pptx_edit;
 pub mod read;
 pub mod shell_policy;
-pub mod memory;
 pub mod skill_mgmt;
 pub mod test_path;
 pub mod update_plan;
@@ -191,8 +190,6 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         edit::definition(),
         glob::definition(),
         grep::definition(),
-        knowledge::search_definition(),
-        knowledge::get_chunk_definition(),
         bash::definition(),
         background_task::start_definition(),
         background_task::list_definition(),
@@ -208,7 +205,6 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         pptx_edit::edit_definition(),
         pptx_edit::format_definition(),
         docx::definition(),
-        memory::definition(),
         skill_mgmt::create_definition(),
         skill_mgmt::update_definition(),
         skill_mgmt::list_definition(),
@@ -265,8 +261,6 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "edit_file" => edit::execute(args, ctx).await,
         "glob" => glob::execute(args, ctx).await,
         "grep" => grep::execute(args, ctx).await,
-        "kb_search" => knowledge::execute_search(args, ctx).await,
-        "kb_get_chunk" => knowledge::execute_get_chunk(args, ctx).await,
         "bash" => bash::execute(args, ctx).await,
         "background_task_start" => background_task::execute_start(args, ctx).await,
         "background_task_list" => background_task::execute_list(args, ctx).await,
@@ -283,7 +277,6 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "edit_pptx" => pptx_edit::execute_edit(args, ctx).await,
         "format_pptx" => pptx_edit::execute_format(args, ctx).await,
         "write_docx" => docx::execute(args, ctx).await,
-        "memory_save" => memory::execute_save(args, ctx).await,
         "skill_create" => skill_mgmt::execute_create(args, ctx).await,
         "skill_update" => skill_mgmt::execute_update(args, ctx).await,
         "skill_list" => skill_mgmt::execute_list(args, ctx).await,
