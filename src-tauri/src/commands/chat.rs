@@ -1417,6 +1417,12 @@ pub async fn close_objective(
 }
 
 #[tauri::command]
+pub async fn turn_view(session_id: String, state: State<'_, AppState>) -> Result<crate::agent::turn_view::TurnView, AppError> {
+    let pool = state.db.read().await.clone();
+    Ok(crate::agent::turn_view::read(&pool, &session_id).await?)
+}
+
+#[tauri::command]
 pub async fn is_chat_running(
     session_id: String,
     state: State<'_, AppState>,

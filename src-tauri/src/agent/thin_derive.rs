@@ -527,6 +527,7 @@ pub(crate) async fn heartbeat_external(db: &SqlitePool, session: &str) -> sqlx::
     let claimed = sqlx::query("UPDATE thin_external_observations SET observed_at=?,next_check_at=? WHERE session_id=? AND (completed_reason IS NULL OR completed_reason NOT LIKE '%已合并%') AND observed_at<=?")
         .bind(at).bind(at + 180_000).bind(session).bind(at - 180_000).execute(db).await?.rows_affected() == 1;
     if claimed {
+        super::turn_view::changed(session);
         let observe_ceiling = ceiling.clone();
         let observed = tokio::task::spawn_blocking(move || {
             let raw = observe_command(&cwd, &["pr", "view", &number.to_string(), "--json", "state,headRefOid,comments,mergeCommit,mergedAt,mergeable,mergeStateStatus,labels,statusCheckRollup"])?;
@@ -1828,6 +1829,7 @@ pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,reason,updated_at) VALUES (?,'waiting_wake',?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET state='waiting_wake',waiting_for=excluded.waiting_for,wake_source=excluded.wake_source,reason=excluded.reason,updated_at=excluded.updated_at")
         .bind(session).bind(&state.waiting_for).bind(&state.wake_source).bind(&state.reason).bind(state.updated_at).execute(&mut *tx).await?;
     tx.commit().await?;
+    super::turn_view::changed(session);
     Ok(state)
 }
 

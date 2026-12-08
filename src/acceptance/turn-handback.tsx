@@ -209,8 +209,7 @@ createRoot(document.getElementById("root")!).render(
         <MessageList
           messages={incident.messages}
           streaming={incident.streaming}
-          turnActive={incidentInFlight}
-          turnExecutionActive={incidentInFlight}
+          turnView={{ status: "ended", reason: "" }}
           cwd={null}
         />
         <Composer streaming={incidentInFlight} />
@@ -222,8 +221,7 @@ createRoot(document.getElementById("root")!).render(
         <MessageList
           messages={running}
           streaming={false}
-          turnActive={runningInFlight}
-          turnExecutionActive={runningInFlight}
+          turnView={{ status: "running", detail: "正在执行工具：deliver_changes", started_at: running[0].createdAt }}
           cwd={null}
         />
         <Composer streaming={runningInFlight} />

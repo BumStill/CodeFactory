@@ -365,31 +365,40 @@ pub fn request_chat_run_stop(run_instance_id: &str) -> bool {
     raise_chat_run_stop_flag(run_instance_id)
 }
 
+type SessionExecutor = (String, std::sync::Weak<AtomicBool>, std::sync::Weak<std::sync::Mutex<agent::turn_view::TurnView>>);
 static CHAT_SESSION_EXECUTORS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, (String, std::sync::Weak<AtomicBool>)>>,
+    std::sync::Mutex<HashMap<String, SessionExecutor>>,
 > = std::sync::OnceLock::new();
 
-fn session_executors() -> &'static std::sync::Mutex<HashMap<String, (String, std::sync::Weak<AtomicBool>)>> {
+fn session_executors() -> &'static std::sync::Mutex<HashMap<String, SessionExecutor>> {
     CHAT_SESSION_EXECUTORS.get_or_init(Default::default)
 }
 
 pub(crate) fn register_session_executor(session: &str, control: &ChatRunControl) {
     let mut live = session_executors().lock().unwrap_or_else(|error| error.into_inner());
-    live.retain(|_, (_, flag)| flag.strong_count() > 0);
-    live.insert(session.into(), (control.run_instance_id.clone(), Arc::downgrade(&control.cancel)));
+    live.retain(|_, (_, flag, _)| flag.strong_count() > 0);
+    live.insert(session.into(), (control.run_instance_id.clone(), Arc::downgrade(&control.cancel), Arc::downgrade(&control.view)));
+    drop(live);
+    agent::turn_view::changed(session);
+}
+
+pub(crate) fn session_executor_view(session: &str) -> Option<Arc<std::sync::Mutex<agent::turn_view::TurnView>>> {
+    session_executors().lock().ok()?.get(session)?.2.upgrade()
 }
 
 pub(crate) fn unregister_session_executor(session: &str, control: &ChatRunControl) {
     let mut live = session_executors().lock().unwrap_or_else(|error| error.into_inner());
-    if live.get(session).is_some_and(|(id, _)| id == &control.run_instance_id) {
+    if live.get(session).is_some_and(|(id, _, _)| id == &control.run_instance_id) {
         live.remove(session);
+        drop(live);
+        agent::turn_view::changed(session);
     }
 }
 
 /// None means the registry cannot be observed reliably: recovery must not act.
 pub(crate) fn session_executor_alive(session: &str) -> Option<bool> {
     let live = session_executors().lock().ok()?;
-    Some(live.get(session).is_some_and(|(_, flag)| flag.upgrade().is_some()))
+    Some(live.get(session).is_some_and(|(_, flag, _)| flag.strong_count() > 0))
 }
 
 pub(crate) fn chat_run_executor_alive(run_instance_id: &str) -> bool {
@@ -453,6 +462,7 @@ pub struct ChatRunControl {
     pub run_instance_id: String,
     pub cancel: Arc<AtomicBool>,
     pub durable: bool,
+    pub(crate) view: Arc<std::sync::Mutex<agent::turn_view::TurnView>>,
 }
 
 impl ChatRunControl {
@@ -475,6 +485,7 @@ impl ChatRunControl {
             run_instance_id,
             cancel,
             durable,
+            view: Arc::new(std::sync::Mutex::new(agent::turn_view::TurnView::running("正在准备模型请求"))),
         }
     }
 }
@@ -2577,6 +2588,7 @@ pub fn run() {
             app.manage(scheduler_handles);
             app.manage(commands::terminal::TerminalState::new());
             let app = app.handle().clone();
+            agent::turn_view::install(app.clone());
             let recovery_log_dir = data_dir.clone();
             startup_recovery::spawn(data_dir.clone(), move || {
             let stage_started = std::time::Instant::now();
@@ -2762,6 +2774,10 @@ pub fn run() {
                     "startup: superseded chat turns converged to their exact terminal state"
                 );
             }
+            let (before, after) = tauri::async_runtime::block_on(
+                agent::turn_view::reconcile_legacy_projections(&objective_pool),
+            )?;
+            tracing::info!(before, after, "startup: M325 retired stale turn projections");
             match tauri::async_runtime::block_on(codex_auth::observe_chatgpt_auth_on_startup(
                 &objective_pool,
             )) {
@@ -3006,6 +3022,7 @@ pub fn run() {
             commands::chat::cancel_chat,
             commands::chat::close_objective,
             commands::chat::is_chat_running,
+            commands::chat::turn_view,
             commands::chat::delivery_channel_status,
             commands::chat::get_session_execution_workspace,
             commands::files::list_dir,

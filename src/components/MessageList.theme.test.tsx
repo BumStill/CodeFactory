@@ -83,12 +83,13 @@ describe("MessageList theme readability", () => {
     render(
       <MessageList
         messages={[baseMsg({ content: "", toolCalls: [] })]}
+        turnView={{ status: "running", detail: "正在调用模型", started_at: Date.now() }}
         streaming
         cwd={null}
       />,
     );
 
-    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("Thinking ·");
+    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("正在调用模型 ·");
     expect(screen.queryByText("正在处理")).not.toBeInTheDocument();
   });
 
@@ -110,6 +111,7 @@ describe("MessageList theme readability", () => {
           }),
         ]}
         streaming={true}
+        turnView={{ status: "running", detail: "正在调用模型", started_at: Date.now() }}
         cwd={null}
       />,
     );
@@ -119,7 +121,7 @@ describe("MessageList theme readability", () => {
     expect(summary.closest("details")?.className).not.toMatch(/\bborder\b|\bbg-/);
     expect(screen.getByText(/HTTP 503 Service Unavailable/)).toBeTruthy();
     expect(screen.getAllByTestId("inline-turn-status")).toHaveLength(1);
-    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("Thinking ·");
+    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("正在调用模型 ·");
   });
 
   it("renders GFM tables as HTML table elements, not raw pipe text", () => {
@@ -224,6 +226,7 @@ describe("MessageList theme readability", () => {
           }),
         ]}
         streaming
+        turnView={{ status: "running", detail: "正在调用模型", started_at: Date.now() }}
         cwd={null}
       />,
     );
