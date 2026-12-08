@@ -39,7 +39,7 @@ use super::provider_recovery::{
     OverloadBudgetDecision, ProviderAttemptSpec, ProviderEpisodeSpec, ProviderMutation,
     ProviderOwnerPermit, ProviderRecoveryStore,
 };
-use super::{next_stream_item, openai_tool_controls, validate_openai_sse_completion, StreamPoll};
+use super::{openai_tool_controls, validate_openai_sse_completion, StreamPoll};
 use crate::config::settings::ApiStyle;
 use crate::errors::Result;
 use crate::openrouter::types::{
@@ -1345,13 +1345,30 @@ impl DesktopModelTransport {
         let mut saw_terminal_marker = false;
         let mut malformed_data_lines = 0_usize;
 
+        let first_reply_at = super::turn_view::now();
+        if let Some(view) = super::turn_view::TurnView::waiting(
+            format!("等 {} 首次回复", self.model_id),
+            super::turn_view::Actor::System,
+            first_reply_at + super::MODEL_STREAM_IDLE_TIMEOUT.as_millis() as i64,
+            first_reply_at,
+        ) {
+            super::turn_view::progress(&self.session_id, view);
+        }
+        let first_reply_deadline = tokio::time::Instant::now() + super::MODEL_STREAM_IDLE_TIMEOUT;
+        let mut received_reply = false;
         'sse: loop {
-            let chunk = match next_stream_item(&mut byte_stream, self.cancel.as_ref()).await {
+            let timeout = if received_reply { super::MODEL_STREAM_IDLE_TIMEOUT } else {
+                first_reply_deadline.saturating_duration_since(tokio::time::Instant::now())
+            };
+            let chunk = match super::next_stream_item_with_timeout(&mut byte_stream, self.cancel.as_ref(), timeout).await {
                 StreamPoll::Item(Some(chunk)) => chunk,
                 StreamPoll::Item(None) | StreamPoll::Cancelled => break,
-                StreamPoll::TimedOut => return Err(crate::errors::AppError::Other(
-                    "provider_stream_interrupted_no_side_effect: ChatGPT Responses SSE idle deadline exceeded; retry the same turn".into(),
-                )),
+                StreamPoll::TimedOut => {
+                    if !received_reply {
+                        return Err(crate::errors::AppError::Other(format!("provider_stream_interrupted_no_side_effect: 模型 {} 首次回复超时", self.model_id)));
+                    }
+                    return Err(crate::errors::AppError::Other("provider_stream_interrupted_no_side_effect: ChatGPT Responses SSE idle deadline exceeded; retry the same turn".into()));
+                }
             };
             let bytes = chunk?;
             byte_buffer.extend_from_slice(&bytes);
@@ -1371,6 +1388,10 @@ impl DesktopModelTransport {
                     malformed_data_lines += 1;
                     continue;
                 };
+                if !received_reply && ev.get("type").and_then(|kind| kind.as_str()).is_some_and(|kind| kind.ends_with(".delta") || kind == "response.completed") {
+                    received_reply = true;
+                    super::turn_view::progress(&self.session_id, super::turn_view::TurnView::running(format!("模型 {} 正在回复", self.model_id)));
+                }
                 match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                     "response.output_text.delta" => {
                         if let Some(d) = ev.get("delta").and_then(|v| v.as_str()) {
@@ -1708,13 +1729,30 @@ impl DesktopModelTransport {
         // never sees an incomplete codepoint.
         let mut byte_buffer: Vec<u8> = Vec::with_capacity(4096);
 
+        let first_reply_at = super::turn_view::now();
+        if let Some(view) = super::turn_view::TurnView::waiting(
+            format!("等 {} 首次回复", self.model_id),
+            super::turn_view::Actor::System,
+            first_reply_at + super::MODEL_STREAM_IDLE_TIMEOUT.as_millis() as i64,
+            first_reply_at,
+        ) {
+            super::turn_view::progress(&self.session_id, view);
+        }
+        let first_reply_deadline = tokio::time::Instant::now() + super::MODEL_STREAM_IDLE_TIMEOUT;
+        let mut received_reply = false;
         'sse: loop {
-            let chunk = match next_stream_item(&mut byte_stream, self.cancel.as_ref()).await {
+            let timeout = if received_reply { super::MODEL_STREAM_IDLE_TIMEOUT } else {
+                first_reply_deadline.saturating_duration_since(tokio::time::Instant::now())
+            };
+            let chunk = match super::next_stream_item_with_timeout(&mut byte_stream, self.cancel.as_ref(), timeout).await {
                 StreamPoll::Item(Some(chunk)) => chunk,
                 StreamPoll::Item(None) | StreamPoll::Cancelled => break,
-                StreamPoll::TimedOut => return Err(crate::errors::AppError::Other(
-                    "provider_stream_interrupted_no_side_effect: OpenAI-compatible SSE idle deadline exceeded; retry the same turn".into(),
-                )),
+                StreamPoll::TimedOut => {
+                    if !received_reply {
+                        return Err(crate::errors::AppError::Other(format!("provider_stream_interrupted_no_side_effect: 模型 {} 首次回复超时", self.model_id)));
+                    }
+                    return Err(crate::errors::AppError::Other("provider_stream_interrupted_no_side_effect: OpenAI-compatible SSE idle deadline exceeded; retry the same turn".into()));
+                }
             };
             let bytes = chunk?;
             byte_buffer.extend_from_slice(&bytes);
@@ -1737,6 +1775,10 @@ impl DesktopModelTransport {
                     malformed_data_lines += 1;
                     continue;
                 };
+                if !received_reply && (sc.usage.is_some() || !sc.choices.is_empty()) {
+                    received_reply = true;
+                    super::turn_view::progress(&self.session_id, super::turn_view::TurnView::running(format!("模型 {} 正在回复", self.model_id)));
+                }
                 if let Some(u) = sc.usage {
                     usage = Some(u);
                 }
@@ -2297,6 +2339,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
             // phase-one worker's 1 MiB main stack. The retry state machine adds
             // branches around this future; boxing here prevents those states
             // from being embedded recursively in the outer routed future.
+            super::turn_view::progress(&self.session_id, super::turn_view::TurnView::running(format!("正在连接模型 {}", route.model_id)));
             match Box::pin(transport.complete(messages, tools, opts)).await {
                 Ok(mut response) => {
                     self.turn_uncommitted_output.store(false, Ordering::SeqCst);

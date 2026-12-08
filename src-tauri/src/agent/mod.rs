@@ -22,6 +22,7 @@ pub(crate) mod thin;
 pub(crate) mod thin_derive;
 pub(crate) mod thin_restart;
 pub(crate) mod thin_state;
+pub(crate) mod turn_view;
 pub(crate) mod wake;
 pub(crate) use execution_workspace::workspace_recovery_budget;
 pub mod daily_spend_live;
