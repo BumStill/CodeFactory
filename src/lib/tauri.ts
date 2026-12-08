@@ -707,6 +707,8 @@ export interface Settings {
   delivery_exclude_globs?: string[];
   /** Max seconds delivery polls CI before reporting it still pending. Missing → 1800. */
   delivery_ci_timeout_secs?: number;
+  openai_api_monthly_cap_usd?: number;
+  openai_api_daily_cap?: { enabled: boolean; daily_cap_usd: number };
   usage_budget?: {
     daily_token_limit: number;
     monthly_token_limit: number;

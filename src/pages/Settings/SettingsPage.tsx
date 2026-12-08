@@ -41,6 +41,7 @@ import { CHATGPT_DEFAULT_MODEL, CHATGPT_ENDPOINT_KEY } from "../../lib/chatgptMo
 import { syncChatGptCatalog } from "../../stores/chatgptCatalog";
 import { LongTermMemorySection } from "../../components/LongTermMemorySection";
 import { UsageDashboardSection } from "../../components/UsageDashboardSection";
+import { OpenAiBudgetSection } from "../../components/OpenAiBudgetSection";
 import { ModelUsageWindowsSection } from "../../components/ModelUsageWindowsSection";
 import { SubscriptionQuotaSection } from "../../components/SubscriptionQuotaSection";
 
@@ -749,6 +750,7 @@ export function SettingsPage({
           <>
             <UsageDashboardSection onOpenSession={onOpenSession} onOpenJobLog={onOpenJobLog} />
             <SubscriptionQuotaSection />
+            <OpenAiBudgetSection />
             <ModelUsageWindowsSection />
           </>
         )}

@@ -149,6 +149,8 @@ pub struct UsdDailyCap {
     pub enabled: bool,
     #[serde(default = "default_cap_usd")]
     pub daily_cap_usd: f64,
+    #[serde(skip, default = "default_monthly_cap_usd")]
+    pub monthly_cap_usd: f64,
 }
 
 fn default_enabled() -> bool {
@@ -161,7 +163,7 @@ fn default_cap_usd() -> f64 {
 
 impl Default for UsdDailyCap {
     fn default() -> Self {
-        Self { enabled: true, daily_cap_usd: DEFAULT_DAILY_CAP_USD }
+        Self { enabled: false, daily_cap_usd: DEFAULT_DAILY_CAP_USD, monthly_cap_usd: default_monthly_cap_usd() }
     }
 }
 
@@ -190,6 +192,24 @@ fn next_reset_ms(now_ms: i64) -> Option<i64> {
     crate::agent::quota_cap::daily_spend::next_reset_ms(now_ms)
 }
 
+pub fn default_monthly_cap_usd() -> f64 { 100.0 }
+
+pub const ACCOUNT_TIME_ZONE: &str = "Asia/Singapore";
+
+pub fn month_start_ms(now_ms: i64) -> Option<i64> {
+    use chrono::{Datelike, TimeZone};
+    let tz = chrono_tz::Asia::Singapore;
+    let now = chrono::DateTime::from_timestamp_millis(now_ms)?.with_timezone(&tz);
+    Some(tz.with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0).single()?.timestamp_millis())
+}
+
+pub fn month_reset_ms(now_ms: i64) -> Option<i64> {
+    use chrono::Months;
+    let tz = chrono_tz::Asia::Singapore;
+    let start = chrono::DateTime::from_timestamp_millis(month_start_ms(now_ms)?)?.with_timezone(&tz);
+    Some(start.checked_add_months(Months::new(1))?.timestamp_millis())
+}
+
 // ------------------------------------------------------------------- ledger
 
 #[derive(Debug, Clone, Default)]
@@ -206,15 +226,24 @@ struct Entry {
 /// request without a database round trip.
 #[derive(Debug, Default)]
 pub struct UsdSpendLedger {
+    monthly: bool,
     entries: Mutex<HashMap<String, Entry>>,
     next_reservation: std::sync::atomic::AtomicU64,
 }
 
 impl UsdSpendLedger {
-    /// M279 / R1: replace today's totals with values rebuilt from
-    /// `model_usage_events`, mirroring the CNY ledger's startup restore.
+    fn monthly() -> Self { Self { monthly: true, ..Self::default() } }
+
+    fn period_start(&self, now: i64) -> i64 {
+        if self.monthly { month_start_ms(now).unwrap_or(now) } else { day_start_ms(now) }
+    }
+
+    fn account_key<'a>(&self, endpoint: &'a str) -> &'a str {
+        if self.monthly { ENDPOINT_NAME } else { endpoint }
+    }
+
     pub fn restore_estimates(&self, totals: HashMap<String, f64>, now_ms: i64) {
-        let day = day_start_ms(now_ms);
+        let day = self.period_start(now_ms);
         let mut guard = self.entries.lock().expect("usd spend ledger poisoned");
         guard.retain(|_, entry| entry.day_start_ms == day);
         for entry in guard.values_mut() {
@@ -222,9 +251,9 @@ impl UsdSpendLedger {
         }
         for (endpoint, cost) in totals {
             guard
-                .entry(endpoint)
+                .entry(self.account_key(&endpoint).to_string())
                 .or_insert_with(|| Entry { day_start_ms: day, ..Default::default() })
-                .estimated_usd = cost;
+                .estimated_usd += cost;
         }
     }
 
@@ -232,9 +261,9 @@ impl UsdSpendLedger {
         if !(cost_usd > 0.0) || !is_usd_endpoint(endpoint) {
             return;
         }
-        let day = day_start_ms(now_ms);
+        let day = self.period_start(now_ms);
         let mut guard = self.entries.lock().expect("usd spend ledger poisoned");
-        let entry = guard.entry(endpoint.to_string()).or_insert(Entry { day_start_ms: day, ..Default::default() });
+        let entry = guard.entry(self.account_key(endpoint).to_string()).or_insert(Entry { day_start_ms: day, ..Default::default() });
         if entry.day_start_ms < day {
             *entry = Entry { day_start_ms: day, ..Default::default() };
         }
@@ -272,10 +301,10 @@ impl UsdSpendLedger {
         {
             return None;
         }
-        let day = day_start_ms(now_ms);
+        let day = self.period_start(now_ms);
         let mut guard = self.entries.lock().expect("usd spend ledger poisoned");
         let entry = guard
-            .entry(endpoint.to_string())
+            .entry(self.account_key(endpoint).to_string())
             .or_insert(Entry { day_start_ms: day, ..Default::default() });
         if entry.day_start_ms < day {
             *entry = Entry { day_start_ms: day, ..Default::default() };
@@ -320,10 +349,10 @@ impl UsdSpendLedger {
         if !is_usd_endpoint(endpoint) {
             return 0.0;
         }
-        let day = day_start_ms(now_ms);
+        let day = self.period_start(now_ms);
         let guard = self.entries.lock().expect("usd spend ledger poisoned");
         guard
-            .get(endpoint)
+            .get(self.account_key(endpoint))
             .filter(|entry| entry.day_start_ms == day)
             .map(|entry| entry.reserved_usd)
             .unwrap_or(0.0)
@@ -335,10 +364,10 @@ impl UsdSpendLedger {
         if !is_usd_endpoint(endpoint) {
             return 0.0;
         }
-        let day = day_start_ms(now_ms);
+        let day = self.period_start(now_ms);
         let guard = self.entries.lock().expect("usd spend ledger poisoned");
         guard
-            .get(endpoint)
+            .get(self.account_key(endpoint))
             .filter(|entry| entry.day_start_ms == day)
             .map(|entry| entry.estimated_usd)
             .unwrap_or(0.0)
@@ -348,10 +377,10 @@ impl UsdSpendLedger {
         if !is_usd_endpoint(endpoint) {
             return 0.0;
         }
-        let day = day_start_ms(now_ms);
+        let day = self.period_start(now_ms);
         let guard = self.entries.lock().expect("usd spend ledger poisoned");
         guard
-            .get(endpoint)
+            .get(self.account_key(endpoint))
             .filter(|entry| entry.day_start_ms == day)
             .map(|entry| entry.estimated_usd)
             .unwrap_or(0.0)
@@ -359,6 +388,11 @@ impl UsdSpendLedger {
 
     pub fn status(&self, endpoint: &str, cap: &UsdDailyCap, now_ms: i64) -> UsdSpendStatus {
         let spent = self.estimated_usd(endpoint, now_ms);
+        let monthly = monthly_ledger();
+        let month_spent = monthly.spent_usd(endpoint, now_ms);
+        let reset = month_reset_ms(now_ms);
+        let remaining = (cap.monthly_cap_usd - month_spent).max(0.0);
+        let days = reset.map_or(1, |reset| ((reset - now_ms).max(1) + 86_399_999) / 86_400_000);
         UsdSpendStatus {
             endpoint: endpoint.to_string(),
             currency: CURRENCY.to_string(),
@@ -370,6 +404,12 @@ impl UsdSpendLedger {
             enforcing: cap.is_enforcing(),
             estimated: true,
             rate_card_date: RATE_CARD_DATE.to_string(),
+            monthly_spent_usd: round4(month_spent),
+            monthly_cap_usd: cap.monthly_cap_usd,
+            monthly_remaining_usd: round4(remaining),
+            monthly_reset_at_ms: reset,
+            monthly_pace_usd: round4(remaining / days as f64),
+            monthly_timezone: ACCOUNT_TIME_ZONE,
         }
     }
 }
@@ -382,6 +422,11 @@ static LEDGER: OnceLock<UsdSpendLedger> = OnceLock::new();
 
 pub fn ledger() -> &'static UsdSpendLedger {
     LEDGER.get_or_init(UsdSpendLedger::default)
+}
+
+pub fn monthly_ledger() -> &'static UsdSpendLedger {
+    static MONTHLY: OnceLock<UsdSpendLedger> = OnceLock::new();
+    MONTHLY.get_or_init(UsdSpendLedger::monthly)
 }
 
 /// R5: what the usage surface shows for the USD route.
@@ -398,6 +443,12 @@ pub struct UsdSpendStatus {
     /// The number is our token math, not the provider's invoice.
     pub estimated: bool,
     pub rate_card_date: String,
+    pub monthly_spent_usd: f64,
+    pub monthly_cap_usd: f64,
+    pub monthly_remaining_usd: f64,
+    pub monthly_reset_at_ms: Option<i64>,
+    pub monthly_pace_usd: f64,
+    pub monthly_timezone: &'static str,
 }
 
 impl UsdSpendStatus {
@@ -430,9 +481,15 @@ pub fn cap_wait_cause(
     endpoint: &str,
     now_ms: i64,
 ) -> Option<crate::agent::usage_windows::WaitCause> {
-    if !is_usd_endpoint(endpoint) || !cap.is_enforcing() {
-        return None;
+    if !is_usd_endpoint(endpoint) { return None; }
+    if monthly_ledger().spent_usd(endpoint, now_ms) >= cap.monthly_cap_usd {
+        return Some(crate::agent::usage_windows::WaitCause::new(
+            display_name(),
+            crate::agent::usage_windows::WaitCauseKind::MonthlySpendCap,
+            month_reset_ms(now_ms),
+        ));
     }
+    if !cap.is_enforcing() { return None; }
     let status = ledger().status(endpoint, cap, now_ms);
     if !status.cap_reached {
         return None;
@@ -451,6 +508,36 @@ mod tests {
 
     fn at(iso: &str) -> i64 {
         DateTime::parse_from_rfc3339(iso).expect("valid iso").timestamp_millis()
+    }
+
+    #[test]
+    fn m328_month_rolls_over_at_account_midnight_and_shares_headroom() {
+        let ledger = UsdSpendLedger::monthly();
+        let before = at("2026-12-31T15:59:59Z");
+        let after = at("2026-12-31T16:00:00Z");
+        ledger.record_estimated("openai", 98.0, before);
+        let hold = ledger.try_reserve("openai-backup", 2.0, 100.0, before).unwrap();
+        assert!(ledger.try_reserve("openai", 0.01, 100.0, before).is_none());
+        assert_eq!(ledger.spent_usd("openai-backup", before), 98.0);
+        assert_eq!(ledger.spent_usd("openai", after), 0.0);
+        assert!(ledger.try_reserve("openai", 99.0, 100.0, after).is_some());
+        ledger.release_reservation(hold);
+    }
+
+    #[test]
+    fn m328_default_and_legacy_budget_settings() {
+        use crate::config::settings::Settings;
+        let defaults = Settings::default();
+        assert!(!defaults.openai_api_daily_cap.enabled);
+        assert_eq!(defaults.openai_api_monthly_cap_usd, 100.0);
+        let mut json = serde_json::to_value(defaults).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("openai_api_monthly_cap_usd");
+        fields.insert("openai_api_daily_cap".into(), serde_json::json!({"enabled": true, "daily_cap_usd": 6.0}));
+        let legacy: Settings = serde_json::from_value(json).unwrap();
+        assert!(legacy.openai_api_daily_cap.enabled);
+        assert_eq!(legacy.openai_api_daily_cap.daily_cap_usd, 6.0);
+        assert_eq!(legacy.openai_api_monthly_cap_usd, 100.0);
     }
 
     /// R2 / R9: gpt-4o-mini priced from input + cached + output, cache hits at
@@ -524,7 +611,7 @@ mod tests {
     fn usd_cap_blocks_then_resets_at_local_midnight() {
         let now = at("2026-10-30T02:00:00Z"); // 10:00 +08:00
         let endpoint = "openai-m274-cap";
-        let cap = UsdDailyCap { enabled: true, daily_cap_usd: 0.5 };
+        let cap = UsdDailyCap { enabled: true, daily_cap_usd: 0.5, ..UsdDailyCap::default() };
         // 0.24 twice = 0.48 (under the line), a third call = 0.72 (over).
         ledger().record_estimated(endpoint, 0.24, now);
         assert!(cap_wait_cause(&cap, endpoint, now).is_none());
@@ -552,7 +639,7 @@ mod tests {
         let now = at("2026-11-01T02:00:00Z");
         let endpoint = "openai-m274-off";
         ledger().record_estimated(endpoint, 99.0, now);
-        let cap = UsdDailyCap { enabled: false, daily_cap_usd: 0.01 };
+        let cap = UsdDailyCap { enabled: false, daily_cap_usd: 0.01, ..UsdDailyCap::default() };
         assert!(cap_wait_cause(&cap, endpoint, now).is_none());
         let mut zero = cap;
         zero.enabled = true;
@@ -601,7 +688,7 @@ mod tests {
         // other providers; unknown names never become candidates.
         assert_eq!(
             settings.endpoint_route_order,
-            vec!["chatgpt".to_string(), "openai".to_string(), "deepseek".to_string(), "openrouter".to_string()]
+            vec!["openai".to_string(), "chatgpt".to_string(), "deepseek".to_string(), "openrouter".to_string()]
         );
         let ordered = settings.ordered_endpoint_names();
         assert_eq!(ordered, vec!["openai".to_string(), "openrouter".to_string()]);

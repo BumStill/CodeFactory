@@ -120,6 +120,7 @@ impl std::fmt::Debug for RouteCandidate {
 #[derive(Clone, Debug)]
 pub struct RouteCandidatePlan {
     candidates: Vec<RouteCandidate>,
+    sticky: bool,
     initial_selection: InitialRouteSelection,
     /// CF-QUOTA: endpoints this plan must not start on because they have reached
     /// their configured share of the current metering window, paired with the
@@ -145,6 +146,7 @@ impl RouteCandidatePlan {
     pub fn new(primary: RouteCandidate) -> Self {
         Self {
             candidates: vec![primary],
+            sticky: false,
             initial_selection: InitialRouteSelection::Preferred,
             quota_skips: Vec::new(),
             quota_keep_notice: None,
@@ -156,6 +158,7 @@ impl RouteCandidatePlan {
     pub fn new_automatic(primary: RouteCandidate) -> Self {
         Self {
             candidates: vec![primary],
+            sticky: false,
             initial_selection: InitialRouteSelection::HealthAware,
             quota_skips: Vec::new(),
             quota_keep_notice: None,
@@ -197,6 +200,10 @@ impl RouteCandidatePlan {
         {
             self.candidates.push(candidate);
         }
+    }
+
+    pub(crate) fn keep_current_when_available(&mut self) {
+        self.sticky = true;
     }
 
     pub fn candidates(&self) -> &[RouteCandidate] {
@@ -550,6 +557,7 @@ pub(crate) fn endpoint_label(name: &str) -> String {
 struct ActiveRouteInner {
     candidates: Vec<RouteCandidate>,
     current_index: usize,
+    sticky: bool,
     failed_indices: HashSet<usize>,
     failures: Vec<(String, String, String)>,
     initial_route_change: Option<RouteChange>,
@@ -696,6 +704,7 @@ impl ActiveRouteState {
         Self {
             inner: Arc::new(Mutex::new(ActiveRouteInner {
                 candidates: plan.candidates,
+                sticky: plan.sticky,
                 current_index,
                 failed_indices: HashSet::new(),
                 failures: Vec::new(),
@@ -743,7 +752,7 @@ impl ActiveRouteState {
             super::daily_spend_live::refresh(&config, false).await;
             let now = super::usage_windows::now_ms();
             if !durable_wait && config.model_usage_windows.is_empty() && config.endpoint_usage_windows.is_empty()
-                && !self.inner.lock().expect("active route mutex poisoned").candidates.iter().any(|route| config.endpoint_is_subscription(&route.endpoint_name) || config.endpoint_daily_spend_cap(&route.endpoint_name).is_some()) { return Ok(None); }
+                && !self.inner.lock().expect("active route mutex poisoned").candidates.iter().any(|route| config.endpoint_is_subscription(&route.endpoint_name) || config.endpoint_daily_spend_cap(&route.endpoint_name).is_some() || config.endpoint_is_usd_billed(&route.endpoint_name)) { return Ok(None); }
             let delay = {
             let mut inner = self.inner.lock().expect("active route mutex poisoned");
             let from = inner.candidates[inner.current_index].clone();
@@ -760,7 +769,10 @@ impl ActiveRouteState {
             let mut transient_blocked: Vec<String> = Vec::new();
             // M86：等待说明要列出**全部**原因（时段、额度、缺凭据）与最早可用时间。
             let mut causes: Vec<super::usage_windows::WaitCause> = Vec::new();
-            let selected = inner.candidates.iter().enumerate().find_map(|(index, route)| {
+            let first = inner.sticky.then_some(inner.current_index);
+            let indices = first.into_iter().chain((0..inner.candidates.len()).filter(|index| Some(*index) != first));
+            let selected = indices.into_iter().find_map(|index| {
+                let route = &inner.candidates[index];
                 let label = endpoint_label(&route.endpoint_name);
                 if inner.failed_indices.contains(&index) { return None; }
                 // M234：冷却中的端点是一条**会被时间治好**的原因，不是"没有这条路"。
@@ -834,6 +846,10 @@ impl ActiveRouteState {
                                 }))
                             }
                             WaitCauseKind::Transient => unreachable!("transient causes are added only after route exhaustion"),
+                            WaitCauseKind::MonthlySpendCap => {
+                                quota_blocked.push(cause.sentence());
+                                format!("monthly_spend_cap:{}", serde_json::json!({"resets_at_ms":cause.until_ms}))
+                            }
                             WaitCauseKind::DailySpendCap => {
                                 spend_blocked.push(super::quota_cap::daily_spend::display_name(&route.endpoint_name));
                                 let spend = config.endpoint_daily_spend_cap(&route.endpoint_name).unwrap_or_default();
@@ -1909,7 +1925,8 @@ mod tests {
     /// single exhausted route never blocks the turn.
     #[test]
     fn openai_api_usd_cap_yields_to_the_next_candidate() {
-        let config = crate::config::settings::Settings::default();
+        let mut config = crate::config::settings::Settings::default();
+        config.openai_api_daily_cap.enabled = true;
         let now = crate::agent::usage_windows::now_ms();
         let api = route("openai-m274-yield", "gpt-5");
         let backup = route("deepseek-m274-yield", "deepseek-chat");
