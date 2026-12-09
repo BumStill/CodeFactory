@@ -2,7 +2,7 @@
 // CF-BG 阶段 3（R6）真实浏览器验收页：会话头部的小标记 + 展开面板。
 //
 // jsdom 不计算布局，所以这里挂载**生产组件**，用合成数据（不写生产 DB）在真实
-// layout engine 里检查：标记文案与数量、展开后的命令/来源/状态、停止与取消入口、
+// layout engine 里检查：标记文案与数量、展开后的命令/来源/状态、停止入口、
 // 以及明暗两种主题和窄屏下不遮挡不溢出。
 
 import { createRoot } from "react-dom/client";
@@ -15,7 +15,7 @@ const activity: SessionBackgroundActivity = {
     {
       id: "bg-1",
       session_id: "session-273a55b2",
-      command: "gh pr checks 742 --watch",
+      command: "pnpm build",
       cwd: "/repo",
       source: "agent_decided",
       status: "running",
@@ -45,24 +45,10 @@ const activity: SessionBackgroundActivity = {
       last_output_at: Math.floor(Date.now() / 1000) - 360,
     },
   ],
-  wakeups: [
-    {
-      id: "wk-1",
-      session_id: "session-273a55b2",
-      prompt: "盯着 PR #742，合并了告诉我",
-      source: "user_requested",
-      after_sec: null,
-      every_sec: 180,
-      next_at: 10,
-      status: "pending",
-      fire_count: 0,
-    },
-  ],
 };
 
 const loadActivity = async () => activity;
 const stopTask = async () => {};
-const cancelWakeup = async () => {};
 
 function Panel({ theme }: { theme: "light" | "dark" }) {
   return (
@@ -77,7 +63,6 @@ function Panel({ theme }: { theme: "light" | "dark" }) {
           sessionId="session-273a55b2"
           loadActivity={loadActivity}
           stopTask={stopTask}
-          cancelWakeup={cancelWakeup}
         />
       </div>
     </section>

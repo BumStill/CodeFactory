@@ -409,7 +409,7 @@ fn desktop_command_and_kind(tool_name: &str, args: &serde_json::Value) -> (Strin
         // defaults to Mutation until it receives an audited typed classifier.
         "read_file" | "glob" | "grep" | "kb_search" | "kb_get_chunk" | "read_pptx"
         | "skill_list" | "skill_search" | "read_xlsx" | "background_task_list"
-        | "background_task_output" | "wakeup_list" | "web_fetch" | "pm_worker_status" => ToolKind::ReadOnly,
+        | "background_task_output" | "web_fetch" | "pm_worker_status" => ToolKind::ReadOnly,
         _ => ToolKind::Mutation,
     };
     (command, kind)
@@ -2668,7 +2668,7 @@ impl ToolBackend for DesktopToolBackend {
         ).bind(session_id).fetch_one(&self.db).await;
         match pending {
             Ok(count) => super::background_tasks::external_wait_completion_hint(&self.db, session_id, count > 0).await,
-            Err(_) => Some("请重新检查交付等待状态，并为仍在进行的等待挂 schedule_wakeup。".into()),
+            Err(_) => Some("未能核验交付状态；请在当前回合重新检查，或报告最后确认的状态。".into()),
         }
     }
 
@@ -3190,7 +3190,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_completion_guard_reads_real_ci_wait_and_requires_own_timer() {
+    async fn desktop_completion_guard_reports_same_turn_ci_wait() {
         let backend = objective_backend(false).await;
         // Synthetic durable forge state; no production database or GitHub writes.
         sqlx::query("CREATE TABLE IF NOT EXISTS delivery_runs (session_id TEXT, status TEXT, stage TEXT)")
@@ -3199,14 +3199,7 @@ mod tests {
         sqlx::query("INSERT INTO delivery_runs (session_id,status,stage) VALUES ('watch-session','waiting','ci')")
             .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("other-session").await.is_none());
-        assert!(backend.external_wait_completion_hint("watch-session").await.unwrap().contains("schedule_wakeup"));
-        crate::agent::background_tasks::schedule_wakeup(&backend.db, crate::agent::background_tasks::WakeupRequest {
-            session_id: "watch-session".into(), root_turn_id: None, prompt: "Check synthetic CI and repair failures".into(),
-            source: crate::agent::background_tasks::TaskSource::AgentDecided, after_sec: Some(180), every_sec: None,
-        }).await.unwrap();
-        assert!(backend.external_wait_completion_hint("watch-session").await.is_none());
-        crate::agent::background_tasks::reclaim_session(&backend.db, "watch-session").await;
-        assert!(backend.external_wait_completion_hint("watch-session").await.is_some());
+        assert!(backend.external_wait_completion_hint("watch-session").await.unwrap().contains("当前回合"));
         sqlx::query("UPDATE delivery_runs SET status='completed' WHERE session_id='watch-session'")
             .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("watch-session").await.is_none());
@@ -4063,10 +4056,6 @@ mod tests {
             // `background_task_stop` stay Mutation, so they still need approval.
             "background_task_list",
             "background_task_output",
-            // CF-BG R2: listing scheduled wakeups only reads THIS session's rows.
-            // `schedule_wakeup` / `wakeup_cancel` create/cancel a timer, so they
-            // stay Mutation and keep going through approval.
-            "wakeup_list",
             // CF-WEB: fetching one URL is a network read — no local file, no
             // spawn, no session row. Private/loopback targets are refused unless
             // the operator opts in, and the body is returned labelled untrusted.

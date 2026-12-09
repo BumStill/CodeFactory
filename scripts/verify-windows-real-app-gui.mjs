@@ -5,7 +5,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 
 const endpoint = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
-const application = process.env.CODEFACTORY_ACCEPTANCE_APP;
+const application = process.env.CODEFACTORY_M326_REAL_APP ?? process.env.CODEFACTORY_ACCEPTANCE_APP;
+const realGreeting = Boolean(process.env.CODEFACTORY_M326_REAL_APP);
 const webviewUserDataFolder = process.env.WEBVIEW2_USER_DATA_FOLDER;
 const evidenceDir = process.env.EVIDENCE_DIR ?? path.resolve(".codefactory-cache/m296-windows-real-app-gui");
 const scale = process.env.CODEFACTORY_ACCEPTANCE_SCALE ?? "1";
@@ -35,8 +36,8 @@ async function command(method, route, body) {
   return payload.value;
 }
 
-async function waitFor(session, script, label) {
-  const deadline = Date.now() + 15_000;
+async function waitFor(session, script, label, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = await command("POST", `/session/${session}/execute/sync`, { script, args: [] });
     if (value) return value;
@@ -68,6 +69,38 @@ async function runAcceptance() {
   if (!session) throw new DriverFailure(`tauri-driver returned no session id: ${JSON.stringify(created)}`);
   const results = [];
   try {
+    if (realGreeting && await execute(session, `return !!document.querySelector('main[aria-label="M296 Windows real app GUI"]')`)) {
+      throw new AssertionFailure("M326 requires the production chat window, not the synthetic acceptance UI");
+    }
+    if (realGreeting) {
+      await waitFor(session, `return !!document.querySelector('button[aria-label="新建会话"]')`, "production session sidebar");
+      await execute(session, `document.querySelector('button[aria-label="新建会话"]').click()`);
+      await waitFor(session, `return !!document.querySelector('textarea')`, "new conversation composer");
+      await execute(session, `
+        const forbidden = /无法自动继续|接续中断回合/;
+        const scan = () => { if (forbidden.test(document.body.innerText)) window.__m326Forbidden = true; };
+        new MutationObserver(scan).observe(document.body, { subtree: true, childList: true, characterData: true });
+        scan();
+        const t = document.querySelector('textarea');
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(t, '你好');
+        t.dispatchEvent(new Event('input', { bubbles: true }));
+      `);
+      await waitFor(session, `const b = document.querySelector('button[aria-label="发送"]'); return b && !b.disabled`, "enabled send button");
+      await execute(session, `document.querySelector('button[aria-label="发送"]').click()`);
+      const outcome = await waitFor(session, `
+        if (window.__m326Forbidden) return 'forbidden';
+        const inputs = document.querySelectorAll('[data-message-role="user"]');
+        const replied = Array.from(document.querySelectorAll('[data-message-role="assistant"][data-message-final="true"]')).some(el => {
+          const text = el.innerText.trim();
+          return text && !/没有可用模型|模型不可用|请求失败|调用失败|MODEL_UNAVAILABLE/.test(text);
+        });
+        return inputs.length === 1 && inputs[0].innerText.trim() === '你好' && replied && !document.querySelector('button[aria-label="停止后续生成"]') ? 'reply' : null;
+      `, "settled greeting from the real provider", 120_000);
+      assert.equal(outcome, "reply", "fresh conversation showed a false interruption");
+      await screenshot(session, "m326-fresh-greeting");
+      return [{ case: "m326-real-app-fresh-greeting", status: "pass" }];
+    }
+    results.push({ case: "m326-real-app-fresh-greeting", status: "needs-real-machine", reason: "Run this verifier with CODEFACTORY_M326_REAL_APP pointing to the installed candidate and an available model." });
     await waitFor(session, "return document.querySelector('main[aria-label=\"M296 Windows real app GUI\"]') !== null", "acceptance UI");
     for (const viewport of [{ name: "common", width: 1200, height: 800 }, { name: "narrow", width: 800, height: 600 }]) {
       await command("POST", `/session/${session}/window/rect`, viewport);

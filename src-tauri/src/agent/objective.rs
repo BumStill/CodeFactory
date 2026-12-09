@@ -3065,22 +3065,6 @@ impl ObjectiveStore {
                      ORDER BY user.created_at DESC,user.id DESC LIMIT 1")
                     .bind(session_id).bind(root_turn_id).fetch_optional(&mut **tx).await?;
                 if recovery_objective.is_none() {
-                    // M228: an assistant wait notice is not task completion. A
-                    // durable model wake names the exact settled task to resume.
-                    let has_wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='wakeup_schedules'").fetch_one(&mut **tx).await?;
-                    if has_wakes > 0 {
-                        recovery_objective = sqlx::query_scalar(
-                            "SELECT objective.id FROM wakeup_schedules wake
-                             JOIN chat_turn_state turn ON turn.root_turn_id=wake.root_turn_id AND turn.session_id=wake.session_id
-                             JOIN objectives objective ON objective.id=turn.objective_id AND objective.session_id=wake.session_id
-                             WHERE wake.session_id=? AND wake.status='pending' AND wake.id LIKE 'model-availability-%'
-                               AND objective.status IN ('completed','legacy_orphan')
-                               AND EXISTS (SELECT 1 FROM thin_session_state thin WHERE thin.session_id=wake.session_id AND thin.state='waiting_wake')
-                             ORDER BY wake.next_at,wake.id LIMIT 1")
-                            .bind(session_id).fetch_optional(&mut **tx).await?;
-                    }
-                }
-                if recovery_objective.is_none() {
                     // M255: merged delivery closeout reuses the exact retired
                     // identity. This is not authority to create a new task.
                     let has_refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_delivery_refs'").fetch_one(&mut **tx).await?;
@@ -3961,20 +3945,15 @@ impl ObjectiveStore {
         current_process_instance: &str,
     ) -> anyhow::Result<usize> {
         let now = Utc::now().timestamp_millis();
-        let updated = sqlx::query(
-            // M151/R7：`cancel_requested` 同样是 live 状态（占着会话级排他锁），
-            // 上一进程留下的这类行必须和前一种一起回收，否则新回合永远排队。
-            "UPDATE chat_run_controls
-             SET status='completed', settled_at=?, updated_at=?
-             WHERE status IN ('active','cancel_requested')
-               AND created_process_instance<>?",
-        )
-        .bind(now)
-        .bind(now)
-        .bind(current_process_instance)
-        .execute(&self.pool)
-        .await?;
-        Ok(updated.rows_affected() as usize)
+        let owners: Vec<String> = sqlx::query_scalar("SELECT DISTINCT created_process_instance FROM chat_run_controls WHERE status IN ('active','cancel_requested') AND created_process_instance<>?")
+            .bind(current_process_instance).fetch_all(&self.pool).await?;
+        let mut retired = 0;
+        for owner in owners {
+            if !super::thin_restart::process_instance_exited(&owner) { continue; }
+            retired += sqlx::query("UPDATE chat_run_controls SET status='completed', settled_at=?, updated_at=? WHERE status IN ('active','cancel_requested') AND created_process_instance=?")
+                .bind(now).bind(now).bind(owner).execute(&self.pool).await?.rows_affected();
+        }
+        Ok(retired as usize)
     }
 
     /// Repair the v1.81.9 admission regression without asking the user to send
@@ -14392,37 +14371,27 @@ CREATE TABLE objectives (
     }
 
     #[tokio::test]
-    async fn m123_availability_wait_is_not_a_repeated_failure_and_keeps_exact_wake() {
+    async fn model_exhaustion_with_known_reset_does_not_schedule_recovery() {
         let pool = pool().await;
         let store = ObjectiveStore::new(pool.clone());
-        let mut current = recovery_ceiling_objective(&pool, "synthetic-m123").await;
+        let current = recovery_ceiling_objective(&pool, "synthetic-m123").await;
         let at = Utc::now().timestamp_millis() + 3_600_250;
-        for _ in 0..4 {
-            let decision = super::super::failover::ModelUnavailable {
-                resume_at_ms: Some(at),
-                notice: "当前没有可用模型：DeepSeek 18:00 起可用；届时自动继续。".into(),
-            }.decision(&current, "turn-synthetic-m123").unwrap();
-            current = store.apply_decision(current.revision, decision).await.unwrap();
-            assert_eq!(current.status, ObjectiveStatus::WaitingSystem);
-            assert_eq!(current.next_observation_at, Some(at));
-            assert!(current.failure_signature.is_none());
-        }
-        let rows: Vec<(String, i64)> = sqlx::query_as("SELECT strategy, execution_attempt_index FROM objective_remediations WHERE objective_id=?")
-            .bind(&current.id).fetch_all(&pool).await.unwrap();
-        assert!(!rows.is_empty());
-        assert!(rows.iter().all(|(strategy, attempts)| strategy == "apply_recommended" && *attempts == 0));
         let decision = super::super::failover::ModelUnavailable {
-            resume_at_ms: None, notice: "已结束：没有可用模型；请配置 OpenRouter 凭据。".into(),
+            resume_at_ms: Some(at),
+            notice: "当前没有可用模型：DeepSeek 18:00 起可用；本轮已结束。".into(),
         }.decision(&current, "turn-synthetic-m123").unwrap();
         let ended = store.apply_decision(current.revision, decision).await.unwrap();
         assert_eq!(ended.status, ObjectiveStatus::Failed);
         assert_eq!(ended.failure_code.as_deref(), Some("no_model_available"));
         assert!(ended.next_observation_at.is_none());
         assert!(ended.remediation_id.is_none());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_remediations WHERE objective_id=?")
+            .bind(&ended.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[tokio::test]
-    async fn m123_past_resume_time_is_scheduled_in_the_future() {
+    async fn model_exhaustion_with_expired_reset_does_not_schedule_recovery() {
         let pool = pool().await;
         let store = ObjectiveStore::new(pool.clone());
         let current = recovery_ceiling_objective(&pool, "synthetic-m123-past").await;
@@ -14434,16 +14403,9 @@ CREATE TABLE objectives (
         .decision(&current, "turn-synthetic-m123-past")
         .unwrap();
         let applied = store.apply_decision(current.revision, decision).await.unwrap();
-        assert_eq!(applied.status, ObjectiveStatus::WaitingSystem);
-        let at = applied.next_observation_at.expect("等待必须被排期");
-        assert!(
-            at > before,
-            "已在过去的唤醒时间必须推到未来，否则 supervisor 会立刻判定到期并形成重试风暴"
-        );
-        assert!(
-            at <= Utc::now().timestamp_millis() + 2_000,
-            "只应推到最近的未来，不得把等待拖长"
-        );
+        assert_eq!(applied.status, ObjectiveStatus::Failed);
+        assert!(applied.next_observation_at.is_none());
+        assert!(applied.remediation_id.is_none());
     }
 
     async fn recovery_ceiling_objective(pool: &SqlitePool, id: &str) -> ObjectiveSnapshot {
@@ -17757,69 +17719,6 @@ CREATE TABLE objectives (
 
     // ── CF-TRUTH: the session state must be true after delivery ─────────────
 
-    #[tokio::test]
-    async fn thin_wait_gate_five_rounds_never_exhausts_technical_failures() {
-        for coverage in ["missing", "schedule", "process"] {
-            let pool = pool().await;
-            settlement_tables(&pool).await;
-            sqlx::query("ALTER TABLE sessions ADD COLUMN delivery_mode TEXT DEFAULT 'legacy'").execute(&pool).await.unwrap();
-            let store = ObjectiveStore::new(pool.clone());
-            let mut current = recovery_ceiling_objective(&pool, "thin-wait").await;
-            let session = current.session_id.clone().unwrap();
-            sqlx::query("INSERT INTO sessions VALUES (?, 'synthetic', '.', 'synthetic', 0, 0, 'thin')")
-                .bind(&session).execute(&pool).await.unwrap();
-            let covered = coverage != "missing";
-            let process_dir = tempfile::tempdir().unwrap();
-            if coverage == "process" {
-                super::super::background_tasks::start(&pool, super::super::background_tasks::StartRequest {
-                    session_id: session.clone(), root_turn_id: None,
-                    cwd: process_dir.path().to_path_buf(), output_dir: process_dir.path().join("logs"),
-                    command: "sleep 30".into(), source: super::super::background_tasks::TaskSource::AgentDecided,
-                    timeout_sec: Some(60),
-                }).await.unwrap();
-            }
-            if coverage == "schedule" {
-                super::super::background_tasks::schedule_wakeup_at(&pool,
-                    super::super::background_tasks::WakeupRequest {
-                        root_turn_id: None, session_id: session.clone(), prompt: "synthetic CI observation".into(),
-                        after_sec: Some(180), every_sec: None,
-                        source: super::super::background_tasks::TaskSource::AgentDecided,
-                    }, chrono::Utc::now().timestamp()).await.unwrap();
-            }
-            // Phase 2 P0: this used to apply five legacy
-            // `completion_evidence_incomplete` waits to a thin Objective. A thin
-            // session owns `thin_session_state`, so the first legacy decision
-            // retires the Objective instead — the legacy wait gate never runs
-            // and there is no attempt budget left to exhaust.
-            let decision = DecisionRouter::route(&current, RouteSignal::TechnicalFailure {
-                domain: RecoveryDomain::Chat, failure_code: COMPLETION_EVIDENCE_INCOMPLETE.into(),
-                failure_signature: "synthetic:wait".into(), next_observation_at: Utc::now().timestamp_millis() + 5_000,
-                resume_cursor: current.root_turn_id.clone(),
-            }).unwrap();
-            let retired = store.apply_decision(current.revision, decision).await.unwrap();
-            assert_eq!(retired.status, ObjectiveStatus::LegacyOrphan);
-            assert!(retired.failure_signature.is_none(), "waiting is not a technical failure");
-            assert!(retired.next_observation_at.is_none(), "only the wake source should resume the wait");
-            assert!(retired.remediation_id.is_none(), "no system nudge while covered");
-            let legacy_decisions: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM objective_decisions WHERE objective_id=?")
-                    .bind(&retired.id)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(legacy_decisions, 0, "a thin session takes no legacy decision");
-            if covered {
-                assert!(
-                    super::super::background_tasks::wake_source_cover(&pool, &session).await.is_covered(),
-                    "retiring the legacy Objective must leave the thin wake source intact"
-                );
-            }
-            if coverage == "process" {
-                super::super::background_tasks::reclaim_session(&pool, &session).await;
-                assert!(!super::super::background_tasks::wake_source_cover(&pool, &session).await.is_covered());
-            }
-        }
-    }
 
     #[tokio::test]
     async fn thin_three_identical_failures_end_with_summary_without_legacy_budget() {

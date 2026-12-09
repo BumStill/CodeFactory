@@ -4028,9 +4028,6 @@ async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result
         }
         reasons
     };
-    if protected.iter().any(Option::is_some) {
-        crate::agent::background_tasks::ensure_wake_schema(pool).await?;
-    }
     let mut tx = crate::storage::db::begin_write(pool).await?;
     for (row, reason) in rows.iter().zip(protected) {
         let now = Utc::now().timestamp_millis();
@@ -6672,7 +6669,6 @@ mod tests {
             super::repair_session_split(&pool, "m306b-session", "restart").await.unwrap();
             let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE id='m306b-donor'").fetch_one(&pool).await.unwrap();
             let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_events WHERE objective_id='m306b-donor' AND event_type='status_transition' AND status='legacy_orphan' AND json_extract(detail_json,'$.previous_status')='active'").fetch_one(&pool).await.unwrap();
-            crate::agent::background_tasks::ensure_wake_schema(&pool).await.unwrap();
             let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m306b-session' AND status='pending'").fetch_one(&pool).await.unwrap();
             if mode == "clean" {
                 assert_eq!((status.as_str(), events, wakes), ("legacy_orphan", 1, 0));
