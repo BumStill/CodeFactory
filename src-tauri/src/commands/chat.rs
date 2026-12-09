@@ -5482,7 +5482,7 @@ mod tests {
 
     #[tokio::test]
     async fn m252_busy_setup_preserves_message_without_a_timer() {
-        use crate::agent::{thin_state, background_tasks};
+        use crate::agent::thin_state;
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("workspace.db").display());
         let pool = crate::storage::db::connect(&url).await.unwrap();
@@ -5492,9 +5492,10 @@ mod tests {
         let error = setup_failure_reason(&AppError::Other("MANAGED_WORKSPACE_UNAVAILABLE: repository workspace allocation is owned by another live process".into()));
         converge_aborted_chat_setup(&pool, &control, "m252", Some(&error)).await.unwrap();
         let state = thin_state::load(&pool, "m252").await.unwrap().unwrap();
-        assert_eq!(state.state, thin_state::SessionState::WaitingUser);
-        assert!(state.question.is_some());
-        assert!(!state.reason.unwrap().contains("凭据"));
+        assert_eq!(state.state, thin_state::SessionState::Ended);
+        assert!(state.question.is_none());
+        let reason = state.reason.as_deref().unwrap();
+        assert!(reason.contains("工作区分配锁") && !reason.contains("凭据"));
         let messages: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id='m252' AND role='user' AND content='synthetic retained request'").fetch_one(&pool).await.unwrap();
         assert_eq!(messages, 1);
         assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&pool, "m252").await, 0);
@@ -5504,7 +5505,9 @@ mod tests {
             converge_aborted_chat_setup(&pool, &next, "m252", Some(&error)).await.unwrap();
             let state = thin_state::load(&pool, "m252").await.unwrap().unwrap();
             assert_eq!(state.consecutive_failures, attempt);
-            assert_eq!(state.state, if attempt == 3 { thin_state::SessionState::Ended } else { thin_state::SessionState::WaitingUser });
+            assert_eq!(state.state, thin_state::SessionState::Ended);
+            assert!(state.question.is_none());
+            assert!(state.reason.as_deref().unwrap().contains("工作区分配锁"));
         }
         let completed: Option<i64> = sqlx::query_scalar("SELECT completed_at FROM chat_turn_state WHERE session_id='m252' ORDER BY updated_at DESC LIMIT 1").fetch_one(&pool).await.unwrap();
         assert!(completed.is_some(), "bounded workspace failure must terminalize its turn receipt");
@@ -5524,10 +5527,12 @@ mod tests {
         let settled = converge_aborted_chat_setup(&pool, &control, "m173-auth", Some(reason)).await.unwrap().unwrap();
         assert_eq!(settled.objective.status.as_str(), "active");
         let state = crate::agent::thin_derive::refresh(&pool, "m173-auth").await.unwrap();
-        assert_eq!(state.state, crate::agent::thin_state::SessionState::WaitingUser);
-        assert!(state.question.as_deref().unwrap().contains("凭据"));
+        assert_eq!(state.state, crate::agent::thin_state::SessionState::Ended);
+        assert!(state.question.is_none());
+        assert!(state.reason.as_deref().unwrap().contains("凭据"));
         let turn: (String, Option<i64>) = sqlx::query_as("SELECT status,completed_at FROM chat_turn_state WHERE root_turn_id=?").bind(&admission.root_turn_id).fetch_one(&pool).await.unwrap();
-        assert_eq!(turn, ("waiting".into(), None));
+        assert_eq!(turn.0, "finalizing");
+        assert!(turn.1.is_some());
         let status: String = sqlx::query_scalar("SELECT status FROM chat_run_controls WHERE run_instance_id=?").bind(&control.run_instance_id).fetch_one(&pool).await.unwrap();
         assert_eq!(status, "completed");
     }
@@ -5635,9 +5640,9 @@ mod tests {
         assert!(settled.remediation_id.is_none());
     }
 
-    /// R5 的另一半：真正「等一个人/一次确认」的等待仍然必须让用户看见。
+    /// Wait metadata alone cannot authorize a framework-authored question.
     #[tokio::test]
-    async fn thin_person_wait_still_requires_a_visible_user_question() {
+    async fn thin_person_wait_without_a_stored_question_ends_without_asking() {
         use crate::agent::objective::{CreateObjective, ObjectiveKind, ObjectiveStore, RecoveryDomain};
         use codefactory_agent_loop::run::{RunOutcome, StopReason};
         let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
@@ -5656,8 +5661,9 @@ mod tests {
         };
         let settled = apply_chat_objective_outcome(&pool, &current.id, current.revision, "person-root", &outcome, None).await.unwrap();
         let thin = crate::agent::thin_state::load(&pool, "person").await.unwrap().unwrap();
-        assert_eq!(thin.state, crate::agent::thin_state::SessionState::WaitingUser);
-        assert!(thin.question.unwrap().contains("等你确认用哪个文件夹"));
+        assert_eq!(thin.state, crate::agent::thin_state::SessionState::Ended);
+        assert!(thin.question.is_none());
+        assert!(thin.reason.as_deref().unwrap().contains("等你确认用哪个文件夹"));
         assert!(settled.failure_code.is_none());
         assert!(settled.remediation_id.is_none());
     }
