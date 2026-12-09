@@ -90,7 +90,10 @@ async function runAcceptance() {
       const outcome = await waitFor(session, `
         if (window.__m326Forbidden) return 'forbidden';
         const inputs = document.querySelectorAll('[data-message-role="user"]');
-        const replied = Array.from(document.querySelectorAll('[data-message-role="assistant"][data-message-final="true"]')).some(el => el.textContent.trim());
+        const replied = Array.from(document.querySelectorAll('[data-message-role="assistant"][data-message-final="true"]')).some(el => {
+          const text = el.innerText.trim();
+          return text && !/没有可用模型|模型不可用|请求失败|调用失败|MODEL_UNAVAILABLE/.test(text);
+        });
         return inputs.length === 1 && inputs[0].innerText.trim() === '你好' && replied && !document.querySelector('button[aria-label="停止后续生成"]') ? 'reply' : null;
       `, "settled greeting from the real provider", 120_000);
       assert.equal(outcome, "reply", "fresh conversation showed a false interruption");
