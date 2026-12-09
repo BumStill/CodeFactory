@@ -173,9 +173,12 @@ pub async fn ensure_schema(pool: &SqlitePool) -> sqlx::Result<()> {
     // liveness deadline 的单位比较。
     sqlx::query(
         "UPDATE background_tasks
-            SET created_at=created_at*1000,
-                finished_at=CASE WHEN finished_at IS NULL THEN NULL ELSE finished_at*1000 END
-          WHERE created_at>0 AND created_at<100000000000",
+            SET created_at=CASE WHEN created_at BETWEEN 1000000000 AND 99999999999
+                                THEN created_at*1000 ELSE created_at END,
+                finished_at=CASE WHEN finished_at BETWEEN 1000000000 AND 99999999999
+                                 THEN finished_at*1000 ELSE finished_at END
+          WHERE created_at BETWEEN 1000000000 AND 99999999999
+             OR finished_at BETWEEN 1000000000 AND 99999999999",
     )
     .execute(pool)
     .await?;
@@ -1425,6 +1428,28 @@ mod tests {
     async fn reclaimed_count(pool: &SqlitePool, session: &str) -> usize {
         reclaim_session(pool, session).await
     }
+    #[tokio::test]
+    async fn background_timestamp_migration_handles_mixed_units_idempotently() {
+        let pool = memory_pool().await;
+        sqlx::query("INSERT INTO background_tasks
+            (id, session_id, command, cwd, source, status, output_path, created_at, finished_at, timeout_sec)
+            VALUES ('mixed', 's', '', '.', 'agent_decided', 'lost', '', 1700000000, 1700000000500, 60),
+                   ('old', 's', '', '.', 'agent_decided', 'lost', '', 1700000000100, 1700000001, 60),
+                   ('running', 's', '', '.', 'agent_decided', 'running', '', 1700000002, NULL, 60)")
+            .execute(&pool).await.unwrap();
+        for _ in 0..2 {
+            ensure_schema(&pool).await.unwrap();
+            let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+                "SELECT created_at, finished_at FROM background_tasks ORDER BY id",
+            ).fetch_all(&pool).await.unwrap();
+            assert_eq!(rows, vec![
+                (1700000000000, Some(1700000000500)),
+                (1700000000100, Some(1700000001000)),
+                (1700000002000, None),
+            ]);
+        }
+    }
+
     #[tokio::test]
     async fn m304_background_timestamps_are_epoch_milliseconds() {
         let pool = memory_pool().await;
