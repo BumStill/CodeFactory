@@ -699,7 +699,9 @@ mod tests {
         assert!(outcome.reset, "无活执行者时必须允许重置：{:?}", outcome.reason);
         assert_eq!(outcome.settled_cancel_intents, 1);
         assert_eq!(outcome.retired_run_controls, 1);
-        assert_eq!(outcome.resulting_state, "waiting_user");
+        // No reply and no verified process exit: resetting transport must not
+        // manufacture a question or settle the pending first message.
+        assert_eq!(outcome.resulting_state, "running");
         assert_eq!(outcome.messages_before, 1);
         assert_eq!(outcome.messages_after, 1, "R9：重置绝不删除消息");
         let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_session_cancel_intents WHERE session_id='stuck'")
@@ -712,11 +714,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "completed");
-        // 重置后下一条消息不会再被残留状态挡住。
-        assert_eq!(super::super::thin_derive::derive_state(&db, "stuck").await.unwrap().state, SessionState::WaitingUser);
-        let settled = super::super::thin_state::load(&db, "stuck").await.unwrap().unwrap();
-        assert_eq!(settled.state, SessionState::WaitingUser);
-        assert!(settled.wake_source.is_none());
+        assert!(!live_run_control(&db, "stuck").await.unwrap());
+        let derived = super::super::thin_derive::derive_state(&db, "stuck").await.unwrap();
+        assert_eq!(derived.state, SessionState::Running);
+        assert!(derived.question.is_none());
+        let persisted = super::super::thin_state::load(&db, "stuck").await.unwrap().unwrap();
+        assert_eq!(persisted.state, SessionState::Running);
+        assert!(persisted.question.is_none());
+        assert!(persisted.wake_source.is_none());
+    }
+
+    #[tokio::test]
+    async fn m151_reset_ends_an_answered_session_with_stale_running_state() {
+        let db = fixture("answered").await;
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('reply','answered','assistant','已完成',200)")
+            .execute(&db)
+            .await
+            .unwrap();
+        super::super::thin_state::save(&db, "answered", &ThinState::running()).await.unwrap();
+
+        let outcome = reset_session_state(&db, "answered").await.unwrap();
+        assert!(outcome.reset);
+        assert_eq!(outcome.resulting_state, "ended");
+        assert_eq!(outcome.messages_before, 2);
+        assert_eq!(outcome.messages_after, 2);
+        let derived = super::super::thin_derive::derive_state(&db, "answered").await.unwrap();
+        assert_eq!(derived.state, SessionState::Ended);
+        assert!(derived.question.is_none());
     }
 
     /// R3：活着的回合不允许被重置。
