@@ -340,18 +340,21 @@ async fn touch_session_in_settlement(
 pub enum TurnOrigin {
     /// 人发起的消息。
     User,
+    /// An explicit message sent by the local orchestrator.
+    Orchestrator,
     /// 系统接续：只继续当前任务，不产生取代结算。
     SystemWake,
 }
 
 impl TurnOrigin {
     pub fn is_user(self) -> bool {
-        matches!(self, TurnOrigin::User)
+        matches!(self, TurnOrigin::User | TurnOrigin::Orchestrator)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             TurnOrigin::User => "user",
+            TurnOrigin::Orchestrator => "orchestrator",
             TurnOrigin::SystemWake => "system_wake",
         }
     }

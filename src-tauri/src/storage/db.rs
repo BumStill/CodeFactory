@@ -383,6 +383,7 @@ async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<(
     // could never reach.
     if startup {
         crate::agent::thin_state::ensure(pool).await?;
+        crate::commands::pm_runtime::migrate_local_router(pool).await?;
         if !migrated {
             // Old stores can fail SQLx checksum validation. Apply the retirement
             // once even on that compatibility path; never start the runtime if
