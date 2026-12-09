@@ -156,3 +156,7 @@ PR #1126 在 `thin_state::save` 里对所有 `state==Ended` 一律调用 `worker
 | `memory_save` | `memories` | `session_tasks` 统一会话摘要 | 缺用户明确来源时拒绝 |
 | skill 管理 | 用户 skills 配置树 | `user_skills` 文件树摘要 | 不可读取时 fail-closed |
 | 未知 native / MCP mutation | 未声明或外部状态 | 无 | 执行前拒绝，不放宽 |
+
+## PDH-1 修订
+
+依据用户 2026-12-08 的决定，PM1-R1 不再是「每个项目一个 PM」，而是「每台电脑的每个应用数据目录一个项目数字人」。同一台电脑上的多个仓库共享该会话和台账；Mac 和 Windows 不同步。仓库标识移到工作项，工作会话在该仓库内运行，权限不得高于设定上限。迁移保留旧会话和消息，仅合并未结束工作项。界面仍按 M300 的可用性门槛隐藏，直到 PDH-2 接入新入口。详见 [PDH-1](project-digital-human.md)。

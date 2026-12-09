@@ -3071,7 +3071,7 @@ async fn admit_persisted_chat_turn_with_origin(
         sqlx::query("INSERT OR IGNORE INTO thin_system_wake_roots(root_turn_id) VALUES (?)").bind(&root_turn_id).execute(&mut *tx).await?;
     }
     // A new user intent supersedes a previous workspace-recovery conclusion.
-    if matches!(origin, crate::agent::objective::TurnOrigin::User) {
+    if origin.is_user() {
         let already_delivered: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND root_turn_id=? AND status='delivered')")
             .bind(session_id).bind(&root_turn_id).fetch_one(&mut *tx).await?;
         if already_delivered {
@@ -3314,7 +3314,7 @@ async fn admit_persisted_chat_turn_with_origin(
     // cues in the same message; only a revocation or an explicit read-only
     // directive lowers it.
     // Recovery prompts can quote old constraints but cannot change user-owned authority.
-    let authority_text = if matches!(origin, crate::agent::objective::TurnOrigin::SystemWake) { "" } else { content };
+    let authority_text = if matches!(origin, crate::agent::objective::TurnOrigin::User) { content } else { "" };
     let (mut contract, delivery_update) = crate::agent::resolve_turn_delivery_authorization(
         previous_assistant.as_deref(),
         authority_text,
@@ -3474,7 +3474,7 @@ async fn admit_persisted_chat_turn_with_origin(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_session_state'",
     ).fetch_one(&mut *tx).await?;
     if fresh_user_message
-        && matches!(origin, crate::agent::objective::TurnOrigin::User | crate::agent::objective::TurnOrigin::SystemWake)
+        && (origin.is_user() || matches!(origin, crate::agent::objective::TurnOrigin::SystemWake))
         && control_status != "cancel_requested"
         && has_thin_state == 1
     {
@@ -3485,7 +3485,7 @@ async fn admit_persisted_chat_turn_with_origin(
         sqlx::query("UPDATE thin_session_state SET state='running',reason=NULL,waiting_for=NULL,wake_source=NULL,question=NULL,updated_at=? WHERE session_id=?")
             .bind(now).bind(session_id).execute(&mut *tx).await?;
     }
-    if matches!(origin, crate::agent::objective::TurnOrigin::User) {
+    if origin.is_user() {
         sqlx::query("UPDATE queued_dispatch_messages SET status='delivered', delivered_at=?, updated_at=?, failure_reason=NULL WHERE session_id=? AND root_turn_id=? AND content=? AND status IN ('queued','delivering')")
             .bind(now).bind(now).bind(session_id).bind(&root_turn_id).bind(content).execute(&mut *tx).await?;
     }
@@ -3657,9 +3657,15 @@ pub(crate) async fn deliver_queued_head(
     let state = app.state::<AppState>();
     let busy = state.chat_cancels.lock().await.contains_key(session_id);
     consume_queued_head(db, session_id, busy, |row| {
+        use crate::agent::objective::TurnOrigin;
+        let origin = if row.client_message_id.starts_with("pm-send:") {
+            TurnOrigin::Orchestrator
+        } else {
+            TurnOrigin::User
+        };
         Box::pin(send_message_with_origin(
             app.clone(), session_id.to_owned(), row.content, Some(row.root_turn_id),
-            crate::agent::objective::TurnOrigin::User, state, app.state::<Arc<McpManager>>(),
+            origin, state, app.state::<Arc<McpManager>>(),
         ))
     }).await
 }
