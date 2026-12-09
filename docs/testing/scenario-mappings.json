@@ -125,6 +125,7 @@
     { "pattern": "src-tauri/src/tools/wakeup.rs", "scenario_id": "HLT-004" },
     { "pattern": "src-tauri/src/agent/events.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/turn_view.rs", "scenario_id": "HLT-004" },
-    { "pattern": "src/lib/turnView.ts", "scenario_id": "UI-014" }
+    { "pattern": "src/lib/turnView.ts", "scenario_id": "UI-014" },
+    { "pattern": "src-tauri/src/storage/m327_legacy_questions.sql", "scenario_id": "HLT-004" }
   ]
 }
