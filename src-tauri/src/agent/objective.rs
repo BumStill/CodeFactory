@@ -5968,7 +5968,10 @@ impl ObjectiveStore {
         // failed. Without an applicable blocker, recover typed acceptance if
         // it is already durable; otherwise record a non-terminal wait. Do not
         // retry the same evidence-less closure or promote transcript prose.
-        if decision.failure_code.as_deref() == Some(COMPLETION_EVIDENCE_INCOMPLETE) {
+        // The delegated-task scheduler has its own settlement contract.
+        if decision.domain == RecoveryDomain::Chat
+            && decision.failure_code.as_deref() == Some(COMPLETION_EVIDENCE_INCOMPLETE)
+        {
             let current = self.get(&decision.objective_id).await?
                 .ok_or_else(|| anyhow!("objective not found"))?;
             let checks = self.latest_completion_gate_verdict(&current).await
