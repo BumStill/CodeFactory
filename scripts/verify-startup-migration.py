@@ -23,7 +23,7 @@ def require(condition, message):
 def seed(directory, broken):
     directory.mkdir()
     names = subprocess.check_output(['git', 'ls-tree', '--name-only', MIGRATIONS],
-                                    cwd=ROOT, text=True).splitlines()
+                                    cwd=ROOT, encoding='utf-8').splitlines()
     versions = []
     with sqlite3.connect(directory / 'codefactory.db') as db:
         db.execute('''CREATE TABLE _sqlx_migrations (
