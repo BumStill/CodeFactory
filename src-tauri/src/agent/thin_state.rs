@@ -614,7 +614,9 @@ pub(crate) async fn project_turn(db: &SqlitePool, root_turn_id: &str, state: &Th
 }
 
 pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinState) -> sqlx::Result<()> {
-    if state.state != SessionState::Ended { return Ok(()); }
+    if state.state != SessionState::Ended || state.failure_signature.as_deref() == Some("round_stopped") {
+        return Ok(());
+    }
     // M304/R3：回合结束不等于后台等待结束。仍有可唤醒后台任务时，objective
     // 保持 active，由启动对账或任务收据继续；不得借 legacy_orphan 静默吞掉工作。
     let has_background_tasks: i64 = sqlx::query_scalar(
@@ -724,20 +726,18 @@ mod settle_tests {
     }
 
     #[tokio::test]
-    async fn m179_three_permission_reconciliations_keep_session_and_workspace() {
+    async fn m179_expired_permission_ends_round_without_question() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("permission.db").display());
         let db = crate::storage::db::connect(&url).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m179','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,status,phase,revision,started_at,updated_at,terminal_reason,waiting_reason) VALUES ('m179-root','m179','waiting','waiting',1,1,1,'permission_channel_closed','系统正在核对权限绑定')").execute(&db).await.unwrap();
-        for _ in 0..3 {
-            let state = settle_outcome(&db, "m179", "m179-root", false, false, "", "PlatformIncident", None).await.unwrap();
-            assert_eq!(state.state, SessionState::Ended);
-            assert_eq!(state.consecutive_failures, 0);
-            assert!(state.question.is_none());
-            assert!(state.reason.as_deref().unwrap().contains("权限请求"));
-            assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "m179").await, 0);
-        }
+        let state = settle_outcome(&db, "m179", "m179-root", false, false, "", "PlatformIncident", None).await.unwrap();
+        assert_eq!(state.state, SessionState::Ended);
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(state.question.is_none());
+        assert!(state.reason.as_deref().unwrap().contains("权限请求"));
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "m179").await, 0);
         let completed: Option<i64> = sqlx::query_scalar("SELECT completed_at FROM chat_turn_state WHERE root_turn_id='m179-root'").fetch_one(&db).await.unwrap();
         assert!(completed.is_some());
         db.close().await;

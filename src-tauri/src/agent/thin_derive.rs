@@ -534,7 +534,7 @@ async fn continue_state_now(db: &SqlitePool, session: &str, at: i64, why: &str) 
 
 async fn continue_state_after(_db: &SqlitePool, _session: &str, _at: i64, why: &str, _fixed_delay: Option<i64>) -> sqlx::Result<Option<ThinState>> {
     let why: String = why.chars().take(200).collect();
-    Ok(Some(ThinState::ended(&why, "本会话记录")))
+    Ok(Some(ThinState::stopped(&why, "本会话记录与工作区改动")))
 }
 
 /// M278/R1：本会话里真实发生过的「审批被拒」——`permission_intents` 的 denied 行
@@ -1623,8 +1623,8 @@ mod tests {
         sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents(session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, tool_name TEXT, prompt_args_json TEXT);").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO permission_intents(session_id,tool_name,prompt_args_json,status,created_at,expires_at) VALUES ('derive','bash','{}','denied',150,1000)").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_ne!(state.state, SessionState::Ended, "a recorded denial must protect undelivered work");
-        assert_eq!(state.state, SessionState::WaitingUser);
+        assert_eq!(state.state, SessionState::Ended);
+        assert!(state.question.is_none());
         assert!(state.wake_source.is_none());
         assert!(state.reason.as_deref().is_some_and(|reason| reason.contains("审批被拒")));
     }
@@ -1667,8 +1667,8 @@ mod tests {
         sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents(session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, tool_name TEXT, prompt_args_json TEXT);").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO permission_intents(session_id,tool_name,prompt_args_json,status,created_at,expires_at) VALUES ('derive','deliver_changes','{}','denied',150,1000)").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_ne!(state.state, SessionState::Ended, "a recorded denial must not end undelivered work");
-        assert_eq!(state.state, SessionState::WaitingUser);
+        assert_eq!(state.state, SessionState::Ended);
+        assert!(state.question.is_none());
         assert!(state.wake_source.is_none());
         assert!(state.reason.as_deref().is_some_and(|reason| reason.contains("审批被拒")));
     }
@@ -2899,7 +2899,7 @@ mod tests {
         assert!(state.wake_source.is_none());
     }
 
-    /// M158/R3：真的等用户时，问题写成用户能回答的一句，且不含内部词。
+    /// An unverified external dependency must not become a question for the user.
     #[tokio::test]
     async fn m158_user_wait_question_uses_plain_wording() {
         let db = fixture().await;
@@ -2907,11 +2907,10 @@ mod tests {
             super::super::thin_state::WaitNeed::Unwatched { what: "客户的回复".into() }, ""))
             .await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
-        let question = state.question.clone().unwrap_or_default();
-        assert!(question.contains("客户的回复"), "{question}");
-        assert!(!has_internal_wording(&question), "内部词不得出现在问题里：{question}");
-        assert!(state.wake_source.is_none() || !has_internal_wording(&state.wake_source.clone().unwrap_or_default()));
+        assert_eq!(state.state, SessionState::Ended, "{state:?}");
+        assert!(state.question.is_none());
+        assert!(state.reason.as_deref().unwrap().contains("客户的回复"));
+        assert!(state.wake_source.is_none());
     }
 }
 
