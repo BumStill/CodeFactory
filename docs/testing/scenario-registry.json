@@ -401,7 +401,7 @@
       "category": "workspace_session",
       "priority": "P0",
       "source_kind": "product_contract",
-      "change_patterns": ["src/components/MessageList.tsx", "src/components/WelcomeScreen.tsx", "src/pages/Workspace/WorkspacePage.tsx"],
+      "change_patterns": ["src/components/MessageList.tsx", "src/components/WelcomeScreen.tsx", "src/pages/Workspace/WorkspacePage.tsx", "src/components/SessionSidebar.tsx"],
       "automated_by": ["workflow:New-session composer overlap headless gate", "path:src/components/MessageList.welcomeContainment.test.tsx"],
       "required_evidence": ["L0", "L3"],
       "gates": ["pull_request"]
