@@ -382,14 +382,10 @@ pub(crate) async fn resolve_route_plan(
     }
     let mut routes = resolution.candidates.into_iter();
     let Some(primary) = routes.next() else {
-        let detail = if resolution.excluded.is_empty() {
-            "没有配置任何模型端点".to_string()
-        } else {
-            resolution.excluded.join("；")
-        };
-        return Err(AppError::Other(format!(
-            "所有可用模型端点均不可用：{detail}。请在模型设置中完成登录或凭据配置；能力恢复后系统将自动续接当前目标。"
-        )));
+        return Err(AppError::Other(crate::agent::failover::ModelUnavailable {
+            resume_at_ms: None,
+            notice: "m329:没有可用模型端点；可在模型设置中配置端点或登录，保存后自动继续".into(),
+        }.encode()));
     };
     let mut plan = if policy == "auto" {
         RouteCandidatePlan::new_automatic(primary)
@@ -2271,7 +2267,9 @@ async fn settle_chat_objective_from_error(
                 .await.map_err(|error| AppError::Other(error.to_string()))?;
             crate::agent::thin_state::close_objective(db, objective_id, &thin)
                 .await.map_err(|error| AppError::Other(error.to_string()))?;
-            project_chat_objective(db, app, event_name, root_turn_id, &current).await?;
+            if thin.wake_source.as_deref() != Some("model-availability") {
+                project_chat_objective(db, app, event_name, root_turn_id, &current).await?;
+            }
             return Ok(current);
         }
     }
@@ -4361,21 +4359,30 @@ pub(crate) async fn resume_thin_running_session(
         "SELECT turn.root_turn_id, objective.id, objective.revision, turn.updated_at
          FROM chat_turn_state turn
          JOIN objectives objective ON objective.id=turn.objective_id
-         JOIN thin_restart_interruptions interruption
+         LEFT JOIN thin_restart_interruptions interruption
            ON interruption.root_turn_id=turn.root_turn_id AND interruption.session_id=turn.session_id
          WHERE turn.session_id=? AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL
            AND objective.status IN ('active','waiting_system')
+           AND CASE WHEN ? THEN EXISTS (SELECT 1 FROM model_availability_waits wait WHERE wait.session_id=turn.session_id)
+                    ELSE interruption.root_turn_id IS NOT NULL END
          ORDER BY turn.updated_at DESC LIMIT 1",
     )
     .bind(&session_id)
+    .bind(origin == crate::agent::thin_restart::ResumeOrigin::ModelAvailability)
     .fetch_optional(&db)
     .await?;
     let Some((root_turn_id, objective_id, objective_revision, last_progress_at)) = resumable else {
         // No exact interrupted root to resume. Leave the conversation unchanged.
         return Ok(());
     };
-    let Some(resume_key) = crate::agent::thin_restart::claim_restart(&db, &session_id, &root_turn_id).await? else {
-        return Ok(());
+    let model_resume = origin == crate::agent::thin_restart::ResumeOrigin::ModelAvailability;
+    let resume_key = if model_resume {
+        format!("model:{root_turn_id}")
+    } else {
+        let Some(key) = crate::agent::thin_restart::claim_restart(&db, &session_id, &root_turn_id).await? else {
+            return Ok(());
+        };
+        key
     };
     let original_content: Option<String> = sqlx::query_scalar(
         "SELECT content FROM messages WHERE id=? AND session_id=? AND role='user'",
@@ -4442,7 +4449,9 @@ pub(crate) async fn resume_thin_running_session(
     if resume_key.starts_with("tool:") {
         persist_resume_interrupt_notice(&db, &session_id, &resume_key).await?;
     }
-    push_thin_resume_prompt(&db, &session_id, &resume_key, interrupt_at, &mut history).await?;
+    if !model_resume {
+        push_thin_resume_prompt(&db, &session_id, &resume_key, interrupt_at, &mut history).await?;
+    }
 
     let requires_vision = history.iter().any(|message| {
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
@@ -4585,6 +4594,9 @@ pub(crate) async fn resume_thin_running_session(
                 None,
             )
             .await?,
+        ),
+        Err(error_text) if crate::agent::failover::ModelUnavailable::parse(&error_text).is_some() => Some(
+            settle_chat_objective_from_error(&db, &app, &event_name, &objective_id, objective_revision, &root_turn_id, false, &error_text, None).await?,
         ),
         Err(error_text) => {
             tracing::error!("thin restart agent loop error: {error_text}");

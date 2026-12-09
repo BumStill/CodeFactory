@@ -683,8 +683,9 @@ function AuthoritativeTurnStatus({ view }: { view: TurnView }) {
   return (
     <div data-testid="inline-turn-status" data-status-tone={waiting && view.actor === "user" ? "warning" : "progress"} role="status" className="mt-1.5 flex items-start gap-1.5 break-words text-caption text-gray-500">
       <Icon size={14} aria-hidden="true" className={waiting ? "shrink-0" : "shrink-0 animate-spin motion-reduce:animate-none"} />
-      <span>{waiting ? view.on : view.detail}
-        {waiting && <> · {view.actor === "user" ? "审批截止" : "截止"} {new Date(view.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</>}
+      <span>{waiting && view.kind === "model" ? `等模型 · ${view.on}` : waiting ? view.on : view.detail}
+        {waiting && view.kind === "model" && view.until != null && <> · 最早 {new Date(view.until).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 自动尝试继续</>}
+        {waiting && view.kind !== "model" && <> · {view.actor === "user" ? "审批截止" : "截止"} {new Date(view.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</>}
         <span aria-hidden="true" className="tabular-nums"> · 已 {formatElapsedClock(Math.max(0, nowMs - view.started_at))}</span>
       </span>
     </div>

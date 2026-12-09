@@ -4,7 +4,8 @@ import { invoke, onTurnViewChanged } from "./tauri";
 
 export type TurnView =
   | { status: "running"; detail: string; started_at: number }
-  | { status: "waiting"; on: string; actor: "system" | "user"; until: number; started_at: number }
+  | { status: "waiting"; kind?: undefined; on: string; actor: "system" | "user"; until: number; started_at: number }
+  | { status: "waiting"; kind: "model"; on: string; actor: "system" | "user"; until: number | null; started_at: number }
   | { status: "ended"; reason: string };
 
 export function useTurnView(sessionId: string | null): TurnView | null {

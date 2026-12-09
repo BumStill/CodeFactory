@@ -94,6 +94,15 @@ describe("inline active-turn status", () => {
     );
   });
 
+  it("shows model waits as a status, without inventing a deadline", () => {
+    render(<MessageList messages={[assistant({ content: "上次进度" })]} streaming={false} cwd={null}
+      turnView={{ status: "waiting", kind: "model", on: "DeepSeek 余额不足，充值后自动继续", actor: "user", until: null, started_at: NOW }} />);
+    const status = screen.getByTestId("inline-turn-status");
+    expect(status).toHaveTextContent("等模型");
+    expect(status).toHaveTextContent("DeepSeek 余额不足，充值后自动继续");
+    expect(status).not.toHaveTextContent(/审批截止|Invalid Date/);
+  });
+
   it("stays visible for a durable turn between stream segments", () => {
     render(
       <MessageList
