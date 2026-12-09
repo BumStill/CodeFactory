@@ -624,6 +624,8 @@ export function MessageList({
             key={msg.id}
             data-message-row={msg.id}
             data-message-flow={messageFlow}
+            data-message-role={msg.role}
+            data-message-final={msg.role === "assistant" && (msg.completionState == null || msg.completionState === "final") && Boolean(msg.content.trim())}
             className={spacing}
           >
             <MessageRow

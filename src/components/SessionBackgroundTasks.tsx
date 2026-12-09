@@ -3,16 +3,14 @@
 //
 // 只读展示 + 停止入口；唤醒和控制回路不写进消息流，也不产生聊天消息。
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Loader2, Square, Timer, X } from "lucide-react";
+import { Loader2, Square } from "lucide-react";
 
 import {
   BACKGROUND_STATUS_LABEL,
   backgroundSourceLabel,
-  cancelSessionWakeup,
   listSessionBackgroundActivity,
   SILENT_COMMAND_SEC,
   stopSessionBackgroundTask,
-  wakeupCadence,
   type SessionBackgroundActivity,
 } from "../lib/backgroundTasks";
 
@@ -31,18 +29,15 @@ interface Props {
   /** 验收页可注入合成数据；生产路径始终用真实命令。 */
   loadActivity?: typeof listSessionBackgroundActivity;
   stopTask?: typeof stopSessionBackgroundTask;
-  cancelWakeup?: typeof cancelSessionWakeup;
 }
 
 export function SessionBackgroundTasks({
   sessionId,
   loadActivity = listSessionBackgroundActivity,
   stopTask: stopTaskCommand = stopSessionBackgroundTask,
-  cancelWakeup: cancelWakeupCommand = cancelSessionWakeup,
 }: Props) {
   const [activity, setActivity] = useState<SessionBackgroundActivity>({
     tasks: [],
-    wakeups: [],
     commands: [],
   });
   const [expanded, setExpanded] = useState(false);
@@ -51,7 +46,7 @@ export function SessionBackgroundTasks({
 
   const refresh = useCallback(async () => {
     if (!sessionId) {
-      if (mounted.current) setActivity({ tasks: [], wakeups: [], commands: [] });
+      if (mounted.current) setActivity({ tasks: [], commands: [] });
       return;
     }
     try {
@@ -102,26 +97,14 @@ export function SessionBackgroundTasks({
     }
   };
 
-  const cancelWakeup = async (wakeupId: string) => {
-    if (!sessionId) return;
-    try {
-      await cancelWakeupCommand(sessionId, wakeupId);
-      await refresh();
-    } catch (cause) {
-      setError(String(cause));
-    }
-  };
-
   if (!sessionId) return null;
   // 没有进行中的任务/唤醒时不占位置：这个标记只在真有后台工作时出现。
-  if (running.length === 0 && activity.wakeups.length === 0 && silent.length === 0) return null;
+  if (running.length === 0 && silent.length === 0) return null;
 
   const liveCount = running.length;
   const label = liveCount > 0
     ? `${liveCount} 个后台任务进行中`
-    : silent.length > 0
-      ? `${silent.length} 个命令长时间无输出`
-      : `${activity.wakeups.length} 个定时唤醒待触发`;
+    : `${silent.length} 个命令长时间无输出`;
 
   return (
     <div className="relative">
@@ -205,33 +188,6 @@ export function SessionBackgroundTasks({
                       </button>
                     )}
                   </div>
-                </li>
-              ))}
-            </ul>
-          )}
-
-          {activity.wakeups.length > 0 && (
-            <ul className="mt-1 space-y-1 border-t border-border pt-1">
-              {activity.wakeups.map((wakeup) => (
-                <li key={wakeup.id} className="flex items-start gap-2 rounded-lg px-2 py-1.5">
-                  <Timer size={14} className="mt-0.5 shrink-0 text-text-tertiary" />
-                  <div className="min-w-0 flex-1">
-                    <p className="truncate text-note text-text-primary" title={wakeup.prompt}>
-                      {wakeup.prompt}
-                    </p>
-                    <p className="mt-0.5 text-caption text-text-tertiary">
-                      {backgroundSourceLabel(wakeup.source)} · {wakeupCadence(wakeup)}
-                      {wakeup.fire_count > 0 ? ` · 已触发 ${wakeup.fire_count} 次` : ""}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    aria-label={`取消定时唤醒 ${wakeup.prompt}`}
-                    onClick={() => void cancelWakeup(wakeup.id)}
-                    className="flex min-h-9 items-center gap-1 rounded-lg border border-border px-1.5 text-caption text-text-secondary hover:bg-surface-hover"
-                  >
-                    <X size={14} /> 取消
-                  </button>
                 </li>
               ))}
             </ul>
