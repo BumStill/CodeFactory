@@ -1447,15 +1447,10 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     if crate::session_executor_alive(session) == Some(true) {
         return Ok(ThinState::running());
     }
-    // M255: same-PR post-merge recovery is bounded before any source-repair
-    // or assistant-declared-unfinished branch can rearm a model round.
-    if let Some((reason, fires)) = merged_closeout_fact(db, session).await? {
-        if fires > 0 {
-            let result = if let Some(stored) = stored_closeout_reason(db, session).await? {
-                stored
-            } else if closeout_report(db, session).await?.is_some() {
-                format!("{reason}；收尾已完成，明细见本会话工具记录")
-            } else { reason };
+    // Only a persisted closeout result can settle this projection; retired
+    // schedule fire counts are not evidence of current work.
+    if !stale_scope {
+        if let Some(result) = stored_closeout_reason(db, session).await? {
             return Ok(ThinState::ended(&result, "本会话记录"));
         }
     }
@@ -1521,8 +1516,12 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         return Ok(ThinState::running());
     }
     let latest_user: Option<i64> = if has_table(db, "messages").await? {
-        sqlx::query_scalar("SELECT MAX(created_at) FROM messages WHERE session_id=? AND role='user'")
-            .bind(session).fetch_one(db).await?
+        let query = if has_table(db, "thin_system_wake_roots").await? {
+            "SELECT MAX(created_at) FROM messages m WHERE session_id=? AND role='user' AND NOT EXISTS (SELECT 1 FROM thin_system_wake_roots w WHERE w.root_turn_id=m.id)"
+        } else {
+            "SELECT MAX(created_at) FROM messages WHERE session_id=? AND role='user'"
+        };
+        sqlx::query_scalar(query).bind(session).fetch_one(db).await?
     } else { None };
     let cutoff = terminal.as_ref().map_or(0, |end| end.0);
     if latest_user.is_some_and(|time| time > cutoff) && terminal.is_some() {
@@ -1606,7 +1605,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn m255_merge_budget_counts_fires_not_rows_and_respects_new_work() {
+    async fn m255_retired_fire_counts_are_ignored_and_new_work_is_protected() {
         let db = fixture().await;
         ensure_external(&db).await.unwrap();
         ensure_wake_table(&db).await;
@@ -1616,7 +1615,7 @@ mod tests {
             crate::agent::retired_schedule_fixture::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,fire_count,created_at,last_fired_at) VALUES (?,'derive','synthetic','agent_decided',1,'done',?,1,?)")
                 .bind(id).bind(fires).bind(last).execute(&db).await.unwrap();
         }
-        assert_eq!(merged_closeout_fact(&db, "derive").await.unwrap(), Some(("PR #42 已合并".into(), 7)));
+        assert_eq!(merged_closeout_fact(&db, "derive").await.unwrap(), Some(("PR #42 已合并".into(), 0)));
         assert!(closeout_report(&db, "derive").await.unwrap().is_none());
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('report','derive','assistant','§8 收尾完成',201000)").execute(&db).await.unwrap();
         assert!(closeout_report(&db, "derive").await.unwrap().is_none(), "text alone is not tool evidence");
@@ -1893,7 +1892,7 @@ mod tests {
         assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::Ended);
         merged_settlement::settle_merged_sessions(&db).await.unwrap();
         let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE status='pending'").fetch_one(&db).await.unwrap();
-        assert_eq!(pending, 0);
+        assert_eq!(pending, 1, "legacy schedule rows are preserved for history");
         let after: (i64, i64, i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM messages),(SELECT COUNT(*) FROM objectives),(SELECT COUNT(*) FROM execution_workspaces)").fetch_one(&db).await.unwrap();
         assert_eq!(before, after);
         let turns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_turn_state").fetch_one(&db).await.unwrap();
@@ -2126,7 +2125,8 @@ mod tests {
         let db = fixture().await;
         sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY); INSERT INTO thin_system_wake_roots VALUES ('wake'); INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('old','derive','assistant','done',100),('wake','derive','user','定时唤醒 synthetic：resume\n节奏：一次性',200);").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingUser, "interrupted work stays visible: {state:?}");
+        assert_eq!(state.state, SessionState::Ended, "retired wake messages cannot reopen a completed turn: {state:?}");
+        assert!(state.question.is_none());
         assert_eq!(super::super::background_tasks::wake_source_cover(&db, "derive").await.pending_wakeups, 0);
     }
 
@@ -2135,16 +2135,16 @@ mod tests {
 
     /// R2：PR 已合并 → 立刻挂出收尾唤醒，而不是没有源的等待。
 
-    /// R2：活着的外部观测本身就是唤醒源；收尾入队之后再算账。
+    /// Legacy observations no longer provide wake coverage.
     #[tokio::test]
-    async fn m197_active_observation_counts_as_wake_source() {
+    async fn m197_active_observation_is_not_a_wake_source() {
         let db = fixture().await;
         ensure_external(&db).await.unwrap();
         sqlx::query("INSERT INTO thin_external_observations(session_id,pr_number,ceiling,observed_at,closeout_queued) VALUES ('derive',73,'ThroughMerge',0,0)")
             .execute(&db).await.unwrap();
         let live = super::super::background_tasks::wake_source_cover(&db, "derive").await;
-        assert_eq!(live.external_observations, 1, "{live:?}");
-        assert!(live.is_covered(), "{live:?}");
+        assert_eq!(live.external_observations, 0, "{live:?}");
+        assert!(!live.is_covered(), "{live:?}");
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',73,'ThroughMerge')")
             .execute(&db).await.unwrap();
         sqlx::query("UPDATE thin_external_observations SET completed_reason='PR #73 已合并', closeout_queued=1 WHERE session_id='derive'")
@@ -2157,13 +2157,13 @@ mod tests {
 
 
     #[tokio::test]
-    async fn m188_running_requires_executor_not_cached_or_durable_activity() {
+    async fn m188_read_allows_an_unanswered_input_before_executor_registration() {
         let db = fixture().await;
         super::super::thin_state::save(&db, "derive", &ThinState::running()).await.unwrap();
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m188-user','derive','user','synthetic task',100)").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_ne!(state.state, SessionState::Running, "without executor: {state:?}");
-        assert!(state.state != SessionState::WaitingUser || state.question.as_ref().is_some_and(|text| !text.is_empty()));
+        assert_eq!(state.state, SessionState::Running, "admission gap: {state:?}");
+        assert!(state.question.is_none());
     }
 
     #[tokio::test]
@@ -2598,7 +2598,7 @@ mod tests {
         assert!(state.wake_source.is_none());
     }
     #[tokio::test]
-    async fn future_wakes_and_unanswered_questions_follow_fact_precedence() {
+    async fn retired_wakes_do_not_override_real_unanswered_questions() {
         let db = fixture().await;
         crate::agent::retired_schedule_fixture::legacy_wake_raw!("{legacy_wake_row}(id,session_id,status,next_at,prompt,source,created_at)
             VALUES ('future','derive','pending',9223372036854775807,'synthetic wake','agent_decided',1);
@@ -2606,14 +2606,14 @@ mod tests {
             INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('question','derive','user','选择目录',100);
             INSERT INTO thin_wait_notes VALUES ('derive','question','等你确认目录',1);")
             .execute(&db).await.unwrap();
-        assert_eq!(derive_state(&db, "derive").await.unwrap().state, SessionState::WaitingWake);
+        assert_eq!(derive_state(&db, "derive").await.unwrap().state, SessionState::Running);
         sqlx::query("UPDATE wakeup_schedules SET next_at=1").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('ask-text','derive','assistant','请选择目录',150)")
             .execute(&db).await.unwrap();
         assert_eq!(derive_state(&db, "derive").await.unwrap().state, SessionState::WaitingUser);
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('answer','derive','user','使用 synthetic',200)")
             .execute(&db).await.unwrap();
-        assert_eq!(derive_state(&db, "derive").await.unwrap().state, SessionState::WaitingWake);
+        assert_eq!(derive_state(&db, "derive").await.unwrap().state, SessionState::Running);
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('final','derive','assistant','完成',300)")
             .execute(&db).await.unwrap();
         assert_eq!(derive_state(&db, "derive").await.unwrap().reason.as_deref(), Some("最终回答已完成"));
@@ -2645,18 +2645,16 @@ mod tests {
             let derived = derive_state(&db, "derive").await.unwrap();
             assert_eq!(
                 derived.state,
-                SessionState::WaitingUser,
+                SessionState::Running,
                 "{reason} 不得结束任务，也不得凭空补排唤醒（reason={:?}）",
                 derived.reason
             );
         }
     }
 
-    /// M148/R3：等 PR 的会话不得因为「回合被取代 / 最终回答已完成」而结束——那会让
-    /// M142 的系统 PR 监视停摆，PR 失败无人处理。这里用「已合并但 closeout 未入队」
-    /// 的观测：前面的 M142 分支不覆盖它，只有 unfinished_delivery 守卫能拦住。
+    /// An unsettled external observation cannot keep a completed turn waiting.
     #[tokio::test]
-    async fn unfinished_delivery_keeps_a_delivered_session_waiting() {
+    async fn unfinished_delivery_does_not_reopen_a_completed_turn() {
         let db = fixture().await;
         sqlx::raw_sql(
             "CREATE TABLE IF NOT EXISTS thin_external_observations(session_id TEXT PRIMARY KEY,pr_number INTEGER NOT NULL,ceiling TEXT NOT NULL,observed_at INTEGER NOT NULL DEFAULT 0,completed_reason TEXT,closeout_queued INTEGER NOT NULL DEFAULT 0,merged_at INTEGER);
@@ -2680,18 +2678,11 @@ mod tests {
             .unwrap();
 
         let derived = derive_state(&db, "derive").await.unwrap();
-        assert_eq!(
-            derived.state,
-            SessionState::WaitingWake,
-            "未关闭的 PR 必须让会话保持等待（reason={:?}）",
-            derived.reason
-        );
-        assert_eq!(
-            derived.wake_source.as_deref(),
-            Some("系统 PR 监视订阅：derive/PR#305")
-        );
+        assert_eq!(derived.state, SessionState::Ended, "{derived:?}");
+        assert!(derived.wake_source.is_none());
+        assert!(derived.question.is_none());
 
-        // 边界：closeout 已入队（PR 真正收口）后，同一个终态事实照旧结束会话。
+        // Historical observation changes cannot rearm the turn.
         sqlx::query("UPDATE thin_external_observations SET closeout_queued=1")
             .execute(&db)
             .await
@@ -2729,9 +2720,9 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::Ended);
         }
-        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new-user','derive','user','新任务',(SELECT updated_at+1 FROM thin_session_state WHERE session_id='derive'))")
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new-user','derive','user','新任务',300)")
             .execute(&db).await.unwrap();
-        assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::WaitingWake);
+        assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::Running);
     }
 
     #[tokio::test]
@@ -2743,7 +2734,8 @@ mod tests {
         let mut repaired_at = None;
         for _ in 0..3 {
             let derived = refresh(&db, "derive").await.unwrap();
-            assert_eq!(derived.state, SessionState::WaitingUser);
+            assert_eq!(derived.state, SessionState::Running);
+            assert!(derived.question.is_none());
             assert!(derived.wake_source.is_none());
             assert_eq!(*repaired_at.get_or_insert(derived.updated_at), derived.updated_at);
         }
@@ -2774,8 +2766,9 @@ mod tests {
             .execute(&db).await.unwrap();
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('wake','derive','user','定时唤醒 thin-closeout-synthetic：PR #776 已合并\n节奏：一次性 after_sec=60',200)")
             .execute(&db).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY); INSERT INTO thin_system_wake_roots VALUES ('wake');").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_ne!(state.state, SessionState::Running, "没有回合在跑就不能显示 running（{:?}）", state.reason);
+        assert_eq!(state.state, SessionState::Ended, "historical wake is not human input: {state:?}");
     }
 
 
@@ -3936,19 +3929,19 @@ pub(crate) mod merged_settlement {
             assert_eq!(state.state, crate::agent::thin_state::SessionState::Ended);
             assert!(state.question.is_none(), "不得写入问题");
             assert!(state.reason.unwrap().contains("未提交"));
-            // 结束后不得留下会起模型回合的唤醒。
+            // Retired rows are inert, even if the historical status is pending.
             let pending: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE status='pending'")
                     .fetch_one(&pool)
                     .await
                     .unwrap();
-            assert_eq!(pending, 0);
+            assert_eq!(pending, 1, "settlement preserves legacy schedule history");
             assert!(waiting_wake_without_wake_source(&pool).await.is_empty());
         }
 
-        /// R3: state write and wake cancellation are one transaction.
+        /// Settlement ignores retired schedules without rewriting history.
         #[tokio::test]
-        async fn r3_settlement_cancels_wakes_atomically() {
+        async fn r3_settlement_preserves_retired_schedule_history() {
             let dir = scratch_dir("atomic");
             let pool = seed_state(&dir).await;
             thin_state::save(
@@ -3966,7 +3959,7 @@ pub(crate) mod merged_settlement {
                 .execute(&pool).await.unwrap();
             assert_eq!(
                 waiting_wake_without_wake_source(&pool).await,
-                Vec::<String>::new()
+                vec!["sess-c".to_string()]
             );
 
             settle_ended_and_cancel(&pool, "sess-c", "PR 已合并，任务结束", "note")
@@ -3980,7 +3973,7 @@ pub(crate) mod merged_settlement {
             .fetch_one(&pool)
             .await
             .unwrap();
-            assert_eq!(pending, 0, "settlement must cancel its wake source");
+            assert_eq!(pending, 1, "settlement preserves legacy schedule history");
             assert!(waiting_wake_without_wake_source(&pool).await.is_empty());
         }
 
