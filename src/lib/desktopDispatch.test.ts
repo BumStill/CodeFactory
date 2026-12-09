@@ -49,6 +49,29 @@ function stubHandlers(): DispatchHandlers & { calls: string[] } {
   };
 }
 
+describe("PDH-1 machine-local dispatch", () => {
+  it.each([undefined, "C:/synthetic/legacy-repo"])("routes all three PM operations with legacy project %s", async (project) => {
+    const pmSend = vi.fn(async () => "receipt");
+    const pmStatus = vi.fn(async () => ({ items: [] }));
+    const pmListDecisions = vi.fn(async () => []);
+    const handlers = { ...stubHandlers(), pmSend, pmStatus, pmListDecisions };
+    const body = project === undefined ? {} : { project };
+    expect((await applyDispatchRequest(request("pm_send", { ...body, message: "Review the queue" }), handlers)).ok).toBe(true);
+    expect(pmSend.mock.calls).toEqual([[{ project, requestId: "req-1", message: "Review the queue" }]]);
+    expect((await applyDispatchRequest(request("pm_status", body), handlers)).ok).toBe(true);
+    expect(pmStatus.mock.calls).toEqual([[{ project }]]);
+    expect((await applyDispatchRequest(request("pm_list_decisions", body), handlers)).ok).toBe(true);
+    expect(pmListDecisions.mock.calls).toEqual([[{ project }]]);
+  });
+
+  it("rejects a malformed legacy project before calling the PM handler", async () => {
+    const pmSend = vi.fn(async () => "receipt");
+    const result = await applyDispatchRequest(request("pm_send", { project: 42, message: "Review the queue" }), { ...stubHandlers(), pmSend });
+    expect(result.ok).toBe(false);
+    expect(pmSend).not.toHaveBeenCalled();
+  });
+});
+
 describe("M137 release urgency", () => {
   it.each(["create_and_send", "send"])("%s forwards every supported urgency and rejects invalid values", async (operation) => {
     for (const release_urgency of ["immediate", "default", "hold"]) {

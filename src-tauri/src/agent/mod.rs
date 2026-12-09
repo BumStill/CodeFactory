@@ -1237,8 +1237,12 @@ impl AgentLoop {
                     .filter(|definition| !definition.function.name.starts_with("pm_"))
                     .collect()
             });
-        // Append MCP tools as additional tool definitions
-        let mcp_tools = self.mcp_manager.list_all_tools().await;
+        let router = crate::commands::pm_runtime::is_local_router(&self.db, &self.session_id).await.unwrap_or(true);
+        if router {
+            tool_defs.retain(|definition| crate::commands::pm_runtime::router_tool_allowed(&definition.function.name));
+        }
+        // Never let a Router execute an MCP tool, even when its name collides with a native read tool.
+        let mcp_tools = if router { Vec::new() } else { self.mcp_manager.list_all_tools().await };
         for mcp_tool in &mcp_tools {
             tool_defs.push(mcp_tool_to_definition(mcp_tool));
         }
@@ -1252,7 +1256,7 @@ impl AgentLoop {
         ) {
             tool_defs.retain(|definition| definition.function.name != "delegate_tasks");
         }
-        let supports_plan = supports_structured_plan(self.app.is_some(), self.anonymous);
+        let supports_plan = !router && supports_structured_plan(self.app.is_some(), self.anonymous);
         if !supports_plan {
             tool_defs.retain(|definition| definition.function.name != "update_plan");
         }
@@ -1310,23 +1314,22 @@ impl AgentLoop {
             }
         }
         first_request_latency::record("skills_memory", skills_memory_started);
-        let mut system_prompt = context_budget::assemble(
-            base_system_prompt(self.mode, &self.cwd),
-            blocks,
-            SYSTEM_PROMPT_BUDGET,
-        );
+        let base = if router { ROUTER_SYSTEM_PROMPT.to_string() } else { base_system_prompt(self.mode, &self.cwd) };
+        let mut system_prompt = context_budget::assemble(base, blocks, SYSTEM_PROMPT_BUDGET);
         first_request_latency::record("context_assembly", context_started);
         if supports_plan {
             system_prompt.push_str(STRUCTURED_EXECUTION_ROUTE_PROMPT);
         }
         // Model-aware reinforcement for post-approval Execute turns (no-op for
         // high-compliance models and all non-Execute turns).
-        system_prompt.push_str(compliance_booster(self.mode, &self.model_id));
+        if !router {
+            system_prompt.push_str(compliance_booster(self.mode, &self.model_id));
+        }
         // Delivery-chain readiness: surface a broken chain (e.g. missing
         // GitHub token) in the model's FIRST reply instead of letting it be
         // discovered when deliver_changes blocks after the work is done.
         let delivery_started = std::time::Instant::now();
-        {
+        if !router {
             let settings = self.settings.read().await;
             if let Some(note) = delivery::delivery_readiness_note(&self.cwd, &settings) {
                 system_prompt.push_str(&note);
@@ -2845,6 +2848,15 @@ fn render_system_prompt_at(
 /// Fixed agent contract plus the exact project root for this session. Keeping
 /// cwd in the non-evictable base prevents the model from guessing container
 /// conventions such as `/workspace` before its first tool call.
+const ROUTER_SYSTEM_PROMPT: &str = "你是这台电脑唯一的项目数字人。只读查证、分诊、安排工作、验收和汇报；不写文件、不改仓库、不交付，也不开通用子任务。要改东西请先立工作项，交给工作会话。\n\
+回复写法：\n\
+1. 先说结论：第一句说明好了没、要不要你管。\n\
+2. 一般 1–3 句；再多就把细节收进「看细节」。\n\
+3. 用人话，不露内部术语。\n\
+4. 一次只问一件事，说明选择的后果。\n\
+5. 不需要人操作时，明说「不用你做什么」。\n\
+6. 原因、证据和时间线都收进「看细节」。";
+
 fn base_system_prompt(mode: AgentMode, cwd: &Path) -> String {
     format!(
         "{}\n\n{}\n\n{}\n\n{SELF_RECOVERY_CONTRACT}\n# Repository-Owned Intent\n\
