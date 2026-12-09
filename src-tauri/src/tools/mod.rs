@@ -216,6 +216,7 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         view_image::definition(),
     ];
     definitions.extend(pm_runtime::definitions());
+    definitions.push(pm_runtime::observation_definition());
     definitions
 }
 
@@ -279,7 +280,7 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "read_xlsx" => xlsx::execute_read(args, ctx).await,
         "edit_xlsx" => xlsx::execute_edit(args, ctx).await,
         "delegate_tasks" => delegate_tasks::execute(args, ctx).await,
-        "pm_create_work_item" | "pm_update_work_item" | "pm_start_worker" | "pm_message_worker" | "pm_worker_status" | "pm_stop_worker" => pm_runtime::execute(name, args, ctx).await,
+        "pm_create_work_item" | "pm_update_work_item" | "pm_start_worker" | "pm_message_worker" | "pm_worker_status" | "pm_stop_worker" | "pm_observe" => pm_runtime::execute(name, args, ctx).await,
         "deliver_changes" => delivery::execute(args, ctx).await,
         "dispatch_parallel_tasks" => parallel::execute(args, ctx).await,
         "update_plan" => update_plan::execute(args, ctx).await,

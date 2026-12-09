@@ -105,9 +105,9 @@ export interface DispatchHandlers {
   stop: (input: { sessionId?: string }) => Promise<unknown>;
   listApprovals: () => Promise<DispatchApproval[]>;
   listQueuedMessages?: (input: { sessionId?: string }) => Promise<unknown>;
-  pmSend?: (input: { project: string; requestId: string; message: string }) => Promise<unknown>;
-  pmStatus?: (input: { project: string }) => Promise<unknown>;
-  pmListDecisions?: (input: { project: string }) => Promise<unknown>;
+  pmSend?: (input: { project?: string; requestId: string; message: string }) => Promise<unknown>;
+  pmStatus?: (input: { project?: string }) => Promise<unknown>;
+  pmListDecisions?: (input: { project?: string }) => Promise<unknown>;
   resolveApproval: (input: { approvalId: string; approve: boolean; note?: string }) => Promise<unknown>;
   /** CF-BLD-R4: the panel's one-click cleanup, reachable from the background. */
   /** CF-QUOTA-R2: same reads and persistence as Settings. */
@@ -282,18 +282,18 @@ export async function applyDispatchRequest(
       case "pm_send":
         if (!handlers.pmSend) return invalid("pm_send is not available");
         result = await handlers.pmSend({
-          project: requiredString(body.project, "project"),
+          project: optionalString(body.project, "project"),
           requestId: requiredString(body.request_id ?? event.request_id, "request_id"),
           message: requiredString(body.message, "message"),
         });
         break;
       case "pm_status":
         if (!handlers.pmStatus) return invalid("pm_status is not available");
-        result = await handlers.pmStatus({ project: requiredString(body.project, "project") });
+        result = await handlers.pmStatus({ project: optionalString(body.project, "project") });
         break;
       case "pm_list_decisions":
         if (!handlers.pmListDecisions) return invalid("pm_list_decisions is not available");
-        result = await handlers.pmListDecisions({ project: requiredString(body.project, "project") });
+        result = await handlers.pmListDecisions({ project: optionalString(body.project, "project") });
         break;
       case "list_approvals":
         result = await handlers.listApprovals();
