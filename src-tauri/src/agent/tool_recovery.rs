@@ -118,7 +118,7 @@ impl ToolRecoveryStore {
                     },
                 })
             }
-            "schedule_wakeup" | "wakeup_cancel" | "background_task_start"
+            "background_task_start"
             | "background_task_stop" | "memory_save" => {
                 let Some(session_id) = session_id else {
                     return Ok(None);
@@ -992,10 +992,6 @@ async fn session_system_state_digest(
     let mut records = Vec::new();
     for (table, query) in [
         (
-            "wakeup_schedules",
-            "SELECT id,status,COALESCE(prompt,''),COALESCE(next_at,0) FROM wakeup_schedules WHERE session_id=? ORDER BY id",
-        ),
-        (
             "background_tasks",
             "SELECT id,status,COALESCE(command,''),COALESCE(finished_at,created_at),COALESCE(wake_state,'none') FROM background_tasks WHERE session_id=? ORDER BY id",
         ),
@@ -1813,8 +1809,6 @@ mod tests {
             ("update_plan", serde_json::json!({})),
             ("delegate_tasks", serde_json::json!({})),
             ("dispatch_parallel_tasks", serde_json::json!({})),
-            ("schedule_wakeup", serde_json::json!({})),
-            ("wakeup_cancel", serde_json::json!({})),
             ("background_task_start", serde_json::json!({})),
             ("background_task_stop", serde_json::json!({})),
             ("memory_save", serde_json::json!({})),

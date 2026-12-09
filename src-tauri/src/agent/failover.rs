@@ -579,10 +579,9 @@ impl ModelUnavailable {
             .replace("已达订阅用量上限", "订阅额度已达上限（订阅用量上限）");
         Self {
             resume_at_ms: decision.earliest_ms.map(|at| at.saturating_add(250)),
-            notice: if decision.waitable {
-                format!("当前没有可用模型：{reasons}；系统自动重试/自愈，届时自动继续。")
-            } else {
-                format!("当前没有可用模型：{reasons}；系统自动重试/自愈，约 1 分钟后自动继续。")
+            notice: match decision.earliest_ms.and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis) {
+                Some(at) => format!("当前没有可用模型：{reasons}；预计 {} 恢复。本轮已结束。", at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M %Z")),
+                None => format!("当前没有可用模型：{reasons}；没有可确认的恢复时间。本轮已结束。"),
             },
         }
     }
@@ -605,14 +604,12 @@ impl ModelUnavailable {
             resume_cursor: Some(root.into()),
         })?;
         decision.failure_signature = None;
-        if self.resume_at_ms.is_none() {
-            decision.status = ObjectiveStatus::Failed;
-            decision.decision_type = DecisionType::FailedInternal;
-            decision.remediation_id = None;
-            decision.next_observation_at = None;
-            decision.recovery_owner = None;
-            decision.next_action_authorized = false;
-        }
+        decision.status = ObjectiveStatus::Failed;
+        decision.decision_type = DecisionType::FailedInternal;
+        decision.remediation_id = None;
+        decision.next_observation_at = None;
+        decision.recovery_owner = None;
+        decision.next_action_authorized = false;
         Ok(decision)
     }
 }
@@ -915,8 +912,8 @@ impl ActiveRouteState {
                 let unavailable = ModelUnavailable::from_decision(decision);
                 if let Some(events) = events {
                     events.emit(crate::openrouter::types::StreamEvent::TransportRetry {
-                        label: "等唤醒".into(), attempt: 0, max_attempts: 0,
-                        delay_ms: unavailable.resume_at_ms.map(|at| at.saturating_sub(now).max(0) as u64).unwrap_or(0),
+                        label: "模型不可用".into(), attempt: 0, max_attempts: 0,
+                        delay_ms: 0,
                         reason: unavailable.notice.clone(),
                     });
                 }
@@ -1856,12 +1853,13 @@ mod tests {
         let parsed = ModelUnavailable::parse(&error);
         ledger.clear(&primary.base_url);
         super::super::usage_windows::set_clock_override_ms(None);
-        let unavailable = parsed.expect("midturn availability must yield a durable wait");
+        let unavailable = parsed.expect("midturn exhaustion must report the available recovery estimate");
         assert_eq!(unavailable.resume_at_ms, Some(clock("18") + 250));
-        for label in ["DeepSeek", "凭据", "上限", "自动继续"] {
+        for label in ["DeepSeek", "凭据", "上限", "本轮已结束"] {
             assert!(unavailable.notice.contains(label), "{}", unavailable.notice);
         }
         assert!(!unavailable.notice.contains("AUTH_MISSING"));
+        assert!(!unavailable.notice.contains("自动继续"));
         assert_eq!(state.current().endpoint_name, "m178-gpt");
     }
 

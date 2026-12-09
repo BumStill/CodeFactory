@@ -787,7 +787,6 @@ async fn verify_cancelled(pool: &SqlitePool, expect_consumed: usize) -> anyhow::
 
 const LIVENESS_MIDTURN_SESSION: &str = "liveness-midturn-session";
 const LIVENESS_STREAMING_SESSION: &str = "liveness-streaming-session";
-const LIVENESS_DEAD_INSTANCE: &str = "liveness-process-that-died";
 const LIVENESS_RUN: &str = "liveness-midturn-run";
 const LIVENESS_ROOT_TURN: &str = "liveness-midturn-root";
 const LIVENESS_TOOL_MESSAGE: &str = "liveness-midturn-assistant";
@@ -825,6 +824,8 @@ async fn ensure_thin_session(
 async fn seed_liveness_sessions(pool: &SqlitePool) -> anyhow::Result<()> {
     let now = Utc::now().timestamp_millis();
     let stale = now - LIVENESS_STALE_AGE_MS;
+    // The parent reaps this worker before starting the restart verifier.
+    let owner = current_process_instance();
     ensure_thin_session(pool, LIVENESS_MIDTURN_SESSION, "Liveness mid-turn restart smoke").await?;
     ensure_thin_session(pool, LIVENESS_STREAMING_SESSION, "Liveness streaming restart smoke")
         .await?;
@@ -858,7 +859,7 @@ async fn seed_liveness_sessions(pool: &SqlitePool) -> anyhow::Result<()> {
          VALUES ('liveness-streaming-run', ?, 'liveness-streaming-root', 'active', ?, ?, ?)",
     )
     .bind(LIVENESS_STREAMING_SESSION)
-    .bind(LIVENESS_DEAD_INSTANCE)
+    .bind(&owner)
     .bind(stale)
     .bind(stale)
     .execute(pool)
@@ -914,7 +915,7 @@ async fn seed_liveness_sessions(pool: &SqlitePool) -> anyhow::Result<()> {
     .bind(LIVENESS_RUN)
     .bind(LIVENESS_MIDTURN_SESSION)
     .bind(LIVENESS_ROOT_TURN)
-    .bind(LIVENESS_DEAD_INSTANCE)
+    .bind(&owner)
     .bind(stale)
     .bind(stale)
     .execute(pool)

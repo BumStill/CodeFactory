@@ -305,9 +305,13 @@ async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<(
     // We ignore the result on a checksum/version mismatch so that the
     // ensure_schema pass below can still run; the row-level damage from
     // a half-applied migration is what we're working around here.
-    if let Err(e) = sqlx::migrate!("./migrations").run(pool).await {
-        tracing::warn!("sqlx::migrate reported {e}; falling back to idempotent ensure_schema");
-    }
+    let migrated = match sqlx::migrate!("./migrations").run(pool).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("sqlx::migrate reported {e}; falling back to idempotent ensure_schema");
+            false
+        }
+    };
 
     // Idempotent schema sync — see ensure_schema doc-comment for the why.
     ensure_schema_inner(pool, startup).await.map_err(|error| crate::errors::AppError::Other(
@@ -330,23 +334,28 @@ async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<(
     // including the four the previous single-shot `PRAGMA foreign_keys = ON`
     // could never reach.
     if startup {
-        crate::agent::background_tasks::ensure_wake_schema(pool).await?;
         crate::agent::thin_state::ensure(pool).await?;
-        let mut tx = begin_write(pool).await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS wake_migration_receipts(version INTEGER PRIMARY KEY)").execute(&mut *tx).await?;
-        let first = sqlx::query("INSERT OR IGNORE INTO wake_migration_receipts VALUES (30)").execute(&mut *tx).await?.rows_affected() == 1;
-        if first {
-            // Each statement uses a concrete SQLite query. Keeping RawSql out of
-            // the startup future avoids its higher-ranked Executor bound when
-            // the desktop recovery worker is spawned on Tokio.
-            // This migration contains only top-level statements (no triggers).
-            for statement in include_str!("single_wake_upgrade.sql").split_terminator(';') {
-                if !statement.trim().is_empty() {
-                    sqlx::query(statement).execute(&mut *tx).await?;
+        if !migrated {
+            // Old stores can fail SQLx checksum validation. Apply the retirement
+            // once even on that compatibility path; never start the runtime if
+            // outstanding schedules could not be retired.
+            let mut tx = begin_write(pool).await?;
+            sqlx::query("CREATE TABLE IF NOT EXISTS wake_migration_receipts(version INTEGER PRIMARY KEY)")
+                .execute(&mut *tx).await?;
+            if sqlx::query("INSERT OR IGNORE INTO wake_migration_receipts VALUES (326)")
+                .execute(&mut *tx).await?.rows_affected() == 1
+            {
+                for migration in [
+                    include_str!("../../migrations/0029_objective_continuation_wake_schema.sql"),
+                    include_str!("../../migrations/0030_retire_scheduled_wakeups.sql"),
+                ] {
+                    for statement in migration.split_terminator(';').filter(|sql| !sql.trim().is_empty()) {
+                        sqlx::query(statement).execute(&mut *tx).await?;
+                    }
                 }
             }
+            tx.commit().await?;
         }
-        tx.commit().await?;
     }
     Ok(())
 }
@@ -1941,6 +1950,22 @@ fn sidecar_path(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn m326_upgrade_retires_pending_schedules_without_erasing_history() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0029_objective_continuation_wake_schema.sql"))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('pending','fixture','reminder','user_requested',5,'pending',1),('done','fixture','old','agent_decided',5,'done',1)")
+            .execute(&pool).await.unwrap();
+        let retirement = include_str!("../../migrations/0030_retire_scheduled_wakeups.sql");
+        for _ in 0..2 {
+            sqlx::raw_sql(retirement).execute(&pool).await.unwrap();
+            let rows: Vec<(String, String)> = sqlx::query_as("SELECT id,status FROM wakeup_schedules ORDER BY id")
+                .fetch_all(&pool).await.unwrap();
+            assert_eq!(rows, vec![("done".into(), "done".into()), ("pending".into(), "cancelled".into())]);
+        }
+    }
+
     #[tokio::test]
     async fn m306b_reopens_released_0028_and_applies_continuation_schema() {
         use std::borrow::Cow;

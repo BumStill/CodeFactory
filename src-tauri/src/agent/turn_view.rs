@@ -101,30 +101,10 @@ pub(crate) async fn read(db: &SqlitePool, session: &str) -> sqlx::Result<TurnVie
     let thin = thin_state::load(db, session).await?;
     let fallback = match thin {
         Some(thin) if thin.state == SessionState::WaitingWake => {
-            let deadline: Option<i64> = sqlx::query_scalar("SELECT MIN(next_at * 1000) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND next_at * 1000 > ?")
-                .bind(session).bind(now()).fetch_one(db).await?;
-            let has_external: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pragma_table_info('thin_external_observations') WHERE name='next_check_at')")
-                .fetch_one(db).await?;
-            if has_external {
-                if let Some((pr, until)) = sqlx::query_as::<_, (i64, i64)>("SELECT pr_number,next_check_at FROM thin_external_observations WHERE session_id=? AND completed_reason IS NULL AND next_check_at > ?")
-                    .bind(session).bind(now()).fetch_optional(db).await? {
-                    let what = thin.waiting_for.as_deref().unwrap_or("交付结果");
-                    if let Some(view) = TurnView::waiting(format!("等 PR #{pr}：{what}"), Actor::System, until, thin.updated_at.min(now())) {
-                        return Ok(view);
-                    }
-                }
-            }
-            let reason = thin.reason.or(thin.waiting_for);
-            match (reason, deadline) {
-                (Some(on), Some(until)) if until > now() => {
-                    TurnView::waiting(on.clone(), Actor::System, until, thin.updated_at)
-                        .unwrap_or_else(|| TurnView::ended(on))
-                }
-                (reason, _) => TurnView::ended(format!("本轮执行已停：{}；当前没有可确认的恢复时间，已保留会话记录", reason.as_deref().unwrap_or("没有可执行的等待来源"))),
-            }
+            TurnView::ended(thin.reason.or(thin.waiting_for).unwrap_or_default())
         }
         Some(thin) if thin.state == SessionState::Running => {
-            TurnView::ended("上一次执行已中断，当前无运行中的执行；已保留会话记录")
+            TurnView::ended("")
         }
         Some(thin) => TurnView::ended(thin.question.or(thin.reason).unwrap_or_default()),
         None => TurnView::ended(""),
@@ -178,7 +158,7 @@ mod tests {
         super::super::thin_state::ensure(&db).await.unwrap();
         sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,updated_at) VALUES ('ended','ended','任务已结束',1), ('crashed','running',NULL,1)").execute(&db).await.unwrap();
         assert_eq!(read(&db, "ended").await.unwrap(), TurnView::ended("任务已结束"));
-        assert!(matches!(read(&db, "crashed").await.unwrap(), TurnView::Ended { reason } if reason.contains("已中断")));
+        assert_eq!(read(&db, "crashed").await.unwrap(), TurnView::ended(""), "an unverified owner string cannot prove interruption");
         assert_eq!(reconcile_legacy_projections(&db).await.unwrap(), (2, 0));
         assert_eq!(reconcile_legacy_projections(&db).await.unwrap(), (0, 0));
         let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM chat_turn_state ORDER BY root_turn_id").fetch_all(&db).await.unwrap();

@@ -5284,7 +5284,6 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         let (pool, objective) = durable_foreground_fixture("m252-success").await;
         let session = objective.session_id.clone().unwrap();
         super::super::usage_windows::model_wait::record(&pool, &session, "过期用量上限", Some(i64::MAX)).await.unwrap();
-        super::super::background_tasks::persist_model_wakeup(&pool, &session, objective.root_turn_id.as_deref().unwrap(), chrono::Utc::now().timestamp_millis() + 600_000, "过期用量上限").await.unwrap();
         let (url, hits) = serve_responses(vec![OPENAI_OK]);
         let transport = RoutedDesktopModelTransport {
             http: test_client(),
@@ -5303,9 +5302,6 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         transport.complete(&[], &[], &RoundOptions::default()).await.unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(super::super::usage_windows::model_wait::load(&pool, &session).await.unwrap().is_none());
-        let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%'")
-            .bind(&session).fetch_one(&pool).await.unwrap();
-        assert_eq!(pending, 0);
     }
 
     #[tokio::test]

@@ -5425,7 +5425,7 @@ mod tests {
         ).await.unwrap();
         assert_eq!(output.status, ToolExecutionStatus::Waiting);
         assert_eq!(output.metadata.unwrap()["resume_at"], 381);
-        assert!(crate::agent::background_tasks::list_wakeups(&db, "synthetic-midflight").await.unwrap().is_empty());
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "synthetic-midflight").await, 0);
     }
 
     #[tokio::test]
@@ -5439,7 +5439,7 @@ mod tests {
             let output = wait_for_github_quota(&ctx, now, 381).await.unwrap();
             assert_eq!(output.status, ToolExecutionStatus::Waiting);
         }
-        assert!(crate::agent::background_tasks::list_wakeups(&db, "synthetic-quota").await.unwrap().is_empty());
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "synthetic-quota").await, 0);
     }
 
     #[tokio::test]

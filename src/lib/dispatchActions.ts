@@ -69,7 +69,7 @@ export interface DispatchDeliveryReceipt {
 
 export interface DispatchSendResult {
   session_id: string;
-  status?: "started" | "queued_waiting_model";
+  status?: "started";
   next_at?: number | null;
   delivery: DispatchDeliveryReceipt;
 }
@@ -77,16 +77,14 @@ export interface DispatchSendResult {
 export interface DurableDispatchReceipt {
   session_id: string;
   root_turn_id: string;
-  status: "started" | "queued_waiting_model";
+  status: "started";
   next_at: number | null;
   turn_exists: boolean;
 }
 
 export function receiptResult(receipt: DurableDispatchReceipt): DispatchSendResult {
   return { session_id: receipt.session_id, status: receipt.status, next_at: receipt.next_at,
-    delivery: receipt.status === "queued_waiting_model"
-      ? { status: "queued", ahead: "model_availability", note: "已持久化，系统自动重试/自愈：模型可用后继续" }
-      : { status: "delivered", into: "new_turn" } };
+    delivery: { status: "delivered", into: "new_turn" } };
 }
 
 export interface DispatchStatusResult {
