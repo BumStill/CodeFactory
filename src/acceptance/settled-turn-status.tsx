@@ -12,9 +12,10 @@ import type { UIMessage } from "../stores/chatEvents";
 const params = new URLSearchParams(location.search);
 document.documentElement.dataset.theme = params.get("theme") === "light" ? "light" : "dark";
 const now = Date.now();
-const modelCase = params.get("case") === "model";
-const modelWait: TurnView = { status: "waiting", kind: "model", actor: "system", until: now + 3_600_000, started_at: now - 120_000,
-  on: "ChatGPT 订阅用量已达上限；DeepSeek 余额不足，充值后自动继续；OpenAI 今日预算已用完；OpenRouter 缺少可用凭据" };
+const modelCase = params.get("case")?.startsWith("model") ?? false;
+const modelNoReset = params.get("case") === "model-no-reset";
+const modelWait: TurnView = { status: "waiting", kind: "model", actor: modelNoReset ? "user" : "system", until: modelNoReset ? null : now + 3_600_000, started_at: now - 120_000,
+  on: modelNoReset ? "DeepSeek 余额不足，充值后自动继续；OpenRouter 缺少可用凭据，配置后自动继续" : "ChatGPT 订阅用量已达上限；DeepSeek 余额不足，充值后自动继续；OpenAI 今日预算已用完；OpenRouter 缺少可用凭据" };
 mockIPC((cmd) => cmd === "turn_view" ? modelWait : null, { shouldMockEvents: true });
 if (modelCase) useChatStore.setState({ loadSessions: async () => useChatStore.getState().sessions, sessions: [{ id: "synthetic", title: "模型等待合成会话", cwd: "/synthetic", model_id: "synthetic", created_at: now, updated_at: now, total_input_tokens: 0, total_output_tokens: 0 }] });
 const activity = (kind: string, rootTurnId: string): NonNullable<UIMessage["turnActivity"]> => ({
