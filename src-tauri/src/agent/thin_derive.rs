@@ -453,10 +453,8 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
         return Ok(());
     }
     let fired = self_continue_fires(db, session).await?;
-    let question = format!("目前无法自动确认「{what}」的结果。请告诉我该换个做法继续，还是先结束？");
-    super::thin_state::ask_user(db, session, &question).await?;
-    audit_wait_guard(db, session, "asked_user", &what, fired).await;
-    tracing::warn!(session, attempts = fired, "waiting_wake source gone; asked the user");
+    super::thin_state::end_with_reason(db, session, &format!("无法核验「{what}」的结果，监视来源已失效（已自动续接 {fired} 次）")).await?;
+    audit_wait_guard(db, session, "ended_no_source", &what, fired).await;
     Ok(())
 }
 
@@ -464,7 +462,7 @@ async fn repair_waiting_wake_source(db: &SqlitePool, session: &str) -> sqlx::Res
 const MAX_SELF_CONTINUE: i64 = 2;
 
 async fn arm_durable_wake(db: &SqlitePool, session: &str, _prefix: &str, _prompt: &str) -> sqlx::Result<()> {
-    super::thin_state::ask_user(db, session, "本地数据库暂时无法完成这一步，已保留执行记录。请告诉我是否稍后继续。 ").await?;
+    super::thin_state::end_with_reason(db, session, "本地数据库暂时无法完成这一步，已保留执行记录").await?;
     Ok(())
 }
 
@@ -816,17 +814,8 @@ pub(crate) async fn unfinished_session_state(db: &SqlitePool, session: &str, rea
     Ok(work_handoff(reason))
 }
 
-pub(crate) const WORK_HANDOFF_PREFIX: &str = "任务还不能结束：";
-
 pub(crate) fn work_handoff(reason: &str) -> ThinState {
-    let question = format!("{WORK_HANDOFF_PREFIX}{reason}。需要你决定下一步。");
-    ThinState {
-        state: SessionState::WaitingUser,
-        reason: Some(question.clone()),
-        question: Some(question),
-        waiting_for: Some(reason.into()),
-        ..ThinState::running()
-    }
+    ThinState::stopped(reason, "本会话记录与工作区改动")
 }
 
 /// M226/R1：判断「这条 PR 事实属于当前这一单吗」。会话里存在比 PR 合并时间更新的
@@ -933,14 +922,9 @@ async fn continue_state_now(db: &SqlitePool, session: &str, at: i64, why: &str) 
     continue_state_after(db, session, at, why, Some(0)).await
 }
 
-async fn continue_state_after(db: &SqlitePool, session: &str, at: i64, why: &str, fixed_delay: Option<i64>) -> sqlx::Result<Option<ThinState>> {
+async fn continue_state_after(_db: &SqlitePool, _session: &str, _at: i64, why: &str, _fixed_delay: Option<i64>) -> sqlx::Result<Option<ThinState>> {
     let why: String = why.chars().take(200).collect();
-    Ok(Some(ThinState {
-        state: SessionState::WaitingUser,
-        question: Some("任务还没有完成。请告诉我接下来要怎么做。".into()),
-        reason: Some(why),
-        ..ThinState::running()
-    }))
+    Ok(Some(ThinState::ended(&why, "本会话记录")))
 }
 
 /// M278/R1：本会话里真实发生过的「审批被拒」——`permission_intents` 的 denied 行
@@ -1823,8 +1807,7 @@ pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     } else {
         tx.rollback().await?;
         let what = state.waiting_for.as_deref().unwrap_or("原任务");
-        super::thin_state::ask_user(db, session, &format!("目前无法自动继续处理「{what}」。请告诉我接下来要怎么做。")).await?;
-        return Ok(super::thin_state::load(db, session).await?.unwrap());
+        return super::thin_state::end_with_reason(db, session, &format!("无法继续处理「{what}」，没有可用的执行或监视来源")).await;
     });
     sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,reason,updated_at) VALUES (?,'waiting_wake',?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET state='waiting_wake',waiting_for=excluded.waiting_for,wake_source=excluded.wake_source,reason=excluded.reason,updated_at=excluded.updated_at")
         .bind(session).bind(&state.waiting_for).bind(&state.wake_source).bind(&state.reason).bind(state.updated_at).execute(&mut *tx).await?;
@@ -1920,8 +1903,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         if merged_closeout_fact(db, session).await?.is_none() && has_table(db, "messages").await? && has_table(db, "thin_wake_streak").await? {
             let newer_user: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE session_id=? AND role='user' AND created_at>? AND id NOT IN(SELECT root_turn_id FROM thin_system_wake_roots))")
                 .bind(session).bind(wait.updated_at).fetch_one(db).await?;
-            if !newer_user && (wait.question.as_deref().is_some_and(|q| q.starts_with("自动继续连续 3 次没有产生进展"))
-                || (wait.question.is_some() && super::background_tasks::final_user_request(db, session).await? == wait.question)) {
+            if !newer_user && wait.question.is_some() && super::background_tasks::final_user_request(db, session).await?.as_ref().map(|q| q.text()) == wait.question.as_deref() {
                 return Ok(wait);
             }
         }
@@ -2194,12 +2176,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
                 .waiting_for
                 .clone()
                 .unwrap_or_else(|| "下一步".to_string());
-            return Ok(ThinState {
-                state: SessionState::WaitingUser,
-                waiting_for: Some(what.clone()),
-                question: Some(format!("还在等「{what}」。要我继续等，还是先结束这个任务？")),
-                ..ThinState::running()
-            });
+            return Ok(ThinState::ended(&format!("无法核验「{what}」的结果，没有仍在运行的监视"), "本会话记录"));
         }
         // M151/R2：缓存说 running，但这里已经没有任何活着的执行者。回合结束会
         // 注销执行者，进程重启/崩溃也会让执行者消失；此时把 running 原样返回，
@@ -4461,6 +4438,7 @@ pub(crate) mod merged_settlement {
     }
 
     /// M186/R3：问用户与取消唤醒同样原子，问题落定后不留陈旧唤醒。
+    #[cfg(test)]
     pub(crate) async fn ask_user_and_cancel(
         db: &SqlitePool,
         session_id: &str,
@@ -5952,7 +5930,7 @@ pub(crate) mod merged_settlement {
     }
 }
 pub(crate) use merged_settlement::{
-    ask_user_and_cancel, safety_tick, settle_ended_and_cancel, settle_merged_sessions,
+    safety_tick, settle_ended_and_cancel, settle_merged_sessions,
     waiting_wake_without_wake_source,
 };
 

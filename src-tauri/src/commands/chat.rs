@@ -2109,28 +2109,7 @@ async fn apply_chat_objective_outcome(
         && crate::agent::background_tasks::wake_source_cover(
             db, current.session_id.as_deref().unwrap_or_default(),
         ).await.is_covered();
-    let unwatched = if thin && !thin_waiting {
-        crate::agent::thin::unwatched_wait(db, current.session_id.as_deref().unwrap_or_default())
-            .await
-            // R5：外部事项（PR/CI/发版/部署）是模型自己能监视的对象，挂监视的提示
-            // 发生在工具结果层面；不能再用一条「需要你决定」的决策行去问用户。
-            .filter(|what| !crate::agent::thin::is_external_object(what))
-    } else { None };
-    let decision = if let Some(waiting_for) = unwatched.filter(|_| outcome.stop_reason == codefactory_agent_loop::run::StopReason::Finished) {
-        let prompt = format!("需要你决定是否继续等待 {waiting_for}；目前没有唤醒源。请决定继续等待并挂监视，或结束等待。");
-        let mut decision = crate::agent::objective::DecisionRouter::route(
-            &current,
-            crate::agent::objective::RouteSignal::CoreInputRequired {
-                domain: crate::agent::objective::RecoveryDomain::Chat,
-                request_key: format!("thin-wait:{root_turn_id}"),
-                missing_inputs: vec![prompt.clone()],
-                attempted_routes: vec!["已提示挂监视，但尚无可用唤醒源".into()],
-                resume_cursor: current.root_turn_id.clone(),
-            },
-        ).map_err(|error| AppError::Other(error.to_string()))?;
-        if let Some(attention) = decision.attention_request.as_mut() { attention.prompt = prompt; }
-        Ok(decision)
-    } else if thin_waiting {
+    let decision = if thin_waiting {
         crate::agent::objective::DecisionRouter::route(
             &current,
             crate::agent::objective::RouteSignal::TechnicalFailure {
@@ -2685,7 +2664,7 @@ async fn converge_aborted_chat_setup(
             let thin = if let Some(retry) = retry {
                 crate::agent::thin_state::settle_error(pool, session_id, &root_turn_id, &retry).await?
             } else {
-                crate::agent::thin_state::ask_user(pool, session_id,
+                crate::agent::thin_state::end_with_reason(pool, session_id,
                     &format!("任务未能启动：{}。用户消息已保留在本会话。", reason)).await?
             };
             crate::agent::thin_state::project_turn(pool, &root_turn_id, &thin).await?;
@@ -4423,12 +4402,10 @@ pub(crate) async fn resume_thin_running_session(
     .fetch_optional(&db)
     .await?;
     let Some((root_turn_id, objective_id, objective_revision, last_progress_at)) = resumable else {
-        // Nothing persisted to continue: a `running` row with no turn would sit
-        // there forever, so the session must ask instead.
-        crate::agent::thin_state::ask_user(
+        crate::agent::thin_state::end_with_reason(
             &db,
             &session_id,
-            "应用重启后发现这个会话停在运行中，但找不到可续跑的回合。要我继续吗？",
+            "应用重启后未找到可续跑的回合，原消息和执行记录仍在本会话",
         )
         .await
         .map_err(|error| AppError::Other(error.to_string()))?;

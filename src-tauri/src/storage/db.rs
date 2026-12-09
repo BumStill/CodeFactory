@@ -1942,6 +1942,39 @@ fn sidecar_path(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     #[tokio::test]
+    async fn m327_legacy_question_cleanup_is_selective_and_idempotent() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0024_thin_session_state.sql"))
+            .execute(&pool).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE permission_intents(session_id TEXT, status TEXT);
+                       CREATE TABLE messages(session_id TEXT, role TEXT, content TEXT);")
+            .execute(&pool).await.unwrap();
+        let legacy = "任务还不能结束：上一条回复还有工作没有做完。需要你决定下一步。";
+        let model = "目标目录是哪一个？";
+        for (session, question) in [("legacy", legacy), ("quoted", legacy), ("approval", legacy), ("model", model)] {
+            sqlx::query("INSERT INTO thin_session_state(session_id,state,question,updated_at) VALUES (?,'waiting_user',?,1)")
+                .bind(session).bind(question).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO messages VALUES ('quoted','assistant',?)")
+            .bind(legacy).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO permission_intents VALUES ('approval','pending')")
+            .execute(&pool).await.unwrap();
+
+        let cleanup = include_str!("m327_legacy_questions.sql");
+        assert_eq!(sqlx::query(cleanup).execute(&pool).await.unwrap().rows_affected(), 1);
+        let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT session_id,state,question FROM thin_session_state ORDER BY session_id",
+        ).fetch_all(&pool).await.unwrap();
+        assert_eq!(rows, vec![
+            ("approval".into(), "waiting_user".into(), Some(legacy.into())),
+            ("legacy".into(), "ended".into(), None),
+            ("model".into(), "waiting_user".into(), Some(model.into())),
+            ("quoted".into(), "waiting_user".into(), Some(legacy.into())),
+        ]);
+        assert_eq!(sqlx::query(cleanup).execute(&pool).await.unwrap().rows_affected(), 0);
+    }
+
+    #[tokio::test]
     async fn m306b_reopens_released_0028_and_applies_continuation_schema() {
         use std::borrow::Cow;
         let dir = tempfile::tempdir().unwrap();

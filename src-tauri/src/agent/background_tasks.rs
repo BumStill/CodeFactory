@@ -1302,8 +1302,8 @@ async fn preserve_cancelled_wait(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, s
     let Some(what) = waiting else { return Ok(()); };
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending'").bind(session).fetch_one(&mut **tx).await?;
     if pending > 0 { return Ok(()); }
-    sqlx::query("UPDATE thin_session_state SET state='waiting_user',waiting_for=NULL,wake_source=NULL,question=?,updated_at=? WHERE session_id=? AND state='waiting_wake'")
-        .bind(format!("「{what}」的提醒已取消。请告诉我是否继续处理。"))
+    sqlx::query("UPDATE thin_session_state SET state='ended',waiting_for=NULL,wake_source=NULL,question=NULL,reason=?,outcome_location='本会话记录',updated_at=? WHERE session_id=? AND state='waiting_wake'")
+        .bind(format!("「{what}」的提醒已取消，执行记录保留在本会话。"))
         .bind(now_secs()*1000).bind(session).execute(&mut **tx).await?;
     Ok(())
 }
@@ -1474,9 +1474,8 @@ async fn wait_after_wake_cancellation(tx: &mut sqlx::Transaction<'_, sqlx::Sqlit
         if exists && sqlx::query_scalar::<_, bool>(&format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE session_id=? AND ({condition}))"))
             .bind(session).fetch_one(&mut **tx).await? { return Ok(()); }
     }
-    let state = super::thin_derive::work_handoff(reason);
-    sqlx::query("UPDATE thin_session_state SET state='waiting_user',reason=?,waiting_for=?,question=?,wake_source=NULL,updated_at=? WHERE session_id=? AND state<>'ended'")
-        .bind(state.reason).bind(reason).bind(state.question).bind(now.saturating_mul(1000)).bind(session).execute(&mut **tx).await?;
+    sqlx::query("UPDATE thin_session_state SET state='ended',reason=?,waiting_for=NULL,question=NULL,wake_source=NULL,outcome_location='本会话记录',updated_at=? WHERE session_id=? AND state='waiting_wake'")
+        .bind(reason).bind(now.saturating_mul(1000)).bind(session).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -1603,7 +1602,17 @@ async fn wake_progress(pool: &SqlitePool, session: &str) -> sqlx::Result<(String
     Ok((progress, claims))
 }
 
-pub(crate) async fn final_user_request(pool: &SqlitePool, session: &str) -> sqlx::Result<Option<String>> {
+#[derive(PartialEq, Eq)]
+pub(crate) struct ModelQuestion(String);
+
+impl ModelQuestion {
+    pub(crate) fn into_text(self) -> String { self.0 }
+    pub(crate) fn text(&self) -> &str { &self.0 }
+    #[cfg(test)]
+    pub(crate) fn fixture(text: &str) -> Self { Self(text.into()) }
+}
+
+pub(crate) async fn final_user_request(pool: &SqlitePool, session: &str) -> sqlx::Result<Option<ModelQuestion>> {
     let has_transcript: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name IN ('seq','completion_state')")
         .fetch_one(pool).await?;
     if has_transcript != 2 { return Ok(None); }
@@ -1615,7 +1624,7 @@ pub(crate) async fn final_user_request(pool: &SqlitePool, session: &str) -> sqlx
         text.lines().flat_map(|line| line.split_inclusive(['。', '！', '？']))
             .map(str::trim)
             .filter(|line| ["请你确认", "请确认", "请你明确确认", "等你确认", "等待用户明确回复", "请你回复", "请回复"].iter().any(|cue| line.contains(cue)))
-            .next_back().map(|line| line.chars().take(240).collect())
+            .next_back().map(|line| ModelQuestion(line.to_owned()))
     }))
 }
 
@@ -1628,8 +1637,11 @@ async fn suppress_automatic_wake(pool: &SqlitePool, session: &str, wakes: &[Wake
     } else { None };
     if !waiting_user && question.is_none() && claims < NO_PROGRESS_WAKE_LIMIT { return Ok(false); }
     if !waiting_user {
-        let question = question.unwrap_or_else(|| "自动继续连续 3 次没有产生进展，已停止自动唤醒；任务停在这里，需要你回复后才能继续。".into());
-        super::thin_state::ask_user(pool, session, &question).await?;
+        if let Some(question) = question {
+            super::thin_state::ask_user(pool, session, question).await?;
+        } else {
+            super::thin_state::end_with_reason(pool, session, &format!("自动续接 {claims} 次仍未取得进展，已停止；执行记录保留在本会话")).await?;
+        }
         if claims >= NO_PROGRESS_WAKE_LIMIT {
             sqlx::query("INSERT OR IGNORE INTO session_audit_events(id,session_id,kind,actor,detail_json,created_at) SELECT ?,?,'automatic_wake_no_progress','system',?,? WHERE EXISTS(SELECT 1 FROM sessions WHERE id=?)")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(session)
@@ -3009,7 +3021,7 @@ mod tests {
     #[tokio::test]
     async fn m310_waiting_for_user_suppresses_automatic_wakes_for_ten_minutes() {
         let pool = memory_pool().await;
-        super::super::thin_state::ask_user(&pool, "s1", "请确认是否授权交付").await.unwrap();
+        super::super::thin_state::ask_user(&pool, "s1", ModelQuestion::fixture("请确认是否授权交付")).await.unwrap();
         for (id, prefix) in [("repair", "thin-source-repair"), ("model", "model-availability")] {
             crate::agent::wake::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES (?, 's1', 'synthetic automatic wake', 'agent_decided', 1000, 'pending', 1)")
                 .bind(format!("{prefix}-s1-{id}"))

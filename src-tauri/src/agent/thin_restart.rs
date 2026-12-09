@@ -717,7 +717,7 @@ mod tests {
     #[tokio::test]
     async fn a_running_row_with_nothing_to_resume_asks_the_user() {
         let db = turn_fixture("turn-orphan").await;
-        let state = crate::agent::thin_state::ask_user(&db, "s1", "要我继续吗？")
+        let state = crate::agent::thin_state::ask_user(&db, "s1", crate::agent::background_tasks::ModelQuestion::fixture("要我继续吗？"))
             .await
             .unwrap();
         assert_eq!(
