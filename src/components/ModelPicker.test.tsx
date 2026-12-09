@@ -27,6 +27,7 @@ const chatState = vi.hoisted(() => ({
   updateActiveSessionReasoningEffort: mocks.updateActiveSessionReasoningEffort,
   activeSession: {
     id: "session-a",
+    kind: "project",
     endpoint_id: "chatgpt",
     model_id: "gpt-5.5",
     model_policy: "prefer",
@@ -346,6 +347,14 @@ describe("ModelPicker", () => {
       Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
       Object.defineProperty(window, "innerHeight", { configurable: true, value: originalHeight });
     }
+  });
+
+  it("does not expose release urgency in the model menu", async () => {
+    mocks.loadModels.mockResolvedValue(undefined);
+    render(<ModelPicker />);
+    await userEvent.click(screen.getByRole("button", { name: /选择下一回合模型/ }));
+    expect(screen.getByRole("textbox", { name: "搜索模型" })).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "发版紧急度" })).not.toBeInTheDocument();
   });
 
   it("opens below a trigger near the viewport top instead of crushing the menu above it", async () => {
