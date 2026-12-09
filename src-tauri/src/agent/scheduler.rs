@@ -351,9 +351,19 @@ async fn handoff_task_to_system_recovery(
         // as exhaustion. A second write here would reopen a crash window.
         return Ok(waiting);
     }
-    let projected =
-        tasks::mark_task_waiting_system(pool, task_id, &waiting.id, error, next_observation_at)
-            .await?;
+    if waiting.status == ObjectiveStatus::Completed {
+        tasks::mark_task_completed(
+            pool,
+            task_id,
+            r#"{"summary":"reconciled from completed objective evidence"}"#,
+        )
+        .await?;
+        return Ok(waiting);
+    }
+    let projected = tasks::mark_task_waiting_system(
+        pool, task_id, &waiting.id, error, waiting.next_observation_at,
+    )
+    .await?;
     if !projected {
         return Err(AppError::Other(format!(
             "task {task_id} changed before waiting_system projection"
@@ -662,7 +672,7 @@ impl TaskScheduler {
                             &task.id,
                             &task_objective.id,
                             reason,
-                            due,
+                            Some(due),
                         )
                         .await?;
                         continue;
@@ -1529,7 +1539,12 @@ impl TaskScheduler {
                                     &TaskEventPayload {
                                         task_id: &task_id,
                                         title: None,
-                                        message: Some("技术恢复已排队，系统将自动继续"),
+                                        message: Some(match waiting.status {
+                                            ObjectiveStatus::Completed => "已根据验收证据完成任务",
+                                            ObjectiveStatus::Failed => "任务已停止自动重试",
+                                            _ if waiting.next_observation_at.is_none() => "暂未记录具体验收检查，未判定任务失败",
+                                            _ => "技术恢复已排队，系统将自动继续",
+                                        }),
                                         result: None,
                                         error: None,
                                         files_changed: None,
@@ -1861,6 +1876,43 @@ mod tests {
         (sandbox, repo)
     }
 
+    #[tokio::test]
+    async fn exhausted_task_without_a_recorded_blocker_is_not_dispatched_again() {
+        let pool = task_objective_pool().await;
+        let task = task_row("task-evidence-wait", "running");
+        tasks::insert_task(&pool, &task).await.unwrap();
+        let mut objective = objective_for_task(&pool, &task).await.unwrap();
+        let store = ObjectiveStore::new(pool.clone());
+        for round in 0..=crate::agent::objective::max_signature_attempts_for(Some("completion_evidence_incomplete")) {
+            objective = handoff_task_to_system_recovery(
+                &pool, &objective, &task.id, "completion_evidence_incomplete",
+                "completion arbiter returned nonterminal state", None,
+            ).await.unwrap();
+            if let Some(id) = &objective.remediation_id {
+                sqlx::query("UPDATE objective_remediations SET next_observation_at=0 WHERE id=?")
+                    .bind(id).execute(&pool).await.unwrap();
+                let claims = store.claim_due_remediations("task-evidence-test", 1, 30_000).await.unwrap();
+                assert_eq!(claims.len(), 1, "round {round}");
+                let claim = &claims[0];
+                assert!(store.charge_claimed_remediation_attempt(&objective.id, id, "task-evidence-test", claim.claim_epoch).await.unwrap());
+                store.defer_claimed_remediation(&objective.id, id, "task-evidence-test", claim.claim_epoch, 1_000).await.unwrap();
+            }
+        }
+        assert_eq!(objective.status, ObjectiveStatus::WaitingSystem);
+        assert!(objective.remediation_id.is_none());
+        let row: (String, Option<String>, Option<i64>) = sqlx::query_as(
+            "SELECT status, recovery_state, next_observation_at FROM task_runs WHERE id=?",
+        )
+        .bind(&task.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "pending");
+        assert_eq!(row.1.as_deref(), Some("waiting_system"));
+        assert!(row.2.is_none());
+        assert!(tasks::list_pending_tasks_for_session(&pool, &task.session_id).await.unwrap().is_empty());
+    }
+
     /// The task-domain twin of the chat recovery loop: a task that keeps
     /// failing the same way must stop being re-armed as `waiting_system` and
     /// settle where the user can see it. Re-arming the scheduler after the
@@ -1873,6 +1925,11 @@ mod tests {
         let task = task_row("task-recovery-ceiling", "running");
         tasks::insert_task(&pool, &task).await.unwrap();
         let mut objective = objective_for_task(&pool, &task).await.unwrap();
+        sqlx::query("INSERT INTO objective_events(id, objective_id, revision, event_type, domain, detail_json, created_at) VALUES ('task-check', ?, ?, 'completion_gate_verdict', 'task', ?, 1)")
+            .bind(&objective.id)
+            .bind(objective.revision)
+            .bind(serde_json::json!({"verdict":"completion_evidence_incomplete", "blockers":[{"message":"Task verification failed"}]}).to_string())
+            .execute(&pool).await.unwrap();
 
         let mut handoffs = 0_i64;
         while objective.failure_code.as_deref() != Some("technical_recovery_exhausted")

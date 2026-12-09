@@ -372,7 +372,7 @@ pub async fn mark_task_waiting_system(
     id: &str,
     objective_id: &str,
     error: &str,
-    next_observation_at: i64,
+    next_observation_at: Option<i64>,
 ) -> Result<bool> {
     let result = sqlx::query(
         "UPDATE task_runs SET status='pending', completed_at=NULL, result=NULL, error=?, \
@@ -607,7 +607,8 @@ pub async fn list_pending_tasks_for_session(
     let now = Utc::now().timestamp_millis();
     let rows = sqlx::query_as::<_, TaskRun>(
         "SELECT * FROM task_runs WHERE session_id = ? AND status = 'pending' \
-         AND (next_observation_at IS NULL OR next_observation_at <= ?) \
+         AND (next_observation_at <= ? OR (next_observation_at IS NULL \
+           AND recovery_state IS NOT 'waiting_system')) \
          ORDER BY created_at ASC",
     )
     .bind(session_id)
@@ -1028,7 +1029,7 @@ mod tests {
             "recoverable",
             "objective-1",
             "verification exhausted",
-            next_observation_at,
+            Some(next_observation_at),
         )
         .await
         .unwrap());
@@ -1075,7 +1076,7 @@ mod tests {
                 "recoverable",
                 "objective-1",
                 "late technical failure",
-                next_observation_at,
+                Some(next_observation_at),
             )
             .await
             .unwrap(),
