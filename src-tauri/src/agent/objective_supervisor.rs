@@ -1361,9 +1361,6 @@ pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
                 "startup: exact installed build identity unavailable; Update remains fenced"
             ),
         }
-        if let Err(error) = super::thin_derive::reconcile_waiting_on_startup(&pool).await {
-            tracing::warn!(%error, "startup: waiting PR closeout reconciliation deferred to heartbeat");
-        }
         // M186/R4: a merged PR whose wake was cancelled must settle within the
         // first minute after start, not after a 30-minute heartbeat.
         match super::thin_derive::settle_merged_sessions(&pool).await {
@@ -1496,22 +1493,6 @@ pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
                 }
                 Err(error) => tracing::warn!(%error, "orphaned-Objective sweep failed"),
             }
-            // R4: thin sessions are heartbeat-only. A waiting_wake row is
-            // woken while its wake source exists, and an expired source turns
-            // into an explicit question for the user instead of silence.
-            let thin_sessions: Result<Vec<String>, _> = sqlx::query_scalar(
-                "SELECT id FROM sessions WHERE delivery_mode='thin'",
-            ).fetch_all(&pool).await;
-            if let Ok(sessions) = thin_sessions {
-                for session in sessions {
-                    if let Err(error) = super::thin_derive::heartbeat_external(&pool, &session).await {
-                        tracing::warn!(%error, session, "thin external observation heartbeat failed");
-                    }
-                    if let Err(error) = super::thin_derive::refresh(&pool, &session).await {
-                        tracing::warn!(%error, session, "thin fact-derived heartbeat failed");
-                    }
-                }
-            }
             // M273/R2: a session that ends itself (the model writes the final
             // report and the projection turns `ended`) is never a settlement
             // candidate again, so the startup sweep alone leaves its merged
@@ -1529,23 +1510,6 @@ pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
                         %error,
                         "heartbeat: merged-session settlement deferred to the next sweep"
                     ),
-                }
-            }
-            // 阶段 2 P0/R2: a `running` thin row whose executor died (crashed
-            // turn, restart race) is resumed from the heartbeat once it is past
-            // the grace window. Runs at most once a minute.
-            if polls_since_stall_sweep % 12 == 0 {
-                let resumed = super::thin_restart::resume_running_without_executor(
-                    app.clone(),
-                    &pool,
-                    super::thin_restart::ResumeOrigin::Heartbeat,
-                )
-                .await;
-                if resumed > 0 {
-                    tracing::info!(
-                        count = resumed,
-                        "thin restart heartbeat resumed running sessions with no executor"
-                    );
                 }
             }
             polls_since_stall_sweep += 1;

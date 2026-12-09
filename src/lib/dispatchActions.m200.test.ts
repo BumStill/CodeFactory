@@ -13,13 +13,14 @@ beforeEach(() => {
   useChatStore.setState({ sessions: [session], activeSession: session, runtime: { [session.id]: freshRuntime() } });
 });
 
-it("M200 R2 persisted root with a model wake returns queued success after startup timeout", async () => {
+it("M326 persisted started root returns delivered after startup timeout", async () => {
   mocks.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
     if (command === "send_message") return new Promise(() => {});
-    if (command === "dispatch_delivery_receipt") return { session_id: "synthetic-m200", root_turn_id: args.rootTurnId, status: "queued_waiting_model", next_at: 2000000000, turn_exists: true };
+    if (command === "dispatch_delivery_receipt") return { session_id: "synthetic-m200", root_turn_id: args.rootTurnId, status: "started", next_at: null, turn_exists: true };
   });
   const result = await dispatchSend({ sessionId: "synthetic-m200", message: "synthetic task", mode: "steer" }, { timeoutMs: 20 });
-  expect(result).toMatchObject({ session_id: "synthetic-m200", status: "queued_waiting_model", next_at: 2000000000 });
+  expect(result).toMatchObject({ session_id: "synthetic-m200", status: "started", next_at: null });
+  expect(result.delivery).toEqual({ status: "delivered", into: "new_turn" });
   const root = useChatStore.getState().runtime["synthetic-m200"].messages.find(message => message.role === "user")!.id;
   expect(mocks.invoke).toHaveBeenCalledWith("dispatch_delivery_receipt", { sessionId: "synthetic-m200", rootTurnId: root, message: "synthetic task" });
 });

@@ -2382,39 +2382,24 @@ pub(crate) async fn load_delivery_receipt(
     if persisted == 0 {
         return Ok(None);
     }
-    super::background_tasks::ensure_wake_schema(db).await?;
-    let next_at: Option<i64> = sqlx::query_scalar(
-        "SELECT next_at FROM wakeup_schedules WHERE id=? AND session_id=? AND root_turn_id=? AND status='pending'",
-    )
-    .bind(format!("model-availability-{session}"))
-    .bind(session)
-    .bind(root)
-    .fetch_optional(db)
-    .await?;
     let turn_exists: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM chat_turn_state WHERE root_turn_id=? AND session_id=?")
             .bind(root)
             .bind(session)
             .fetch_one(db)
             .await?;
-    if next_at.is_none() {
-        if turn_exists == 0 { return Ok(None); }
-        let started: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE root_turn_id=? AND session_id=? AND status='active' AND created_process_instance=?")
-            .bind(root).bind(session).bind(crate::agent::objective::current_process_instance()).fetch_one(db).await?;
-        let answered: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages answer JOIN messages user ON user.id=? WHERE answer.session_id=user.session_id AND answer.role='assistant' AND answer.created_at>=user.created_at")
-            .bind(root).fetch_one(db).await?;
-        if started == 0 && answered == 0 { return Ok(None); }
-    }
+    if turn_exists == 0 { return Ok(None); }
+    let started: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE root_turn_id=? AND session_id=? AND status='active' AND created_process_instance=?")
+        .bind(root).bind(session).bind(crate::agent::objective::current_process_instance()).fetch_one(db).await?;
+    let answered: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages answer JOIN messages user ON user.id=? WHERE answer.session_id=user.session_id AND answer.role='assistant' AND answer.created_at>=user.created_at")
+        .bind(root).fetch_one(db).await?;
+    if started == 0 && answered == 0 { return Ok(None); }
     Ok(Some(DurableDispatchReceipt {
         session_id: session.into(),
         root_turn_id: root.into(),
-        status: if next_at.is_some() {
-            "queued_waiting_model"
-        } else {
-            "started"
-        },
-        next_at,
-        turn_exists: turn_exists > 0,
+        status: "started",
+        next_at: None,
+        turn_exists: true,
     }))
 }
 
@@ -2442,34 +2427,15 @@ mod m200_receipt_tests {
     }
 
     #[tokio::test]
-    async fn m200_receipt_requires_the_exact_persisted_row_and_reports_a_pending_model_wake() {
-        let db = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        super::super::background_tasks::ensure_wake_schema(&db)
-            .await
-            .unwrap();
-        crate::agent::wake::legacy_wake_raw!(
-            "CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL);
-            CREATE TABLE chat_turn_state (root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
-            INSERT INTO messages VALUES ('root-1','synthetic','user','synthetic task');
-            INSERT INTO chat_turn_state VALUES ('root-1','synthetic');
-            {legacy_wake_row} (id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
-              VALUES ('model-availability-synthetic','synthetic','root-1','retry','model_availability',2000000000,'pending',1);",
-        )
-        .execute(&db)
-        .await
-        .unwrap();
-        let receipt = load_delivery_receipt(&db, "synthetic", "root-1", "synthetic task")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (receipt.status, receipt.next_at, receipt.turn_exists),
-            ("queued_waiting_model", Some(2000000000), true)
-        );
+    async fn legacy_model_schedule_does_not_count_as_dispatch_receipt() {
+        let db = crate::storage::db::connect_startup("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('synthetic','Fixture','/synthetic','fixture',1,1);
+            INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('root-1','synthetic','user','synthetic task',2);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('root-1','synthetic','running','running',2,2);")
+            .execute(&db).await.unwrap();
+        crate::agent::retired_schedule_fixture::legacy_wake_query!("{legacy_wake_row}(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) VALUES ('model-availability-synthetic','synthetic','root-1','retry','agent_decided',2000000000,'pending',1)")
+            .execute(&db).await.unwrap();
+        assert!(load_delivery_receipt(&db, "synthetic", "root-1", "synthetic task").await.unwrap().is_none());
         assert!(load_delivery_receipt(&db, "synthetic", "root-1", "different task")
             .await
             .unwrap()
