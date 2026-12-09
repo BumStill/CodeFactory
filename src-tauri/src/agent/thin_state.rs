@@ -87,6 +87,10 @@ impl ThinState {
         }
     }
 
+    pub(crate) fn stopped(reason: &str, location: &str) -> Self {
+        Self { failure_signature: Some("round_stopped".into()), ..Self::ended(reason, location) }
+    }
+
     pub fn ended(reason: &str, location: &str) -> Self {
         Self {
             state: SessionState::Ended,
@@ -118,22 +122,16 @@ pub(crate) fn worker_outcome_status(
     }
 }
 
-/// R2/R3: one completion rule. External work with a wake source waits; external
-/// work without one, or a wait on someone who is not the user, asks the user.
+/// R2/R3: end unverified waits with the missing fact, not a user question.
 pub fn after_final(need: WaitNeed, outcome_location: &str) -> ThinState {
     match need {
         WaitNeed::None => ThinState::ended("任务已结束", outcome_location),
         WaitNeed::External { what, .. } => ThinState::ended(
             &format!("本轮已停止等待「{what}」；尚未确认结果。"), outcome_location,
         ),
-        WaitNeed::Unwatched { what } => ThinState {
-            state: SessionState::WaitingUser,
-            waiting_for: Some(what.clone()),
-            question: Some(format!(
-                "我在等「{what}」，但这不是我能自己确认的对象。请你决定是否继续，或告诉我下一步。"
-            )),
-            ..ThinState::running()
-        },
+        WaitNeed::Unwatched { what } => ThinState::ended(
+            &format!("无法核验「{what}」的结果，且没有可用的监视来源"), outcome_location,
+        ),
     }
 }
 
@@ -182,6 +180,7 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     ensure(db).await?;
     let guarded;
     let state = if state.state == SessionState::Ended
+        && state.failure_signature.as_deref() != Some("round_stopped")
         && super::thin_derive::unanswered_user(db, session_id).await?
         && !state.reason.as_deref().is_some_and(|reason| reason.starts_with("cancelled")) {
         guarded = ThinState::running();
@@ -290,8 +289,8 @@ pub async fn clear_failure(db: &SqlitePool, session_id: &str) -> sqlx::Result<()
 }
 
 /// R4 heartbeat: a waiting_wake row keeps running while its wake source exists.
-/// Once the source is gone and the wait outlived [`WAKE_EXPIRY_MS`], the user
-/// is asked what to do instead of the session waiting invisibly.
+/// Once the source is gone and the wait outlives [`WAKE_EXPIRY_MS`], record
+/// the expiration as an end reason without generating a question.
 pub async fn sweep(db: &SqlitePool, now_ms: i64) -> sqlx::Result<usize> {
     ensure(db).await?;
     let rows: Vec<(String, Option<String>, String, Option<String>, Option<String>, i64)> =
@@ -313,14 +312,8 @@ pub async fn sweep(db: &SqlitePool, now_ms: i64) -> sqlx::Result<usize> {
             continue;
         }
         let what = waiting_for.unwrap_or_else(|| "未命名事项".to_string());
-        let next = ThinState {
-            state: SessionState::WaitingUser,
-            waiting_for: Some(what.clone()),
-            question: Some(format!(
-                "你等的 {what} 已失效（唤醒源不存在或已过期）。需要你决定是否继续等待或结束。"
-            )),
-            ..ThinState::running()
-        };
+        let next = ThinState::ended(
+            &format!("无法核验「{what}」的结果，登记的监视来源已失效"), "本会话记录");
         save(db, &session_id, &next).await?;
         surfaced += 1;
     }
@@ -388,8 +381,8 @@ pub async fn settle_final(
 async fn persist_technical_handoff(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str, signature: &str, attempt: i64, question: &str,
 ) -> sqlx::Result<()> {
-    sqlx::query("INSERT INTO thin_session_state(session_id,state,question,reason,failure_signature,consecutive_failures,updated_at) VALUES (?,'waiting_user',?,?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=NULL,wake_source=NULL,question=excluded.question,reason=excluded.reason,failure_signature=excluded.failure_signature,consecutive_failures=excluded.consecutive_failures,updated_at=excluded.updated_at")
-        .bind(session).bind(question).bind(question).bind(signature).bind(attempt).bind(now()).execute(&mut **tx).await?;
+    sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,failure_signature,consecutive_failures,updated_at,outcome_location) VALUES (?,'ended',?,?,?,?,'本会话记录') ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=NULL,wake_source=NULL,question=NULL,reason=excluded.reason,failure_signature=excluded.failure_signature,consecutive_failures=excluded.consecutive_failures,updated_at=excluded.updated_at,outcome_location=excluded.outcome_location")
+        .bind(session).bind(question).bind(signature).bind(attempt).bind(now()).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -419,7 +412,7 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
             format!("工作区分配忙，系统自动重试/自愈（第 {attempt} 次）；用户消息已保留，稍后自动继续。")
         };
         if !terminal {
-            let question = "另一个进程还占用着工作区。请求和已有改动已保留；请告诉我是否改用其他工作区。";
+            let question = "工作区分配锁由另一个进程持有，本轮未启动；请求和已有改动已保留";
             persist_technical_handoff(&mut tx, session_id, "workspace_busy", attempt, question).await?;
             tx.commit().await?;
             let state = load(db, session_id).await?.unwrap();
@@ -457,7 +450,7 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
             format!("本地数据库忙，系统自动重试/自愈：稍后自动继续（第 {attempt} 次）")
         };
         if attempt < FAILURE_LIMIT {
-            let question = "本地数据库仍繁忙，当前步骤没有完成。请告诉我是否稍后继续。";
+            let question = "本地数据库在有界写入重试后仍繁忙，当前步骤未完成；执行记录已保留";
             persist_technical_handoff(&mut tx, session_id, "local_store_contended", attempt, question).await?;
             tx.commit().await?;
             let state = load(db, session_id).await?.unwrap();
@@ -533,7 +526,7 @@ pub async fn settle_outcome(
              AND terminal_reason IN ('permission_channel_closed','permission_timed_out'))",
         ).bind(root_turn_id).bind(session_id).fetch_one(db).await?;
         if permission_wait {
-            let state = ask_user(db, session_id, "本次权限请求已失效，操作没有执行。请告诉我是否重新发起权限请求。 ").await?;
+            let state = end_with_reason(db, session_id, "本次权限请求已失效，操作没有执行").await?;
             project_turn(db, root_turn_id, &state).await?;
             return Ok(state);
         }
@@ -544,7 +537,7 @@ pub async fn settle_outcome(
         let pending: Option<String> = sqlx::query_scalar("SELECT waiting_reason FROM chat_turn_state WHERE root_turn_id=? AND terminal_reason='delivery_pending'")
             .bind(root_turn_id).fetch_optional(db).await?.flatten();
         if let Some(reason) = pending {
-            let state = ask_user(db, session_id, &reason).await?;
+            let state = end_with_reason(db, session_id, &reason).await?;
             project_turn(db, root_turn_id, &state).await?;
             return Ok(state);
         }
@@ -564,12 +557,8 @@ pub async fn settle_outcome(
     }
 }
 
-/// 阶段 2 P0/R2：没有任何可续跑的回合时，thin 会话必须发问，不能留在 `running`。
-pub async fn ask_user(db: &SqlitePool, session_id: &str, question: &str) -> sqlx::Result<ThinState> {
-    let mut state = ThinState::running();
-    state.state = SessionState::WaitingUser;
-    state.question = Some(question.to_string());
-    state.updated_at = now();
+pub(crate) async fn end_with_reason(db: &SqlitePool, session_id: &str, reason: &str) -> sqlx::Result<ThinState> {
+    let state = ThinState::stopped(reason, "本会话记录");
     save(db, session_id, &state).await?;
     Ok(state)
 }
@@ -591,7 +580,7 @@ fn waiting_wake_label(state: &ThinState) -> String {
 
 pub(crate) async fn project_turn(db: &SqlitePool, root_turn_id: &str, state: &ThinState) -> sqlx::Result<()> {
     if state.state == SessionState::Ended
-        && state.failure_signature.as_deref() != Some("workspace_busy")
+        && !matches!(state.failure_signature.as_deref(), Some("workspace_busy" | "local_store_contended" | "round_stopped"))
         && !state.reason.as_deref().is_some_and(|reason| reason.starts_with("cancelled")) {
         let session: Option<String> = sqlx::query_scalar("SELECT session_id FROM chat_turn_state WHERE root_turn_id=?").bind(root_turn_id).fetch_optional(db).await?;
         if let Some(session) = session {
@@ -602,7 +591,7 @@ pub(crate) async fn project_turn(db: &SqlitePool, root_turn_id: &str, state: &Th
         SessionState::Running => ("working", "thin_running", "运行中".to_string()),
         // M197/R4：「等待中」必须写明在等什么、预计何时回来，不允许空原因。
         SessionState::WaitingWake => ("waiting", "thin_waiting_wake", waiting_wake_label(state)),
-        SessionState::WaitingUser => ("waiting", "thin_waiting_user", state.question.clone().unwrap_or_else(|| "需要你决定下一步".into())),
+        SessionState::WaitingUser => ("waiting", "thin_waiting_user", state.question.clone().unwrap_or_default()),
         SessionState::Ended => ("finalizing", "thin_ended", state.reason.clone().unwrap_or_else(|| "已结束".into())),
     };
     let terminal = (state.state == SessionState::Ended).then(|| state.reason.clone().unwrap_or_else(|| "已结束".into()));
@@ -625,7 +614,9 @@ pub(crate) async fn project_turn(db: &SqlitePool, root_turn_id: &str, state: &Th
 }
 
 pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinState) -> sqlx::Result<()> {
-    if state.state != SessionState::Ended { return Ok(()); }
+    if state.state != SessionState::Ended || state.failure_signature.as_deref() == Some("round_stopped") {
+        return Ok(());
+    }
     // M304/R3：回合结束不等于后台等待结束。仍有可唤醒后台任务时，objective
     // 保持 active，由启动对账或任务收据继续；不得借 legacy_orphan 静默吞掉工作。
     let has_background_tasks: i64 = sqlx::query_scalar(
@@ -701,19 +692,11 @@ mod settle_tests {
         assert!(projected.wake_source.is_none());
         assert!(projected.question.is_none());
         assert_eq!(load(&db, "m231").await.unwrap().unwrap().state, SessionState::WaitingWake, "projection must not rewrite legacy state");
-        for attempt in 1..=FAILURE_LIMIT {
-            let state = settle_error(&db, "m231", "m231-root", "Database error (code: 5) database is locked").await.unwrap();
-            assert_eq!(state.consecutive_failures, attempt);
-            assert!(!state.reason.as_deref().unwrap_or_default().contains("database is locked"));
-            if attempt < FAILURE_LIMIT {
-                assert_eq!(state.state, SessionState::WaitingUser);
-                assert!(state.reason.as_deref().unwrap().contains("本地数据库"));
-                assert!(!super::super::background_tasks::wake_source_cover(&db, "m231").await.is_covered());
-            } else {
-                assert_eq!(state.state, SessionState::Ended);
-                assert!(state.reason.as_deref().unwrap().contains("3"));
-            }
-        }
+        let state = settle_error(&db, "m231", "m231-root", "Database error (code: 5) database is locked").await.unwrap();
+        assert_eq!(state.state, SessionState::Ended);
+        assert!(state.question.is_none());
+        assert!(state.reason.as_deref().unwrap().contains("本地数据库"));
+        assert!(!super::super::background_tasks::wake_source_cover(&db, "m231").await.is_covered());
         let stopped = ThinState::ended("cancelled：用户停止", "本会话记录");
         save(&db, "m231", &stopped).await.unwrap();
         let state = settle_error(&db, "m231", "m231-root", "database is locked").await.unwrap();
@@ -743,32 +726,32 @@ mod settle_tests {
     }
 
     #[tokio::test]
-    async fn m179_three_permission_reconciliations_keep_session_and_workspace() {
+    async fn m179_expired_permission_ends_round_without_question() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("permission.db").display());
         let db = crate::storage::db::connect(&url).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m179','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,status,phase,revision,started_at,updated_at,terminal_reason,waiting_reason) VALUES ('m179-root','m179','waiting','waiting',1,1,1,'permission_channel_closed','系统正在核对权限绑定')").execute(&db).await.unwrap();
-        for _ in 0..3 {
-            let state = settle_outcome(&db, "m179", "m179-root", false, false, "", "PlatformIncident", None).await.unwrap();
-            assert_eq!(state.state, SessionState::WaitingUser);
-            assert_eq!(state.consecutive_failures, 0);
-            assert!(state.question.as_deref().unwrap().contains("权限请求"));
-            assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "m179").await, 0);
-        }
+        let state = settle_outcome(&db, "m179", "m179-root", false, false, "", "PlatformIncident", None).await.unwrap();
+        assert_eq!(state.state, SessionState::Ended);
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(state.question.is_none());
+        assert!(state.reason.as_deref().unwrap().contains("权限请求"));
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "m179").await, 0);
         let completed: Option<i64> = sqlx::query_scalar("SELECT completed_at FROM chat_turn_state WHERE root_turn_id='m179-root'").fetch_one(&db).await.unwrap();
-        assert!(completed.is_none());
+        assert!(completed.is_some());
         db.close().await;
     }
 
     #[tokio::test]
-    async fn m160_delivery_limit_is_waiting_user_not_completed() {
+    async fn m160_delivery_limit_ends_round_without_question() {
         let db = db().await;
         sqlx::query("UPDATE chat_turn_state SET terminal_reason='delivery_pending', waiting_reason='交付仍未完成，改动保留' WHERE root_turn_id='root-1'").execute(&db).await.unwrap();
         let state = settle_outcome(&db, "s-1", "root-1", false, true, "not delivered", "Blocked", None).await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingUser);
-        assert_eq!(state.question.as_deref(), Some("交付仍未完成，改动保留"));
-        assert_eq!(load(&db, "s-1").await.unwrap().unwrap().state, SessionState::WaitingUser);
+        assert_eq!(state.state, SessionState::Ended);
+        assert!(state.question.is_none());
+        assert_eq!(state.reason.as_deref(), Some("交付仍未完成，改动保留"));
+        assert_eq!(load(&db, "s-1").await.unwrap().unwrap().state, SessionState::Ended);
         close_objective(&db, "o-1", &state).await.unwrap();
         let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE id='o-1'").fetch_one(&db).await.unwrap();
         assert_eq!(status, "active", "pending delivery must not terminalize the objective");
@@ -1094,8 +1077,8 @@ mod m210_tests {
         for attempt in 1..=3 {
             let state = settle_error(&db, "s-1", "root-1", error).await.unwrap();
             assert_eq!(state.consecutive_failures, attempt);
-            assert_eq!(state.state, if attempt < 3 { SessionState::WaitingUser } else { SessionState::Ended });
-            assert_eq!(state.question.is_some(), attempt < 3);
+            assert_eq!(state.state, SessionState::Ended);
+            assert!(state.question.is_none());
             assert!(state.reason.as_deref().unwrap().contains(if attempt < 3 { "工作区" } else { "用户消息" }));
             assert!(!state.reason.as_deref().unwrap().contains("凭据"));
             let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='s-1' AND status='pending' AND id LIKE 'workspace-retry-%'")
