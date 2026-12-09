@@ -493,6 +493,21 @@ jobs:
           if (-not $smoke.cleanup_ok) { throw "Release delivery recovery leaked isolated state" }
           Get-Content $receipt
 
+      - name: Verify Windows release startup migration
+        shell: pwsh
+        run: |
+          git fetch --no-tags --depth=1 origin refs/tags/v1.170.0
+          if ($LASTEXITCODE -ne 0) { throw "Could not fetch the v1.170.0 fixture" }
+          python scripts/verify-startup-migration.py src-tauri/target/release/codefactory.exe "$env:RUNNER_TEMP/m330-evidence"
+          if ($LASTEXITCODE -ne 0) { throw "M330 release startup gate failed" }
+
+      - name: Upload Windows startup migration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-startup-migration-evidence
+          path: ${{ runner.temp }}/m330-evidence
+
       - name: Verify Windows release executable historical session restart
         shell: pwsh
         run: |
@@ -644,6 +659,22 @@ jobs:
           TAG: ${{ inputs.tag }}
           AUTHORIZED_TAG_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
         run: tools/release/require_authorized_tag.sh "$TAG" "$AUTHORIZED_TAG_SHA" "keep uploaded assets on the authorized tag"
+
+      - name: Verify macOS release startup migration
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin refs/tags/v1.170.0
+          python3 scripts/verify-startup-migration.py \
+            src-tauri/target/aarch64-apple-darwin/release/bundle/macos/CodeFactory.app/Contents/MacOS/codefactory \
+            "$RUNNER_TEMP/m330-evidence"
+
+      - name: Upload macOS startup migration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-startup-migration-evidence
+          path: ${{ runner.temp }}/m330-evidence
 
       - name: Verify installed macOS release artifact
         shell: bash
