@@ -393,6 +393,25 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
     }) {
         return Ok(state);
     }
+    if let Some(unavailable) = super::failover::ModelUnavailable::parse(error_text).filter(|wait| wait.notice.starts_with("m329:")) {
+        let at = now();
+        let notice = super::failover::plain_model_wait(&unavailable.notice);
+        let state = ThinState {
+            state: SessionState::WaitingWake,
+            waiting_for: Some(notice.clone()),
+            wake_source: Some("model-availability".into()),
+            reason: Some(notice.clone()),
+            updated_at: at,
+            ..ThinState::running()
+        };
+        super::usage_windows::model_wait::record(db, session_id, &unavailable.notice, unavailable.resume_at_ms).await?;
+        save(db, session_id, &state).await?;
+        project_turn(db, root_turn_id, &state).await?;
+        #[cfg(not(test))]
+        if let Some(reset) = unavailable.resume_at_ms { super::turn_view::schedule_model_reset(session_id, reset); }
+        super::turn_view::progress(session_id, super::turn_view::TurnView::model_wait(notice, unavailable.resume_at_ms, at));
+        return Ok(state);
+    }
     if let Some(unavailable) = super::failover::ModelUnavailable::parse(error_text) {
         let state = ThinState::ended(&unavailable.notice, "本会话路由失败记录");
         persist_model_failure(db, session_id, root_turn_id, &state).await?;
