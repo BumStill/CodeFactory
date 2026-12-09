@@ -297,8 +297,6 @@ pub async fn project_unfinished_objectives(
     .fetch_all(pool)
     .await?;
     let has_background_tasks = table_exists(pool, "background_tasks").await?;
-    let has_wakeups = table_exists(pool, "wakeup_schedules").await?;
-    let has_delivery_observations = table_exists(pool, "thin_external_observations").await?;
     let has_permission_intents = table_exists(pool, "permission_intents").await?;
     let stale_age_ms = stale_objective_age_ms();
     let mut projected = 0_u64;
@@ -369,27 +367,10 @@ pub async fn project_unfinished_objectives(
                  WHERE session_id=? AND status='running' ORDER BY created_at DESC LIMIT 1",
             ).bind(&session_id).fetch_optional(pool).await?
         } else { None };
-        let wake_owner: Option<(String, i64)> = if background_owner.is_none() && has_wakeups {
-            sqlx::query_as(
-                "SELECT id,next_at FROM wakeup_schedules
-                 WHERE session_id=? AND status='pending' ORDER BY next_at LIMIT 1",
-            ).bind(&session_id).fetch_optional(pool).await?
-        } else { None };
-        let delivery_owner: Option<(i64, i64)> = if background_owner.is_none()
-            && wake_owner.is_none() && has_delivery_observations {
-            sqlx::query_as(
-                "SELECT pr_number,next_check_at FROM thin_external_observations
-                 WHERE session_id=? AND completed_reason IS NULL LIMIT 1",
-            ).bind(&session_id).fetch_optional(pool).await?
-        } else { None };
         let owner_kind = if permission_owner.is_some() {
             LivenessOwnerKind::Permission
         } else if background_owner.is_some() {
             LivenessOwnerKind::BackgroundTask
-        } else if wake_owner.is_some() {
-            LivenessOwnerKind::Wake
-        } else if delivery_owner.is_some() {
-            LivenessOwnerKind::Delivery
         } else { match status.as_str() {
             "waiting_authorization" => LivenessOwnerKind::Permission,
             "waiting_core_input" | "waiting_business_decision" => LivenessOwnerKind::UserInput,
@@ -406,12 +387,6 @@ pub async fn project_unfinished_objectives(
         } else if let Some((_, created_at, timeout_sec)) = background_owner.as_ref() {
             // background_tasks.created_at is epoch milliseconds; timeout_sec is seconds.
             created_at.saturating_add(timeout_sec.saturating_mul(1_000))
-        } else if let Some((_, next_at)) = wake_owner.as_ref() {
-            // wakeup_schedules.next_at is epoch seconds.
-            next_at.saturating_mul(1_000).saturating_add(super::liveness::LIVENESS_SUPERVISOR_INTERVAL_MS)
-        } else if let Some((_, next_check_at)) = delivery_owner.as_ref() {
-            // thin_external_observations.next_check_at is epoch milliseconds.
-            *next_check_at
         } else { match status.as_str() {
             "waiting_core_input" | "waiting_business_decision" => now_ms.saturating_add(60_000),
             "waiting_system" => next_observation.unwrap_or_else(|| now_ms.saturating_add(60_000)),
@@ -431,11 +406,9 @@ pub async fn project_unfinished_objectives(
                 kind: owner_kind,
                 owner_id: permission_owner.as_ref().map(|owner| owner.0.clone())
                     .or_else(|| background_owner.as_ref().map(|owner| owner.0.clone()))
-                    .or_else(|| wake_owner.as_ref().map(|owner| owner.0.clone()))
-                    .or_else(|| delivery_owner.as_ref().map(|owner| format!("pr:{}", owner.0)))
                     .or(owner_id).or(recovery_owner)
                     .unwrap_or_else(|| format!("objective:{objective_id}")),
-                heartbeat_at: if permission_owner.is_some() || background_owner.is_some() || wake_owner.is_some() || delivery_owner.is_some()
+                heartbeat_at: if permission_owner.is_some() || background_owner.is_some()
                     || matches!(status.as_str(), "waiting_core_input" | "waiting_business_decision") {
                     now_ms
                 } else { updated_at },
@@ -452,8 +425,6 @@ pub async fn project_unfinished_objectives(
                     },
                     _ if permission_owner.is_some() => "等待你批准".into(),
                     _ if background_owner.is_some() => "后台任务正在运行".into(),
-                    _ if wake_owner.is_some() => "系统自动重试/自愈，稍后自动继续".into(),
-                    _ if delivery_owner.is_some() => "正在核对交付状态".into(),
                     _ if domain == "tool" => "正在运行工具".into(),
                     _ if domain == "task" => "后台任务正在运行".into(),
                     _ if domain == "delivery" => "正在核对交付状态".into(),
@@ -1023,7 +994,6 @@ mod tests {
 
         run_supervision_cycle(&pool, STALE_OBJECTIVE_AGE_MS + 2).await.unwrap();
         let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE id='m306-objective'").fetch_one(&pool).await.unwrap();
-        crate::agent::background_tasks::ensure_wake_schema(&pool).await.unwrap();
         let wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='m306' AND status='pending'").fetch_one(&pool).await.unwrap();
         let orphan_events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_events WHERE objective_id='m306-objective' AND status='legacy_orphan'").fetch_one(&pool).await.unwrap();
         assert_eq!(status, "active");

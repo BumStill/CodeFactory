@@ -111,6 +111,7 @@
     { "pattern": "src/acceptance/windowsRealAppGui.tsx", "scenario_id": "UI-007" },
     { "pattern": "src/acceptance/windowsRealAppGui.tsx", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/migrations/0029_objective_continuation_wake_schema.sql", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/migrations/0030_retire_scheduled_wakeups.sql", "scenario_id": "HLT-004" },
     { "pattern": "src-tauri/src/util/github_cli.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/agent/verification.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/util/github_cli_shell.rs", "scenario_id": "CXD-002" },

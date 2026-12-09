@@ -37,19 +37,6 @@ const activity: SessionBackgroundActivity = {
     },
   ],
   commands: [],
-  wakeups: [
-    {
-      id: "wk-1",
-      session_id: "s1",
-      prompt: "巡检线上状态",
-      source: "user_requested",
-      after_sec: null,
-      every_sec: 3600,
-      next_at: 10,
-      status: "pending",
-      fire_count: 0,
-    },
-  ],
 };
 
 describe("SessionBackgroundTasks", () => {
@@ -73,8 +60,7 @@ describe("SessionBackgroundTasks", () => {
     expect(panel).toHaveTextContent("由 agent 启动 · 运行中");
     expect(panel).toHaveTextContent("pnpm test");
     expect(panel).toHaveTextContent("按你的要求 · 已结束 · 退出码 0");
-    expect(panel).toHaveTextContent("巡检线上状态");
-    expect(panel).toHaveTextContent("每 3600 秒");
+    expect(panel).not.toHaveTextContent("定时唤醒");
 
     await userEvent.click(screen.getByRole("button", { name: /停止后台任务 gh pr checks 42 --watch/ }));
     expect(invokeMock).toHaveBeenCalledWith("stop_session_background_task", {
@@ -82,11 +68,7 @@ describe("SessionBackgroundTasks", () => {
       taskId: "bg-1",
     });
 
-    await userEvent.click(screen.getByRole("button", { name: /取消定时唤醒 巡检线上状态/ }));
-    expect(invokeMock).toHaveBeenCalledWith("cancel_session_wakeup", {
-      sessionId: "s1",
-      wakeupId: "wk-1",
-    });
+    expect(screen.queryByRole("button", { name: /取消定时唤醒/ })).not.toBeInTheDocument();
   });
 
   it("shows silent foreground commands and stops the exact command without cancelling the turn", async () => {

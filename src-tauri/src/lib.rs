@@ -1008,7 +1008,6 @@ async fn restore_m313c_ended_sessions(
           AND NOT EXISTS (SELECT 1 FROM main.chat_run_controls r WHERE r.session_id = current.session_id AND r.status IN ('active', 'cancel_requested'))
           AND NOT EXISTS (SELECT 1 FROM main.queued_dispatch_messages q WHERE q.session_id = current.session_id AND q.status = 'pending')
           AND NOT EXISTS (SELECT 1 FROM main.pending_steer_messages p WHERE p.session_id = current.session_id AND p.status = 'pending')
-          AND NOT EXISTS (SELECT 1 FROM main.wakeup_schedules w WHERE w.session_id = current.session_id AND w.status = 'pending')
           AND NOT EXISTS (SELECT 1 FROM main.background_tasks b WHERE b.session_id = current.session_id AND (b.status = 'running' OR (b.wake_state = 'pending' AND NOT EXISTS (SELECT 1 FROM m313c_before.background_tasks old_task WHERE old_task.id = b.id AND old_task.wake_state = 'pending'))))")
         .execute(&mut *conn)
         .await?
@@ -2595,8 +2594,6 @@ pub fn run() {
             startup_recovery::record(&data_dir, "spend-rebuild", "completed", stage_started.elapsed());
             let spend_settings = delivery_settings.clone();
             tauri::async_runtime::spawn(async move { agent::daily_spend_live::refresh(&spend_settings, true).await; });
-            // Recovery may run long after window readiness. Only publish the
-            // background wake runtime once settlement has closed admission.
             tauri::async_runtime::block_on(agent::journal::recover_orphaned_tasks(
                 &objective_pool, agent::journal::OrphanScope::All,
             ))?;
@@ -2654,11 +2651,8 @@ pub fn run() {
                 tracing::info!(count = reconciled_pm_workers, "startup: terminal PM workers settled and their PM sessions were woken");
             }
             crate::agent::background_tasks::start_runtime(app.clone());
-            // 阶段 2 P0/R2: thin sessions are heartbeat-only, so a row left
-            // `running` by a prior process (install restart) has no executor
-            // and no other owner. Resume it now instead of leaving it running
-            // forever; each resume continues the persisted root turn with the
-            // phase-1 R3 "you were interrupted" prompt.
+            // Resume only roots captured from an exited process. A cached
+            // session status or missing in-memory executor is not evidence.
             let resumed_thin_sessions = tauri::async_runtime::block_on(
                 agent::thin_restart::resume_running_without_executor(
                     app.clone(),
@@ -2964,7 +2958,6 @@ pub fn run() {
             commands::session::list_sessions,
             commands::background::list_session_background_activity,
             commands::background::stop_session_background_task,
-            commands::background::cancel_session_wakeup,
             agent::dispatch::dispatch_delivery_receipt,
             commands::session::create_session,
             commands::session::materialize_draft_session,
