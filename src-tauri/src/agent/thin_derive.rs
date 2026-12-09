@@ -444,7 +444,8 @@ async fn delivery_fact_belongs_to_earlier_objective(db: &SqlitePool, session: &s
     if !has_table(db, "objectives").await?
         || !has_column(db, "objectives", "session_id").await?
         || !has_column(db, "objectives", "created_at").await?
-        || !has_table(db, "thin_external_observations").await? { return Ok(false); }
+        || !has_table(db, "thin_external_observations").await?
+        || !has_column(db, "thin_external_observations", "merged_at").await? { return Ok(false); }
     let merged_at: Option<i64> = sqlx::query_scalar(
         "SELECT MAX(merged_at) FROM thin_external_observations WHERE session_id=?",
     ).bind(session).fetch_one(db).await?;
@@ -1389,7 +1390,8 @@ pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
 async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> {
     // A read must not repair or initialize the store.
     // M211/R1：上一单 objective 的 PR 与收尾结算不代表本单做完。
-    let stale_scope = stale_delivery_scope(db, session).await?;
+    let stale_scope = stale_delivery_scope(db, session).await?
+        || delivery_fact_belongs_to_earlier_objective(db, session).await?;
     let settled: Option<String> = if has_table(db, "workspace_recovery_budget").await? {
         sqlx::query_scalar("SELECT settled_reason FROM workspace_recovery_budget WHERE session_id=?")
             .bind(session).fetch_optional(db).await?.flatten()
@@ -1940,10 +1942,8 @@ mod tests {
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m191-closeout','derive','assistant','§8 收尾完成',460),('m192-task','derive','user','M192：修复知识库中文检索',600),('m192-answer','derive','assistant','M192 的三项改造已经确认，接下来按顺序实现。',700)")
             .execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_ne!(state.state, SessionState::Ended, "reason={:?}", state.reason);
-        assert_eq!(state.state, SessionState::WaitingUser, "reason={:?}", state.reason);
-        let reason = state.reason.clone().unwrap_or_default();
-        assert!(reason.contains("PR #923 已合并"), "{reason}");
+        assert_eq!(state.state, SessionState::Running, "an earlier PR must not end the new objective: {state:?}");
+        assert!(state.question.is_none(), "reading the view must not invent a handoff");
     }
 
     #[tokio::test]
@@ -1951,7 +1951,8 @@ mod tests {
         let db = m211_fixture().await;
         m211_merged_previous_objective(&db).await;
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingUser, "reason={:?}", state.reason);
+        assert_eq!(state.state, SessionState::Running, "reason={:?}", state.reason);
+        assert!(state.question.is_none());
         assert!(state.wake_source.is_none());
         let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id='derive' AND status='pending'").fetch_one(&db).await.unwrap();
         assert_eq!(pending, 0);
@@ -2382,9 +2383,9 @@ mod tests {
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('derive','synthetic',73,'ThroughMerge')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('delivered','derive','assistant','PR 已交付',100)").execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake);
-        assert_eq!(state.waiting_for.as_deref(), Some("等 PR #73 合并/CI"));
-        assert!(state.wake_source.unwrap().contains("系统 PR 监视"));
+        assert_eq!(state.state, SessionState::Ended);
+        assert!(state.waiting_for.is_none());
+        assert!(state.wake_source.is_none());
         assert!(state.question.is_none());
     }
 
@@ -2491,18 +2492,20 @@ mod tests {
             super::super::thin_state::WaitNeed::External { what: "交付 PR / CI".into(), covered: false }, "");
         super::super::thin_state::save(&db, "derive", &waiting).await.unwrap();
         let unwatched = refresh(&db, "derive").await.unwrap();
-        assert_eq!(unwatched.state, SessionState::WaitingUser, "{unwatched:?}");
-        assert!(unwatched.question.is_some());
+        assert_eq!(unwatched.state, SessionState::Ended, "{unwatched:?}");
+        assert!(unwatched.question.is_none());
         assert!(unwatched.wake_source.is_none());
         assert!(!super::super::background_tasks::wake_source_cover(&db, "derive").await.is_covered());
         super::super::thin_state::save(&db, "derive", &waiting).await.unwrap();
         super::super::background_tasks::wake_source_cover(&db, "derive").await;
         crate::agent::retired_schedule_fixture::legacy_wake_query!("{legacy_wake_row}(id,session_id,prompt,source,next_at,status,created_at) VALUES ('monitor','derive','synthetic','agent_decided',9223372036854775807,'pending',1)")
             .execute(&db).await.unwrap();
-        assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::WaitingWake);
+        assert_eq!(refresh(&db, "derive").await.unwrap().state, SessionState::Ended);
         sqlx::query("UPDATE wakeup_schedules SET next_at=1").execute(&db).await.unwrap();
         let expired = refresh(&db, "derive").await.unwrap();
-        assert_eq!(expired.state, SessionState::WaitingWake, "监视到期的外部等待仍由系统跟进：{expired:?}");
+        assert_eq!(expired.state, unwatched.state, "legacy timers cannot affect the projected wait");
+        assert_eq!(expired.reason, unwatched.reason);
+        assert!(expired.wake_source.is_none());
         assert!(expired.question.is_none());
     }
 
@@ -2520,10 +2523,9 @@ mod tests {
         .await
         .unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
-        let question = state.question.clone().unwrap_or_default();
-        assert!(question.contains("目标目录确认"), "{question}");
-        assert!(!has_internal_wording(&question), "{question}");
+        assert_eq!(state.state, SessionState::Ended, "{state:?}");
+        assert!(state.question.is_none());
+        assert!(state.reason.as_deref().is_some_and(|reason| reason.contains("目标目录确认") && !has_internal_wording(reason)));
     }
 
     /// M158/R2：后台任务 / 定时唤醒这类系统占位等待也是系统自己跟进的，
@@ -2534,8 +2536,8 @@ mod tests {
             let db = fixture().await;
             m197_wait("derive", &db, what).await;
             let state = refresh(&db, "derive").await.unwrap();
-            assert_eq!(state.state, SessionState::WaitingUser, "{what}: {state:?}");
-            assert!(state.question.is_some(), "{what}: {state:?}");
+            assert_eq!(state.state, SessionState::Ended, "{what}: {state:?}");
+            assert!(state.question.is_none(), "{what}: {state:?}");
             assert!(!super::super::background_tasks::wake_source_cover(&db, "derive").await.is_covered());
         }
     }
@@ -2588,7 +2590,7 @@ mod tests {
         super::super::thin_state::save(&db, "derive-live", &waiting).await.unwrap();
         assert_eq!(derive_state(&db, "derive-live").await.unwrap().state, SessionState::Running);
         assert_eq!(refresh(&db, "derive-live").await.unwrap().state, SessionState::Running);
-        assert_eq!(super::super::thin_state::load(&db, "derive-live").await.unwrap().unwrap().state, SessionState::Running);
+        assert_eq!(super::super::thin_state::load(&db, "derive-live").await.unwrap().unwrap(), waiting, "refresh must not overwrite the persisted projection");
         crate::unregister_session_executor("derive-live", &control);
         drop(control);
         let state = derive_state(&db, "derive-live").await.unwrap();
@@ -2884,17 +2886,16 @@ mod tests {
         sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,result,status,created_at) VALUES ('m158-delivery','created','deliver_changes','{}',?,'done',101)")
             .bind(serde_json::json!({"pr_number":846,"branch":"synthetic-delivered","effective_ceiling":"ThroughMerge"}).to_string()).execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "开完 PR 不得停在 waiting_user：{state:?}");
+        assert_eq!(state.state, SessionState::Ended, "a PR receipt does not schedule a new turn: {state:?}");
         assert!(state.question.is_none(), "不得把内部决策变成给用户的问题：{:?}", state.question);
-        assert!(state.waiting_for.as_deref().unwrap_or_default().contains("#846"), "{:?}", state.waiting_for);
+        assert!(state.waiting_for.is_none());
+        assert!(state.wake_source.is_none());
         let reference: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM thin_delivery_refs WHERE session_id='derive' AND pr_number=846",
         ).fetch_one(&db).await.unwrap();
-        assert_eq!(reference, 1, "PR 监视必须真的登记成交付引用");
-        let observed: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM thin_external_observations WHERE session_id='derive' AND pr_number=846",
-        ).fetch_one(&db).await.unwrap();
-        assert_eq!(observed, 1, "登记之后必须有可被心跳观测的行");
+        assert_eq!(reference, 0, "projection must not register a PR monitor");
+        assert!(!has_table(&db, "thin_external_observations").await.unwrap(),
+            "projection must not initialize the observation table");
         for text in [state.waiting_for, state.question, state.reason, state.wake_source].into_iter().flatten() {
             assert!(!has_internal_wording(&text), "用户可见文案不得含内部词：{text}");
         }
@@ -2914,9 +2915,9 @@ mod tests {
         sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,result,status,created_at) VALUES ('m158-delivery','created','deliver_changes','{}',?,'done',101)")
             .bind(serde_json::json!({"pr_number":846,"branch":"synthetic-delivered","effective_ceiling":"ThroughMerge"}).to_string()).execute(&db).await.unwrap();
         let state = refresh(&db, "derive").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "{state:?}");
+        assert_eq!(state.state, SessionState::Ended, "{state:?}");
         assert!(state.question.is_none(), "内部问题必须消失：{:?}", state.question);
-        assert!(state.waiting_for.as_deref().unwrap_or_default().contains("#846"));
+        assert!(state.wake_source.is_none());
     }
 
     /// M158/R3：真的等用户时，问题写成用户能回答的一句，且不含内部词。
@@ -4495,9 +4496,10 @@ mod m210_tests {
             .await.unwrap();
 
         let state = refresh(&db, "m210").await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingUser, "{state:?}");
-        assert!(state.question.is_some());
+        assert_eq!(state.state, SessionState::Ended, "{state:?}");
+        assert!(state.question.is_none());
         assert!(state.wake_source.is_none());
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "m210").await, 0);
         db.close().await;
     }
 

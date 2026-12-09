@@ -5589,7 +5589,7 @@ mod tests {
 
 
     #[tokio::test]
-    async fn thin_settlement_persists_completed_or_nonfailure_wake_wait() {
+    async fn thin_settlement_ignores_legacy_timer_and_ends() {
         use crate::agent::objective::{CreateObjective, ObjectiveKind, ObjectiveStatus, ObjectiveStore, RecoveryDomain};
         use codefactory_agent_loop::run::{RunOutcome, StopReason};
         for (kind, waiting) in [
@@ -5617,13 +5617,10 @@ mod tests {
             };
             let settled = apply_chat_objective_outcome(&pool, &current.id, current.revision, "synthetic-root", &outcome, None).await.unwrap();
             let thin = crate::agent::thin_state::load(&pool, "synthetic-settle").await.unwrap().unwrap();
-            if waiting {
-                assert_eq!(thin.state, crate::agent::thin_state::SessionState::WaitingWake);
-                assert_eq!(settled.status, ObjectiveStatus::Active);
-            } else {
-                assert_eq!(thin.state, crate::agent::thin_state::SessionState::Ended);
-                assert_eq!(store.get(&current.id).await.unwrap().unwrap().status, ObjectiveStatus::LegacyOrphan);
-            }
+            assert_eq!(thin.state, crate::agent::thin_state::SessionState::Ended);
+            assert!(thin.wake_source.is_none());
+            assert!(thin.question.is_none());
+            assert_eq!(store.get(&current.id).await.unwrap().unwrap().status, ObjectiveStatus::LegacyOrphan);
             assert!(settled.failure_code.is_none());
             pool.close().await;
         }
@@ -5631,7 +5628,7 @@ mod tests {
 
     /// Without a recorded PR or task, prose must not create a timer.
     #[tokio::test]
-    async fn thin_unwatched_external_wait_hands_off_without_a_timer() {
+    async fn thin_unwatched_external_wait_ends_without_a_timer() {
         use crate::agent::objective::{CreateObjective, ObjectiveKind, ObjectiveStore, RecoveryDomain};
         use codefactory_agent_loop::run::{RunOutcome, StopReason};
         let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
@@ -5650,8 +5647,9 @@ mod tests {
         };
         let settled = apply_chat_objective_outcome(&pool, &current.id, current.revision, "unwatched-root", &outcome, None).await.unwrap();
         let thin = crate::agent::thin_state::load(&pool, "unwatched").await.unwrap().unwrap();
-        assert_eq!(thin.state, crate::agent::thin_state::SessionState::WaitingUser);
-        assert!(thin.question.is_some());
+        assert_eq!(thin.state, crate::agent::thin_state::SessionState::Ended);
+        assert!(thin.question.is_none());
+        assert!(thin.reason.as_deref().is_some_and(|s| s.contains("尚未确认结果")));
         assert!(thin.wake_source.is_none());
         assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&pool, "unwatched").await, 0);
         assert!(settled.failure_code.is_none());

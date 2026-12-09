@@ -696,9 +696,11 @@ mod settle_tests {
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m231','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         let uncovered = ThinState { state: SessionState::WaitingWake, waiting_for: Some("本地数据库".into()), wake_source: Some("invented source".into()), ..ThinState::running() };
         save(&db, "m231", &uncovered).await.unwrap();
-        let handoff = load(&db, "m231").await.unwrap().unwrap();
-        assert_eq!(handoff.state, SessionState::WaitingUser);
-        assert!(handoff.wake_source.is_none());
+        let projected = super::super::thin_derive::refresh(&db, "m231").await.unwrap();
+        assert_eq!(projected.state, SessionState::Ended);
+        assert!(projected.wake_source.is_none());
+        assert!(projected.question.is_none());
+        assert_eq!(load(&db, "m231").await.unwrap().unwrap().state, SessionState::WaitingWake, "projection must not rewrite legacy state");
         for attempt in 1..=FAILURE_LIMIT {
             let state = settle_error(&db, "m231", "m231-root", "Database error (code: 5) database is locked").await.unwrap();
             assert_eq!(state.consecutive_failures, attempt);
@@ -733,6 +735,7 @@ mod settle_tests {
                requires_user_action INTEGER, attention_request_json TEXT, failure_code TEXT,
                failure_signature TEXT, remediation_id TEXT, next_observation_at INTEGER,
                completed_at INTEGER, updated_at INTEGER);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, created_at INTEGER);
              INSERT INTO chat_turn_state (root_turn_id, session_id) VALUES ('root-1','s-1');
              INSERT INTO objectives (id,status) VALUES ('o-1','active');",
         ).execute(&db).await.unwrap();
@@ -863,7 +866,7 @@ mod settle_tests {
         // A fresh admitted turn, rather than a late error, may resume a terminal task.
         save(&db, "s-1", &ThinState::running()).await.unwrap();
         let model = settle_error(&db, "s-1", "root-1", "no endpoints are available: no_model_available").await.unwrap();
-        assert_eq!(model.state, SessionState::WaitingUser);
+        assert_eq!(model.state, SessionState::Ended);
         assert!(model.wake_source.is_none());
     }
 }
@@ -971,7 +974,7 @@ mod m210_tests {
     }
 
     #[tokio::test]
-    async fn m210_quota_cap_plus_fatal_waits_until_reset() {
+    async fn m210_quota_cap_plus_fatal_ends_without_scheduling() {
         let db = db().await;
         let reset_at = chrono::Utc::now().timestamp_millis() + 14 * 60 * 1000;
         let notice = format!(
@@ -987,20 +990,13 @@ mod m210_tests {
         }
         .encode();
         let state = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
-        assert_eq!(state.state, SessionState::WaitingWake, "{state:?}");
+        assert_eq!(state.state, SessionState::Ended, "{state:?}");
         assert!(state.question.is_none(), "model availability must never ask the user");
-        assert_eq!(state.consecutive_failures, 0, "a model wait is not a technical failure");
-        assert!(state.wake_source.as_deref().is_some_and(|s| s.contains("模型可用性唤醒")), "{state:?}");
-
-        let wake: (String, i64) = sqlx::query_as(
-            "SELECT id, next_at FROM wakeup_schedules WHERE session_id='m210' AND status='pending' AND id LIKE 'model-availability-%'",
-        ).fetch_one(&db).await.unwrap();
-        assert!((wake.1 * 1000 - reset_at).abs() <= 1000, "the wake must land on resets_at: {} vs {reset_at}", wake.1 * 1000);
-        assert!(wake.0.starts_with("model-availability-m210"), "{}", wake.0);
-
-        let wait = super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().expect("model wait is a durable fact");
-        assert_eq!(wait.resume_at_ms, Some(reset_at));
-        assert_eq!(wait.reason, notice);
+        assert_eq!(state.consecutive_failures, 0);
+        assert!(state.wake_source.is_none());
+        assert_eq!(state.reason.as_deref(), Some(notice.as_str()));
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "m210").await, 0);
+        assert!(super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().is_none());
         db.close().await;
     }
 
@@ -1013,22 +1009,16 @@ mod m210_tests {
             "notice": "当前没有可用模型：DeepSeek 连接出错，1 分钟后重试；系统自动重试/自愈",
             "transient_endpoints": ["deepseek"]
         }));
-        for attempt in 1..=12 {
-            let state = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
-            assert_eq!(state.state, SessionState::WaitingUser, "attempt {attempt}: {state:?}");
-            assert!(state.wake_source.is_none());
+        let unavailable = super::super::failover::ModelUnavailable::parse(&error).unwrap();
+        for attempt in 1..=13 {
+            let (wait, terminal) = super::super::usage_windows::model_wait::bound_transient(&db, "m210", &error, unavailable.clone()).await.unwrap();
+            assert_eq!(terminal, attempt == 13);
+            assert_eq!(wait.resume_at_ms.is_none(), terminal);
             let attempts: i64 = sqlx::query_scalar("SELECT attempts FROM model_transient_retries WHERE session_id='m210' AND endpoint='deepseek'")
                 .fetch_one(&db).await.unwrap();
             assert_eq!(attempts, attempt);
-            assert!(super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().is_none());
-            assert_eq!(state.consecutive_failures, 0);
         }
-        let state = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
-        assert_eq!(state.state, SessionState::Ended, "{state:?}");
-        assert!(state.reason.as_deref().unwrap().contains("12 次"));
-        assert!(super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().is_none());
-        let pending = crate::agent::retired_schedule_fixture::pending_count(&db, "m210").await;
-        assert_eq!(pending, 0);
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "m210").await, 0);
         // A successful response resets only that endpoint; another endpoint keeps its budget.
         let unavailable = super::super::failover::ModelUnavailable::parse(&error).unwrap();
         super::super::usage_windows::model_wait::bound_transient(&db, "m210", &error, unavailable.clone()).await.unwrap();
@@ -1115,15 +1105,17 @@ mod m210_tests {
     }
 
     #[tokio::test]
-    async fn m210_successful_turn_clears_the_model_wait() {
+    async fn m210_successful_turn_does_not_rearm_model_wait() {
         let db = db().await;
         let error = super::super::failover::ModelUnavailable {
             resume_at_ms: Some(chrono::Utc::now().timestamp_millis() + 60_000),
             notice: "当前没有可用模型：DeepSeek / deepseek-v4-pro（调用失败：HTTP 500）。".into(),
         }
         .encode();
-        settle_error(&db, "m210", "m210-root", &error).await.unwrap();
-        assert!(super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().is_some());
+        let failed = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
+        assert_eq!(failed.state, SessionState::Ended);
+        assert!(super::super::usage_windows::model_wait::load(&db, "m210").await.unwrap().is_none());
+        save(&db, "m210", &ThinState::running()).await.unwrap();
         let state = settle_outcome(&db, "m210", "m210-root", true, false, "任务已完成并交付。", "FinalAnswer", None)
             .await
             .unwrap();

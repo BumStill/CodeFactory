@@ -518,19 +518,13 @@ mod tests {
         let selected = running_without_executor(&db, now, 0, |session| session == "live-running")
             .await
             .unwrap();
-        // R2: startup and heartbeat both protect newly started turns.
-        assert_eq!(selected, vec!["stale-running".to_string()]);
+        // A stale projection alone cannot prove that a previous process owned a turn.
+        assert!(selected.is_empty());
 
-        // The heartbeat grace keeps a freshly-updated `running` row alone, but a
-        // dead executor past the grace window is still picked up.
-        let heartbeat =
-            running_without_executor(&db, now, RUNNING_WITHOUT_EXECUTOR_GRACE_MS, |_| false)
-                .await
-                .unwrap();
-        assert_eq!(
-            heartbeat,
-            vec!["stale-running".to_string(), "live-running".to_string()]
-        );
+        let heartbeat = running_without_executor(&db, now, RUNNING_WITHOUT_EXECUTOR_GRACE_MS, |_| false)
+            .await
+            .unwrap();
+        assert!(heartbeat.is_empty());
     }
 
     #[tokio::test]
@@ -557,7 +551,7 @@ mod tests {
         state.updated_at = 1;
         crate::agent::thin_state::save(&db, "recent-user", &state).await.unwrap();
         sqlx::raw_sql("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('recent-root','recent-user','running','running',1,1);
-            INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at) VALUES ('recent-run','recent-user','recent-root','active','old-process',1,1);
+            INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at) VALUES ('recent-run','recent-user','recent-root','active','2147483647:unknown-process-start',1,1);
             INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('recent-message','recent-user','user','synthetic new task',9999000);")
             .execute(&db).await.unwrap();
         assert!(running_without_executor(&db, 10_000_000, 0, |_| false).await.unwrap().is_empty());
@@ -572,7 +566,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_row_is_never_left_unwatched_once_its_executor_is_gone() {
+    async fn a_running_projection_without_prior_owner_does_not_restart() {
         let db = fixture().await;
         let now = 10_000_000_i64;
         session(
@@ -586,7 +580,7 @@ mod tests {
             running_without_executor(&db, now, RUNNING_WITHOUT_EXECUTOR_GRACE_MS, |_| false)
                 .await
                 .unwrap();
-        assert_eq!(selected, vec!["restart".to_string()]);
+        assert!(selected.is_empty());
     }
 
     async fn turn_fixture(root_turn_id: &str) -> SqlitePool {
