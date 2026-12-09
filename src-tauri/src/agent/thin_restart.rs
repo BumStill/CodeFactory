@@ -372,6 +372,7 @@ pub(crate) async fn resume_running_without_executor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::no_window::NoWindow;
 
 
     async fn fixture() -> SqlitePool {
@@ -479,9 +480,14 @@ mod tests {
         // Seed a real process identity, then wait for that owner to exit before
         // exercising the independent recovery process below.
         #[cfg(unix)]
-        let mut owner = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let mut owner = std::process::Command::new("sleep")
+            .no_window()
+            .arg("30")
+            .spawn()
+            .unwrap();
         #[cfg(windows)]
         let mut owner = std::process::Command::new("powershell.exe")
+            .no_window()
             .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
             .spawn().unwrap();
         let pid = owner.id();
