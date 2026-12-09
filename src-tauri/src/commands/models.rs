@@ -205,6 +205,28 @@ pub async fn list_models(
     })
 }
 
+fn is_openai_chat_model(id: &str) -> bool {
+    // /v1/models reports IDs but no capabilities. Match family segments (including
+    // suffixes such as `gpt-audio`) without pinning chat models to specific versions.
+    let id = id.to_ascii_lowercase();
+    !id.starts_with("dall-e-")
+        && id != "dall-e"
+        && !id.split('-').any(|segment| {
+            matches!(
+                segment,
+                "image"
+                    | "audio"
+                    | "tts"
+                    | "whisper"
+                    | "embedding"
+                    | "embeddings"
+                    | "moderation"
+                    | "realtime"
+                    | "transcribe"
+            )
+        })
+}
+
 async fn list_endpoint_models<F>(
     endpoint_name: &str,
     endpoint: &Endpoint,
@@ -231,7 +253,8 @@ where
         })
         .collect();
 
-    let (remote, warning) = if endpoint.api_style == ApiStyle::Chatgpt {
+    let is_openai = endpoint_name == "openai" && endpoint.api_style == ApiStyle::Openai;
+    let (mut remote, warning) = if endpoint.api_style == ApiStyle::Chatgpt {
         // The OAuth catalog is managed separately and exposed as custom models.
         (Vec::new(), None)
     } else if cached_only {
@@ -247,7 +270,11 @@ where
                 .map_err(|_| "无法读取端点密钥，请检查系统钥匙串或凭据管理器")?
                 .unwrap_or_default();
             let client = crate::openrouter::OpenRouterClient::new(&endpoint.base_url, key);
-            client.list_models().await.map_err(catalog_failure_reason)
+            let mut remote = client.list_models().await.map_err(catalog_failure_reason)?;
+            if is_openai {
+                remote.retain(|model| is_openai_chat_model(&model.id));
+            }
+            Ok(remote)
         })
         .await
         {
@@ -271,11 +298,15 @@ where
             ),
         }
     };
+    // Old snapshots may have been persisted before the OpenAI filter existed.
+    if is_openai {
+        remote.retain(|model| is_openai_chat_model(&model.id));
+    }
     let mut models = merge_models(configured, remote);
     if let Some(id) = endpoint
         .active_model
         .as_ref()
-        .filter(|id| !id.trim().is_empty())
+        .filter(|id| !id.trim().is_empty() && (!is_openai || is_openai_chat_model(id)))
     {
         if !models.iter().any(|model| &model.id == id) {
             models.push(ModelInfo {
@@ -484,6 +515,82 @@ mod m286_tests {
         assert_eq!(offline.models[1].id, "vendor/remote-model");
         let changed = m321_endpoint("https://another-provider.invalid/v1".into());
         assert_ne!(path, catalog_path(dir.path(), "fixture", &changed));
+    }
+
+    #[tokio::test]
+    async fn m292_openai_catalog_keeps_only_chat_and_explicit_custom_models() {
+        let (url, server) = m321_models_fixture("200 OK", r#"{
+          "object":"list",
+          "data":[
+            {"id":"gpt-4.1-mini","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"gpt-6.1-terra","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"o3-mini","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"chat-latest","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"chatgpt-4o-latest","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"chatgpt-image-latest","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"gpt-image-2","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"gpt-audio","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"gpt-4o-audio-preview","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"gpt-4o-mini-tts","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"whisper-1","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"text-embedding-3-large","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"omni-moderation-latest","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"gpt-realtime","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"gpt-4o-transcribe","object":"model","created":1744318173,"owned_by":"system"},
+            {"id":"dall-e-3","object":"model","created":1744318173,"owned_by":"system"}
+          ]
+        }"#).await;
+        let endpoint: Endpoint = serde_json::from_value(serde_json::json!({
+            "base_url": url,
+            "active_model": "gpt-image-2",
+            "custom_models": [{"id": "dall-e-3", "name": "Manually configured"}]
+        }))
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = catalog_path(dir.path(), "openai", &endpoint);
+        let assert_catalog = |catalog: ModelCatalog| {
+            assert!(catalog.warning.is_none());
+            assert_eq!(
+                catalog
+                    .models
+                    .iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "gpt-6.1-terra",
+                    "dall-e-3",
+                    "chat-latest",
+                    "chatgpt-4o-latest",
+                    "gpt-4.1-mini",
+                    "o3-mini"
+                ]
+            );
+            assert!(catalog.models[1].is_custom);
+            assert_eq!(catalog.models[1].name, "Manually configured");
+        };
+        let fresh = list_endpoint_models(
+            "openai",
+            &endpoint,
+            "terra",
+            Some(&path),
+            false,
+            |_| async { Ok(None) },
+        )
+        .await;
+        server.await.unwrap();
+        assert_catalog(fresh);
+
+        // Simulate a cache written before the directory filter existed.
+        let mut cached = read_catalog(Some(&path)).await;
+        assert_eq!(cached.len(), 5);
+        cached.push(model("gpt-audio", false));
+        write_catalog(&path, cached).unwrap();
+        assert_catalog(
+            list_endpoint_models("openai", &endpoint, "terra", Some(&path), true, |_| async {
+                panic!("cached snapshot must not access credentials")
+            })
+            .await,
+        );
     }
 
     #[test]
