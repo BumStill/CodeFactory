@@ -149,6 +149,18 @@ jobs:
           path: ${{ runner.temp }}/codefactory-evolution-headless
           if-no-files-found: error
 
+      - name: Model availability viewport on Windows
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        run: node scripts/verify-settled-turn-status-headless.mjs --model-only
+
+      - name: Upload model availability screenshots
+        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: model-availability-windows
+          path: .codefactory-cache/window-screenshots/settled-turn-status-model-*.png
+          include-hidden-files: true
+
       - name: Resume journal headless viewport gate
         id: resume_gate
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}

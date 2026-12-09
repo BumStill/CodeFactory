@@ -2676,6 +2676,9 @@ pub fn run() {
                     agent::thin_restart::ResumeOrigin::Startup,
                 ),
             );
+            tauri::async_runtime::block_on(agent::thin_restart::resume_running_without_executor(
+                app.clone(), &objective_pool, agent::thin_restart::ResumeOrigin::ModelAvailability,
+            ));
             if resumed_thin_sessions > 0 {
                 tracing::info!(
                     count = resumed_thin_sessions,

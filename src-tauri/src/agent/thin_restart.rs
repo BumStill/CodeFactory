@@ -288,6 +288,7 @@ pub(crate) async fn reconcile_interrupted_tool_calls_on_startup(
 pub(crate) enum ResumeOrigin {
     Startup,
     Heartbeat,
+    ModelAvailability,
 }
 
 impl ResumeOrigin {
@@ -295,6 +296,7 @@ impl ResumeOrigin {
         match self {
             Self::Startup => "startup",
             Self::Heartbeat => "heartbeat",
+            Self::ModelAvailability => "model-availability",
         }
     }
 
@@ -303,9 +305,19 @@ impl ResumeOrigin {
         self,
         db: &SqlitePool,
         now_ms: i64,
-        has_live_executor: impl FnMut(&str) -> bool,
+        mut has_live_executor: impl FnMut(&str) -> bool,
     ) -> sqlx::Result<Vec<String>> {
         match self {
+            Self::ModelAvailability => {
+                let rows = sqlx::query_scalar::<_, String>(
+                    "SELECT wait.session_id FROM model_availability_waits wait
+                     JOIN thin_session_state thin ON thin.session_id=wait.session_id
+                     WHERE thin.state IN ('running','waiting_wake')
+                       AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop
+                         WHERE stop.session_id=wait.session_id AND stop.status='requested')",
+                ).fetch_all(db).await?;
+                Ok(rows.into_iter().filter(|session| !has_live_executor(session)).collect())
+            }
             Self::Startup => running_interrupted_by_restart(db, now_ms, has_live_executor).await,
             Self::Heartbeat => {
                 running_without_executor(

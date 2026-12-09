@@ -614,6 +614,37 @@ impl ModelUnavailable {
     }
 }
 
+/// Older versions persisted prose mixed with raw provider diagnostics. Only
+/// carry recognizable reasons forward; never show the raw response body.
+pub(crate) fn plain_model_wait(notice: &str) -> String {
+    if let Some(plain) = notice.strip_prefix("m329:") { return plain.to_owned(); }
+    let parts = notice.trim_start_matches("当前没有可用模型：").split(['；', '。']);
+    let mut summaries = Vec::new();
+    for part in parts {
+        let lower = part.to_ascii_lowercase();
+        let label = [("chatgpt", "ChatGPT"), ("deepseek", "DeepSeek"), ("openrouter", "OpenRouter"), ("openai", "OpenAI")]
+            .into_iter().find(|(key, _)| lower.trim_start().starts_with(key)).map(|(_, label)| label);
+        if let Some(label) = label {
+            let reason = if lower.contains("余额不足") || lower.contains("402") || lower.contains("insufficient balance") {
+                "余额不足，充值后自动继续"
+            } else if lower.contains("今日预算") || lower.contains("daily_budget_exhausted") {
+                "今日预算已用完，可在设置中提高上限"
+            } else if lower.contains("上限") || lower.contains("subscription_quota_cap") {
+                "订阅用量已达上限，可在设置中调整上限"
+            } else if lower.contains("未配置") || lower.contains("credential") || lower.contains("auth_missing") {
+                "缺少可用凭据，配置后自动继续"
+            } else if lower.contains("时段") {
+                "不在允许使用时段"
+            } else {
+                "暂时无法连接"
+            };
+            summaries.push(format!("{label} {reason}"));
+        }
+    }
+    summaries.dedup();
+    if summaries.is_empty() { "当前没有可用模型；可检查模型设置".into() } else { summaries.join("；") }
+}
+
 impl ActiveRouteState {
     pub fn from_plan(plan: RouteCandidatePlan) -> Self {
         Self::from_plan_with_health(plan, shared_endpoint_health().clone())
@@ -899,34 +930,14 @@ impl ActiveRouteState {
             }
             let decision = super::usage_windows::availability_decision(causes);
             if durable_wait && !decision.causes.is_empty() {
-                // M234：把"上一轮瞬时失败留下的冷却"和"别的端点自己的重置时间"
-                // 分开记：前者决定重试节奏，后者只是限制条件。
-                let transient_until = decision.causes.iter()
-                    .filter(|cause| cause.kind == super::usage_windows::WaitCauseKind::Transient)
-                    .filter_map(|cause| cause.until_ms)
-                    .max();
-                let restricted_at = decision.causes.iter()
-                    .filter(|cause| cause.kind != super::usage_windows::WaitCauseKind::Transient)
-                    .filter_map(|cause| cause.until_ms)
-                    .min();
+                let transient_until = decision.causes.iter().filter(|cause| cause.kind == super::usage_windows::WaitCauseKind::Transient).filter_map(|cause| cause.until_ms).max();
+                let restricted_at = decision.causes.iter().filter(|cause| cause.kind != super::usage_windows::WaitCauseKind::Transient).filter_map(|cause| cause.until_ms).min();
                 let unavailable = ModelUnavailable::from_decision(decision);
-                if let Some(events) = events {
-                    events.emit(crate::openrouter::types::StreamEvent::TransportRetry {
-                        label: "模型不可用".into(), attempt: 0, max_attempts: 0,
-                        delay_ms: 0,
-                        reason: unavailable.notice.clone(),
-                    });
-                }
-                // M234/R2+R5：这条等待的起因是瞬时失败，必须进入 M220 的持久退避
-                // （1/2/5/10/30 分钟，12 次后明确失败），而不是停在别的端点的
-                // 额度或预算重置时间上等一整夜。
                 if !transient_blocked.is_empty() {
-                    let mut payload = serde_json::to_value(&unavailable).unwrap_or_else(|_| serde_json::json!({}));
-                    if let Some(object) = payload.as_object_mut() {
-                        object.insert("transient_endpoints".into(), serde_json::json!(transient_blocked));
-                        object.insert("restriction_resume_at_ms".into(), serde_json::json!(restricted_at));
-                        object.insert("transient_not_before_ms".into(), serde_json::json!(transient_until));
-                    }
+                    let mut payload = serde_json::to_value(&unavailable).expect("availability serializes");
+                    payload["transient_endpoints"] = serde_json::json!(transient_blocked);
+                    payload["restriction_resume_at_ms"] = serde_json::json!(restricted_at);
+                    payload["transient_not_before_ms"] = serde_json::json!(transient_until);
                     return Err(format!("{}{}", ModelUnavailable::MARKER, payload));
                 }
                 return Err(unavailable.encode());
@@ -1120,6 +1131,49 @@ impl ActiveRouteState {
     pub fn primary_failure_reason(&self) -> Option<String> {
         self.inner.lock().expect("active route mutex poisoned")
             .failures.first().map(|(_, _, reason)| reason.clone())
+    }
+
+    pub(crate) fn model_wait_error(&self, final_reason: &str) -> String {
+        use super::usage_windows::WaitCauseKind;
+        let inner = self.inner.lock().expect("active route mutex poisoned");
+        let config = inner.usage_settings.as_ref().and_then(|s| s.try_read().ok());
+        let defaults = crate::config::settings::Settings::default();
+        let config = config.as_deref().unwrap_or(&defaults);
+        let now = super::usage_windows::now_ms();
+        let mut details = Vec::new();
+        let mut reset = None;
+        let mut seen = std::collections::HashSet::new();
+        for (index, route) in inner.candidates.iter().enumerate() {
+            if !seen.insert(&route.endpoint_name) { continue; }
+            let label = endpoint_label(&route.endpoint_name);
+            let failure = inner.failures.iter().rev().find(|(endpoint, model, _)| endpoint == &route.endpoint_name && model == &route.model_id)
+                .map(|(_, _, reason)| reason.as_str()).unwrap_or(if index == inner.current_index { final_reason } else { "" });
+            let normalized = failure.to_ascii_lowercase();
+            let (reason, at) = if normalized.contains("402") || normalized.contains("insufficient_balance") || normalized.contains("insufficient balance") {
+                ("余额不足，充值后自动继续", None)
+            } else if normalized.contains("daily_budget_exhausted") {
+                ("今日预算已用完，可在设置中提高上限", failure_reset_ms(failure, "daily_budget_exhausted:").or_else(|| super::quota_cap::daily_spend::next_reset_ms(now)))
+            } else if normalized.contains("subscription_quota_cap") {
+                ("订阅用量已达上限，可在设置中调整上限", failure_reset_ms(failure, "subscription_quota_cap:"))
+            } else if let Some(cause) = route.unavailable_cause(config, now, false) {
+                let reason = match cause.kind {
+                    WaitCauseKind::DailySpendCap => "今日预算已用完，可在设置中提高上限",
+                    WaitCauseKind::QuotaCap => "订阅用量已达上限，可在设置中调整上限",
+                    WaitCauseKind::MissingCredential => "缺少可用凭据，配置后自动继续",
+                    WaitCauseKind::UsageWindow => "不在允许使用时段",
+                    WaitCauseKind::Transient => "暂时无法连接",
+                };
+                (reason, cause.until_ms)
+            } else if normalized.contains("credential") || normalized.contains("auth_missing") {
+                ("缺少可用凭据，配置后自动继续", None)
+            } else {
+                ("暂时无法连接", None)
+            };
+            if let Some(at) = at.filter(|at| *at > now) { reset = Some(reset.map_or(at, |old: i64| old.min(at))); }
+            details.push(format!("{label} {reason}"));
+        }
+        // The marker identifies a notice constructed only from fixed copy and configured labels.
+        ModelUnavailable { resume_at_ms: reset.map(|at| at.saturating_add(250)), notice: format!("m329:当前没有可用模型：{}", details.join("；")) }.encode()
     }
 
     pub fn exhausted_error(&self, final_reason: &str) -> String {

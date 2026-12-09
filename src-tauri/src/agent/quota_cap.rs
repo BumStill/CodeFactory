@@ -2142,6 +2142,7 @@ pub mod daily_spend {
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct EndpointSpendReport {
     pub currency: String,
+    pub subscription_quota_caps: std::collections::BTreeMap<String, crate::config::settings::QuotaCapConfig>,
     pub statuses: Vec<crate::agent::quota_cap::daily_spend::EndpointSpendStatus>,
     /// M274/R5: USD budgets (the OpenAI API route) — a separate list because the
     /// currency, the price list and the ledger are different from the CNY caps.
@@ -2174,6 +2175,14 @@ pub fn endpoint_spend_report(
     EndpointSpendReport {
         currency: crate::agent::quota_cap::daily_spend::CURRENCY.to_string(),
         statuses,
+        subscription_quota_caps: settings.endpoints.keys().filter(|name| settings.endpoint_is_subscription(name))
+            .map(|name| {
+                let cap = settings.quota_cap_for(name);
+                (name.clone(), crate::config::settings::QuotaCapConfig {
+                    five_hour_percent: cap.five_hour_percent,
+                    weekly_percent: cap.weekly_percent,
+                })
+            }).collect(),
         usd_statuses: usd_spend_statuses(settings, now_ms),
     }
 }

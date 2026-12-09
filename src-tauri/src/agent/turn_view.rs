@@ -35,8 +35,10 @@ pub(crate) enum Actor {
 pub struct Wait {
     on: String,
     actor: Actor,
-    until: i64,
+    until: Option<i64>,
     started_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kind: Option<&'static str>,
 }
 
 impl TurnView {
@@ -46,8 +48,12 @@ impl TurnView {
 
     pub(crate) fn waiting(on: String, actor: Actor, until: i64, started_at: i64) -> Option<Self> {
         (!on.trim().is_empty() && until > started_at).then_some(Self::Waiting(Wait {
-            on, actor, until, started_at,
+            on, actor, until: Some(until), started_at, kind: None,
         }))
+    }
+
+    pub(crate) fn model_wait(on: String, until: Option<i64>, started_at: i64) -> Self {
+        Self::Waiting(Wait { on, actor: if until.is_some() { Actor::System } else { Actor::User }, until, started_at, kind: Some("model") })
     }
 
     fn ended(reason: impl Into<String>) -> Self {
@@ -57,6 +63,25 @@ impl TurnView {
 
 pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
+}
+
+// Keep the desktop resume runner out of the Windows unit-test executable's
+// link graph; its WebView imports require the desktop application loader.
+#[cfg(not(test))]
+pub(crate) fn schedule_model_reset(session: &str, at: i64) {
+    let Some(app) = APP.get().cloned() else { return; };
+    let delay = at.saturating_sub(now());
+    if delay <= 0 { return; }
+    let session = session.to_owned();
+    tauri::async_runtime::spawn(async move {
+        use tauri::Manager;
+        tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+        let db = app.state::<crate::AppState>().db.read().await.clone();
+        if !matches!(super::usage_windows::model_wait::load(&db, &session).await, Ok(Some(wait)) if wait.resume_at_ms == Some(at)) { return; }
+        if let Err(error) = crate::commands::chat::resume_thin_running_session(app, session.clone(), super::thin_restart::ResumeOrigin::ModelAvailability).await {
+            tracing::warn!(%session, %error, "model reset continuation failed");
+        }
+    });
 }
 
 pub(crate) fn progress(session: &str, next: TurnView) {
@@ -100,11 +125,14 @@ pub(crate) async fn read(db: &SqlitePool, session: &str) -> sqlx::Result<TurnVie
     }
     let thin = thin_state::load(db, session).await?;
     let fallback = match thin {
-        Some(thin) if thin.state == SessionState::WaitingWake => {
-            TurnView::ended(thin.reason.or(thin.waiting_for).unwrap_or_default())
-        }
-        Some(thin) if thin.state == SessionState::Running => {
-            TurnView::ended("")
+        Some(thin) if thin.state == SessionState::WaitingWake || thin.state == SessionState::Running => {
+            if let Some(wait) = super::usage_windows::model_wait::load(db, session).await? {
+                TurnView::model_wait(super::failover::plain_model_wait(&wait.reason), wait.resume_at_ms, thin.updated_at)
+            } else if thin.state == SessionState::Running {
+                TurnView::ended("")
+            } else {
+                TurnView::ended(thin.reason.or(thin.waiting_for).unwrap_or_default())
+            }
         }
         Some(thin) => TurnView::ended(thin.question.or(thin.reason).unwrap_or_default()),
         None => TurnView::ended(""),
@@ -134,7 +162,8 @@ pub(crate) async fn reconcile_legacy_projections(db: &SqlitePool) -> sqlx::Resul
           AND (thin.state='ended' OR (NOT EXISTS (
             SELECT 1 FROM chat_run_controls run WHERE run.session_id=turn.session_id AND run.root_turn_id=turn.root_turn_id
               AND run.created_process_instance=? AND run.status IN ('active','cancel_requested')
-          ) AND NOT EXISTS (SELECT 1 FROM thin_restart_interruptions i WHERE i.root_turn_id=turn.root_turn_id)))")
+          ) AND NOT EXISTS (SELECT 1 FROM thin_restart_interruptions i WHERE i.root_turn_id=turn.root_turn_id)
+            AND NOT EXISTS (SELECT 1 FROM model_availability_waits wait WHERE wait.session_id=turn.session_id)))")
         .bind(now()).bind(now()).bind(current_process).execute(&mut *tx).await?;
     let after = sqlx::query_scalar(pending).fetch_one(&mut *tx).await?;
     tx.commit().await?;
@@ -155,6 +184,7 @@ mod tests {
             CREATE TABLE chat_run_controls(session_id TEXT,root_turn_id TEXT,created_process_instance TEXT,status TEXT);
             INSERT INTO chat_run_controls VALUES ('crashed','b','previous-process','active');
             CREATE TABLE thin_restart_interruptions(root_turn_id TEXT);").execute(&db).await.unwrap();
+        super::super::usage_windows::model_wait::ensure(&db).await.unwrap();
         super::super::thin_state::ensure(&db).await.unwrap();
         sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,updated_at) VALUES ('ended','ended','任务已结束',1), ('crashed','running',NULL,1)").execute(&db).await.unwrap();
         assert_eq!(read(&db, "ended").await.unwrap(), TurnView::ended("任务已结束"));
