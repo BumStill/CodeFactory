@@ -407,6 +407,7 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
         super::usage_windows::model_wait::record(db, session_id, &unavailable.notice, unavailable.resume_at_ms).await?;
         save(db, session_id, &state).await?;
         project_turn(db, root_turn_id, &state).await?;
+        #[cfg(not(test))]
         if let Some(reset) = unavailable.resume_at_ms { super::turn_view::schedule_model_reset(session_id, reset); }
         super::turn_view::progress(session_id, super::turn_view::TurnView::model_wait(notice, unavailable.resume_at_ms, at));
         return Ok(state);

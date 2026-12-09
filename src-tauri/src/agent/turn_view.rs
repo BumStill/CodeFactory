@@ -65,6 +65,9 @@ pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+// Keep the desktop resume runner out of the Windows unit-test executable's
+// link graph; its WebView imports require the desktop application loader.
+#[cfg(not(test))]
 pub(crate) fn schedule_model_reset(session: &str, at: i64) {
     let Some(app) = APP.get().cloned() else { return; };
     let delay = at.saturating_sub(now());
