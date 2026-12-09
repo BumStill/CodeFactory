@@ -133,8 +133,9 @@ mod phase2_state_tests {
         assert!(unwatched.reason.as_deref().unwrap_or_default().contains("尚未确认结果"));
         assert!(unwatched.wake_source.is_none());
         let self_invented = thin_state::after_final(WaitNeed::Unwatched { what: "确认范围".into() }, "");
-        assert_eq!(self_invented.state, SessionState::WaitingUser);
-        assert!(self_invented.question.is_some());
+        assert_eq!(self_invented.state, SessionState::Ended);
+        assert!(self_invented.question.is_none());
+        assert!(self_invented.reason.as_deref().unwrap().contains("确认范围"));
     }
 
     #[test]
@@ -150,7 +151,7 @@ mod phase2_state_tests {
     }
 
     #[tokio::test]
-    async fn thin_state_round_trips_and_expired_wake_becomes_a_user_question() {
+    async fn thin_state_round_trips_and_expired_wake_ends_without_a_question() {
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         thin_state::ensure(&db).await.unwrap();
         // Persist a legacy expired wait directly: new source-free writes are rejected by R4.
@@ -160,7 +161,9 @@ mod phase2_state_tests {
         let swept = thin_state::sweep(&db, i64::MAX / 4).await.unwrap();
         assert_eq!(swept, 1);
         let expired = thin_state::load(&db, "synthetic-session").await.unwrap().unwrap();
-        assert_eq!(expired.state, SessionState::WaitingUser);
-        assert!(expired.question.as_deref().unwrap_or_default().contains("已失效"));
+        assert_eq!(expired.state, SessionState::Ended);
+        assert!(expired.question.is_none());
+        let reason = expired.reason.as_deref().unwrap();
+        assert!(reason.contains("CI 结束") && reason.contains("已失效"));
     }
 }

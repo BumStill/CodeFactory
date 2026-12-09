@@ -1347,9 +1347,9 @@ const MessageRow = memo(function MessageRow({
               className="inline-flex items-start gap-1.5 text-caption text-gray-400"
             >
               <span className="select-none">
-                {thin.state === "waiting_user" ? "需要你决定" : thin.state === "waiting_wake" ? "等唤醒" : "正在做"}
+                {thin.state === "waiting_user" ? null : thin.state === "waiting_wake" ? "等唤醒" : "正在做"}
               </span>
-              <span className="break-words text-gray-500">{copy.replace(/^(需要你决定|等唤醒|正在做)[：:]?/, "")}</span>
+              <span className="break-words text-gray-500">{thin.state === "waiting_user" ? copy : copy.replace(/^(等唤醒|正在做)[：:]?/, "")}</span>
             </div>
 
           </div>

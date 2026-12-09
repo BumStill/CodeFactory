@@ -1740,35 +1740,21 @@ pub fn decision_for_run_outcome_with_reason(
         }
     }
 
-    // M112 (2026-10-18): a plain `Blocked` stop has no typed reason, and
-    // repeating the same round cannot change whatever blocked it. Routing it as
-    // a chat-domain technical failure queued a remediation that replayed the
-    // identical round every 5s→320s against one constant failure signature,
-    // then parked the Objective as `failed / technical_recovery_exhausted`
-    // about four minutes later with nothing new to report. The only actor who
-    // can unblock it is the user (or the orchestrator acting for them), so the
-    // decision hands it over: no owner, no remediation, no observation
-    // deadline, no recovery budget — and the `resume_cursor` the user's
-    // "继续" continues from.
     if outcome.stop_reason == StopReason::Blocked && terminal_reason.is_none() {
-        let resume_cursor = objective
-            .resume_cursor
-            .clone()
-            .or_else(|| objective.root_turn_id.clone())
-            .or_else(|| objective.task_id.clone());
-        let mut decision = DecisionRouter::route(
-            objective,
-            RouteSignal::CoreInputRequired {
-                domain: RecoveryDomain::Chat,
-                request_key: format!("run-blocked:{}", objective.id),
-                missing_inputs: vec!["确认是否继续这轮被卡住的任务".into()],
-                attempted_routes: vec!["same_run_retry".into()],
-                resume_cursor,
-            },
-        )?;
-        // Keep the stable code for observation: the wait is a handoff, not a
-        // silent state, and the event stream must still name what happened.
-        decision.failure_code = Some(RUN_BLOCKED.into());
+        let mut decision = DecisionRouter::route(objective, RouteSignal::TechnicalFailure {
+            domain: RecoveryDomain::Chat,
+            failure_code: RUN_BLOCKED.into(),
+            failure_signature: RUN_BLOCKED.into(),
+            next_observation_at: 0,
+            resume_cursor: objective.resume_cursor.clone().or_else(|| objective.root_turn_id.clone()),
+        })?;
+        decision.status = ObjectiveStatus::Failed;
+        decision.decision_type = DecisionType::FailedInternal;
+        decision.next_action_authorized = false;
+        decision.recovery_owner = None;
+        decision.remediation_id = None;
+        decision.next_observation_at = None;
+        decision.visible_final_message_id = outcome.final_message_id.clone();
         return Ok(decision);
     }
 
@@ -13594,7 +13580,7 @@ CREATE TABLE objectives (
     /// instead of queueing a remediation that spends the recovery budget and
     /// then parks as an undiagnosed `technical_recovery_exhausted`.
     #[test]
-    fn m112_blocked_run_hands_off_to_the_user() {
+    fn m112_blocked_run_stops_without_synthetic_input_request() {
         let mut objective = ObjectiveSnapshot::new(
             "objective-run-blocked",
             ObjectiveKind::LocalMutation,
@@ -13611,13 +13597,9 @@ CREATE TABLE objectives (
             stop_reason: StopReason::Blocked,
         };
         let decision = decision_for_run_outcome_with_reason(&objective, &outcome, None).unwrap();
-        assert_eq!(
-            decision.status,
-            ObjectiveStatus::WaitingCoreInput,
-            "a blocked run must ask the only actor who can unblock it"
-        );
-        assert_eq!(decision.decision_type, DecisionType::CoreInputRequired);
-        assert!(decision.requires_user_action);
+        assert_eq!(decision.status, ObjectiveStatus::Failed);
+        assert_eq!(decision.decision_type, DecisionType::FailedInternal);
+        assert!(!decision.requires_user_action);
         assert_eq!(
             decision.remediation_id, None,
             "no automatic retry: repeating the same blocked round spends the recovery budget"
@@ -13633,15 +13615,7 @@ CREATE TABLE objectives (
             Some("turn-blocked-anchor"),
             "resuming must continue the blocked turn, not start a new task"
         );
-        let request = decision
-            .attention_request
-            .expect("a blocked run must surface a user-facing request");
-        assert_eq!(request.kind, "core_input");
-        assert!(
-            request.prompt.contains("继续"),
-            "the request must name the resume action: {}",
-            request.prompt
-        );
+        assert!(decision.attention_request.is_none());
     }
 
     /// M112: the typed blocked outcomes keep their own owners. The plain-blocked

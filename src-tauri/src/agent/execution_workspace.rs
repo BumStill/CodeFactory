@@ -4098,11 +4098,11 @@ async fn repair_session_split_under_repo_lock(
                     .await?;
             tracing::warn!(session, attempts, %error, "split workspace recovery failed; bounded automatic retry");
             if attempts >= 3 {
-                // M186/R3: asking the user and cancelling the wake are one write.
-                super::thin_derive::ask_user_and_cancel(
+                super::thin_derive::settle_ended_and_cancel(
                     pool,
                     session,
-                    &format!("项目工作区无法恢复：{error}。请确认项目目录或远端登记分支仍可访问。"),
+                    &format!("项目工作区已尝试恢复 {attempts} 次，仍无法访问：{error}"),
+                    "本会话记录与原工作区",
                 )
                 .await?;
             }

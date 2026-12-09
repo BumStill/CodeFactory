@@ -686,18 +686,15 @@ mod tests {
         assert!(!outcome_settles_final(false, false, "partial"));
     }
 
-    /// R2: nothing persisted to continue — the row must ask, never stay running.
+    /// R2: a known interruption without a resumable turn ends without asking.
     #[tokio::test]
-    async fn a_running_row_with_nothing_to_resume_asks_the_user() {
+    async fn a_running_row_with_nothing_to_resume_can_end_without_asking() {
         let db = turn_fixture("turn-orphan").await;
-        let state = crate::agent::thin_state::ask_user(&db, "s1", "要我继续吗？")
+        let state = crate::agent::thin_state::end_with_reason(&db, "s1", "未找到可续跑的回合；原记录已保留")
             .await
             .unwrap();
-        assert_eq!(
-            state.state,
-            crate::agent::thin_state::SessionState::WaitingUser
-        );
-        assert_eq!(state.question.as_deref(), Some("要我继续吗？"));
+        assert_eq!(state.state, crate::agent::thin_state::SessionState::Ended);
+        assert!(state.question.is_none());
         let loaded = crate::agent::thin_state::load(&db, "s1")
             .await
             .unwrap()

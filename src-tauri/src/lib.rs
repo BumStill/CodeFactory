@@ -2512,6 +2512,7 @@ pub fn run() {
                 Err(error) => tracing::warn!(%error, "M313c: session restore deferred to next startup"),
                 _ => {}
             }
+            tauri::async_runtime::block_on(storage::db::retire_legacy_framework_questions(&pool))?;
             record_successful_backup_version(&data_dir, &app_version)?;
             startup_recovery::record(&data_dir, "database", "completed", db_started.elapsed());
 

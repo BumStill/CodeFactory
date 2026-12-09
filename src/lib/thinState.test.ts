@@ -6,7 +6,7 @@ describe("thin 四态界面投影", () => {
     const cases = [
       ["thin_running", "正在做"],
       ["thin_waiting_wake", "等唤醒"],
-      ["thin_waiting_user", "需要你决定"],
+      ["thin_waiting_user", null],
       ["thin_ended", "已结束"],
     ] as const;
     for (const [kind, expected] of cases) {
@@ -24,9 +24,9 @@ describe("thin 四态界面投影", () => {
     ).toBe("等唤醒：PR #774 合并");
     expect(
       thinStateCopy(
-        projectThinState({ kind: "thin_waiting_user", waitingReason: "是否继续等 CI" }),
+        projectThinState({ kind: "thin_waiting_user", waitingReason: "哪个报告是最终版？" }),
       ),
-    ).toBe("需要你决定：是否继续等 CI");
+    ).toBe("哪个报告是最终版？");
     expect(thinStateCopy(projectThinState({ kind: "thin_ended", label: "任务已结束" }))).toBe(
       "已结束：任务已结束",
     );

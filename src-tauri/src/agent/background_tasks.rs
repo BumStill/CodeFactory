@@ -171,12 +171,12 @@ pub async fn ensure_schema(pool: &SqlitePool) -> sqlx::Result<()> {
     // M304/R4：后台任务时间与应用其余持久状态统一使用 epoch milliseconds。
     // 旧版本曾写入秒值，启动时幂等归一化，避免 UI 显示到 1970 年并修复
     // liveness deadline 的单位比较。
+    // Only convert plausible legacy epoch seconds. Normalize each column
+    // independently: a legacy task may have been settled by a newer process.
     sqlx::query(
         "UPDATE background_tasks
-            SET created_at=CASE WHEN created_at BETWEEN 1000000000 AND 99999999999
-                                THEN created_at*1000 ELSE created_at END,
-                finished_at=CASE WHEN finished_at BETWEEN 1000000000 AND 99999999999
-                                 THEN finished_at*1000 ELSE finished_at END
+            SET created_at=CASE WHEN created_at BETWEEN 1000000000 AND 99999999999 THEN created_at*1000 ELSE created_at END,
+                finished_at=CASE WHEN finished_at BETWEEN 1000000000 AND 99999999999 THEN finished_at*1000 ELSE finished_at END
           WHERE created_at BETWEEN 1000000000 AND 99999999999
              OR finished_at BETWEEN 1000000000 AND 99999999999",
     )
@@ -1429,24 +1429,25 @@ mod tests {
         reclaim_session(pool, session).await
     }
     #[tokio::test]
-    async fn background_timestamp_migration_handles_mixed_units_idempotently() {
+    async fn background_schema_preserves_mixed_unit_completion_times() {
         let pool = memory_pool().await;
-        sqlx::query("INSERT INTO background_tasks
-            (id, session_id, command, cwd, source, status, output_path, created_at, finished_at, timeout_sec)
-            VALUES ('mixed', 's', '', '.', 'agent_decided', 'lost', '', 1700000000, 1700000000500, 60),
-                   ('old', 's', '', '.', 'agent_decided', 'lost', '', 1700000000100, 1700000001, 60),
-                   ('running', 's', '', '.', 'agent_decided', 'running', '', 1700000002, NULL, 60)")
-            .execute(&pool).await.unwrap();
-        for _ in 0..2 {
-            ensure_schema(&pool).await.unwrap();
-            let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
-                "SELECT created_at, finished_at FROM background_tasks ORDER BY id",
-            ).fetch_all(&pool).await.unwrap();
-            assert_eq!(rows, vec![
-                (1700000000000, Some(1700000000500)),
-                (1700000000100, Some(1700000001000)),
-                (1700000002000, None),
-            ]);
+        let seconds = 1_700_000_000_i64;
+        let millis = seconds * 1000;
+        for (id, created, finished, expected_finish) in [
+            ("legacy", seconds, Some(seconds + 5), Some(millis + 5000)),
+            ("mixed", seconds, Some(millis + 5000), Some(millis + 5000)),
+            ("modern", millis, Some(millis + 5000), Some(millis + 5000)),
+            ("mixed-reverse", millis, Some(seconds + 5), Some(millis + 5000)),
+            ("running", seconds, None, None),
+        ] {
+            sqlx::query("INSERT INTO background_tasks(id,session_id,command,cwd,source,status,output_path,created_at,finished_at,timeout_sec) VALUES (?,'fixture','echo done','.','agent_decided','exited','output',?,?,60)")
+                .bind(id).bind(created).bind(finished).execute(&pool).await.unwrap();
+            for _ in 0..2 {
+                ensure_schema(&pool).await.unwrap();
+                let task = get(&pool, id).await.unwrap().unwrap();
+                assert_eq!(task.created_at, millis, "{id}");
+                assert_eq!(task.finished_at, expected_finish, "{id}");
+            }
         }
     }
 
