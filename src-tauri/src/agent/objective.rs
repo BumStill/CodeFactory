@@ -157,6 +157,7 @@ pub const MAX_SIGNATURE_RECOVERY_ATTEMPTS: i64 = 5;
 
 /// The verdict "you finished, but the evidence does not support it".
 pub const COMPLETION_EVIDENCE_INCOMPLETE: &str = "completion_evidence_incomplete";
+const COMPLETION_BLOCKER_NOT_RECORDED: &str = "completion_blocker_not_recorded";
 
 /// CF-TRUTH-R1 (2026-10-10): the completion gate kept refusing to confirm that
 /// the checks were rerun and passed *after* the change had already been
@@ -1050,6 +1051,15 @@ impl DecisionEnvelope {
             && !self.requires_user_action
     }
 
+    fn is_waiting_for_completion_evidence(&self) -> bool {
+        self.status == ObjectiveStatus::WaitingSystem
+            && self.decision_type == DecisionType::Waiting
+            && self.failure_code.as_deref() == Some(COMPLETION_BLOCKER_NOT_RECORDED)
+            && self.remediation_id.is_none()
+            && self.next_observation_at.is_none()
+            && !self.requires_user_action
+    }
+
     fn is_parked_wake_wait(&self) -> bool {
         self.status == ObjectiveStatus::WaitingSystem
             && self.decision_type == DecisionType::Waiting
@@ -1087,6 +1097,7 @@ impl DecisionEnvelope {
             && !self.is_parked_system_incident()
             && !self.is_parked_delivery_wait()
             && !self.is_parked_wake_wait()
+            && !self.is_waiting_for_completion_evidence()
             && (self
                 .recovery_owner
                 .as_deref()
@@ -5953,6 +5964,33 @@ impl ObjectiveStore {
             }
         }
 
+        // M307: exhausting retries is not evidence that a completion check
+        // failed. Without an applicable blocker, recover typed acceptance if
+        // it is already durable; otherwise record a non-terminal wait. Do not
+        // retry the same evidence-less closure or promote transcript prose.
+        if decision.failure_code.as_deref() == Some(COMPLETION_EVIDENCE_INCOMPLETE) {
+            let current = self.get(&decision.objective_id).await?
+                .ok_or_else(|| anyhow!("objective not found"))?;
+            let checks = self.latest_completion_gate_verdict(&current).await
+                .map(|(_, checks)| checks).unwrap_or_default();
+            if checks.is_empty() {
+                if let Ok(completed) = self.completion_decision_with_persisted_evidence(&current, Vec::new()).await {
+                    return Ok(completed);
+                }
+                decision.decision_type = DecisionType::Waiting;
+                decision.status = ObjectiveStatus::WaitingSystem;
+                decision.failure_code = Some(COMPLETION_BLOCKER_NOT_RECORDED.into());
+                decision.request_key = None;
+                decision.recovery_owner = None;
+                decision.remediation_id = None;
+                decision.next_observation_at = None;
+                decision.next_action_authorized = false;
+                decision.requires_user_action = false;
+                decision.attention_request = None;
+                return Ok(decision);
+            }
+        }
+
         decision.decision_type = DecisionType::FailedInternal;
         decision.status = ObjectiveStatus::Failed;
         decision.request_key = None;
@@ -7694,6 +7732,7 @@ impl ObjectiveStore {
             && !decision.is_parked_system_incident()
             && !decision.is_parked_delivery_wait()
             && !decision.is_parked_wake_wait()
+            && !decision.is_waiting_for_completion_evidence()
             && !decision.transport_probe_wait
         {
             let model_wait = decision.failure_code.as_deref() == Some("no_model_available");
@@ -7861,7 +7900,7 @@ impl ObjectiveStore {
         current: &ObjectiveSnapshot,
         decision: &DecisionEnvelope,
     ) -> Option<String> {
-        let attempts = self
+        let mut attempts = self
             .collect_attempt_summaries(&decision.objective_id, decision.revision)
             .await;
         let work = self.collect_preserved_work(current).await;
@@ -7874,6 +7913,15 @@ impl ObjectiveStore {
             return Some(crate::agent::failure_summary::build_delivered_unverified_report(
                 &goal, &work, &delivered,
             ));
+        }
+        if current.failure_code.as_deref() == Some(COMPLETION_EVIDENCE_INCOMPLETE) {
+            if let Some((_, checks)) = self.latest_completion_gate_verdict(current).await {
+                attempts.extend(checks.into_iter().map(|check| crate::agent::failure_summary::AttemptSummary {
+                    approach: "验收检查".into(),
+                    attempts: 1,
+                    reason: check.message,
+                }));
+            }
         }
         match crate::agent::failure_summary::build_failure_report(
             &goal,
@@ -7965,7 +8013,7 @@ impl ObjectiveStore {
         decision: &DecisionEnvelope,
         work: &crate::agent::failure_summary::PreservedWork,
     ) -> Option<crate::agent::failure_summary::DeliveredUnverified> {
-        let gate = self.latest_completion_gate_verdict(&current.id).await;
+        let gate = self.latest_completion_gate_verdict(current).await;
         let verification_was_the_gap = gate
             .as_ref()
             .is_some_and(|verdict| verdict.0 == COMPLETION_EVIDENCE_INCOMPLETE)
@@ -8018,14 +8066,14 @@ impl ObjectiveStore {
     /// no verdict to report.
     async fn latest_completion_gate_verdict(
         &self,
-        objective_id: &str,
+        objective: &ObjectiveSnapshot,
     ) -> Option<(String, Vec<crate::agent::failure_summary::UnmetCheck>)> {
         let detail: String = sqlx::query_scalar(
             "SELECT detail_json FROM objective_events
              WHERE objective_id=? AND event_type='completion_gate_verdict'
              ORDER BY created_at DESC LIMIT 1",
         )
-        .bind(objective_id)
+        .bind(&objective.id)
         .fetch_optional(&self.pool)
         .await
         .ok()
@@ -8045,6 +8093,12 @@ impl ObjectiveStore {
             .map(|blockers| {
                 blockers
                     .iter()
+                    .filter(|blocker| {
+                        !json_string(blocker, "message").trim().is_empty()
+                            && (matches!(objective.kind, ObjectiveKind::Delivery | ObjectiveKind::Live)
+                                || blocker.get("kind").and_then(serde_json::Value::as_str)
+                                    != Some("delivery_completion_open"))
+                    })
                     .map(|blocker| crate::agent::failure_summary::UnmetCheck {
                         message: json_string(blocker, "message"),
                         check: json_optional_string(blocker, "check"),
@@ -15977,6 +16031,20 @@ CREATE TABLE objectives (
         );
     }
 
+    async fn record_unmet_local_check(pool: &SqlitePool, objective_id: &str) {
+        let detail = serde_json::json!({
+            "verdict": COMPLETION_EVIDENCE_INCOMPLETE,
+            "blockers": [{"kind": "failed_verification", "message": "Local verification failed"}],
+        });
+        sqlx::query("INSERT INTO objective_events(id,objective_id,revision,event_type,domain,detail_json,created_at) VALUES (?, ?, 1, 'completion_gate_verdict', 'chat', ?, 1)")
+            .bind(format!("{objective_id}-verification"))
+            .bind(objective_id)
+            .bind(detail.to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn repeated_failure_signature_parks_a_system_owned_incident() {
         let pool = pool().await;
@@ -15985,6 +16053,7 @@ CREATE TABLE objectives (
             .unwrap();
         let store = ObjectiveStore::new(pool.clone());
         let mut current = recovery_ceiling_objective(&pool, "objective-recovery-ceiling").await;
+        record_unmet_local_check(&pool, &current.id).await;
         let delivery_process = crate::agent::delivery_run::ProcessIdentity::new(
             "process-recovery-ceiling-delivery",
             "test",
@@ -16353,6 +16422,7 @@ CREATE TABLE objectives (
         let store = ObjectiveStore::new(pool.clone());
         let mut current = recovery_ceiling_objective(&pool, "objective-user-reprompt").await;
         let signature = "sha256:user-reprompt-same-failure";
+        record_unmet_local_check(&pool, &current.id).await;
 
         while current.failure_code.as_deref() != Some(TECHNICAL_RECOVERY_EXHAUSTED) {
             current = route_technical_failure(
@@ -16493,6 +16563,7 @@ CREATE TABLE objectives (
         let store = ObjectiveStore::new(pool.clone());
         let mut current = recovery_ceiling_objective(&pool, "objective-notice-once").await;
         let signature = "sha256:notice-once-same-failure";
+        record_unmet_local_check(&pool, &current.id).await;
 
         while current.failure_code.as_deref() != Some(TECHNICAL_RECOVERY_EXHAUSTED) {
             current = route_technical_failure(
@@ -17029,6 +17100,7 @@ CREATE TABLE objectives (
         let pool = pool().await;
         let store = ObjectiveStore::new(pool.clone());
         let mut current = recovery_ceiling_objective(&pool, "objective-recovery-churn").await;
+        record_unmet_local_check(&pool, &current.id).await;
         let signatures = [
             format!("{}:Finished:none", current.id),
             format!("{}:FailedInternal:none", current.id),
@@ -17111,6 +17183,8 @@ CREATE TABLE objectives (
             })
             .await
             .unwrap();
+
+        record_unmet_local_check(&pool, &current.id).await;
 
         // The model answers every round; the gate rejects every round because
         // no ChangeSet/PostChangeValidation evidence ever appears.
@@ -18164,9 +18238,44 @@ CREATE TABLE objectives (
         parked.validate(&current).unwrap();
     }
 
-    /// CF-TRUTH-R1 acceptance case 2: nothing was delivered, so the same
-    /// exhausted gate is still an honest failure. The delivered wait must never
-    /// become a way to launder a genuinely unfinished task into "waiting".
+    #[tokio::test]
+    async fn m307_local_acceptance_with_queued_followup_requires_a_real_blocker_to_fail() {
+        for (blockers, expected) in [
+            (None, ObjectiveStatus::WaitingSystem),
+            (Some(serde_json::json!([])), ObjectiveStatus::WaitingSystem),
+            (Some(serde_json::json!([{"kind":"delivery_completion_open", "message":"Awaiting remote delivery"}])), ObjectiveStatus::WaitingSystem),
+            (Some(serde_json::json!([{"message":"Byte verification failed", "command":"cmp expected c.txt"}])), ObjectiveStatus::Failed),
+        ] {
+            let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+            let store = ObjectiveStore::new(pool.clone());
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('session-truth','M307','.','test',1,1,'legacy')")
+                .execute(&pool).await.unwrap();
+            let signature = "m307-finished-without-completion-evidence";
+            completion_gate_fixture(&pool, "m307", "m307-turn", signature).await;
+            sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at,objective_id) VALUES ('m307-turn','session-truth','working','active',1,1,'m307')")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m307-final','session-truth','assistant','FINAL_ACCEPTANCE=PASS',2)")
+                .execute(&pool).await.unwrap();
+            crate::commands::queued_delivery::enqueue(&pool, "session-truth", "follow-up", "m307-next", None)
+                .await.unwrap();
+            if let Some(blockers) = blockers {
+                let detail = serde_json::json!({"verdict": COMPLETION_EVIDENCE_INCOMPLETE, "blockers": blockers});
+                sqlx::query("INSERT INTO objective_events(id,objective_id,revision,event_type,domain,detail_json,created_at) VALUES ('m307-verdict','m307',1,'completion_gate_verdict','chat',?,2)")
+                    .bind(detail.to_string()).execute(&pool).await.unwrap();
+            }
+            let current = store.get("m307").await.unwrap().unwrap();
+            let decision = gate_exhaustion_decision(&current, signature);
+            let result = store.apply_decision(current.revision, decision).await.unwrap();
+            assert_eq!(result.status, expected);
+            if expected == ObjectiveStatus::Failed {
+                let summary: String = sqlx::query_scalar("SELECT content FROM messages WHERE session_id='session-truth' ORDER BY seq DESC LIMIT 1")
+                    .fetch_one(&pool).await.unwrap();
+                assert!(summary.contains("Byte verification failed"), "{summary}");
+            }
+        }
+    }
+
+    /// An undelivered change with a recorded unmet local check still fails.
     #[tokio::test]
     async fn an_undelivered_change_still_settles_as_a_failure() {
         let pool = pool().await;
@@ -18175,6 +18284,7 @@ CREATE TABLE objectives (
         completion_gate_fixture(&pool, "objective-undelivered", "turn-undelivered", &signature)
             .await;
 
+        record_unmet_local_check(&pool, "objective-undelivered").await;
         let current = store.get("objective-undelivered").await.unwrap().unwrap();
         let decision = gate_exhaustion_decision(&current, &signature);
         let parked = store.bound_system_recovery(decision).await.unwrap();
