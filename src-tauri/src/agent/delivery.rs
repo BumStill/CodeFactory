@@ -1267,7 +1267,7 @@ pub enum DeliveryMode {
 }
 
 impl ReleaseUrgency {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Immediate => "immediate",
             Self::Hold => "hold",
