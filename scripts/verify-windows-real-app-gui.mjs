@@ -136,6 +136,54 @@ async function runAcceptance() {
     assert.equal(await execute(session, "return document.body.innerText.includes('正在做')"), false, "settled synthetic turn still displayed 正在做");
     await screenshot(session, "primary-path-settled");
     results.push({ case: "project-message-reply-settled", status: "pass" });
+
+    await execute(session, `document.querySelector('[data-testid="ui-refresh-open"]').click()`);
+    const composer = '[data-testid="message-input-control-row"]';
+    for (const [theme, panel, ink] of [["light", "rgb(255, 255, 255)", "rgb(110, 110, 115)"], ["dark", "rgb(32, 32, 35)", "rgb(156, 156, 163)"]]) {
+      await execute(session, `
+        const root = document.documentElement;
+        const controls = document.querySelector(arguments[1]);
+        // Flush both styles so WebView2 starts the color transitions before
+        // getAnimations() takes the snapshot. Assert exact final colors below.
+        controls.getBoundingClientRect();
+        root.dataset.theme = arguments[0];
+        controls.getBoundingClientRect();
+        return Promise.all(controls.getAnimations({ subtree: true })
+          .filter(animation => animation.transitionProperty === 'color' || animation.transitionProperty === 'background-color')
+          .map(animation => animation.finished));
+      `, [theme, composer]);
+      for (const state of ["idle", "running"]) {
+        if (state === "running") {
+          await execute(session, `
+            const t = document.querySelector('textarea');
+            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(t, 'Composer verification');
+            t.dispatchEvent(new Event('input', { bubbles: true }));
+          `);
+          await waitFor(session, `const b = document.querySelector('button[aria-label="发送"]'); return b && !b.disabled`, "enabled composer send");
+          await execute(session, `document.querySelector('button[aria-label="发送"]').click()`);
+          await waitFor(session, `return document.querySelector('[data-testid="ui-refresh-message"]')?.textContent === 'Composer verification'`, "composer payload");
+        }
+        const metrics = await execute(session, `
+          const card = document.querySelector(arguments[0]);
+          if (!card) return null;
+          const toolbar = card.querySelector('[role="toolbar"]');
+          const controls = Array.from(toolbar.querySelectorAll('button'));
+          return { panel: getComputedStyle(card).backgroundColor, radius: getComputedStyle(card).borderRadius,
+            noOverflow: toolbar.scrollWidth <= toolbar.clientWidth + 1,
+            ink: controls.map(b => getComputedStyle(b).color),
+            transparent: controls.every(b => getComputedStyle(b).backgroundColor === 'rgba(0, 0, 0, 0)'),
+            actions: controls.map(b => (b.getAttribute('aria-label') || '').split('：')[0]),
+            row: new Set(controls.map(b => b.getBoundingClientRect().top)).size,
+          };
+        `, [composer]);
+        assert.deepEqual(metrics, { panel, radius: "16px", noOverflow: true, ink: [ink, ink, ink, ink], transparent: true,
+          actions: ["附加文件", "选择下一回合模型", "会话权限", state === "idle" ? "发送" : "停止后续生成"], row: 1 });
+        await screenshot(session, `ui-r1-r2-${theme}-${state}`);
+      }
+      await execute(session, `document.querySelector('button[aria-label="停止后续生成"]').click()`);
+      await waitFor(session, `return !!document.querySelector('button[aria-label="发送"]:disabled')`, "composer stopped and cleared");
+    }
+    results.push({ case: "ui-r1-r2-composer-light-dark-idle-running", status: "pass" });
     return results;
   } catch (error) {
     await screenshot(session, `failure-${error instanceof DriverFailure ? "driver" : "assertion"}`).catch(() => {});

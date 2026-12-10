@@ -13,7 +13,12 @@ describe("composer and model picker visual hierarchy", () => {
   it("uses a single subtle composer outline without a blue focus ring", () => {
     const input = source("src/components/MessageInput.tsx");
 
-    expect(input).toContain("rounded-2xl border border-border/40 bg-surface-2 shadow-sm");
+    const styles = source("src/styles/globals.css");
+    const card = styles.match(/\.composer-card\s*\{([^}]+)\}/)?.[1];
+
+    expect(card).toContain("border: 1px solid var(--line)");
+    expect(card).toContain("border-radius: var(--r-l)");
+    expect(styles).not.toMatch(/\.composer-card:focus-within\s*\{/);
     expect(input).not.toContain("focus-within:border-accent");
   });
 

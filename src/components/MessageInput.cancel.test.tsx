@@ -28,7 +28,8 @@ describe("MessageInput cancellation contract", () => {
 
     const controlRow = screen.getByTestId("message-input-control-row");
     const prompt = screen.getByPlaceholderText("描述任务或继续对话…");
-    expect(controlRow).toHaveClass("group", "rounded-2xl");
+    expect(controlRow).toContainElement(prompt);
+    expect(controlRow).toContainElement(screen.getByRole("toolbar"));
     expect(screen.getByRole("button", { name: "附加文件" })).toHaveClass("h-[44px]", "w-[44px]", "lg:h-[36px]", "lg:w-[36px]");
     expect(prompt).toHaveClass("min-h-8", "py-1");
     expect(screen.getByRole("button", { name: "发送" })).toHaveClass("h-[44px]", "w-[44px]", "lg:h-[36px]", "lg:w-[36px]");
@@ -45,11 +46,10 @@ describe("MessageInput cancellation contract", () => {
       />,
     );
 
-    expect(screen.getByTitle("停止后续生成")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "停止后续生成" })).toBeInTheDocument();
-    expect(
-      screen.getByText("停止后续生成不会撤销已经完成的修改、提交或推送"),
-    ).toBeInTheDocument();
+    const warning = "停止后续生成不会撤销已经完成的修改、提交或推送";
+    const stop = screen.getByRole("button", { name: "停止后续生成" });
+    expect(stop).toHaveAttribute("title", warning);
+    expect(stop).toHaveAccessibleDescription(warning);
   });
 
   it("queues the explicit after-current action instead of steering the active run", async () => {
