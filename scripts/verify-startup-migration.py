@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """M330: exercise the exact release binary's native setup with synthetic stores."""
 import argparse
+from contextlib import closing
 import hashlib
 from pathlib import Path
 import re
@@ -25,7 +26,7 @@ def seed(directory, broken):
     names = subprocess.check_output(['git', 'ls-tree', '--name-only', MIGRATIONS],
                                     cwd=ROOT, encoding='utf-8').splitlines()
     versions = []
-    with sqlite3.connect(directory / 'codefactory.db') as db:
+    with closing(sqlite3.connect(directory / 'codefactory.db')) as db, db:
         db.execute('''CREATE TABLE _sqlx_migrations (
             version BIGINT PRIMARY KEY, description TEXT NOT NULL,
             installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -96,7 +97,7 @@ def run(exe, fixture, evidence, label, failure=False):
 
 
 def check_store(fixture, status, receipt):
-    with sqlite3.connect(fixture / 'codefactory.db') as db:
+    with closing(sqlite3.connect(fixture / 'codefactory.db')) as db, db:
         require(db.execute('SELECT status FROM wakeup_schedules').fetchall() == [(status,)],
                 'unexpected schedule state')
         if receipt:
