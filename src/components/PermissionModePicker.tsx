@@ -117,13 +117,7 @@ export function PermissionModePicker({
         aria-controls={menuId}
         aria-haspopup="menu"
         title={`会话权限：${current.description}；下一次权限判断生效`}
-        className={`flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-label transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px] lg:min-w-[36px] ${
-          mode === "trusted"
-            ? "bg-status-warning-soft text-status-warning hover:brightness-95"
-            : mode === "safe"
-              ? "bg-status-progress-soft text-status-progress hover:brightness-95"
-              : "text-gray-500 hover:bg-surface-3 hover:text-gray-200"
-        }`}
+        className="composer-control flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-label text-gray-500 transition-colors hover:bg-surface-3 hover:text-gray-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px] lg:min-w-[36px]"
       >
         <ShieldCheck size={14} aria-hidden="true" />
         {visibleRisk && <span>{current.label}</span>}
