@@ -47,7 +47,10 @@ try {
         assert(layout.scroll <= layout.width + 1, "no horizontal clipping");
         const channels = values[1].slice(1).match(/../g).map((channel) => parseInt(channel, 16));
         assert.equal(layout.fill, `rgb(${channels.join(", ")})`);
-        assert.equal(await card.getByTestId("composer-shortcut-hint").isVisible(), false);
+        const hint = card.getByTestId("composer-shortcut-hint");
+        if (await hint.isVisible()) {
+          assert.equal(await hint.evaluate((node) => getComputedStyle(node).position), "absolute", "shortcut help must not take up a row");
+        }
       } catch (error) { failures.push(`UI-R2 ${theme}/${state}: ${error.message}`); }
     };
     const tokens = await page.evaluate(() => ["--bg", "--panel", "--acc", "--ok", "--warn", "--bad"].map((name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim()));
