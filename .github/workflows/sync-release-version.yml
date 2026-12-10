@@ -1,5 +1,9 @@
 name: Sync Published Version
 
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
 on:
   workflow_run:
     workflows: [Release]

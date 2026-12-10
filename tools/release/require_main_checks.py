@@ -23,7 +23,7 @@ def missing_checks(required, runs, sha):
 
 def api(repo, path):
     pages = json.loads(subprocess.check_output(
-        ['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/{path}'], text=True))
+        ['gh', 'api', '--paginate', '--slurp', f'repos/{repo}/{path}'], encoding='utf-8', timeout=30))
     return pages
 
 
@@ -58,7 +58,7 @@ def main():
                 print(f'All required main checks passed on {args.sha}: {sorted(dict(live))}', flush=True)
                 return 0
             print(f'{args.sha}: not green: {", ".join(missing)}', flush=True)
-        except (subprocess.CalledProcessError, ValueError) as exc:
+        except (subprocess.SubprocessError, ValueError) as exc:
             print(f'Could not read exact main checks: {exc}', flush=True)
         if attempt < 40:
             time.sleep(60)
