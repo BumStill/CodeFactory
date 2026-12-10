@@ -140,7 +140,18 @@ async function runAcceptance() {
     await execute(session, `document.querySelector('[data-testid="ui-refresh-open"]').click()`);
     const composer = '[data-testid="message-input-control-row"]';
     for (const [theme, panel, ink] of [["light", "rgb(255, 255, 255)", "rgb(110, 110, 115)"], ["dark", "rgb(32, 32, 35)", "rgb(156, 156, 163)"]]) {
-      await execute(session, "document.documentElement.dataset.theme = arguments[0]", [theme]);
+      await execute(session, `
+        const root = document.documentElement;
+        const controls = document.querySelector(arguments[1]);
+        // Flush both styles so WebView2 starts the color transitions before
+        // getAnimations() takes the snapshot. Assert exact final colors below.
+        controls.getBoundingClientRect();
+        root.dataset.theme = arguments[0];
+        controls.getBoundingClientRect();
+        return Promise.all(controls.getAnimations({ subtree: true })
+          .filter(animation => animation.transitionProperty === 'color' || animation.transitionProperty === 'background-color')
+          .map(animation => animation.finished));
+      `, [theme, composer]);
       for (const state of ["idle", "running"]) {
         if (state === "running") {
           await execute(session, `
