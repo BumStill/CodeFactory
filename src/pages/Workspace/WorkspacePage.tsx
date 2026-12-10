@@ -944,6 +944,24 @@ export function WorkspacePage({
               {queue.length > 0 && (
                 <QueueBadge queue={queue} onRemove={removeFromQueue} />
               )}
+              {activeDraft ? (
+                <div className="mb-1">
+                  <DraftScopeBar
+                    cwd={activeDraft.cwd}
+                    anonymous={activeDraft.anonymous}
+                    projects={draftProjects}
+                    onPickProject={setDraftProject}
+                    onToggleAnonymous={setDraftAnonymous}
+                  />
+                </div>
+              ) : activeSession && (
+                <div className="mb-1 flex justify-end">
+                  <ContextUsageBar
+                    sessionId={activeSession.id}
+                    onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
+                  />
+                </div>
+              )}
               <MessageInput
                 ref={composerRef}
                 key={activeSession?.id ?? activeDraft?.id ?? sessionId}
@@ -966,25 +984,10 @@ export function WorkspacePage({
                 onInsertConsumed={() => setPendingInsert(undefined)}
                 cwd={activeCwd}
                 sessionId={activeSession?.id ?? activeDraft?.id ?? sessionId}
-                toolbar={activeDraft ? (
-                  <DraftScopeBar
-                    cwd={activeDraft.cwd}
-                    anonymous={activeDraft.anonymous}
-                    projects={draftProjects}
-                    modelPicker={<ModelPicker portal />}
-                    onPickProject={setDraftProject}
-                    onToggleAnonymous={setDraftAnonymous}
-                  />
-                ) : (
+                toolbar={(
                   <>
                     <ModelPicker portal />
-                    {!isAnonymous && <PermissionModePicker />}
-                    <div className="ml-auto shrink-0">
-                      <ContextUsageBar
-                        sessionId={activeSession?.id}
-                        onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
-                      />
-                    </div>
+                    {!activeDraft && !isAnonymous && <PermissionModePicker />}
                   </>
                 )}
               />
