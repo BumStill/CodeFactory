@@ -125,6 +125,9 @@
     { "pattern": "src-tauri/src/tools/delivery_thin.rs", "scenario_id": "CXD-002" },
     { "pattern": "src/components/SessionSidebar.tsx", "scenario_id": "UI-014" },
     { "pattern": "src/acceptance/settled-turn-status.tsx", "scenario_id": "UI-014" },
-    { "pattern": "scripts/verify-settled-turn-status-headless.mjs", "scenario_id": "UI-014" }
+    { "pattern": "scripts/verify-settled-turn-status-headless.mjs", "scenario_id": "UI-014" },
+    { "pattern": "src/components/ComposerControlBar.tsx", "scenario_id": "UI-007" },
+    { "pattern": "src/styles/design-tokens.css", "scenario_id": "UI-007" },
+    { "pattern": "src/styles/globals.css", "scenario_id": "UI-007" }
   ]
 }
