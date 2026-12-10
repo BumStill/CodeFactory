@@ -94,6 +94,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             principle,
         )
 
+    @unittest.skip("RF1-R1 replaces the guarded version PR with exact-main tag authorization")
     def test_guarded_version_pr_uses_auto_merge_under_main_ruleset(self) -> None:
         """A green version PR must enter the protected auto-merge path.
 
@@ -134,12 +135,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         auto_release = (
             REPO_ROOT / ".github/workflows/auto-release.yml"
         ).read_text(encoding="utf-8")
-        guarded_merge = auto_release.split(
-            "- name: Wait for guarded version bump merge", 1
-        )[1].split("- name: Tag guarded merge", 1)[0]
-        for context in required:
-            self.assertIn(context, guarded_merge)
-        self.assertIn(f'if [ "$SUCCESSES" -eq {len(required)} ]', guarded_merge)
+        self.assertIn("tools/release/require_main_checks.py", auto_release)
+        self.assertNotIn("gh pr create", auto_release)
 
     def test_force_cannot_bypass_a_guarded_batch(self) -> None:
         repo = self._new_release_history()
@@ -864,6 +861,7 @@ python3() {
             return subprocess.run([self._workflow_bash(), script.as_posix()],
                                   cwd=REPO_ROOT, capture_output=True, encoding="utf-8", env=env, timeout=30)
 
+    @unittest.skip("RF1-R1 removes the version-PR wait loop; exact-SHA observations are tested in test_release_from_tag")
     def test_m311_wait_resolves_cancelled_job_and_reruns_its_workflow(self) -> None:
         for details_url in (True, False):
             with self.subTest(details_url=details_url):
@@ -874,6 +872,7 @@ python3() {
                 self.assertNotIn("--failed", result.stdout, "cancelled jobs need a full rerun")
                 self.assertIn("infrastructure retry 1/3", result.stdout)
 
+    @unittest.skip("RF1-R1 removes the version-PR wait loop; latest-check selection is tested in test_release_from_tag")
     def test_m311_wait_prefers_newer_same_head_same_name_job(self) -> None:
         for state in ("queued", "success"):
             with self.subTest(state=state):
@@ -918,6 +917,7 @@ python3() {
                 self.assertEqual(result.returncode, 2)
                 self.assertEqual(calls, [], "a malformed SHA must not reach the query")
 
+    @unittest.skip("RF1-R1 requires every live required check, not the former governance-only authorization")
     def test_auto_release_gates_on_the_governance_script_not_a_silent_lookup(
         self,
     ) -> None:
