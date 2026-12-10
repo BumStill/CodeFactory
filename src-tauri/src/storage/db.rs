@@ -398,9 +398,8 @@ async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<(
                     include_str!("../../migrations/0029_objective_continuation_wake_schema.sql"),
                     include_str!("../../migrations/0030_retire_scheduled_wakeups.sql"),
                 ] {
-                    for statement in migration.split_terminator(';').filter(|sql| !sql.trim().is_empty()) {
-                        sqlx::query(statement).execute(&mut *tx).await?;
-                    }
+                    // Let SQLite parse comments, strings and trigger bodies.
+                    sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(migration)).await?;
                 }
             }
             tx.commit().await?;
@@ -1999,6 +1998,44 @@ fn sidecar_path(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn m330_startup_retires_schedules_after_checksum_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("sessions.db").display());
+        let pool = super::pool_builder()
+            .connect_with(super::pool_connect_options(&url).unwrap())
+            .await.unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        let released = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(migrations.iter()
+                .filter(|migration| migration.version <= 29).cloned().collect()),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        released.run(&pool).await.unwrap();
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = zeroblob(length(checksum)) WHERE version = 2")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('pending','fixture','reminder','user_requested',5,'pending',1)")
+            .execute(&pool).await.unwrap();
+        assert!(matches!(migrations.run(&pool).await,
+            Err(sqlx::migrate::MigrateError::VersionMismatch(2))));
+
+        super::initialize(&pool, true).await.expect("checksum-mismatch startup must succeed");
+        let status: String = sqlx::query_scalar("SELECT status FROM wakeup_schedules WHERE id = 'pending'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "cancelled");
+        let receipts = || sqlx::query_scalar::<_, i64>("SELECT version FROM wake_migration_receipts").fetch_all(&pool);
+        assert_eq!(receipts().await.unwrap(), vec![326]);
+
+        // A tripwire distinguishes skipping the migration from merely re-running
+        // an UPDATE that happens to have nothing to do on this fixture.
+        sqlx::raw_sql("UPDATE wakeup_schedules SET status = 'pending' WHERE id = 'pending';
+            CREATE TRIGGER no_second_retirement BEFORE UPDATE ON wakeup_schedules
+            BEGIN SELECT RAISE(ABORT, 'retirement ran again'); END;")
+            .execute(&pool).await.unwrap();
+        super::initialize(&pool, true).await.expect("second startup must skip retirement");
+        assert_eq!(receipts().await.unwrap(), vec![326]);
+    }
+
     #[tokio::test]
     async fn m326_upgrade_retires_pending_schedules_without_erasing_history() {
         let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
