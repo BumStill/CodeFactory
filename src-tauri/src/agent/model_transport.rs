@@ -2240,14 +2240,19 @@ impl ModelTransport for RoutedDesktopModelTransport {
         // opened by the next turn of this loop.
         let mut downgraded_options: Option<RoundOptions> = None;
         let mut stream_interruption_retries = 0_usize;
+        let is_thin = super::thin::is_thin(&self.db, &self.session_id).await;
         loop {
             let opts = downgraded_options.as_ref().unwrap_or(opts);
-            let admission = if super::thin::is_thin(&self.db, &self.session_id).await {
+            let admission = if is_thin {
                 self.route_state.admit_model_availability(self.cancel.as_deref(), super::usage_windows::session_ignores_windows(&self.session_id), Some(self.events.as_ref())).await
             } else {
                 self.route_state.admit_usage_window(self.cancel.as_deref(), super::usage_windows::session_ignores_windows(&self.session_id), Some(self.events.as_ref())).await
             };
-            if let Some(change) = admission.map_err(classify_transport_error)? {
+            if let Some(change) = admission.map_err(|reason| {
+                if is_thin && super::failover::ModelUnavailable::parse(&reason).is_some() {
+                    TransportError::Fatal(self.route_state.model_wait_error(""))
+                } else { classify_transport_error(reason) }
+            })? {
                 transitions.push(change);
             }
             let route = self.route_state.current();
@@ -2328,7 +2333,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                     }
                     let Some(change) = self.route_state.advance_after_failure(&reason) else {
                         return Err(TransportError::Retryable(
-                            self.route_state.exhausted_error(&reason),
+                            if is_thin { self.route_state.model_wait_error(&reason) } else { self.route_state.exhausted_error(&reason) },
                         ));
                     };
                     transitions.push(change);
@@ -2493,7 +2498,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                     }
                     let Some(change) = self.route_state.advance_after_failure(&reason) else {
                         return Err(TransportError::Retryable(
-                            self.route_state.exhausted_error(&reason),
+                            if is_thin { self.route_state.model_wait_error(&reason) } else { self.route_state.exhausted_error(&reason) },
                         ));
                     };
                     transitions.push(change);
@@ -5279,6 +5284,41 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     /// whole OBJECTIVE in a wait whose episode identity is the candidate
     /// snapshot — so only the same endpoint could ever leave it. With a usable
     /// fallback configured the task must continue there instead.
+    #[tokio::test]
+    async fn m329_routed_model_wait_is_visible_without_transcript_message() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m329','fixture','/synthetic','fixture',1,1,'thin');
+            INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('root','m329','user','继续',1);")
+            .execute(&db).await.unwrap();
+        let (url, hits) = serve_responses(vec![("402 Payment Required", "application/json", r#"{"error":{"message":"Insufficient Balance"}}"#)]);
+        let mut plan = super::super::failover::RouteCandidatePlan::new(openai_candidate("deepseek", "fixture", url));
+        let mut missing = openai_candidate("openrouter", "fixture", "http://127.0.0.1:1".into());
+        missing.legacy_inline_api_key = None;
+        plan.push_fallback(missing);
+        let route_state = ActiveRouteState::from_plan_with_health(plan, super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120)));
+        route_state.attach_usage_settings(Arc::new(tokio::sync::RwLock::new(Default::default())));
+        let transport = RoutedDesktopModelTransport {
+            http: test_client(), events: Arc::new(super::super::events::CollectingEventSink::new()),
+            session_id: "m329".into(), route_state, cancel: None,
+            turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
+            db: db.clone(), root_turn_id: Some("root".into()), mutation_permit: None,
+            context_authorization: None, anonymous: false, durable_provider_required: false,
+        };
+        let Err(error) = transport.complete(&[], &[], &RoundOptions::default()).await else { panic!("expected route rejection") };
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        super::super::thin_state::settle_error(&db, "m329", "root", error.message()).await.unwrap();
+        let view = serde_json::to_value(super::super::turn_view::read(&db, "m329").await.unwrap()).unwrap();
+        assert_eq!(view["status"], "waiting");
+        assert_eq!(view["kind"], "model");
+        assert_eq!(view["actor"], "user");
+        assert!(view["until"].is_null());
+        let reason = view["on"].as_str().unwrap();
+        assert!(reason.contains("DeepSeek 余额不足") && reason.contains("OpenRouter 缺少可用凭据"), "{reason}");
+        assert!(!reason.contains("402") && !reason.contains("CREDENTIAL_UNAVAILABLE"));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE session_id='m329'").fetch_one(&db).await.unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn m252_successful_model_call_clears_stale_wait() {
         let (pool, objective) = durable_foreground_fixture("m252-success").await;

@@ -50,6 +50,7 @@
       "workflow:Delivery recovery cross-process smoke": "binary:--delivery-recovery-smoke"
     },
     "workflow_commands": {
+      "workflow:Model availability viewport on Windows": ["node", "scripts/verify-settled-turn-status-headless.mjs"],
       "workflow:New-session composer overlap headless gate": ["node", "scripts/verify-composer-overlap-headless.mjs"]
     },
     "binary_receipt_oracles": {
@@ -400,7 +401,7 @@
       "category": "workspace_session",
       "priority": "P0",
       "source_kind": "product_contract",
-      "change_patterns": ["src/components/MessageList.tsx", "src/components/WelcomeScreen.tsx", "src/pages/Workspace/WorkspacePage.tsx"],
+      "change_patterns": ["src/components/MessageList.tsx", "src/components/WelcomeScreen.tsx", "src/pages/Workspace/WorkspacePage.tsx", "src/components/SessionSidebar.tsx"],
       "automated_by": ["workflow:New-session composer overlap headless gate", "path:src/components/MessageList.welcomeContainment.test.tsx"],
       "required_evidence": ["L0", "L3"],
       "gates": ["pull_request"]
@@ -433,8 +434,8 @@
       "category": "runtime_lifecycle",
       "priority": "P1",
       "source_kind": "product_contract",
-      "change_patterns": ["src-tauri/src/storage/mod.rs", "src-tauri/src/storage/db.rs", "src-tauri/src/storage/write_lock.rs", "src-tauri/src/agent/persistence.rs", "scripts/validate-write-transaction-scope.mjs"],
-      "automated_by": ["rust:begin_write_waits_for_a_contended_writer_instead_of_failing", "rust:m144_returned_raw_transaction_cannot_poison_later_writes", "rust:m144_failed_contended_write_does_not_disable_later_writes", "rust:m144_parallel_writers_all_commit_on_every_platform"],
+      "change_patterns": ["src-tauri/src/storage/mod.rs", "src-tauri/src/storage/db.rs", "src-tauri/src/storage/write_lock.rs", "src-tauri/src/agent/persistence.rs", "scripts/validate-write-transaction-scope.mjs", "scripts/verify-startup-migration.py"],
+      "automated_by": ["rust:begin_write_waits_for_a_contended_writer_instead_of_failing", "rust:m144_returned_raw_transaction_cannot_poison_later_writes", "rust:m144_failed_contended_write_does_not_disable_later_writes", "rust:m144_parallel_writers_all_commit_on_every_platform", "rust:m330_startup_retires_schedules_after_checksum_mismatch"],
       "required_evidence": ["L1"],
       "gates": ["pull_request"]
     },
@@ -766,7 +767,7 @@
       "name": "回合状态只反映当前执行和有主等待",
       "priority": "P0",
       "covers": ["UI-014"],
-      "change_patterns": ["src-tauri/src/agent/turn_view.rs", "src/lib/turnView*", "src/pages/Workspace/WorkspacePage.tsx", "src/components/MessageList.tsx"],
+      "change_patterns": ["src-tauri/src/agent/turn_view.rs", "src/lib/turnView*", "src/pages/Workspace/WorkspacePage.tsx", "src/components/MessageList.tsx", "src/components/SessionSidebar.tsx", "src-tauri/src/commands/settings.rs"],
       "must_remain_unattended": false,
       "fixture": {"synthetic": true, "shape": "旧回合投影、上个进程的运行记录、审批请求、无首包直至超时"},
       "steps": ["打开残留 active 投影的已结束会话", "启动后读取旧进程的遗留记录", "给出具体审批及其截止时间", "显示模型及已等时间，随后用终态替换"],
@@ -774,8 +775,8 @@
       "oracles": {"ui": ["旧快照没有进度状态；等待有明确对象、时长和截止"], "durable_state": ["合成未结算投影由 2 到 0，重跑保持 0"], "process": ["旧进程的运行记录不能充当新进程的执行者"], "side_effects": ["不新增轮询、唤醒计划或授权"], "delivery": ["Windows GUI 记录旧快照与终态显示"]},
       "execution": {"pull_request": "Rust SQLite 夹具、前端 IPC 集成测试"},
       "automation_status": "partially_implemented",
-      "automated_by": ["rust:stale_projection_does_not_resurrect_and_reconciliation_is_idempotent", "rust:waiting_requires_an_object_owner_and_future_deadline", "path:src/lib/turnView.integration.test.tsx", "path:src/lib/turnView.contract.test.ts"],
-      "pull_request_gate": {"status": "implemented", "required_targets": ["rust:stale_projection_does_not_resurrect_and_reconciliation_is_idempotent", "rust:waiting_requires_an_object_owner_and_future_deadline", "path:src/lib/turnView.integration.test.tsx", "path:src/lib/turnView.contract.test.ts"], "remaining_gaps": []},
+      "automated_by": ["rust:stale_projection_does_not_resurrect_and_reconciliation_is_idempotent", "rust:waiting_requires_an_object_owner_and_future_deadline", "path:src/lib/turnView.integration.test.tsx", "path:src/lib/turnView.contract.test.ts", "rust:m329_routed_model_wait_is_visible_without_transcript_message", "workflow:Model availability viewport on Windows"],
+      "pull_request_gate": {"status": "implemented", "required_targets": ["rust:stale_projection_does_not_resurrect_and_reconciliation_is_idempotent", "rust:waiting_requires_an_object_owner_and_future_deadline", "path:src/lib/turnView.integration.test.tsx", "path:src/lib/turnView.contract.test.ts", "rust:m329_routed_model_wait_is_visible_without_transcript_message", "workflow:Model availability viewport on Windows"], "remaining_gaps": []},
       "remaining_gaps": ["真实 macOS 进程重启、Windows 用户机器回填及真实模型超时链路待验证"]
     },
     {

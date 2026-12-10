@@ -131,6 +131,9 @@
     { "pattern": "src/acceptance/release-urgency.tsx", "scenario_id": "UI-015" },
     { "pattern": "scripts/verify-release-urgency-headless.mjs", "scenario_id": "UI-015" },
     { "pattern": "src-tauri/src/tools/delivery.rs", "scenario_id": "CXD-002" },
-    { "pattern": "src-tauri/src/tools/delivery_thin.rs", "scenario_id": "CXD-002" }
+    { "pattern": "src-tauri/src/tools/delivery_thin.rs", "scenario_id": "CXD-002" },
+    { "pattern": "src/components/SessionSidebar.tsx", "scenario_id": "UI-014" },
+    { "pattern": "src/acceptance/settled-turn-status.tsx", "scenario_id": "UI-014" },
+    { "pattern": "scripts/verify-settled-turn-status-headless.mjs", "scenario_id": "UI-014" }
   ]
 }
