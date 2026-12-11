@@ -28,6 +28,14 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 - Don't change backend behaviour. No new user settings.
 - Real-app acceptance is required (AGENTS.md "UX 行为变更必须实地验证"): list the concrete scenarios walked in the PR.
 
+## 共用视觉验收门禁
+
+- 每项 UI 任务都必须在浅色和深色的真实渲染验收中，自动断言所改文字在实际背景上的对比度至少为 4.5:1，覆盖相关交互状态及输入占位文字（如适用）。
+- 侧栏、选中、悬停和输入面板分别使用 `ds.css` 的 `--side`、`--sel`、`--hover`、`--panel`，浅色模式不得出现深灰色交互块。
+- 在授权进入合并队列前，必须将候选版本的浅色、深色截图分别与 `A-light.png`、`B-dark-changes-panel.png` 对照，并在 PR 中记录截图、自动检查结果和视觉复核结论。
+
 ## Implementation Notes
 
-- UI-2（UI-R3、UI-R8 侧栏部分）：以会话现有状态与本地日历日分组，不改变持久化、调度或工具权限。保留搜索、会话操作与无界面切换入口。
+- UI-5（UI-R7 / UI-R8）：更新可用时，在工作区侧栏底部显示一行；展开可阅读 Markdown 发版说明、稍后处理或立即安装。下载、等待安全重启、失败恢复和安装仍沿用现有流程。
+- 验收覆盖浅色／深色、窄视口、键盘展开、关闭提示，以及 Windows WebView2 对等行为；使用合成版本信息，不运行真实安装。
+- UI-2（UI-R3、UI-R8 侧栏部分）：以会话现有状态与本地日历日分组，完成行显示真实 PR 号或更新时间；明暗主题都验证标题、状态、时间及搜索占位文字对比度。不改变持久化、调度或工具权限。保留搜索、会话操作与无界面切换入口。

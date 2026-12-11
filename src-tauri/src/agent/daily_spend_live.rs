@@ -46,11 +46,15 @@ pub async fn rebuild_usd(
     ledger: &super::openai_api::UsdSpendLedger,
     now: i64,
 ) -> crate::errors::Result<()> {
-    let start = daily_spend::day_start_ms(now).unwrap_or(now);
-    let end = daily_spend::next_reset_ms(now).unwrap_or(now);
-    let rows = sqlx::query("SELECT endpoint, estimated_cost_usd, model, input_tokens, cached_tokens, output_tokens FROM model_usage_events WHERE julianday(created_at) >= julianday(? / 1000.0, 'unixepoch') AND julianday(created_at) < julianday(? / 1000.0, 'unixepoch')")
-        .bind(start).bind(end).fetch_all(pool).await?;
+    use super::openai_api;
+    let start = openai_api::month_start_ms(now).unwrap_or(now);
+    let end = openai_api::month_reset_ms(now).unwrap_or(now);
+    let day = daily_spend::day_start_ms(now).unwrap_or(now);
+    let tomorrow = daily_spend::next_reset_ms(now).unwrap_or(now);
+    let rows = sqlx::query("SELECT endpoint, estimated_cost_usd, model, input_tokens, cached_tokens, output_tokens, (julianday(created_at) >= julianday(? / 1000.0, 'unixepoch') AND julianday(created_at) < julianday(? / 1000.0, 'unixepoch')) AS today FROM model_usage_events WHERE (lower(endpoint) = 'openai' OR lower(endpoint) LIKE 'openai-%') AND julianday(created_at) >= julianday(? / 1000.0, 'unixepoch') AND julianday(created_at) < julianday(? / 1000.0, 'unixepoch')")
+        .bind(day).bind(tomorrow).bind(start).bind(end).fetch_all(pool).await?;
     let mut totals = std::collections::HashMap::<String, f64>::new();
+    let mut monthly_totals = std::collections::HashMap::<String, f64>::new();
     for row in rows {
         let endpoint: String = row.try_get("endpoint")?;
         if !super::openai_api::is_usd_endpoint(&endpoint) {
@@ -66,10 +70,14 @@ pub async fn rebuild_usd(
             )
         });
         if cost.is_finite() && cost >= 0.0 {
-            *totals.entry(endpoint).or_default() += cost;
+            if row.try_get::<bool, _>("today")? { *totals.entry(endpoint.clone()).or_default() += cost; }
+            *monthly_totals.entry(endpoint).or_default() += cost;
         }
     }
     ledger.restore_estimates(totals, now);
+    if std::ptr::eq(ledger, openai_api::ledger()) {
+        openai_api::monthly_ledger().restore_estimates(monthly_totals, now);
+    }
     Ok(())
 }
 
