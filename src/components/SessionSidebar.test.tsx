@@ -51,6 +51,7 @@ vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 import { SessionSidebar } from "./SessionSidebar";
 
 const noop = () => {};
+const openProjectView = () => fireEvent.click(screen.getByRole("button", { name: "按项目查看会话" }));
 
 function expectNoNestedInteractive(root: HTMLElement) {
   const interactive = root.querySelectorAll<HTMLElement>("button, [role='button']");
@@ -86,11 +87,38 @@ describe("SessionSidebar", () => {
     } finally { fakeChatState.runtime = previousRuntime; }
   });
 
-  it("keeps one recency-ordered list with no imposed sections", () => {
+  it("groups each session exactly once by action, then local calendar day", () => {
+    const previousSessions = fakeChatState.sessions;
+    const previousRuntime = fakeChatState.runtime;
+    const now = new Date();
+    const day = (offset: number) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
+    fakeChatState.sessions = [
+      mk({ id: "old", title: "旧记录", updated_at: day(-4) }),
+      mk({ id: "today", title: "今日记录", updated_at: day(0) }),
+      mk({ id: "active", title: "运行任务", is_running: true, updated_at: day(-5) }),
+      mk({ id: "confirm", title: "审批任务", is_running: true, updated_at: day(-5) }),
+      mk({ id: "yesterday", title: "昨日记录", updated_at: day(-1) }),
+    ];
+    fakeChatState.runtime = { confirm: { pendingPermission: { intentId: "synthetic" } } };
+    try {
+      render(<SessionSidebar currentSessionId="today" onOpenSession={noop} onNewConversation={noop} />);
+      const groups = screen.getAllByRole("region");
+      expect(groups.map((group) => group.getAttribute("aria-label"))).toEqual(["需要你", "进行中", "今天", "昨天", "更早"]);
+      expect(groups.map((group) => within(group).getAllByRole("button", { name: /^打开会话/ }).length)).toEqual([1, 1, 1, 1, 1]);
+      expect(within(groups[0]).getByText("待确认")).toBeInTheDocument();
+      expect(within(groups[1]).getByText("运行任务")).toBeInTheDocument();
+    } finally {
+      fakeChatState.sessions = previousSessions;
+      fakeChatState.runtime = previousRuntime;
+    }
+  });
+
+  it("keeps the project view without imposed project classification sections", () => {
     render(
       <SessionSidebar currentSessionId="p1a" onOpenSession={noop} onNewConversation={noop} />,
     );
 
+    openProjectView();
     // A folder used twice became a group; everything else stays a plain row.
     expect(screen.getByText("CodeFactory")).toBeInTheDocument();
     expect(screen.getByText("改图脚本")).toBeInTheDocument();
@@ -98,6 +126,18 @@ describe("SessionSidebar", () => {
     // No "项目 / 独立任务" headers telling the user to classify anything.
     expect(screen.queryByText("项目")).not.toBeInTheDocument();
     expect(screen.queryByText("独立任务")).not.toBeInTheDocument();
+  });
+
+  it("shows a recorded PR or the update time on inactive rows", () => {
+    const previousRuntime = fakeChatState.runtime;
+    fakeChatState.runtime = { p1a: { messages: [{ id: "receipt", role: "assistant", content: "", createdAt: 1,
+      toolCalls: [{ name: "deliver_changes", status: "done", result: "分支: test/sidebar\nPR #1212" }],
+    }] } };
+    try {
+      render(<SessionSidebar currentSessionId="p1a" onOpenSession={noop} onNewConversation={noop} />);
+      expect(within(screen.getByRole("button", { name: /^打开会话 CodeFactory 主线/ })).getByText("#1212")).toBeVisible();
+      expect(within(screen.getByRole("button", { name: /^打开会话 改图脚本/ })).getByText(new Date(300).toLocaleDateString())).toBeVisible();
+    } finally { fakeChatState.runtime = previousRuntime; }
   });
 
   it("filters conversations by title or project path", () => {
@@ -218,6 +258,7 @@ describe("SessionSidebar", () => {
         <SessionSidebar currentSessionId="q1" onOpenSession={noop} onNewConversation={noop} />,
       );
 
+      openProjectView();
       expect(screen.getByLabelText("项目内有会话运行中")).toBeInTheDocument();
     } finally {
       fakeChatState.sessions = previousSessions;
@@ -290,6 +331,7 @@ describe("SessionSidebar", () => {
         <SessionSidebar currentSessionId="p1a" onOpenSession={noop} onNewConversation={noop} />,
       );
 
+      openProjectView();
       expect(screen.getByText("ledger")).toBeInTheDocument();
       expect(screen.getByLabelText("在 ledger 里新建会话")).toBeInTheDocument();
     } finally {
@@ -302,6 +344,7 @@ describe("SessionSidebar", () => {
       <SessionSidebar currentSessionId="p1a" onOpenSession={noop} onNewConversation={noop} />,
     );
 
+    openProjectView();
     expect(screen.getByText("CodeFactory 主线")).toBeInTheDocument();
     expect(screen.getByText("CodeFactory 旧会话")).toBeInTheDocument();
   });
@@ -311,6 +354,7 @@ describe("SessionSidebar", () => {
       <SessionSidebar currentSessionId="p1a" onOpenSession={noop} onNewConversation={noop} />,
     );
 
+    openProjectView();
     expect(screen.getByText("CodeFactory 主线")).toBeInTheDocument();
     expect(screen.getByText("CodeFactory 旧会话")).toBeInTheDocument();
 
@@ -328,6 +372,7 @@ describe("SessionSidebar", () => {
       <SessionSidebar currentSessionId="q1" onOpenSession={onOpen} onNewConversation={noop} />,
     );
 
+    openProjectView();
     // CodeFactory holds two conversations, so it is a collapsed group here.
     expect(screen.queryByText("CodeFactory 主线")).not.toBeInTheDocument();
     fireEvent.click(screen.getByText("CodeFactory"));
@@ -364,6 +409,7 @@ describe("SessionSidebar", () => {
       <SessionSidebar currentSessionId="q1" onOpenSession={noop} onNewConversation={noop} />,
     );
 
+    openProjectView();
     const projectToggle = screen.getByRole("button", { name: "展开项目 CodeFactory" });
     const projectNew = screen.getByRole("button", { name: "在 CodeFactory 里新建会话" });
     expect(projectToggle.parentElement).toBe(projectNew.parentElement);
@@ -393,6 +439,7 @@ describe("SessionSidebar", () => {
       <SessionSidebar currentSessionId="q1" onOpenSession={onOpen} onNewConversation={noop} />,
     );
 
+    openProjectView();
     const projectToggle = screen.getByRole("button", { name: "展开项目 CodeFactory" });
     projectToggle.focus();
     await user.keyboard("{Enter}");
@@ -452,6 +499,7 @@ describe("SessionSidebar", () => {
       <SessionSidebar currentSessionId="p1a" onOpenSession={onOpen} onNewConversation={onNew} />,
     );
 
+    openProjectView();
     fireEvent.click(screen.getByLabelText("在 CodeFactory 里新建会话"));
 
     // New conversation in that folder — emphatically NOT its latest session.

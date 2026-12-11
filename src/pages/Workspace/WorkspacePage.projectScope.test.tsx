@@ -197,6 +197,7 @@ describe("picking a project never opens its history", () => {
     useChatStore.setState({ sessions: listed });
     render(<Shell />);
 
+    fireEvent.click(screen.getByRole("button", { name: "按项目查看会话" }));
     fireEvent.click(await screen.findByLabelText("在 ledger 里新建会话"));
 
     await waitFor(() => {

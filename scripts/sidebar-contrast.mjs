@@ -1,0 +1,57 @@
+// SPDX-License-Identifier: Apache-2.0
+// Serialized into Chromium and WebView2; keep this function self-contained.
+export function inspectSidebarContrast() {
+  const rows = [...document.querySelectorAll('[data-session-row]')];
+  const search = document.querySelector('input[aria-label="搜索会话"]');
+  const selected = rows.find(row => row.querySelector('[aria-current="page"]'));
+  if (!search || !selected || !rows.length) throw new Error('Missing sidebar search or selected session');
+  const rgb = css => {
+    const match = css.match(/^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/);
+    if (!match) throw new Error(`Unsupported computed color: ${css}`);
+    return [...match.slice(1, 4).map(Number), Number(match[4] ?? 1)];
+  };
+  const over = (front, back) => {
+    const alpha = front[3] + back[3] * (1 - front[3]);
+    if (!alpha) return [0, 0, 0, 0];
+    return [...front.slice(0, 3).map((v, i) => (v * front[3] + back[i] * back[3] * (1 - front[3])) / alpha), alpha];
+  };
+  const luminance = channels => channels.slice(0, 3).map(v => v / 255)
+    .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const measure = (element, label, pseudo) => {
+    if (!element || !element.getClientRects().length || (!pseudo && element !== search && !element.textContent.trim())) throw new Error(`Missing ${label}`);
+    const layers = [];
+    for (let node = element; node; node = node.parentElement) layers.unshift(getComputedStyle(node));
+    const backdrop = layers.reduce((base, style) => {
+      if (style.opacity !== '1' || style.backgroundImage !== 'none') throw new Error(`Unsupported background for ${label}`);
+      return over(rgb(style.backgroundColor), base);
+    }, [0, 0, 0, 0]);
+    if (backdrop[3] !== 1) throw new Error(`Transparent background for ${label}`);
+    const style = getComputedStyle(element, pseudo);
+    const foreground = rgb(style.color);
+    if (pseudo) foreground[3] *= Number(style.opacity);
+    const light = luminance(over(foreground, backdrop));
+    const dark = luminance(backdrop);
+    return { label, ratio: (Math.max(light, dark) + 0.05) / (Math.min(light, dark) + 0.05) };
+  };
+  if (search.value || !search.placeholder) throw new Error('Search placeholder is not displayed');
+  const samples = [measure(search, 'search placeholder', '::placeholder'), measure(search, 'search input text')];
+  const searchBg = getComputedStyle(search.closest('label')).backgroundColor;
+  for (const [index, row] of rows.entries()) {
+    samples.push(measure(row.querySelector('[data-session-title]'), `row ${index + 1} title`));
+    samples.push(measure(row.querySelector('[data-session-meta]'), `row ${index + 1} metadata`));
+  }
+  return { searchBg, selectedBg: getComputedStyle(selected).backgroundColor, samples };
+}
+
+export function assertSidebarContrast(metrics, theme) {
+  const side = theme === 'light' ? 'rgb(243, 243, 241)' : 'rgb(20, 20, 22)';
+  const selected = theme === 'light' ? 'rgb(230, 230, 226)' : 'rgb(42, 42, 47)';
+  if (metrics.searchBg !== side || metrics.selectedBg !== selected) {
+    throw new Error(`${theme}: expected search --side and selected --sel, got ${metrics.searchBg} and ${metrics.selectedBg}`);
+  }
+  for (const { label, ratio } of metrics.samples) {
+    if (!(ratio >= 4.5)) throw new Error(`${theme}: ${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);
+  }
+  return Math.min(...metrics.samples.map(sample => sample.ratio));
+}
