@@ -323,10 +323,31 @@ test('R3: the live ruleset with all six checks and strict mode passes the guard'
 });
 
 test('R3: a ruleset missing a required check fails the guard (a candidate cannot drop a check)', () => {
-  const weakened = REQUIRED_CHECKS.filter((c) => c !== 'scenario-gate-pr');
+  const weakened = REQUIRED_CHECKS.filter((c) => c !== 'check-rust');
   const verdict = verifyRequiredChecks(rulesetWith(weakened));
   assert.equal(verdict.ok, false);
-  assert.deepEqual(verdict.missing, ['scenario-gate-pr']);
+  assert.deepEqual(verdict.missing, ['check-rust']);
+});
+
+test('R3: only the owner-waivable scenario gate may be absent from the live ruleset', () => {
+  const withoutGate = REQUIRED_CHECKS.filter((c) => c !== 'scenario-gate-pr');
+  const verdict = verifyRequiredChecks(rulesetWith(withoutGate));
+  assert.equal(verdict.ok, true);
+  assert.deepEqual(verdict.missing, []);
+  assert.deepEqual(verdict.waived, ['scenario-gate-pr']);
+  const alsoWithoutRust = withoutGate.filter((c) => c !== 'check-rust');
+  const weakened = verifyRequiredChecks(rulesetWith(alsoWithoutRust));
+  assert.equal(weakened.ok, false);
+  assert.deepEqual(weakened.missing, ['check-rust']);
+  assert.equal(verifyRequiredChecks(rulesetWith(withoutGate, false)).ok, false);
+});
+
+test('R3: a waived check is still required on every PR the queue merges', () => {
+  const checks = greenChecks(SHA_A).map((c) =>
+    c.name === 'scenario-gate-pr' ? { ...c, conclusion: 'failure' } : c,
+  );
+  const verdict = evaluateEligibility(pr({ number: 77, checks }));
+  assert.equal(verdict.eligible, false);
 });
 
 test('R3: disabling the strict up-to-date policy fails the guard (R2 would be weakened)', () => {

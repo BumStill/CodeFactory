@@ -33,6 +33,13 @@ export const REQUIRED_CHECKS = Object.freeze([
   'scenario-gate-pr',
 ]);
 
+// Checks the owner may temporarily take off the live ruleset without stopping
+// the queue. The queue still requires every check in REQUIRED_CHECKS to pass
+// on a PR before merging it, so a waived check is never skipped per PR; only
+// its absence from the ruleset is tolerated. Any other missing check still
+// fails closed. Kept in step with tools/release/require_main_checks.py.
+export const WAIVABLE_WHEN_REMOVED = Object.freeze(['scenario-gate-pr']);
+
 export const ARM_LABEL = 'merge-queue: armed';
 export const HOLD_LABEL = 'merge-queue: hold';
 export const BLOCKED_LABEL_PREFIX = 'merge-queue: blocked';
@@ -312,10 +319,12 @@ export function verifyRequiredChecks(ruleset, expected = REQUIRED_CHECKS) {
   const status = rules.find((rule) => rule.type === 'required_status_checks');
   const params = status?.parameters ?? {};
   const live = new Set((params.required_status_checks ?? []).map((check) => check.context));
-  const missing = expected.filter((context) => !live.has(context));
+  const absent = expected.filter((context) => !live.has(context));
+  const waived = absent.filter((context) => WAIVABLE_WHEN_REMOVED.includes(context));
+  const missing = absent.filter((context) => !WAIVABLE_WHEN_REMOVED.includes(context));
   const extra = [...live].filter((context) => !expected.includes(context));
   const strict = params.strict_required_status_checks_policy === true;
-  return { ok: missing.length === 0 && extra.length === 0 && strict, strict, missing, extra };
+  return { ok: missing.length === 0 && extra.length === 0 && strict, strict, missing, extra, waived };
 }
 
 /** FIFO by readiness time; ties broken by PR number so the order is deterministic. */
