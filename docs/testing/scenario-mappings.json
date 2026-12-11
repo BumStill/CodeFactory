@@ -134,6 +134,8 @@
     { "pattern": "src-tauri/src/tools/pptx_edit.rs", "scenario_id": "VIS-001" },
     { "pattern": ".github/workflows/ppt-dense-acceptance.yml", "scenario_id": "VIS-001" },
     { "pattern": "src-tauri/tests/fixtures/dense-single-slide-201.pptx", "scenario_id": "VIS-001" },
+    { "pattern": "src/components/GitStatusBar.tsx", "scenario_id": "UI-002" },
+    { "pattern": "src/components/GitChangesPanel.tsx", "scenario_id": "UI-002" },
     { "pattern": "scripts/sidebar-contrast.mjs", "scenario_id": "UI-014" }
   ]
 }

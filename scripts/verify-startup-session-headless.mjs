@@ -90,7 +90,7 @@ async function main() {
     assert(admissions[0]?.content === "继续", `continue content drifted: ${JSON.stringify(admissions)}`);
     assert(typeof admissions[0]?.rootTurnId === "string" && admissions[0].rootTurnId.length > 0, "continue did not allocate an exact root turn id");
     await page.getByRole("button", { name: "停止后续生成" }).waitFor({ state: "visible", timeout: 5000 });
-    await page.getByTestId("inline-turn-status").filter({ hasText: "正在调用 test-model" }).waitFor({ state: "visible", timeout: 5000 });
+    await page.getByTestId("inline-turn-status").filter({ hasText: "正在想下一步…" }).waitFor({ state: "visible", timeout: 5000 });
     assert((await page.getByText("继续", { exact: true }).count()) > 0, "optimistic historical user turn is not visible");
     await page.screenshot({ path: path.join(artifactDir, "history-continue.png"), fullPage: true });
 

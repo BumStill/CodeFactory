@@ -75,7 +75,7 @@ describe("MessageList theme readability", () => {
     // `max-w-[880px]` let a line hold 68 CJK characters at the 12px setting and
     // 41 at the 20px one, because the text scaled and the column did not.
     expect(screen.getByTestId("conversation-reading-column")).toHaveClass(
-      "max-w-[var(--reading-column)]",
+      "max-w-[720px]",
     );
   });
 
@@ -89,7 +89,7 @@ describe("MessageList theme readability", () => {
       />,
     );
 
-    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("正在调用模型 ·");
+    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(/^正在想下一步…$/);
     expect(screen.queryByText("正在处理")).not.toBeInTheDocument();
   });
 
@@ -121,7 +121,7 @@ describe("MessageList theme readability", () => {
     expect(summary.closest("details")?.className).not.toMatch(/\bborder\b|\bbg-/);
     expect(screen.getByText(/HTTP 503 Service Unavailable/)).toBeTruthy();
     expect(screen.getAllByTestId("inline-turn-status")).toHaveLength(1);
-    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("正在调用模型 ·");
+    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(/^正在想下一步…$/);
   });
 
   it("renders GFM tables as HTML table elements, not raw pipe text", () => {

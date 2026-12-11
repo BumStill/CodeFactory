@@ -161,10 +161,12 @@ mockIPC(
           ahead: 0,
           behind: 0,
           staged: [],
-          unstaged: [],
+          unstaged: [{ path: "src/example.ts", status: "modified" }],
           untracked: [],
           is_repo: true,
         };
+      case "git_file_diff":
+        return "diff --git a/src/example.ts b/src/example.ts\n--- a/src/example.ts\n+++ b/src/example.ts\n@@ -1 +1 @@\n-export const sample = 1;\n+export const sample = 2;\n";
       case "git_branches": return [];
       case "git_log": return [];
       case "get_today_cost":
