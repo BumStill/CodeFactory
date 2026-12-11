@@ -27,3 +27,8 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 - Do not remove functionality; only move/restyle. Anything moved must stay reachable (menu, panel, or hover).
 - Don't change backend behaviour. No new user settings.
 - Real-app acceptance is required (AGENTS.md "UX 行为变更必须实地验证"): list the concrete scenarios walked in the PR.
+
+## Implementation Notes
+
+- UI-5（UI-R7 / UI-R8）：更新可用时，在工作区侧栏底部显示一行；展开可阅读 Markdown 发版说明、稍后处理或立即安装。下载、等待安全重启、失败恢复和安装仍沿用现有流程。
+- 验收覆盖浅色／深色、窄视口、键盘展开、关闭提示，以及 Windows WebView2 对等行为；使用合成版本信息，不运行真实安装。
