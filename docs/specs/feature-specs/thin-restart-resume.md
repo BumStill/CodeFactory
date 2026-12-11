@@ -78,3 +78,11 @@
 （`validate_trust_root_immutability`）。因此本 PR 只按 `Scenario-Test:` 声明已有场景，
 新增的行为测试由 `check-rust` 全量执行；把这些测试补进该场景的 `automated_by`
 需要独立的 external governance bootstrap，和 m129 的处理方式一致。
+
+## M332：重启导致审批通道失效时继续原任务
+
+| Req ID | 要求 | 验证 |
+| --- | --- | --- |
+| M332-R1 | 旧进程已退出时，关闭它的待审请求保留审计，但不结束会话。恢复原回合；仍需要受控操作时走原权限策略重新请求，不复用旧请求；工具结果未知时先查证，不盲重放。 | `m332_restart_admits_an_unexpired_prompt_from_the_exited_executor`：先红后绿，检查恢复认领和旧请求状态。 |
+| M332-R2 | 审批超时或通道关闭不是用户拒绝。保留原回合；显式拒绝或停止仍阻止恢复。 | `m332_expired_permission_preserves_the_original_round` 与启动停止回归。 |
+| M332-R3 | 交付中途进程退出后，以同一任务继续验证与交付，无需用户补发消息；真正需要审批时仍由用户审批。 | 运行已登记的 E2E-001 跨进程交付 smoke；它不替代桌面真实授权弹窗验收。 |
