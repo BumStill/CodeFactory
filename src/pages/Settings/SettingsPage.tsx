@@ -24,6 +24,7 @@ import { useGitRemoteStore } from "../../stores/gitRemote";
 import { canChooseUpdateTiming, countUpdateBlockers, isUpdateStalled, useUpdaterStore, type UpdaterPhase } from "../../stores/updater";
 import { UpdateBlockerChoice } from "../../components/UpdateBlockerChoice";
 import { UpdateStalledChoice } from "../../components/UpdateStalledChoice";
+import { UpdateReleaseNotes } from "../../components/UpdaterBanner";
 import type {
   Settings,
   Endpoint,
@@ -2506,11 +2507,7 @@ function UpdateStatusLine({
             <Download size={14} /> 发现新版本{" "}
             <span className="font-semibold">v{phase.update.version}</span>
           </p>
-          {phase.update.body && (
-            <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded bg-surface-3 p-2 text-caption leading-relaxed text-gray-400">
-              {phase.update.body}
-            </pre>
-          )}
+          {phase.update.body && <UpdateReleaseNotes body={phase.update.body} />}
           <button
             onClick={onInstall}
             className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-label text-white transition-colors hover:bg-accent-hover"
