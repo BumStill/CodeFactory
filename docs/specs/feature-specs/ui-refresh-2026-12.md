@@ -27,3 +27,7 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 - Do not remove functionality; only move/restyle. Anything moved must stay reachable (menu, panel, or hover).
 - Don't change backend behaviour. No new user settings.
 - Real-app acceptance is required (AGENTS.md "UX 行为变更必须实地验证"): list the concrete scenarios walked in the PR.
+
+## Implementation Notes
+
+- UI-2（UI-R3、UI-R8 侧栏部分）：以会话现有状态与本地日历日分组，不改变持久化、调度或工具权限。保留搜索、会话操作与无界面切换入口。
