@@ -232,17 +232,18 @@ async function assertUi3Contrast(page, selector, label) {
 }
 
 async function assertUi3Surface(locator, token) {
-  await locator.evaluate((element, token) => {
+  const colors = await locator.evaluate(async (element, token) => {
     const probe = document.createElement("span");
     probe.style.backgroundColor = `var(${token})`;
     element.append(probe);
     const expected = getComputedStyle(probe).backgroundColor;
     probe.remove();
-    const actual = getComputedStyle(element).backgroundColor;
-    if (actual !== expected || expected === "rgba(0, 0, 0, 0)") {
-      throw new Error(`${token}: expected ${expected}, got ${actual}`);
-    }
+    getComputedStyle(element).backgroundColor;
+    await Promise.allSettled(element.getAnimations().map((animation) => animation.finished));
+    return { actual: getComputedStyle(element).backgroundColor, expected };
   }, token);
+  assert(colors.actual === colors.expected && colors.expected !== "rgba(0, 0, 0, 0)",
+    `${token}: expected ${colors.expected}, got ${colors.actual}`);
 }
 
 async function run() {
@@ -261,7 +262,7 @@ async function run() {
     await waitForServer(vite);
     const executablePath = await firstBrowser();
     browser = await chromium.launch({ executablePath, headless: true, args: ["--disable-gpu", "--no-sandbox"] });
-    page = await browser.newPage({ viewport: { width: 1366, height: 768 } });
+    page = await browser.newPage({ viewport: { width: 1366, height: 768 }, reducedMotion: "reduce" });
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? String(error)));
 
     await assertWorkspace(page, "wide-workspace");

@@ -56,10 +56,10 @@
   filter: none;
 }
 :is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) :is(button, summary)[aria-expanded="true"],
-[data-pane-kind="git"] [data-testid="git-changes-file-list"] div:has(> button[aria-current="true"]) {
+.ui3-file-row[data-selected="true"] {
   background: var(--sel);
 }
-[data-pane-kind="git"] [data-testid="git-changes-file-list"] div:has(> button[aria-current]):hover {
+.ui3-file-row:hover {
   background: var(--hover);
 }
 [data-pane-kind="git"] button:disabled { opacity: 1; color: var(--ink2); border-style: dashed; }

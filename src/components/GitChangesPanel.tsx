@@ -452,9 +452,7 @@ interface RowProps {
 function FileRow({ path, status, group, selected, active, largeTarget, onToggle, onClick }: RowProps) {
   const statusBadge = badge(status);
   return (
-    <div className={`flex items-center gap-1 px-2 transition-colors ${
-        active ? "bg-surface-3" : "hover:bg-surface-2"
-      }`}>
+    <div className="ui3-file-row flex items-center gap-1 px-2 transition-colors" data-selected={active ? "true" : undefined}>
       {group !== "staged" && (
         <label className={`inline-flex shrink-0 cursor-pointer items-center justify-center ${largeTarget ? "h-11 w-11" : "h-9 w-9"}`}>
           <input
