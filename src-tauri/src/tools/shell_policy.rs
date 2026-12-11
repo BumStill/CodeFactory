@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#[path = "inline_interpreter.rs"]
+pub(crate) mod inline_interpreter;
+
+pub(crate) const INLINE_APPROVAL_REASON: &str = "interpreter input is not proved to be literal output";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellCommandPolicy {
     Allow {
@@ -39,6 +44,14 @@ impl ShellCommandPolicy {
 }
 
 pub fn classify_command(command: &str) -> ShellCommandPolicy {
+    let legacy = classify_legacy_command(command);
+    if !matches!(legacy, ShellCommandPolicy::Deny { .. }) && inline_interpreter::unproved(command) {
+        return ask(INLINE_APPROVAL_REASON);
+    }
+    legacy
+}
+
+pub(crate) fn classify_legacy_command(command: &str) -> ShellCommandPolicy {
     let normalized = normalize(command);
     // M266 R2: destructive phrases are judged where the shell would run them.
     // Quoted data (a search pattern, a message, an argument that merely mentions
@@ -538,6 +551,26 @@ fn deny(reason: &'static str) -> ShellCommandPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sec1043_inline_output_requires_positive_proof() {
+        for command in [
+            "python3 -c 'print(len(\"sample\"))'",
+            "python3 -m timeit",
+            "node -e 'console.log(1 + 2)'",
+        ] {
+            assert!(matches!(classify_command(command), ShellCommandPolicy::Ask { .. }), "{command}");
+        }
+        for command in [
+            "python3 -c 'print(\"sample\")'",
+            "node -e 'console.log(42)'",
+            "python3 script.py",
+            "grep -n 'python3 -c' README.md",
+            "git status --short",
+        ] {
+            assert!(matches!(classify_command(command), ShellCommandPolicy::Allow { .. }), "{command}");
+        }
+    }
 
     /// R2/R5 for the shell entry: the scan judges executable positions, so a
     /// destructive phrase inside a search pattern is data while the real
