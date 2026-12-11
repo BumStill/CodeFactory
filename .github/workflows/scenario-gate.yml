@@ -5,6 +5,9 @@ env:
   PYTHONIOENCODING: utf-8
 
 on:
+  # Push validation lives in scenario-gate-main.yml: the repository Actions
+  # event policy for this file allows only pull_request_target (2026-12-11:
+  # a push trigger here failed with startup_failure and blocked every release).
   pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
@@ -21,14 +24,14 @@ jobs:
       - name: Checkout trusted base policy
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: policy
           fetch-depth: 1
           persist-credentials: false
       - name: Checkout untrusted candidate without credentials
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: candidate
           fetch-depth: 0
           persist-credentials: false
@@ -36,8 +39,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Validate candidate with trusted base runner
+        if: github.event_name == 'pull_request_target'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
           EVENT_PATH: ${{ github.event_path }}
         run: |
           cd policy
@@ -48,10 +52,11 @@ jobs:
             --base-ref "$BASE_SHA" \
             --event-path "$EVENT_PATH"
       - name: Verify exact-head affected-scenario execution receipt
+        if: github.event_name == 'pull_request_target'
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           REPOSITORY: ${{ github.repository }}
         run: |
           python policy/tools/governance/scenario_execution.py await-github \

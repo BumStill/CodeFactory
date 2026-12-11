@@ -568,7 +568,7 @@ export function MessageList({
       >
         <div
           data-testid="conversation-reading-column"
-          className="mx-auto w-full max-w-[var(--reading-column)] pb-2"
+          className="mx-auto w-full max-w-[720px] pb-2"
         >
         {turnView?.status === "running" && activeProgressMessage?.plan && (
           <div className="sticky top-0 z-20 mb-3 flex justify-center">
@@ -674,20 +674,32 @@ export function MessageList({
 }
 
 function AuthoritativeTurnStatus({ view }: { view: TurnView }) {
-  const nowMs = useNowTick(view.status !== "ended");
   if (view.status === "ended") {
     return view.reason ? <p role="status" className="mt-2 break-words text-caption text-gray-500">{view.reason}</p> : null;
   }
+  if (view.status === "waiting" && view.kind === "model") {
+    return <ModelUnavailableNotice reason={view.on} retryAt={view.until} inline />;
+  }
   const waiting = view.status === "waiting";
-  const Icon = waiting ? Clock3 : LoaderCircle;
+  const modelWorking = waiting ? /^等 .+ 首次回复$/.test(view.on) : /^正在调用/.test(view.detail);
+  const Icon = waiting && !modelWorking ? Clock3 : LoaderCircle;
   return (
-    <div data-testid="inline-turn-status" data-status-tone={waiting && view.actor === "user" ? "warning" : "progress"} role="status" className="mt-1.5 flex items-start gap-1.5 break-words text-caption text-gray-500">
-      <Icon size={14} aria-hidden="true" className={waiting ? "shrink-0" : "shrink-0 animate-spin motion-reduce:animate-none"} />
-      <span>{waiting && view.kind === "model" ? `等模型 · ${view.on}` : waiting ? view.on : view.detail}
-        {waiting && view.kind === "model" && view.until != null && <> · 最早 {new Date(view.until).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 自动尝试继续</>}
-        {waiting && view.kind !== "model" && <> · {view.actor === "user" ? "审批截止" : "截止"} {new Date(view.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</>}
-        <span aria-hidden="true" className="tabular-nums"> · 已 {formatElapsedClock(Math.max(0, nowMs - view.started_at))}</span>
-      </span>
+    <div data-testid="inline-turn-status" data-status-tone={waiting && view.actor === "user" ? "warning" : "progress"} role="status" className="mt-1.5 flex items-start gap-1.5 break-words text-caption text-[color:var(--muted)]">
+      <Icon size={14} aria-hidden="true" className={waiting && !modelWorking ? "shrink-0" : "shrink-0 animate-spin motion-reduce:animate-none"} />
+      <span>{modelWorking ? "正在想下一步…" : waiting ? view.on : view.detail}</span>
+    </div>
+  );
+}
+
+function ModelUnavailableNotice({ reason, retryAt, inline = false }: { reason: string; retryAt?: number | null; inline?: boolean }) {
+  return (
+    <div data-testid={inline ? "inline-turn-status" : "usage-window-wait-notice"} data-status-tone="warning" role="status" aria-live="polite" className="my-1.5 flex max-w-full items-start gap-2 rounded-[var(--r)] border border-[color:var(--line)] bg-[color:var(--panel)] px-3 py-2 text-caption text-[color:var(--muted)]">
+      <span aria-hidden="true" className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-[color:var(--warn)]" />
+      <div className="min-w-0 break-words">
+        <strong className="block font-semibold text-[color:var(--ink)]">暂停：现在没有可用的模型</strong>
+        {reason.replace(/^等待模型可用[：:]\s*/, "")}
+        {retryAt != null && <> · 最早 {new Date(retryAt).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 自动尝试继续</>}
+      </div>
     </div>
   );
 }
@@ -1272,15 +1284,7 @@ const MessageRow = memo(function MessageRow({
         return (
           <>
             {waitNotices.map((entry, index) => (
-              <div
-                key={`usage-window-wait-${index}`}
-                data-testid="usage-window-wait-notice"
-                role="status"
-                aria-live="polite"
-                className="w-fit max-w-full rounded border border-status-info/30 bg-status-info-soft/55 px-2 py-1 text-caption leading-snug text-status-info break-words"
-              >
-                {entry.reason}
-              </div>
+              <ModelUnavailableNotice key={`usage-window-wait-${index}`} reason={entry.reason} />
             ))}
             {connectionRetries.length > 0 && (
               <details className="w-fit max-w-full text-note leading-5 text-gray-500">

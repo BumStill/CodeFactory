@@ -34,7 +34,7 @@ it("renders approval and first-response waits, then clears them on backend event
 
   view = { status: "waiting", actor: "system", on: "等 DeepSeek 首次回复", started_at: now - 41000, until: now + 49000 };
   await act(async () => { invalidate(); });
-  await waitFor(() => expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(/等 DeepSeek 首次回复.*已 00:4[12]/));
+  await waitFor(() => expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(/^正在想下一步…$/));
 
   view = { status: "ended", reason: "DeepSeek 首次回复超时；记录已保留" };
   act(() => { window.dispatchEvent(new Event("focus")); });

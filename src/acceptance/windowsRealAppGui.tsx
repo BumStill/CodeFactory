@@ -5,7 +5,31 @@ import "../styles/globals.css";
 import { ContextUsageBar } from "../components/ContextUsageBar";
 import { MessageInput } from "../components/MessageInput";
 import { MessageList } from "../components/MessageList";
+import { ModelPicker } from "../components/ModelPicker";
+import { PermissionModePicker } from "../components/PermissionModePicker";
 import { freshRuntime, useChatStore } from "../stores/chat";
+import { WorkspacePage } from "../pages/Workspace/WorkspacePage";
+import { useUpdaterStore } from "../stores/updater";
+import type { Update } from "@tauri-apps/plugin-updater";
+
+function UpdateNoticeFixture() {
+  return <WorkspacePage sessionId="ui5-fixture" onNewConversation={() => {}} onOpenSettings={() => {}} onOpenSession={() => {}} />;
+}
+
+function showUpdateNoticeFixture() {
+  useChatStore.setState({ loadSessions: async () => [] });
+  useUpdaterStore.setState({
+    phase: {
+      kind: "available",
+      checkedAt: Date.now(),
+      update: { version: "99.5.0", body: "### 修复启动崩溃\n\n- **更稳定**\n- 恢复上一次会话\n\n> 保留本地记录\n\n```text\nupdate-ready\n```" } as Update,
+    },
+    dismissedVersion: null,
+    dismiss: () => useUpdaterStore.setState({ dismissedVersion: "99.5.0" }),
+    install: async () => { throw new Error("The UI-5 fixture must not install updates"); },
+  });
+  createRoot(document.getElementById("root")!).render(<UpdateNoticeFixture />);
+}
 
 useChatStore.setState((state) => ({ runtime: { ...state.runtime, "m296-session": { ...freshRuntime(), contextUsage: { used: 42000, limit: 100000, maxLimit: 100000 } } } }));
 
@@ -13,6 +37,50 @@ function Acceptance() {
   const [projectOpen, setProjectOpen] = useState(false);
   const [reply, setReply] = useState("");
   const [attachmentsAdded, setAttachmentsAdded] = useState(false);
+  const [refreshOpen, setRefreshOpen] = useState(false);
+  const [running, setRunning] = useState(false);
+  const [sent, setSent] = useState("");
+  const [process, setProcess] = useState<"running" | "waiting" | null>(null);
+  if (process) {
+    return <main className="flex h-screen flex-col bg-[color:var(--bg)] p-4 text-[color:var(--ink)]">
+      <button type="button" data-testid="ui4-wait" className="self-start rounded bg-[color:var(--panel)] px-3 py-2 hover:bg-[color:var(--hover)]" onClick={() => setProcess((state) => state === "running" ? "waiting" : "running")}>{process === "running" ? "模拟模型不可用" : "恢复运行"}</button>
+      <MessageList streaming={process === "running"} turnView={process === "running"
+        ? { status: "running", detail: "正在调用 synthetic-model", started_at: 1 }
+        : { status: "waiting", kind: "model", actor: "system", on: "DeepSeek 余额不足，充值后自动继续", until: null, started_at: 1 }} messages={[
+        { id: "ui4-ask", role: "user", content: "请运行测试并告诉我结果。", createdAt: 1 },
+        { id: "ui4-result", role: "assistant", content: "验证通过，可以继续。", createdAt: 2,
+          toolCalls: [{ id: "ui4-test", name: "bash", args: '{"command":"cargo test example"}', status: "done", result: `${"synthetic output\n".repeat(250)}test result: ok. 67 passed; 0 failed;\n日志结束` }],
+          segments: [{ kind: "tool", toolCallId: "ui4-test" }, { kind: "text", text: "验证通过，可以继续。" }] },
+      ]} />
+    </main>;
+  }
+  const openRefresh = () => {
+    useChatStore.setState({
+      activeSession: { id: "m296-session", title: "输入区验收", cwd: "C:\\synthetic\\m296", model_id: "synthetic", permission_mode: "trusted", created_at: 0, updated_at: 0, total_input_tokens: 0, total_output_tokens: 0 },
+      activeModel: "synthetic",
+      loadModels: async () => {},
+    });
+    setRefreshOpen(true);
+  };
+  if (refreshOpen) {
+    return (
+      <main className="flex h-screen flex-col justify-end bg-[var(--bg)] p-4 text-[var(--ink)]">
+        <div className="mx-auto w-full max-w-[720px]">
+          <p className="mb-4" data-testid="ui-refresh-message">{sent || "输入区验收 · 合成会话"}</p>
+          <MessageInput
+            cwd={"C:\\synthetic\\m296"}
+            sessionId="m296-session"
+            disabled={false}
+            streaming={running}
+            onCancel={() => setRunning(false)}
+            onSend={(message) => { setSent(message); setRunning(true); }}
+            toolbar={<><ModelPicker portal /><PermissionModePicker /></>}
+          />
+        </div>
+        <button type="button" data-testid="ui4-open" className="mx-auto mb-2 rounded bg-[color:var(--panel)] px-3 py-2 hover:bg-[color:var(--hover)]" onClick={() => setProcess("running")}>过程输出验收</button>
+      </main>
+    );
+  }
   return (
     <main aria-label="M296 Windows real app GUI" className="flex h-screen flex-col bg-surface-0 p-4 text-gray-200">
       <header className="flex items-center justify-between rounded-xl border border-border bg-surface-2 p-3">
@@ -30,6 +98,7 @@ function Acceptance() {
           }]} />
         </div>}
         {reply && <article aria-label="助手回复" className="mt-4 rounded-xl border border-border bg-surface-2 p-4">{reply}</article>}
+        {reply && <button type="button" data-testid="ui-refresh-open" onClick={openRefresh}>输入区验收</button>}
         <p data-testid="turn-state">{reply ? "已结束" : "待发送"}</p>
       </section>
       <MessageInput cwd="C:\\synthetic\\m296" sessionId="m296-session" disabled={!projectOpen} streaming={false} onCancel={() => {}} onSend={() => setReply("合成端点回复：主路径完成")} />
@@ -37,4 +106,10 @@ function Acceptance() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<Acceptance />);
+const params = new URLSearchParams(location.search);
+if (params.has("ui5")) {
+  document.documentElement.dataset.theme = params.get("theme") === "dark" ? "dark" : "light";
+  showUpdateNoticeFixture();
+} else {
+  createRoot(document.getElementById("root")!).render(<Acceptance />);
+}

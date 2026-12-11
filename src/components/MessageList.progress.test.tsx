@@ -195,7 +195,7 @@ describe("MessageList structured progress and result", () => {
     expect(progress).not.toHaveTextContent("route");
     // CF-RSB-R3: waiting is shown with a truthful estimate, not "0ms".
     expect(progress).toHaveTextContent("自动重试：模型连接暂时中断");
-    expect(progress).toHaveTextContent("截止");
+    expect(progress).not.toHaveTextContent("截止");
     for (const forbiddenAction of [
       /继续执行/,
       /重试/,

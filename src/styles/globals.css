@@ -15,10 +15,92 @@
  */
 @import "@fontsource-variable/inter/wght.css";
 @import "@fontsource-variable/jetbrains-mono/wght.css";
+@import "./design-tokens.css";
 
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* UI-3 uses neutral readable text; semantic colors remain on status icons. */
+.ui3-toolbar { background: var(--bg); }
+.ui3-toolbar .ui3-project-chip { background: var(--side); }
+.ui3-toolbar .ui3-workspace-info,
+:is([data-pane-kind="git"], [data-pane-kind="delivery"]) { background: var(--panel); }
+:is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) {
+  color: var(--ink);
+}
+:is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) :is(
+  [class*="text-gray-"], [class*="text-status-"], [class~="text-white"],
+  [class~="text-accent"], [class*="text-red-"], [class*="text-green-"], [class*="text-blue-"]
+):not(svg) { color: var(--ink2); }
+.ui3-toolbar :is(.bg-status-progress-soft, .bg-status-warning-soft, .bg-status-danger-soft, .bg-surface-3),
+:is([data-pane-kind="git"], [data-pane-kind="delivery"]) :is(.bg-surface-2, .bg-surface-3):not(button):not(input):not(select):not(textarea) {
+  background-color: var(--side);
+}
+:is([data-pane-kind="git"], [data-pane-kind="delivery"]) .bg-surface-1 {
+  background-color: var(--panel);
+}
+:is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) :is(input:not([type="checkbox"]), select, textarea) {
+  background: var(--side);
+  color: var(--ink);
+}
+:is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) :is(input, textarea)::placeholder {
+  color: var(--ink2);
+  opacity: 1;
+}
+:is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) :is(button, summary, a)[class*="bg-"] {
+  background: var(--panel);
+}
+:is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) :is(button, summary, a):hover {
+  background: var(--hover);
+  filter: none;
+}
+:is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) :is(button, summary)[aria-expanded="true"],
+.ui3-file-row[data-selected="true"] {
+  background: var(--sel);
+}
+.ui3-file-row:hover {
+  background: var(--hover);
+}
+[data-pane-kind="git"] button:disabled { opacity: 1; color: var(--ink2); border-style: dashed; }
+
+/* UI-R2: shared neutral treatment in both workspace composer states. */
+.composer-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-l);
+  color: var(--ink);
+}
+
+.composer-card .composer-text {
+  color: var(--ink);
+}
+
+.composer-card .composer-text::placeholder {
+  color: var(--muted);
+}
+
+.composer-card .composer-control {
+  min-width: 44px;
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--muted);
+}
+
+@media (min-width: 1024px) {
+  .composer-card .composer-control { min-width: 36px; }
+}
+
+.composer-card .composer-control:enabled:hover:not(:focus-visible) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.composer-card .composer-control:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: -2px;
+  box-shadow: none;
+}
 
 /* ── Layout metrics (theme-independent) ─────────────────────────────────────── */
 

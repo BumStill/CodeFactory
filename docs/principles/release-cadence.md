@@ -218,3 +218,7 @@ go-ahead.
 `.github/workflows/auto-release.yml` in this repo implements all of the above
 (dispatch + daily schedule, batch slot from commits-since-tag, skip-when-no
 feat/fix, CI-green guard, retry-hardened push). Copy it as a starting point.
+
+### 实施说明：从 tag 取版本
+
+Auto Release 验证授权的 main SHA 上所有必需检查后直接打 tag，不再等待版本 PR。Windows 和 macOS 构建只在工作区注入 tag 版本，并用公开安装包和 updater manifest 验证。发布后独立同步版本清单；同步失败不阻塞发布，也不触发新版本。详见 [CI-FAST-1](../specs/feature-specs/release-version-from-tag.md)。

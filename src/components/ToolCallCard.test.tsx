@@ -34,6 +34,24 @@ const tc = (over: Partial<ToolCallState>): ToolCallState => ({
   ...over,
 });
 
+describe("ToolCallCard — process summary", () => {
+  it("summarizes completed tests and reveals the end of a long log only on demand", () => {
+    render(<ToolCallCard tc={tc({
+      name: "bash",
+      args: JSON.stringify({ command: "cargo test example" }),
+      result: `${"fixture output\n".repeat(250)}test result: ok. 67 passed; 0 failed;\nend of synthetic log`,
+    })} />);
+    const step = screen.getByRole("button", { name: /跑测试.*67 通过/ });
+    expect(step).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText(/end of synthetic log/)).not.toBeInTheDocument();
+    fireEvent.click(step);
+    expect(step).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText(/end of synthetic log/)).toBeVisible();
+    fireEvent.click(step);
+    expect(screen.queryByText(/end of synthetic log/)).not.toBeInTheDocument();
+  });
+});
+
 describe("ToolCallCard — open generated file", () => {
   beforeEach(() => {
     mocks.invoke.mockReset();

@@ -375,6 +375,11 @@ export const ToolCallCard = memo(function ToolCallCard({ tc }: Props) {
 
   const { icon: Icon, iconClass } = styleForTool(tc.name);
   const summary = summarizeArgs(tc.name, tc.args ?? "");
+  const testResult = tc.name === "bash" && tc.status === "done" && !tc.isError && typeof summary === "string" && /^(?:cargo|pnpm|npm)\s+test\b|^(?:pytest|vitest)\b/.test(summary)
+    ? /(?:^|\n)test result: ok\. (\d+) passed;|(?:^|\n)\s*Tests\s+(\d+) passed\b/m.exec(tc.result ?? "")
+    : null;
+  const outcome = testResult ? `${testResult[1] ?? testResult[2]} 通过` : null;
+  const label = outcome ? "跑测试" : toolLabel(tc.name);
   // A call that never landed changed nothing: a denied or failed edit must
   // not advertise "+0 −4" as if it had touched the file.
   const toolSucceeded = tc.status === "done" && !tc.isError;
@@ -438,34 +443,37 @@ export const ToolCallCard = memo(function ToolCallCard({ tc }: Props) {
       : tc.status === "waiting_permission"
         ? "rounded-r-md border-l-2 border-status-warning/40 bg-status-warning-soft/45"
         : "rounded-r-md border-l-2 border-accent/35 bg-accent/[0.025]"
-    : "rounded-lg";
+    : outcome ? "rounded-[var(--r)] border border-[color:var(--line)] bg-[color:var(--panel)]" : "rounded-[var(--r)]";
 
   return (
     <div className={`my-0.5 w-fit max-w-full text-note leading-5 ${shellClass}`} data-tool-status={tc.status}>
       <button
+        type="button"
+        aria-expanded={open}
         data-density={needsAttention ? "attention" : "compact"}
-        aria-label={`${toolLabel(tc.name)}${summary ? ` · ${summary}` : ""}${lineStatsLabel ? ` · ${lineStatsLabel}` : ""}`}
-        className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-lg px-1.5 text-left transition-colors hover:bg-surface-3/55 ${
+        aria-label={`${label}${summary ? ` · ${summary}` : ""}${lineStatsLabel ? ` · ${lineStatsLabel}` : ""}${outcome ? ` · ${outcome}` : ""}`}
+        className={`inline-flex min-h-7 max-w-full items-center gap-1.5 rounded-lg px-1.5 text-left transition-colors hover:bg-[color:var(--hover)] ${
           needsAttention ? "py-0.5" : "py-0"
         }`}
         onClick={() => setOpen((o) => !o)}
       >
         {open ? <ChevronDown size={14} className="text-gray-600 shrink-0" /> : <ChevronRight size={14} className="text-gray-600 shrink-0" />}
         <Icon size={14} className={`${needsAttention ? iconClass : "text-gray-600"} shrink-0`} />
-        <span className={`shrink-0 ${needsAttention ? "text-gray-300" : "text-gray-500"}`}>{toolLabel(tc.name)}</span>
+        <span className="shrink-0 text-[color:var(--ink2)]">{label}</span>
         {isTestMod && (
-          <span className="shrink-0 rounded bg-surface-3 px-1 py-0.5 text-caption font-medium text-gray-500">
+          <span className="shrink-0 rounded bg-[color:var(--side)] px-1 py-0.5 text-caption font-medium text-[color:var(--ink2)]">
             test
           </span>
         )}
         {summary && (
-          <span className="min-w-0 truncate font-mono text-note text-gray-600">· {summary}</span>
+          <span className="min-w-0 truncate font-[family-name:var(--mono)] text-note text-[color:var(--ink2)]">· {summary}</span>
         )}
         {tc.name === "bash" && tc.metadata?.workspace_scope === "own_task" && (
-          <span className="min-w-0 text-caption text-status-info" title={String(tc.metadata.backup_ref ?? "")}>
+          <span className="min-w-0 text-caption text-[color:var(--ink2)]" title={String(tc.metadata.backup_ref ?? "")}>
             仅影响本任务工作区
           </span>
         )}
+        {outcome && <span className="shrink-0 text-[color:var(--ink2)]">{outcome}</span>}
         {lineStats ? <ToolLineStatsBadge stats={lineStats} /> : null}
         <span className={`shrink-0 ${lineStats ? "ml-1" : "ml-auto"}`}>{statusIcon}</span>
       </button>
@@ -523,16 +531,16 @@ export const ToolCallCard = memo(function ToolCallCard({ tc }: Props) {
       )}
 
       {open && (
-        <div className="ml-2 border-l border-border/45 px-2.5 py-1.5 space-y-1.5 font-mono">
+        <div tabIndex={0} role="region" aria-label="操作详情" className="max-h-48 overflow-auto overscroll-contain rounded-[var(--r-s)] bg-[color:var(--panel)] px-2.5 py-1.5 space-y-1.5 font-[family-name:var(--mono)] text-caption text-[color:var(--ink2)]">
           {tc.args && (
             <div>
-              <div className="text-gray-500 mb-1">input</div>
-              <pre className="text-gray-300 whitespace-pre-wrap break-all">{formatArgs(tc.args)}</pre>
+              <div className="mb-1">input</div>
+              <pre className="whitespace-pre-wrap break-all">{formatArgs(tc.args)}</pre>
             </div>
           )}
           {tc.result != null && (
             <div>
-              <div className={`mb-1 ${tc.isError ? "text-status-danger" : "text-gray-500"}`}>
+              <div className="mb-1">
                 {tc.isError ? "error" : "output"}
               </div>
               {knowledgeSources.length > 0 && !tc.isError ? (
@@ -540,9 +548,8 @@ export const ToolCallCard = memo(function ToolCallCard({ tc }: Props) {
               ) : hasDiff ? (
                 <DiffViewer output={tc.result} parsed={parsedDiff ?? undefined} />
               ) : (
-                <pre className={`whitespace-pre-wrap break-all ${tc.isError ? "text-status-danger" : "text-gray-300"}`}>
-                  {tc.result.slice(0, 2000)}
-                  {tc.result.length > 2000 && "\n[truncated]"}
+                <pre className="whitespace-pre-wrap break-all">
+                  {tc.result}
                 </pre>
               )}
             </div>

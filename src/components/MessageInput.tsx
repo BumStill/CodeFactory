@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { forwardRef, useRef, useState, useEffect, useImperativeHandle, KeyboardEvent, ClipboardEvent, type ReactNode } from "react";
+import { forwardRef, useRef, useState, useEffect, useId, useImperativeHandle, KeyboardEvent, ClipboardEvent, type ReactNode } from "react";
 import { recallHistory, pushHistory } from "./messageHistory";
 import { Send, Square, Paperclip, X, Loader2, Check } from "lucide-react";
 import {
@@ -128,6 +128,7 @@ export function readComposerText(
 
 export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
   const [value, setValue] = useState("");
+  const stopDescriptionId = useId();
   const ref = useRef<HTMLTextAreaElement>(null);
   const [attachments, setAttachments] = useState<AttachmentChip[]>([]);
   const [pendingUploads, setPendingUploads] = useState(0);
@@ -569,7 +570,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     : hasContent && (!disabled || Boolean(commandCandidate));
 
   return (
-    <div className="relative">
+    <div className="group relative">
       {dragOver && (
         <div
           role="status"
@@ -666,19 +667,9 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
       )}
       <div
         data-testid="message-input-control-row"
-        className="group rounded-2xl border border-border/40 bg-surface-2 shadow-sm transition-shadow focus-within:shadow-md"
+        className="composer-card"
       >
-        <div className="flex items-end gap-2 px-3 py-2.5">
-        <button
-          type="button"
-          onClick={() => void onPickFiles()}
-          disabled={uploading}
-          aria-label="附加文件"
-          className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-lg text-gray-500 transition-colors enabled:hover:bg-surface-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
-          title="附加文件（图片 / pptx / docx / pdf / xlsx）"
-        >
-          <Paperclip size={16} />
-        </button>
+        <div className="flex px-3 pt-2">
         <textarea
           ref={ref}
           value={value}
@@ -712,45 +703,8 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
               ? "选择项目，或输入 /cwd <path>"
               : "描述任务或继续对话…"
           }
-          className="min-h-8 max-h-[200px] flex-1 resize-none bg-transparent py-1 text-reading leading-6 text-gray-200 outline-none placeholder:text-gray-600 disabled:opacity-40"
+          className="composer-text min-h-8 max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-1 text-reading leading-6 outline-none disabled:opacity-40"
         />
-        {/* Two buttons during streaming: queue-send (default, primary)
-            and cancel-stream (secondary, square icon). Outside streaming
-            it's just the regular send. */}
-        {streaming && submitReady && (
-          <button
-            type="button"
-            onClick={() => void submit({ forceQueue: true })}
-            disabled={!submitReady}
-            aria-label="排到当前执行之后"
-            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-lg bg-status-progress-soft text-status-progress transition-colors enabled:hover:brightness-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:h-[36px] lg:w-[36px]"
-            title="排到当前执行之后"
-          >
-            <Send size={16} />
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={streaming ? onCancel : () => void submit()}
-          disabled={!streaming && !submitReady}
-          aria-label={streaming ? "停止后续生成" : guidanceActive && steeringActive ? "引导当前执行" : guidanceActive ? "当前步骤结束后读取" : "发送"}
-          className={`flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-lg transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-30 lg:h-[36px] lg:w-[36px] ${
-            streaming
-              ? "bg-status-danger-soft text-status-danger hover:brightness-95"
-              : submitReady
-                ? "bg-accent text-white shadow-sm hover:bg-accent-hover"
-                : "text-gray-600"
-          }`}
-          title={streaming ? "停止后续生成" : "发送(Enter)"}
-        >
-          {streaming ? (
-            <Square size={16} />
-          ) : guidanceState.kind === "pending" ? (
-            <Loader2 size={16} className="animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Send size={16} />
-          )}
-        </button>
         </div>
         <ComposerControlBar
           shortcutHint={guidanceActive && steeringActive && hasPendingSteer
@@ -761,14 +715,58 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
             ? "Enter 当前步骤结束后读取 · Shift+Enter 换行"
             : "Enter 发送 · Shift+Enter 换行"}
         >
-          {toolbar}
+        <button
+          type="button"
+          onClick={() => void onPickFiles()}
+          disabled={uploading}
+          aria-label="附加文件"
+          className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
+          title="附加文件（图片 / pptx / docx / pdf / xlsx）"
+        >
+          <Paperclip size={16} />
+        </button>
+        {toolbar}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+        {/* Two buttons during streaming: queue-send (default, primary)
+            and cancel-stream (secondary, square icon). Outside streaming
+            it's just the regular send. */}
+        {streaming && submitReady && (
+          <button
+            type="button"
+            onClick={() => void submit({ forceQueue: true })}
+            disabled={!submitReady}
+            aria-label="排到当前执行之后"
+            className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center lg:h-[36px] lg:w-[36px]"
+            title="排到当前执行之后"
+          >
+            <Send size={16} />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={streaming ? onCancel : () => void submit()}
+          disabled={!streaming && !submitReady}
+          aria-label={streaming ? "停止后续生成" : guidanceActive && steeringActive ? "引导当前执行" : guidanceActive ? "当前步骤结束后读取" : "发送"}
+          className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
+          title={streaming ? "停止后续生成不会撤销已经完成的修改、提交或推送" : "Enter 发送 · Shift+Enter 换行"}
+          aria-describedby={streaming ? stopDescriptionId : undefined}
+        >
+          {streaming ? (
+            <Square size={16} />
+          ) : guidanceState.kind === "pending" ? (
+            <Loader2 size={16} className="animate-spin motion-reduce:animate-none" />
+          ) : (
+            <Send size={16} />
+          )}
+        </button>
+        {streaming && (
+          <span id={stopDescriptionId} className="sr-only">停止后续生成不会撤销已经完成的修改、提交或推送</span>
+        )}
+        </div>
         </ComposerControlBar>
       </div>
-      {(streaming || guidanceState.kind !== "idle") && (
+      {guidanceState.kind !== "idle" && (
         <div className="mt-1 flex min-h-4 items-center gap-2 text-caption text-gray-600 select-none">
-        {streaming && (
-          <span>停止后续生成不会撤销已经完成的修改、提交或推送</span>
-        )}
         {guidanceState.kind === "success" && (
           <span aria-live="polite" className="flex items-center gap-1 text-status-success">
             <Check size={14} /> {guidanceState.message}

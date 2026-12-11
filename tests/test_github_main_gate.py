@@ -93,54 +93,21 @@ class GitHubMainGateTests(unittest.TestCase):
         self.assertIn("actions: write", auto_release)
         self.assertIn("group: auto-release", auto_release)
         self.assertIn("cancel-in-progress: false", auto_release)
-        self.assertIn("release-token-preflight:", auto_release)
         self.assertNotIn('git push origin "main"', auto_release)
         self.assertNotIn("git push origin main", auto_release)
-        self.assertNotIn("refs/heads/main", auto_release)
-        self.assertIn("gh pr create", auto_release)
-        self.assertIn("gh pr merge", auto_release)
-        self.assertIn("--auto", auto_release)
+        self.assertNotIn("gh pr create", auto_release)
+        self.assertNotIn("gh pr merge", auto_release)
         self.assertNotIn("--admin", auto_release)
-        self.assertIn("--match-head-commit", auto_release)
-        self.assertNotIn("gh pr update-branch", auto_release)
-        self.assertIn("automation/release-next", auto_release)
-        self.assertIn("Quiesce open version PR", auto_release)
         self.assertIn("Reconcile interrupted version release", auto_release)
-        self.assertIn("--disable-auto", auto_release)
-        self.assertNotIn("--disable-auto || true", auto_release)
-        self.assertIn("autoMergeRequest", auto_release)
-        self.assertIn("Version PR auto-merge is still enabled", auto_release)
-        self.assertIn("EXPECTED_HEAD", auto_release)
-        for check in EXPECTED_CHECKS:
-            self.assertIn(check, auto_release)
+        self.assertIn("EXPECTED_HEAD_SHA", auto_release)
         self.assertIn("steps.reconcile.outputs.recovered != 'true'", auto_release)
         self.assertIn("gh release view", auto_release)
         self.assertIn("displayTitle", auto_release)
-        self.assertIn("Recovered missing tag", auto_release)
-        self.assertIn("Recovered missing Release dispatch", auto_release)
         self.assertIn("requested|waiting|pending|queued|in_progress", auto_release)
+        self.assertIn('git tag "$TAG" "$AUTHORIZED_HEAD_SHA"', auto_release)
         self.assertLess(
-            auto_release.index("Quiesce open version PR"),
-            auto_release.index("Reconcile interrupted version release"),
-        )
-        self.assertLess(
-            auto_release.index("Reconcile interrupted version release"),
-            auto_release.index("Determine version slot from commits since last tag"),
-        )
-        self.assertIn("merge_sha=", auto_release)
-        self.assertIn('git tag "$TAG" "$MERGE_SHA"', auto_release)
-        wait_step = auto_release.split("Wait for guarded version bump merge", 1)[1]
-        self.assertLess(
-            wait_step.index("ACTUAL_HEAD="),
-            wait_step.index('if [ "$STATE" = "MERGED" ]'),
-        )
-        tag_step = auto_release.split("Tag guarded merge and dispatch release build", 1)[1]
-        self.assertIn('EXPECTED_VERSION="${TAG#v}"', tag_step)
-        self.assertIn("Tag candidate version manifests do not match", tag_step)
-        self.assertIn("Tag candidate changed files outside", tag_step)
-        self.assertLess(
-            auto_release.index("Wait for guarded version bump merge"),
-            auto_release.rindex('git tag "$TAG" "$MERGE_SHA"'),
+            auto_release.index("require_main_checks.py"),
+            auto_release.index('git tag "$TAG" "$AUTHORIZED_HEAD_SHA"'),
         )
         self.assertIn(
             'gh workflow run release.yml --ref main -f tag="$TAG"',
@@ -159,6 +126,17 @@ class GitHubMainGateTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", pr_gate)
         self.assertIn("--policy-repo", pr_gate)
         self.assertIn("--stage pull_request", pr_gate)
+        # 2026-12-11: the Actions event policy for scenario-gate.yml allows only
+        # pull_request_target; a push trigger there is rejected (startup_failure)
+        # and main commits never get scenario-gate-pr, so auto-release refuses to tag.
+        self.assertNotRegex(pr_gate, r"(?m)^\s*push:")
+        main_gate = (REPO_ROOT / ".github/workflows/scenario-gate-main.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("push:\n    branches: [main]", main_gate)
+        self.assertIn("name: scenario-gate-pr", main_gate)
+        self.assertIn("--event push", main_gate)
+        self.assertNotIn("pull_request_target", main_gate)
 
     def test_local_hooks_call_the_same_repository_scenario_gate(self) -> None:
         pre_commit = (REPO_ROOT / ".githooks/pre-commit").read_text(encoding="utf-8")

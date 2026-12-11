@@ -379,8 +379,10 @@ export async function dispatchStop(input: {
   const store = useChatStore.getState();
   const id = input.sessionId ? requireSession(input.sessionId).id : store.activeSession?.id;
   if (!id) throw new DispatchRequestError("not_found", "no session is open to stop");
-  const stopped = await store.cancelStream(id);
-  return { stopped, session_id: id };
+  if (!(await store.cancelStream(id))) {
+    throw new DispatchRequestError("internal", "Could not stop the session. Check its status before retrying.");
+  }
+  return { stopped: true, session_id: id };
 }
 
 /** CF-HDE-R0：改的是 session_id 指定的会话的权限模式，界面不会被切走。 */

@@ -300,6 +300,20 @@ jobs:
           key: pnpm-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: pnpm-
 
+      - name: Checkout build-time version tool from the release workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: release-tooling
+          persist-credentials: false
+          sparse-checkout: tools/release
+
+      - name: Inject tag version into the build worktree
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python release-tooling/tools/release/stamp_tag_version.py "$TAG"
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
@@ -353,6 +367,19 @@ jobs:
           TAG: ${{ inputs.tag }}
           AUTHORIZED_TAG_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
         run: tools/release/require_authorized_tag.sh "$TAG" "$AUTHORIZED_TAG_SHA" "keep uploaded assets on the authorized tag"
+
+      - name: Verify Windows executable version before publication
+        shell: pwsh
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          $version = $env:TAG.Substring(1)
+          $info = (Get-Item 'src-tauri/target/release/codefactory.exe').VersionInfo
+          $actual = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+          if ($actual -ne $version -or $info.FilePrivatePart -ne 0) {
+            throw "Release executable version $actual.$($info.FilePrivatePart) does not match $version.0"
+          }
+          Write-Host "Windows release executable file version: $actual"
 
       - name: Verify Windows release executable Evolution closed loop
         shell: pwsh
@@ -617,6 +644,20 @@ jobs:
           key: pnpm-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: pnpm-
 
+      - name: Checkout build-time version tool from the release workflow revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: release-tooling
+          persist-credentials: false
+          sparse-checkout: tools/release
+
+      - name: Inject tag version into the build worktree
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+        run: python release-tooling/tools/release/stamp_tag_version.py "$TAG"
+
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
 
@@ -873,3 +914,39 @@ jobs:
           name: macos-published-release-gui-evidence-${{ inputs.tag }}
           path: ${{ runner.temp }}/codefactory-published-release-evidence
           if-no-files-found: error
+
+  verify-published-windows:
+    runs-on: windows-latest
+    needs: [finalize, prepare-release]
+    permissions:
+      contents: read
+    steps:
+      - name: Verify published Windows installer and installed executable versions
+        shell: pwsh
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag }}
+          BUILD_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $expected = $env:TAG.Substring(1)
+          $base = "https://github.com/$env:REPO/releases/download/$env:TAG"
+          $manifest = Invoke-RestMethod -Uri "$base/latest.json" -MaximumRetryCount 4
+          if ($manifest.version -ne $expected -or $manifest.build_git_sha -ne $env:BUILD_SHA) {
+            throw 'Published updater manifest does not identify the tagged build'
+          }
+          $asset = $manifest.platforms.'windows-x86_64'.url
+          if (-not $asset.StartsWith("$base/") -or $asset -notmatch '_x64-setup\.exe$') {
+            throw 'Unexpected Windows updater installer URL'
+          }
+          $installer = Join-Path $env:RUNNER_TEMP 'CodeFactory-setup.exe'
+          $installDir = Join-Path $env:RUNNER_TEMP 'codefactory-published-app'
+          Invoke-WebRequest -Uri $asset -OutFile $installer -MaximumRetryCount 4
+          $process = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$installDir") -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer failed: $($process.ExitCode)" }
+          $info = (Get-Item (Join-Path $installDir 'codefactory.exe')).VersionInfo
+          $actual = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart)"
+          if ($actual -ne $expected -or $info.FilePrivatePart -ne 0) {
+            throw "Installed executable version $actual.$($info.FilePrivatePart) does not match $expected.0"
+          }
+          Write-Host "Published Windows executable and updater manifest verified: $actual ($env:BUILD_SHA)"

@@ -5,6 +5,8 @@ env:
   PYTHONIOENCODING: utf-8
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
@@ -26,14 +28,14 @@ jobs:
       - name: Checkout trusted base policy
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: policy
           fetch-depth: 1
           persist-credentials: false
       - name: Checkout candidate
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: candidate
           fetch-depth: 0
           persist-credentials: false
@@ -53,8 +55,8 @@ jobs:
           python policy/tools/governance/scenario_execution.py plan
           --registry policy/docs/testing/scenario-registry.json
           --repo candidate
-          --base-sha "${{ github.event.pull_request.base.sha }}"
-          --head-sha "${{ github.event.pull_request.head.sha }}"
+          --base-sha "${{ github.event.pull_request.base.sha || github.event.before }}"
+          --head-sha "${{ github.event.pull_request.head.sha || github.sha }}"
           --output scenario-plan.json
           --github-output "$GITHUB_OUTPUT"
       - name: Upload immutable execution plan
@@ -73,13 +75,13 @@ jobs:
       - name: Checkout trusted base policy
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: policy
           persist-credentials: false
       - name: Checkout candidate
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: candidate
           persist-credentials: false
       - uses: actions/download-artifact@v4
@@ -128,13 +130,13 @@ jobs:
       - name: Checkout trusted base policy
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: policy
           persist-credentials: false
       - name: Checkout candidate
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: candidate
           persist-credentials: false
       - uses: actions/download-artifact@v4
@@ -181,7 +183,7 @@ jobs:
       - name: Checkout trusted base policy
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || github.event.before }}
           path: policy
           persist-credentials: false
       - uses: actions/download-artifact@v4
@@ -198,9 +200,16 @@ jobs:
       - name: Aggregate exact-head execution receipts
         run: python policy/tools/governance/scenario_execution.py aggregate --plan scenario-plan.json --receipts receipts --output scenario-execution-receipt.json
       - name: Upload final exact-head receipt
-        if: ${{ always() }}
+        if: always() && github.event_name == 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: affected-scenario-receipt-${{ github.event.pull_request.head.sha }}-attempt-${{ github.run_attempt }}
+          path: scenario-execution-receipt.json
+          if-no-files-found: error
+      - name: Upload final exact-main receipt
+        if: always() && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: affected-scenario-receipt-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: scenario-execution-receipt.json
           if-no-files-found: error
