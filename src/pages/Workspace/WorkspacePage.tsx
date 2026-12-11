@@ -16,6 +16,7 @@ import {
   ExternalLink,
   FileText,
   PanelRightOpen,
+  Ellipsis,
 } from "lucide-react";
 import { MessageList } from "../../components/MessageList";
 import { DocumentPreview, type DocumentTab } from "../../components/DocumentPreview";
@@ -35,7 +36,7 @@ import { GitChangesPanel } from "../../components/GitChangesPanel";
 import { GitHistoryPanel } from "../../components/GitHistoryPanel";
 import { RemoteGitPanel } from "../../components/RemoteGitPanel";
 import { useGitStore } from "../../stores/git";
-import { recentProjects } from "../../lib/projects";
+import { folderName, recentProjects } from "../../lib/projects";
 import {
   invoke,
   onEmbeddedBrowserEscape,
@@ -87,7 +88,7 @@ function auxiliaryPaneLabel(kind: AuxiliaryPaneKind): string {
   switch (kind) {
     case "browser": return "浏览器";
     case "document": return "文档";
-    case "git": return "Git";
+    case "git": return "变更";
     case "tasks": return "任务活动";
     case "delivery": return "交付详情";
     case "evidence": return "回合证据";
@@ -246,6 +247,7 @@ export function WorkspacePage({
     return dispatchSend({ sessionId: activeSession.id, message: trimmed, mode: "steer" });
   };
   // Double-click the session title (here or in the sidebar) to rename it inline.
+  const [workspaceInfoOpen, setWorkspaceInfoOpen] = useState(false);
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const commitTitle = () => {
@@ -256,6 +258,7 @@ export function WorkspacePage({
   // Leave title-edit mode if the workspace switches to another session, so a
   // pending edit can't blur-commit onto the wrong session.
   useEffect(() => {
+    setWorkspaceInfoOpen(false);
     setTitleEditing(false);
     setRequestedAuxiliaryPane(initialTaskLogId ? "tasks" : null);
     setGitPanel(null);
@@ -288,13 +291,15 @@ export function WorkspacePage({
       return AUXILIARY_PANE_DEFAULT_WIDTH;
     }
   });
-  const gitBranch = useGitStore((s) => s.status?.branch ?? "");
+  const gitStatus = useGitStore((s) => s.status);
+  const gitBranch = gitStatus?.branch ?? "";
   const sourceCwd = activeSession?.cwd ?? activeDraft?.cwd ?? null;
   const managedCwd = executionWorkspace
     && ["active", "delivering", "cleanup_pending"].includes(executionWorkspace.state)
     ? executionWorkspace.worktree_path
     : null;
   const activeCwd = managedCwd ?? sourceCwd;
+  const projectName = sourceCwd ? folderName(sourceCwd).replace(/[:/\\]+$/, "") : "";
 
   // 输入框的对外控制面:菜单栏 / 无障碍通道的聚焦与发送都走它,不依赖键盘
   // 焦点(WKWebView 在非活动窗口里不处理键盘事件)。
@@ -666,7 +671,7 @@ export function WorkspacePage({
     <div className="h-full flex flex-col bg-surface-0">
 
       {/* ── Header ────────────────────────────────────────────────────────── */}
-      <header aria-label="会话工具栏" className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-border/80 bg-surface-1/95 px-3 py-1.5">
+      <header aria-label="会话工具栏" className="ui3-toolbar flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-border/80 bg-surface-1/95 px-3 py-1.5">
         {!sidebarVisible && (
           <button
             type="button"
@@ -690,7 +695,10 @@ export function WorkspacePage({
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") commitTitle();
-                  if (e.key === "Escape") setTitleEditing(false);
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setTitleEditing(false);
+                  }
                 }}
                 onBlur={commitTitle}
                 className="min-w-0 flex-1 rounded-lg border border-accent/50 bg-surface-2 px-1.5 py-0.5 text-note text-gray-100 outline-none"
@@ -733,31 +741,11 @@ export function WorkspacePage({
                 匿名
               </span>
             )}
-            {executionWorkspace && (
-              <span
-                data-testid="execution-workspace-badge"
-                data-workspace-state={executionWorkspace.state}
-                className={`rounded-lg px-1.5 py-0.5 text-caption font-normal ${
-                  executionWorkspace.state === "incident"
-                    ? "bg-status-danger-soft text-status-danger"
-                    : "bg-status-progress-soft text-status-progress"
-                }`}
-                title={executionWorkspace.state === "incident"
-                  ? `受管工作区异常：${executionWorkspace.failure_detail ?? executionWorkspace.failure_code ?? "身份校验失败"}`
-                  : `${executionWorkspace.branch_name}\n${executionWorkspace.worktree_path}`}
-              >
-                {executionWorkspace.state === "incident" ? "工作区异常" : "受管 worktree"}
+            {projectName && (
+              <span className="ui3-project-chip max-w-[40%] truncate rounded-lg border border-border bg-surface-2 px-2 py-0.5 text-caption font-normal text-gray-400">
+                {projectName}
               </span>
             )}
-          </div>
-          <div className="hidden truncate font-mono text-caption text-gray-600 lg:block">
-            {isAnonymous
-              ? "无痕会话 · 不落库 · 不计费 · 不学习"
-              : activeDraft
-                ? (activeDraft.cwd ?? "发送首条消息后创建会话")
-                : executionWorkspace && managedCwd
-                  ? `${executionWorkspace.branch_name} · ${executionWorkspace.worktree_path}`
-                  : activeSession?.cwd}
           </div>
         </div>
         {isAnonymous && (
@@ -844,6 +832,36 @@ export function WorkspacePage({
             <PanelRightOpen size={14} aria-hidden="true" />
           </button>
         )}
+        <details key={sessionId} className="relative shrink-0" onToggle={(event) => {
+          if (!event.currentTarget.open) setWorkspaceInfoOpen(false);
+        }} onBlur={(event) => {
+          if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+        }} onKeyDown={(event) => {
+          if (event.key !== "Escape" || !event.currentTarget.open) return;
+          event.stopPropagation();
+          event.currentTarget.open = false;
+          event.currentTarget.querySelector("summary")?.focus();
+        }}>
+          <summary role="button" aria-label="更多会话操作" className="flex h-11 w-11 cursor-pointer list-none items-center justify-center rounded-lg text-gray-500 hover:bg-surface-3 hover:text-gray-200 lg:h-9 lg:w-9">
+            <Ellipsis size={16} aria-hidden="true" />
+          </summary>
+          <div className="ui3-workspace-info absolute right-0 top-full z-50 mt-1 w-[min(22rem,calc(100vw-1.5rem))] rounded-lg border border-border bg-surface-1 p-2 text-note text-gray-200 shadow-lg">
+            <button type="button" aria-expanded={workspaceInfoOpen} onClick={() => setWorkspaceInfoOpen((open) => !open)} className="w-full rounded px-2 py-2 text-left hover:bg-surface-3">工作区信息</button>
+            {workspaceInfoOpen && <dl className="space-y-2 px-2 py-1 text-caption">
+                {sourceCwd && <><dt>项目目录</dt><dd className="break-all font-mono">{sourceCwd}</dd></>}
+                {(executionWorkspace?.branch_name || gitBranch) && <><dt>分支</dt><dd className="break-all font-mono">{executionWorkspace?.branch_name || gitBranch}</dd></>}
+                {gitStatus && <><dt>同步状态</dt><dd>{!gitStatus.is_repo ? "当前目录不是 Git 仓库" : [gitStatus.ahead > 0 ? `领先 ${gitStatus.ahead}` : "", gitStatus.behind > 0 ? `落后 ${gitStatus.behind}` : ""].filter(Boolean).join(" · ") || "已同步"}</dd></>}
+                {executionWorkspace && <>
+                  <dt data-testid="execution-workspace-badge" data-workspace-state={executionWorkspace.state}>
+                    {executionWorkspace.state === "incident" ? "工作区异常" : "受管 worktree"}
+                  </dt>
+                  <dd className="break-all font-mono">{executionWorkspace.worktree_path}</dd>
+                  {executionWorkspace.state === "incident" && <dd className="break-words text-status-danger">{executionWorkspace.failure_detail ?? executionWorkspace.failure_code ?? "身份校验失败"}</dd>}
+                </>}
+                {!sourceCwd && !executionWorkspace && <dd>{isAnonymous ? "无痕会话 · 不落库 · 不计费 · 不学习" : "未绑定项目"}</dd>}
+              </dl>}
+          </div>
+        </details>
         <button
           onClick={() => onOpenSettings()}
           className="flex h-11 w-11 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-surface-3 hover:text-gray-300 lg:h-9 lg:w-9"
@@ -1053,6 +1071,10 @@ export function WorkspacePage({
                 ) : (
                   <GitChangesPanel
                     embedded
+                    onOpenChecks={activeDraft ? undefined : () => {
+                      setRequestedAuxiliaryPane("delivery");
+                      setAuxiliaryFocusRequest((request) => request + 1);
+                    }}
                     sessionId={activeDraft ? null : sessionId}
                     onOpenHistory={() => {
                       setGitPanel("history");
