@@ -545,8 +545,12 @@ pub async fn settle_outcome(
              AND terminal_reason IN ('permission_channel_closed','permission_timed_out'))",
         ).bind(root_turn_id).bind(session_id).fetch_one(db).await?;
         if permission_wait {
-            let state = end_with_reason(db, session_id, "本次权限请求已失效，操作没有执行").await?;
-            project_turn(db, root_turn_id, &state).await?;
+            // M332: a dead approval transport is not a denial. Preserve the
+            // typed wait on the original root so startup can recover it once
+            // the owning process has exited; do not complete the objective.
+            let mut state = ThinState::running();
+            state.reason = Some("权限通道已中断；应用重启后将继续原任务，需要时重新请求授权".into());
+            save(db, session_id, &state).await?;
             return Ok(state);
         }
     }
@@ -745,20 +749,20 @@ mod settle_tests {
     }
 
     #[tokio::test]
-    async fn m179_expired_permission_ends_round_without_question() {
+    async fn m332_expired_permission_preserves_the_original_round() {
         let dir = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}?mode=rwc", dir.path().join("permission.db").display());
         let db = crate::storage::db::connect(&url).await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m179','synthetic','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,status,phase,revision,started_at,updated_at,terminal_reason,waiting_reason) VALUES ('m179-root','m179','waiting','waiting',1,1,1,'permission_channel_closed','系统正在核对权限绑定')").execute(&db).await.unwrap();
         let state = settle_outcome(&db, "m179", "m179-root", false, false, "", "PlatformIncident", None).await.unwrap();
-        assert_eq!(state.state, SessionState::Ended);
+        assert_eq!(state.state, SessionState::Running);
         assert_eq!(state.consecutive_failures, 0);
         assert!(state.question.is_none());
-        assert!(state.reason.as_deref().unwrap().contains("权限请求"));
         assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "m179").await, 0);
-        let completed: Option<i64> = sqlx::query_scalar("SELECT completed_at FROM chat_turn_state WHERE root_turn_id='m179-root'").fetch_one(&db).await.unwrap();
-        assert!(completed.is_some());
+        let (completed, reason): (Option<i64>, String) = sqlx::query_as("SELECT completed_at, terminal_reason FROM chat_turn_state WHERE root_turn_id='m179-root'").fetch_one(&db).await.unwrap();
+        assert!(completed.is_none());
+        assert_eq!(reason, "permission_channel_closed");
         db.close().await;
     }
 
