@@ -345,9 +345,24 @@ pub(crate) async fn resolve_turn_route(
     model_policy: &str,
     requires_vision: bool,
 ) -> Result<TurnRoute, AppError> {
+    resolve_turn_route_with_history(settings, endpoint_id, model_id, model_policy, requires_vision, &[]).await
+}
+
+async fn resolve_turn_route_with_history(
+    settings: &Settings,
+    endpoint_id: Option<&str>,
+    model_id: &str,
+    model_policy: &str,
+    requires_vision: bool,
+    history: &[crate::storage::Message],
+) -> Result<TurnRoute, AppError> {
     let turn_settings = settings_for_session_route(settings, endpoint_id, model_id, model_policy)?;
-    let (plan, excluded) =
-        resolve_route_plan(&turn_settings, model_id, model_policy, requires_vision).await?;
+    let manual = history.iter().rev().find(|message| message.id.starts_with("manual-model-switch:"));
+    let sticky = history.iter().rev().find_map(|message| {
+        if message.role != "assistant" || manual.is_some_and(|switch| message.created_at <= switch.created_at) { return None; }
+        Some((message.endpoint_id.as_deref()?, message.model_id.as_deref()?))
+    }).or_else(|| manual.and_then(|_| endpoint_id.map(|endpoint| (endpoint, model_id))));
+    let (plan, excluded) = resolve_route_plan_with_sticky(&turn_settings, model_id, model_policy, requires_vision, sticky).await?;
     Ok(TurnRoute {
         settings: turn_settings,
         plan,
@@ -361,6 +376,16 @@ pub(crate) async fn resolve_route_plan(
     policy: &str,
     requires_vision: bool,
 ) -> Result<(RouteCandidatePlan, Vec<String>), AppError> {
+    resolve_route_plan_with_sticky(settings, requested_model, policy, requires_vision, None).await
+}
+
+async fn resolve_route_plan_with_sticky(
+    settings: &Settings,
+    requested_model: &str,
+    policy: &str,
+    requires_vision: bool,
+    sticky: Option<(&str, &str)>,
+) -> Result<(RouteCandidatePlan, Vec<String>), AppError> {
     // Refresh subscription readings before quota-sensitive route selection.
     #[cfg(not(test))]
     crate::agent::quota_live::refresh_if_needed(settings, false).await;
@@ -369,6 +394,22 @@ pub(crate) async fn resolve_route_plan(
     // when a ChatGPT route was selected. The transport resolves only the route
     // it is about to invoke.
     let mut resolution = resolve_route_candidates(settings, requested_model);
+    if policy != "fixed" {
+        if policy == "auto" {
+            let ordered = settings.ordered_endpoint_names();
+            resolution.candidates.sort_by_key(|route| ordered.iter().position(|name| name == &route.endpoint_name));
+        }
+        if let Some((endpoint, model)) = sticky {
+            if let Some(index) = resolution.candidates.iter().position(|route| route.endpoint_name == endpoint) {
+                let mut route = resolution.candidates.remove(index);
+                // History stores the model that actually ran, which can differ
+                // from the endpoint's current active catalogue selection.
+                route.model_id = model.into();
+                route.supports_vision = crate::agent::context::model_supports_vision(settings, endpoint, model);
+                resolution.candidates.insert(0, route);
+            }
+        }
+    }
     if requires_vision && policy != "fixed" {
         resolution
             .candidates
@@ -392,6 +433,9 @@ pub(crate) async fn resolve_route_plan(
     } else {
         RouteCandidatePlan::new(primary)
     };
+    if policy != "fixed" && !policy.is_empty() {
+        plan.keep_current_when_available();
+    }
     for fallback in routes {
         plan.push_fallback(fallback);
     }
@@ -3950,12 +3994,13 @@ async fn send_message_with_origin(
         settings: turn_settings,
         plan: route_plan,
         excluded: excluded_routes,
-    } = setup_or_recover!(resolve_turn_route(
+    } = setup_or_recover!(resolve_turn_route_with_history(
         &settings,
         session.endpoint_id.as_deref(),
         &session.model_id,
         &session.model_policy,
         requires_vision,
+        &history,
     )
     .await);
     tracing::debug!(stage = "route_quota", elapsed_ms = route_started.elapsed().as_millis() as u64, "first request preparation");
@@ -4463,12 +4508,13 @@ pub(crate) async fn resume_thin_running_session(
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
     });
     // M155 R1：续跑与正常回合共用同一个路由入口，不再自己拼一套。
-    let (route_plan, _) = match resolve_turn_route(
+    let (route_plan, _) = match resolve_turn_route_with_history(
         &settings_snapshot,
         session.endpoint_id.as_deref(),
         &session.model_id,
         &session.model_policy,
         requires_vision,
+        &history,
     )
     .await
     {
@@ -4945,12 +4991,13 @@ async fn resume_chat_objective_inner(
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
     });
     // M155 R1/R2：与 thin restart 同一条路由入口、同一套前置失败结算。
-    let (route_plan, _) = match resolve_turn_route(
+    let (route_plan, _) = match resolve_turn_route_with_history(
         &settings_snapshot,
         session.endpoint_id.as_deref(),
         &session.model_id,
         &session.model_policy,
         requires_vision,
+        &history,
     )
     .await
     {
@@ -8462,6 +8509,27 @@ mod tests {
         assert_eq!(bound_objective_id, waiting.id);
     }
 
+    #[tokio::test]
+    async fn m328_sticky_api_switches_only_when_monthly_cap_blocks() {
+        let mut settings = Settings::default();
+        let plan = resolve_route_plan_with_sticky(
+            &settings, &settings.default_model, "prefer", false, Some(("openai", "gpt-5-mini")),
+        ).await.unwrap().0;
+        let state = ActiveRouteState::from_plan_with_health(plan, EndpointHealthRegistry::new(Duration::from_secs(1)));
+        let live = Arc::new(tokio::sync::RwLock::new(settings.clone()));
+        state.attach_usage_settings(live.clone());
+        assert!(state.admit_model_availability(None, false, None).await.unwrap().is_none());
+        assert_eq!(state.current().model_id, "gpt-5-mini");
+        live.write().await.openai_api_monthly_cap_usd = 0.0;
+        let change = state.admit_model_availability(None, false, None).await.unwrap().unwrap();
+        assert_eq!(change.to_endpoint, "openrouter");
+        assert!(change.reason.contains("本月预算"));
+        live.write().await.openai_api_monthly_cap_usd = 100.0;
+        assert!(state.admit_model_availability(None, false, None).await.unwrap().is_none());
+        assert_eq!(state.current().endpoint_name, "openrouter");
+        settings.endpoints.remove("openrouter");
+    }
+
     #[test]
     fn chatgpt_endpoint_never_looks_up_an_endpoint_api_key() {
         assert!(!endpoint_requires_api_key(&ApiStyle::Chatgpt));
@@ -8727,7 +8795,7 @@ mod tests {
         ] {
             let body = source_body(source, entry);
             assert!(
-                body.contains("resolve_turn_route("),
+                body.contains("resolve_turn_route(") || body.contains("resolve_turn_route_with_history("),
                 "{entry} 必须走唯一路由入口"
             );
             assert!(

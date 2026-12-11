@@ -56,7 +56,7 @@ pub(super) struct BillingAdmission {
     pub(super) endpoint: String,
     pub(super) model: String,
     pub(super) cny: Option<(crate::agent::quota_cap::daily_spend::PriceTable, f64)>,
-    pub(super) usd_cap: Option<f64>,
+    pub(super) usd_cap: Option<crate::agent::openai_api::UsdDailyCap>,
 }
 
 /// M279 / R2: an in-flight hold. It is released on drop when the request ends
@@ -66,6 +66,7 @@ pub(super) struct BillingAdmission {
 struct BillingHold {
     cny: Option<u64>,
     usd: Option<u64>,
+    usd_monthly: Option<u64>,
 }
 
 impl BillingHold {
@@ -80,7 +81,7 @@ impl BillingHold {
         let input_tokens = (bytes / 3).max(1) as i64;
         let output_tokens = max_output_tokens.unwrap_or(8192) as i64;
         let now = chrono::Utc::now().timestamp_millis();
-        let mut hold = Self { cny: None, usd: None };
+        let mut hold = Self { cny: None, usd: None, usd_monthly: None };
         if let Some((prices, cap)) = &admission.cny {
             let amount = prices.estimate_cny(input_tokens, 0, output_tokens);
             match crate::agent::quota_cap::daily_spend::ledger().try_reserve(
@@ -100,18 +101,19 @@ impl BillingHold {
                 0,
                 output_tokens,
             );
-            match crate::agent::openai_api::ledger().try_reserve(
-                &admission.endpoint,
-                amount,
-                cap,
-                now,
-            ) {
-                Some(token) => hold.usd = Some(token),
-                None => {
-                    if let Some(token) = hold.cny.take() {
-                        crate::agent::quota_cap::daily_spend::ledger()
-                            .release_reservation(token);
-                    }
+            hold.usd_monthly = crate::agent::openai_api::monthly_ledger().try_reserve(
+                &admission.endpoint, amount, cap.monthly_cap_usd, now,
+            );
+            if hold.usd_monthly.is_none() {
+                return Err(crate::errors::AppError::Other(
+                    "DAILY_BUDGET_EXHAUSTED: OpenAI API 本月预算不足（含在途请求预留），系统自动重试/自愈。".into(),
+                ));
+            }
+            if cap.is_enforcing() {
+                hold.usd = crate::agent::openai_api::ledger().try_reserve(
+                    &admission.endpoint, amount, cap.daily_cap_usd, now,
+                );
+                if hold.usd.is_none() {
                     return Err(daily_budget_exhausted(&admission.endpoint));
                 }
             }
@@ -122,6 +124,9 @@ impl BillingHold {
     fn release(&mut self) {
         if let Some(token) = self.cny.take() {
             crate::agent::quota_cap::daily_spend::ledger().release_reservation(token);
+        }
+        if let Some(token) = self.usd_monthly.take() {
+            crate::agent::openai_api::monthly_ledger().release_reservation(token);
         }
         if let Some(token) = self.usd.take() {
             crate::agent::openai_api::ledger().release_reservation(token);
@@ -1112,9 +1117,7 @@ impl RoutedDesktopModelTransport {
                 .filter(|config| config.is_enforcing())
                 .map(|config| (config.prices, config.daily_cap_cny));
             let usd_cap = settings
-                .endpoint_openai_api_cap(&route.endpoint_name)
-                .filter(|cap| cap.is_enforcing())
-                .map(|cap| cap.daily_cap_usd);
+                .endpoint_openai_api_cap(&route.endpoint_name);
             if cny.is_some() || usd_cap.is_some() {
                 Some(BillingAdmission {
                     endpoint: route.endpoint_name.clone(),
