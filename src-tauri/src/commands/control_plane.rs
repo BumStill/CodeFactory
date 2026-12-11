@@ -627,12 +627,6 @@ pub async fn get_control_plane_snapshot(
             settings.git_remotes.len(),
         )
     };
-    let knowledge = {
-        let pool = state.db.read().await;
-        crate::knowledge::list_libraries(&pool)
-            .await
-            .unwrap_or_default()
-    };
     let capabilities = vec![
         CapabilitySummary {
             id: "skills".into(),
@@ -649,14 +643,6 @@ pub async fn get_control_plane_snapshot(
             enabled: mcp_enabled,
             status: ControlPlaneStatus::Ok,
             detail: "External tool servers available to the agent runtime.".into(),
-        },
-        CapabilitySummary {
-            id: "knowledge".into(),
-            label: "Knowledge libraries".into(),
-            total: knowledge.len(),
-            enabled: knowledge.iter().filter(|k| k.enabled).count(),
-            status: ControlPlaneStatus::Ok,
-            detail: "Local document libraries exposed through knowledge tools.".into(),
         },
         CapabilitySummary {
             id: "hooks".into(),

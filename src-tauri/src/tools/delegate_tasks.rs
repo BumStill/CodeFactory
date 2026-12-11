@@ -227,8 +227,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
         ));
     }
 
-    let task_context_json =
-        serde_json::to_string(&crate::knowledge::enabled_library_context(&db).await?)?;
+    let task_context_json = serde_json::to_string(&task_storage::TaskConnectorContext::default())?;
     let now = Utc::now().to_rfc3339();
     let mut tmp_to_real = HashMap::new();
     let mut ids = Vec::with_capacity(args.tasks.len());

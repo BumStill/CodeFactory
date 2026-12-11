@@ -3,7 +3,6 @@ import { useEffect, useState } from "react";
 import { WorkspacePage } from "./pages/Workspace/WorkspacePage";
 import { ResourcesPage } from "./pages/Resources/ResourcesPage";
 import { ControlPlanePage } from "./pages/ControlPlane/ControlPlanePage";
-import { BenchmarksPage } from "./pages/Benchmarks/BenchmarksPage";
 import { EvolutionWorkbenchPage } from "./pages/Evolution/EvolutionWorkbenchPage";
 import { SettingsPage, type SettingsTab } from "./pages/Settings/SettingsPage";
 import { ProfilePage } from "./pages/Profile/ProfilePage";
@@ -21,7 +20,7 @@ import {
 import { useAppNavigationStore } from "./stores/appNavigation";
 import { useAppDispatchBridge } from "./lib/useAppDispatchBridge";
 
-export type AppView = "workspace" | "resources" | "settings" | "profile" | "control-plane" | "benchmarks" | "evolution";
+export type AppView = "workspace" | "resources" | "settings" | "profile" | "control-plane" | "evolution";
 
 export default function App() {
   const [view, setView] = useState<AppView>("workspace");
@@ -183,7 +182,6 @@ export default function App() {
         />
       )}
       {view === "control-plane" && <ControlPlanePage onBack={backToWorkspace} />}
-      {view === "benchmarks" && <BenchmarksPage onBack={backToWorkspace} />}
       {view === "evolution" && <EvolutionWorkbenchPage onBack={backToWorkspace} initialCwd={evolutionCwd} />}
       {view === "profile" && <ProfilePage onBack={backToWorkspace} onOpenEvolution={openEvolution} />}
       {view === "settings" && (
@@ -197,7 +195,6 @@ export default function App() {
             setView("resources");
           }}
           onOpenControlPlane={() => setView("control-plane")}
-          onOpenBenchmarks={() => setView("benchmarks")}
           onOpenProfile={() => setView("profile")}
           onOpenEvolution={() => openEvolution()}
         />

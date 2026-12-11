@@ -26,7 +26,6 @@ const mocks = vi.hoisted(() => ({
   updaterInstall: vi.fn(),
   openProfile: vi.fn(),
   openEvolution: vi.fn(),
-  openBenchmarks: vi.fn(),
   openResources: vi.fn(),
   openControlPlane: vi.fn(),
 }));
@@ -197,17 +196,17 @@ describe("SettingsPage parallel-task controls", () => {
         initialTab="capabilities"
         onOpenProfile={mocks.openProfile}
         onOpenEvolution={mocks.openEvolution}
-        onOpenBenchmarks={mocks.openBenchmarks}
         onOpenResources={mocks.openResources}
         onOpenControlPlane={mocks.openControlPlane}
       />,
     );
 
     expect(await screen.findByRole("heading", { name: "功能" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /能力评测/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: "记忆" })).not.toBeInTheDocument();
     const routes = [
       ["我的画像", mocks.openProfile],
       ["进化审查", mocks.openEvolution],
-      ["能力评测", mocks.openBenchmarks],
       ["资源中心", mocks.openResources],
       ["AI Coding OS", mocks.openControlPlane],
     ] as const;

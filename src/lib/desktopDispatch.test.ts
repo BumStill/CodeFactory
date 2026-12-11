@@ -311,7 +311,7 @@ describe("本地派单入口的前端路由", () => {
     expect(outcome.ok).toBe(false);
     if (!outcome.ok) {
       expect(outcome.error.code).toBe("internal");
-      expect(outcome.error.message).toContain("session not found");
+      expect(outcome.error.message).toBe("The app could not complete this request.");
     }
   });
 
