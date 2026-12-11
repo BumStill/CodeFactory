@@ -1174,6 +1174,7 @@ impl ActiveRouteState {
             } else if let Some(cause) = route.unavailable_cause(config, now, false) {
                 let reason = match cause.kind {
                     WaitCauseKind::DailySpendCap => "今日预算已用完，可在设置中提高上限",
+                    WaitCauseKind::MonthlySpendCap => "本月预算已用完，可在设置中提高上限",
                     WaitCauseKind::QuotaCap => "订阅用量已达上限，可在设置中调整上限",
                     WaitCauseKind::MissingCredential => "缺少可用凭据，配置后自动继续",
                     WaitCauseKind::UsageWindow => "不在允许使用时段",
