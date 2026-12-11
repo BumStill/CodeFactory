@@ -134,3 +134,15 @@ Spec Harness；Compatibility Harness；Observation Harness；Viewport Harness（
   一个已经结算（objective 终止）的旧 `streaming` 残留不再吞掉新消息（M56 根因）。
 - **`set_model` 省略 session_id**：写入新会话默认（`activeModel` + 草稿模型），并在
   能确定端点时保持端点与模型配套；无法配套时 fail-closed 报错，不做静默错配。
+
+## M331：停止任一未结束会话
+
+主路径：通过本地 `stop`（可指定目标会话）或桌面停止按钮终止会话；不影响别的会话，也不改变本机传输或审批授权边界。
+
+| Req ID | 需求 | 最低证据 |
+| --- | --- | --- |
+| M331-R1 | `running`、`waiting_wake`、`waiting_user` 和待审批会话均可停止。成功后记录 `ended` 和「用户已停止会话」，取消该会话的待唤醒、待审批。 | 四类状态回归；持久层断言终态、停止原因和取消范围 |
+| M331-R2 | 内部失败必须返回稳定错误码及可读原因，不将 JS 异常原文作为响应；失败不报成功。 | 注入现场异常，断言响应不泄漏异常内容 |
+| M331-R3 | 桌面停止按钮与本地 `stop` 使用同一停止入口和终态语义。 | 隔离真实桌面实例点击停止，并核对终态 |
+
+适用 Harness：Spec、Compatibility、Observation、AI Collaboration。

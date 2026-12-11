@@ -25,6 +25,7 @@ vi.mock("./tauri", () => ({
 // 保存设置会顺手应用主题，碰到原生 app API。
 vi.mock("@tauri-apps/api/app", () => ({ setTheme: vi.fn(async () => {}) }));
 
+import { applyDispatchRequest, type DispatchHandlers } from "./desktopDispatch";
 import { useChatStore, freshRuntime } from "../stores/chat";
 import { useSettingsStore } from "../stores/settings";
 import type { Session, Settings } from "../lib/tauri";
@@ -67,6 +68,38 @@ describe("M137 session urgency persistence", () => {
     invokeMock.mockClear();
     await dispatchSend({ sessionId: "A", message: "synthetic next", mode: "queue" });
     expect(invokeMock.mock.calls.some(([command]) => command === "update_session_release_urgency")).toBe(false);
+  });
+});
+
+function stopRequest() {
+  return applyDispatchRequest({ request_id: "m331", operation: "stop", request: { session_id: "A" } }, { stop: dispatchStop } as DispatchHandlers);
+}
+
+describe("M331 stop", () => {
+  it.each([
+    ["running", "active"],
+    ["waiting_wake", "waiting_system"],
+    ["waiting_user", "waiting_core_input"],
+    ["waiting approval", "waiting_authorization"],
+  ] as const)("ends %s while leaving B untouched", async (thinState, objectiveStatus) => {
+    seed({
+      sessions: [mkSession("A", { is_running: thinState === "running" }), sessionB],
+      a: { streaming: thinState === "running", messages: [userMessage("root", "go"), {
+        ...assistantMessage("reply", "root", "working"),
+        turnActivity: { objectiveStatus } as NonNullable<UIMessage["turnActivity"]>,
+      }] },
+    });
+    const beforeB = useChatStore.getState().runtime.B;
+    expect(await stopRequest()).toEqual({ ok: true, result: { stopped: true, session_id: "A" } });
+    expect(invokeMock).toHaveBeenCalledWith("cancel_chat", { sessionId: "A" });
+    expect((await dispatchStatus({ sessionId: "A" })).objective_state).toBe("cancelled");
+    expect(useChatStore.getState().runtime.B).toBe(beforeB);
+  });
+
+  it("returns a plain failure when the native stop fails", async () => {
+    seed({});
+    invokeMock.mockRejectedValueOnce(new TypeError("Spread syntax requires ...iterable[Symbol.iterator] to be a function"));
+    expect(await stopRequest()).toEqual({ ok: false, error: { code: "internal", message: "Could not stop the session. Check its status before retrying." } });
   });
 });
 
