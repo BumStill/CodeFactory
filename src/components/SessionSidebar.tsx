@@ -175,12 +175,12 @@ export function SessionSidebar({
   }, [activeProjectCwd, currentSessionId]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[var(--side)] text-[var(--ink)] [font-family:var(--font)]">
+    <div className="flex min-h-0 flex-1 flex-col bg-[color:var(--side)] text-[var(--ink)] [font-family:var(--font)]">
       {/* ── Toolbar: one unambiguous "new blank conversation" action. ──── */}
       <div className="shrink-0 border-b border-border/80 px-2 pb-2">
         <div className="flex h-11 items-center justify-between px-1">
           <div className="flex min-w-0 items-center gap-1">
-            <span className="text-note font-semibold text-gray-300">会话</span>
+            <span className="text-note font-semibold text-[color:var(--ink)]">会话</span>
             {onCollapse && (
               <button
                 type="button"
@@ -200,7 +200,7 @@ export function SessionSidebar({
             aria-pressed={projectView}
             title="按项目查看会话"
             onClick={() => setProjectView((value) => !value)}
-            className="flex h-8 w-8 items-center justify-center rounded-[var(--r-s)] text-[var(--muted)] hover:bg-[var(--hover)] aria-pressed:bg-[var(--sel)]"
+            className="flex h-8 w-8 items-center justify-center rounded-[var(--r-s)] text-[var(--muted)] hover:bg-[color:var(--hover)] aria-pressed:bg-[color:var(--sel)]"
           >
             <Folder size={16} aria-hidden="true" />
           </button>
@@ -215,7 +215,7 @@ export function SessionSidebar({
           </button>
           </div>
         </div>
-        <label className="flex h-8 items-center gap-2 rounded-lg border border-border/70 bg-surface-2 px-2 text-gray-500 transition-colors focus-within:border-accent/50 focus-within:text-gray-400">
+        <label className="flex h-8 items-center gap-2 rounded-[var(--r-s)] border border-[color:var(--line)] bg-[color:var(--side)] px-2 text-[color:var(--ink)] focus-within:border-[color:var(--acc)]">
           <Search size={14} aria-hidden="true" className="shrink-0" />
           <span className="sr-only">搜索会话</span>
           <input
@@ -226,7 +226,7 @@ export function SessionSidebar({
             placeholder="搜索会话"
             // Fills the 32px label rather than sitting as a 20px box inside it,
             // so the input's own target matches the control the user sees.
-            className="h-full min-w-0 flex-1 bg-transparent text-note text-gray-300 placeholder:text-gray-600 outline-none"
+            className="h-full min-w-0 flex-1 bg-transparent text-note text-[color:var(--ink)] placeholder:text-[color:var(--ink2)] placeholder:opacity-100 outline-none"
           />
         </label>
       </div>
@@ -236,13 +236,13 @@ export function SessionSidebar({
           <div
             aria-current="page"
             data-draft-row
-            className="relative mb-1 flex min-h-10 w-full items-center gap-2 rounded-lg bg-surface-3 px-2 py-1.5 text-left before:absolute before:inset-y-1 before:left-0 before:w-0.5 before:rounded before:bg-accent"
+            className="relative mb-1 flex h-8 w-full items-center gap-2 rounded-[var(--r-s)] bg-[color:var(--sel)] px-2 text-left"
           >
             <MessageSquare size={14} className="shrink-0 text-accent" />
-            <span className="min-w-0 flex-1 truncate text-note font-medium text-gray-100">
+            <span className="min-w-0 flex-1 truncate text-note font-medium text-[color:var(--ink)]">
               新会话
             </span>
-            <span className="text-caption text-accent">{draftSession.anonymous ? "匿名草稿" : "草稿"}</span>
+            <span className="text-caption text-[color:var(--ink2)]">{draftSession.anonymous ? "匿名草稿" : "草稿"}</span>
           </div>
         )}
 
@@ -470,14 +470,14 @@ function SessionRow({
       <span aria-hidden="true" className={`size-1.5 rounded-full ${dotColor}`} />
     </span>
   );
-  const statusText = status.needsYou ? status.text : waitingModel ? "等模型" : status.text;
+  const statusText = (status.needsYou ? status.text : waitingModel ? "等模型" : status.text) ?? formatRelativeTime(session.updated_at);
 
   return (
     <li>
       <div
         data-session-row
         className={`group relative flex h-8 w-full items-center rounded-[var(--r-s)] px-2 text-left transition-colors ${
-          active ? "bg-[var(--sel)]" : "hover:bg-[var(--hover)]"
+          active ? "bg-[color:var(--sel)]" : "hover:bg-[color:var(--hover)]"
         }`}
       >
         {editing ? (
@@ -515,11 +515,12 @@ function SessionRow({
                   e.stopPropagation();
                   startRename();
                 }}
-                className={`min-w-0 flex-1 truncate text-note ${active ? "font-medium text-[var(--ink)]" : "text-[var(--ink2)]"}`}
+                data-session-title
+                className={`min-w-0 flex-1 truncate text-note text-[color:var(--ink)] ${active ? "font-medium" : ""}`}
               >
                 {title}
               </span>
-              {statusText && <span className="shrink-0 text-caption text-[var(--muted)]">{statusText}</span>}
+              <span data-session-meta className={`shrink-0 text-caption ${active ? "text-[color:var(--ink)]" : "text-[color:var(--ink2)]"}`}>{statusText}</span>
             </div>
           </button>
         )}

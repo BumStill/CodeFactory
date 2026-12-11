@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
 
 const endpoint = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
 const application = process.env.CODEFACTORY_M326_REAL_APP ?? process.env.CODEFACTORY_ACCEPTANCE_APP;
@@ -251,6 +252,7 @@ async function runAcceptance() {
     const windowRect = await command("GET", `/session/${session}/window/rect`);
     const frameHeight = windowRect.height - await execute(session, "return innerHeight");
     await command("POST", `/session/${session}/window/rect`, { width: 1200, height: 900 + frameHeight });
+    const sidebarContrast = [];
     for (const theme of ["light", "dark"]) {
       const metrics = await execute(session, `
         document.documentElement.dataset.theme = arguments[0];
@@ -267,9 +269,12 @@ async function runAcceptance() {
       assert(metrics.height >= 900 && metrics.visible >= 20, `UI-R8: sidebar density ${JSON.stringify(metrics)}`);
       assert.deepEqual(metrics.groups, ["需要你", "进行中", "今天", "昨天", "更早"]);
       assert.equal(metrics.bg, theme === "light" ? "rgb(243, 243, 241)" : "rgb(20, 20, 22)");
+      const measured = await execute(session, `return (${inspectSidebarContrast})()`);
+      sidebarContrast.push({ theme, minimum: assertSidebarContrast(measured, theme) });
       await screenshot(session, `ui-r3-sidebar-${theme}`);
     }
-    results.push({ case: "ui-r3-r8-grouped-sidebar-light-dark", status: "pass" });
+    results.push({ case: "ui-r3-r8-grouped-sidebar-light-dark", status: "pass", contrast: sidebarContrast });
+    await command("POST", `/session/${session}/window/rect`, { width: 800, height: 600 });
     const contrast = [];
     const url = await execute(session, "return location.href");
     for (const theme of ["light", "dark"]) {

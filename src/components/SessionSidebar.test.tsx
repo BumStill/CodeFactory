@@ -128,6 +128,18 @@ describe("SessionSidebar", () => {
     expect(screen.queryByText("独立任务")).not.toBeInTheDocument();
   });
 
+  it("shows a recorded PR or the update time on inactive rows", () => {
+    const previousRuntime = fakeChatState.runtime;
+    fakeChatState.runtime = { p1a: { messages: [{ id: "receipt", role: "assistant", content: "", createdAt: 1,
+      toolCalls: [{ name: "deliver_changes", status: "done", result: "分支: test/sidebar\nPR #1212" }],
+    }] } };
+    try {
+      render(<SessionSidebar currentSessionId="p1a" onOpenSession={noop} onNewConversation={noop} />);
+      expect(within(screen.getByRole("button", { name: /^打开会话 CodeFactory 主线/ })).getByText("#1212")).toBeVisible();
+      expect(within(screen.getByRole("button", { name: /^打开会话 改图脚本/ })).getByText(new Date(300).toLocaleDateString())).toBeVisible();
+    } finally { fakeChatState.runtime = previousRuntime; }
+  });
+
   it("filters conversations by title or project path", () => {
     render(
       <SessionSidebar currentSessionId="p1a" onOpenSession={noop} onNewConversation={noop} />,

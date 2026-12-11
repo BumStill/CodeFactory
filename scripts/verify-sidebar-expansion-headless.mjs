@@ -9,6 +9,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
+import { inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
 import { gotoScenario } from "./headless-acceptance-support.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -107,6 +108,7 @@ async function main() {
       assert(rows.length === 22 && rows.every((row) => row.height === 32 && row.fits), "expected one 32px row per session without overflow");
       assert(rows.filter((row) => row.visible).length >= 20, "expected 20 fully visible rows at 900px");
       for (const name of ["需要你", "进行中", "今天", "昨天", "更早"]) await dense.getByRole("region", { name, exact: true }).waitFor();
+      assertSidebarContrast(await dense.evaluate(inspectSidebarContrast), theme);
       await dense.screenshot({ path: path.join(artifactDir, `grouped-sidebar-${theme}-1366x900.png`) });
       await dense.close();
     }

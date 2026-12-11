@@ -7,7 +7,7 @@ import { createRoot } from "react-dom/client";
 import "../styles/globals.css";
 import { ProjectPmEntry } from "../pages/Workspace/ProjectPmEntry";
 import { SessionSidebar } from "../components/SessionSidebar";
-import { useChatStore } from "../stores/chat";
+import { freshRuntime, useChatStore } from "../stores/chat";
 import type { Session } from "../lib/tauri";
 
 const mk = (over: Partial<Session>): Session => ({
@@ -49,14 +49,14 @@ useChatStore.setState({
   sessions: dense ? denseSessions : sessions,
   activeSession: sessions[1],
   draftSession: null,
-  runtime: dense ? { "dense-0": { pendingPermission: { intentId: "fixture", toolCallId: "fixture", toolName: "fixture", args: {} } } as ReturnType<typeof useChatStore.getState>["runtime"][string] } : {},
-  loadSessions: async () => sessions,
+  runtime: dense ? { "dense-0": { ...freshRuntime(), pendingPermission: { intentId: "fixture", toolCallId: "fixture", toolName: "fixture", args: {} } } } : {},
+  loadSessions: async () => dense ? denseSessions : sessions,
   deleteSession: async () => {},
   renameSession: async () => {},
 });
 
 function SidebarExpansionAcceptance() {
-  const [current, setCurrent] = React.useState("q1");
+  const [current, setCurrent] = React.useState(dense ? "dense-1" : "q1");
   const [newConversations, setNewConversations] = React.useState(0);
   const select = (id: string) => { useChatStore.setState({ draftSession: null }); setCurrent(id); };
   return (
