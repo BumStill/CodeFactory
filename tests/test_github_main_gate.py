@@ -126,6 +126,17 @@ class GitHubMainGateTests(unittest.TestCase):
         self.assertIn("persist-credentials: false", pr_gate)
         self.assertIn("--policy-repo", pr_gate)
         self.assertIn("--stage pull_request", pr_gate)
+        # 2026-12-11: the Actions event policy for scenario-gate.yml allows only
+        # pull_request_target; a push trigger there is rejected (startup_failure)
+        # and main commits never get scenario-gate-pr, so auto-release refuses to tag.
+        self.assertNotRegex(pr_gate, r"(?m)^\s*push:")
+        main_gate = (REPO_ROOT / ".github/workflows/scenario-gate-main.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("push:\n    branches: [main]", main_gate)
+        self.assertIn("name: scenario-gate-pr", main_gate)
+        self.assertIn("--event push", main_gate)
+        self.assertNotIn("pull_request_target", main_gate)
 
     def test_local_hooks_call_the_same_repository_scenario_gate(self) -> None:
         pre_commit = (REPO_ROOT / ".githooks/pre-commit").read_text(encoding="utf-8")

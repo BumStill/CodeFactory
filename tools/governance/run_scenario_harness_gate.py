@@ -2,6 +2,7 @@
 """Run the tool-independent CodeFactory scenario hard gate."""
 
 from __future__ import annotations
+import re
 
 import argparse
 import json
@@ -38,6 +39,7 @@ TRUST_ROOT_FILES = tuple(dict.fromkeys((
     ".github/workflows/release.yml",
     ".github/workflows/scenario-execution.yml",
     ".github/workflows/scenario-gate.yml",
+    ".github/workflows/scenario-gate-main.yml",
     "docs/testing/scenario-registry.json",
     "tools/governance/run_scenario_harness_gate.py",
     "tools/governance/scenario_execution.py",
@@ -120,6 +122,22 @@ def validate_gate_surfaces(repo_root: Path, registry: dict) -> list[str]:
             errors.append(f"scenario-gate.yml is missing required marker: {marker}")
     if "continue-on-error" in pr_gate:
         errors.append("scenario-gate.yml must not use continue-on-error")
+    if re.search(r"^\s*push:", pr_gate, re.M):
+        errors.append("scenario-gate.yml must not trigger on push (its Actions event policy allows only pull_request_target); use scenario-gate-main.yml")
+    main_gate = _read(repo_root / ".github/workflows/scenario-gate-main.yml")
+    for marker in (
+        "name: scenario-gate-pr",
+        "push:\n    branches: [main]",
+        "path: policy",
+        "path: candidate",
+        "persist-credentials: false",
+        "scenario_execution.py await-github",
+        "--event push",
+    ):
+        if marker not in main_gate:
+            errors.append(f"scenario-gate-main.yml is missing required marker: {marker}")
+    if "continue-on-error" in main_gate or "pull_request_target" in main_gate:
+        errors.append("scenario-gate-main.yml must be push-only and must not use continue-on-error")
 
     execution = _read(repo_root / ".github/workflows/scenario-execution.yml")
     for marker in (
