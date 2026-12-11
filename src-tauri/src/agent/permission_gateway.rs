@@ -270,6 +270,30 @@ impl PermissionGateway for DesktopPermissionGateway {
             }
             return outcome;
         }
+        if tool_call.function.name == "bash" {
+            if let Some(command) = bash_command {
+                use crate::tools::shell_policy::{classify_command, ShellCommandPolicy, INLINE_APPROVAL_REASON};
+                match classify_command(command) {
+                    ShellCommandPolicy::Deny { reason } => {
+                        return PermissionOutcome::Deny(PermissionDenial {
+                            content: format!("Tool call denied by policy: {reason}"),
+                            reason: PermissionDenialReason::PolicyDenied,
+                            duration_ms: 0,
+                        });
+                    }
+                    ShellCommandPolicy::Ask { reason: INLINE_APPROVAL_REASON, .. }
+                        if !super::trusted_git::has_unquoted_heredoc(command) =>
+                    {
+                        self.record_gate_basis("interpreter-proof", "ask", bash_command).await;
+                        return self.request_permission_with_reason(
+                            tool_call, args.clone(), bash_command,
+                            Some(("trusted.interpreter.unproved", "无法静态证明解释器输入只会输出字面量，需要确认。".into())),
+                        ).await;
+                    }
+                    _ => {}
+                }
+            }
+        }
         if policy.full_access && tool_call.function.name == "bash" && !remote {
             let settings = self.settings.read().await.clone();
             let gate = self.managed_workspace_root().await.map(|root| {
@@ -1634,6 +1658,36 @@ mod tests {
         String::from_utf8(output.stdout).unwrap().trim().into()
     }
 
+    #[tokio::test]
+    async fn sec1043_gateway_requests_approval_before_trusted_allow() {
+        let (gateway, _temp, _root) = m159_registered_gateway().await;
+        let command = "python3 -c 'print(len(\"sample\"))'";
+        let args = serde_json::json!({"command": command});
+        let call = ToolCall {
+            id: "sec1043-inline".into(),
+            r#type: "function".into(),
+            function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
+        };
+        let outcome = {
+            let authorization = gateway.authorize(&call, &args, Some(command));
+            tokio::pin!(authorization);
+            tokio::select! {
+                result = &mut authorization => panic!("approval must be requested before deciding: {result:?}"),
+                intent = wait_for_durable_intent(&gateway) => {
+                    PermissionIntentStore::new(gateway.db.clone())
+                        .record_user_response(&intent.prompt_key(), PermissionPromptResponse::Deny, chrono::Utc::now().timestamp_millis())
+                        .await.unwrap();
+                    take_pending_sender(&gateway).await.send(deny()).unwrap();
+                    authorization.await
+                }
+            }
+        };
+        assert!(matches!(outcome, PermissionOutcome::Deny(d) if d.reason == PermissionDenialReason::DeniedByUser));
+        gateway.settings.write().await.permissions.deny = vec!["bash".into()];
+        let outcome = gateway.authorize(&call, &args, Some(command)).await;
+        assert!(matches!(outcome, PermissionOutcome::Deny(d) if d.reason == PermissionDenialReason::PolicyDenied));
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn m302_gateway_records_sandbox_basis_and_keeps_r3_fences() {
@@ -2500,9 +2554,9 @@ mod tests {
             "git fetch --prune origin main && git stash push -u -m x && git merge origin/main && git stash pop",
             "git checkout origin/main -- tracked.txt && git diff --stat && git status --short && sed -n '1,10p' tracked.txt",
             "git add -A && git commit -m synthetic",
-            "node -e 'console.log(require(\"./docs/testing/scenario-registry.json\"))' | head -20",
+            "node -e 'console.log(42)' | head -20",
             "git fetch --prune origin main; find src -name '*.rs'; grep -R settings src | head -90; ls src; command -v pnpm; gh auth status",
-            "node -e 'console.log(2 + 3)'",
+            "node -e 'console.log(5)'",
         ] {
             let args = serde_json::json!({"command":command});
             let call = ToolCall { id: "m180-local".into(), r#type: "function".into(), function: FunctionCall { name: "bash".into(), arguments: args.to_string() } };
