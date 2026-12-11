@@ -98,7 +98,6 @@ function renderBrowserTab() {
       onOpenJobLog={() => {}}
       onOpenResources={() => {}}
       onOpenControlPlane={() => {}}
-      onOpenBenchmarks={() => {}}
       onOpenProfile={() => {}}
       onOpenEvolution={() => {}}
     />,

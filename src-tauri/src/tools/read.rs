@@ -134,7 +134,7 @@ fn extract_pdf_window(path: &Path, offset: usize, limit: usize, started: Instant
         }
         let read = reader.read(&mut chunk)?;
         if read == 0 { break; }
-        let text = crate::knowledge::pdf_text_from_bytes(&chunk[..read]);
+        let text = super::pdf_text::text_from_bytes(&chunk[..read]);
         collect_window_text(&text, offset, limit, &mut total, &mut out);
     }
     Ok(DocumentWindow { text: out, total_chars: total })

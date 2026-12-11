@@ -169,10 +169,6 @@ pub enum Request {
     /// M286/R8: read-only model catalog through the lock-screen-safe local entry.
     /// The response contains model ids and prices only.
     ListModels { #[serde(default)] endpoint: Option<String> },
-    /// M235: same data and actions as the Settings memory page.
-    ListMemories {},
-    DeleteMemory { id: String },
-    SetMemoryEnabled { enabled: bool },
     /// CF-QUOTA-R2: partial per-endpoint cap update; no paid endpoint changes.
     SetQuotaCap {
         endpoint: String,
@@ -396,8 +392,6 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
         Request::ListModels { endpoint } => {
             if let Some(endpoint) = endpoint { require_non_empty("endpoint", endpoint)?; }
         }
-        Request::ListMemories {} | Request::SetMemoryEnabled { .. } => {}
-        Request::DeleteMemory { id } => require_non_empty("id", id)?,
         Request::SetQuotaCap { endpoint, five_hour_percent, weekly_percent } => {
             require_non_empty("endpoint", endpoint)?;
             if five_hour_percent.is_none() && weekly_percent.is_none() {
@@ -529,9 +523,7 @@ impl AuditEntry {
             Request::SetUsageWindow { endpoint, model, rule } => {
                 entry.message = Some(format!("endpoint={endpoint}; model={}; rule={}", model.as_deref().unwrap_or("<endpoint>"), serde_json::to_string(rule).unwrap_or_default()));
             }
-            Request::GetQuota {} | Request::UsageStatus {} | Request::ListModels { .. } | Request::ListMemories {} | Request::ListQueuedMessages { session_id: None } => {}
-            Request::DeleteMemory { id } => entry.message = Some(format!("id={id}")),
-            Request::SetMemoryEnabled { enabled } => entry.message = Some(format!("enabled={enabled}")),
+            Request::GetQuota {} | Request::UsageStatus {} | Request::ListModels { .. } | Request::ListQueuedMessages { session_id: None } => {}
             Request::SetQuotaCap { endpoint, five_hour_percent, weekly_percent } => {
                 entry.message = Some(format!("endpoint={endpoint}; five_hour_percent={five_hour_percent:?}; weekly_percent={weekly_percent:?}"));
             }
@@ -577,9 +569,6 @@ pub fn operation_of(request: &Request) -> &'static str {
         Request::GetQuota {} => "get_quota",
         Request::UsageStatus {} => "usage_status",
         Request::ListModels { .. } => "list_models",
-        Request::ListMemories {} => "list_memories",
-        Request::DeleteMemory { .. } => "delete_memory",
-        Request::SetMemoryEnabled { .. } => "set_memory_enabled",
         Request::SetQuotaCap { .. } => "set_quota_cap",
     }
 }
