@@ -476,7 +476,7 @@ function SessionRow({
     <li>
       <div
         data-session-row
-        className={`group relative flex h-8 w-full items-center rounded-[var(--r-s)] px-2 text-left transition-colors ${
+        className={`group relative flex h-8 w-full items-center rounded-[var(--r-s)] px-2 text-left ${
           active ? "bg-[color:var(--sel)]" : "hover:bg-[color:var(--hover)]"
         }`}
       >
