@@ -11,6 +11,7 @@ interface Props {
   onClose: () => void;
   onOpenHistory: () => void;
   onOpenRemote: () => void;
+  onOpenChecks?: () => void;
   sessionId: string | null;
   embedded?: boolean;
 }
@@ -23,7 +24,7 @@ interface Row {
   group: Group;
 }
 
-export function GitChangesPanel({ onClose, onOpenHistory, onOpenRemote, sessionId, embedded = false }: Props) {
+export function GitChangesPanel({ onClose, onOpenHistory, onOpenRemote, onOpenChecks, sessionId, embedded = false }: Props) {
   const { status, branches, refreshStatus, refreshBranches, checkout, stageFiles, commit, getFileDiff } = useGitStore();
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [activeFile, setActiveFile] = useState<{ path: string; staged: boolean } | null>(null);
@@ -173,6 +174,7 @@ export function GitChangesPanel({ onClose, onOpenHistory, onOpenRemote, sessionI
       >
         <FileText size={14} className="text-gray-400" />
         <span className="text-label font-semibold text-gray-200 flex-1">本地 Git</span>
+        {onOpenChecks && <button type="button" onClick={onOpenChecks} className={`rounded px-2 text-caption text-gray-500 hover:bg-surface-3 hover:text-gray-200 ${isNarrowEmbedded ? "h-11" : "h-9"}`}>检查</button>}
         <button
           onClick={onOpenHistory}
           className={`inline-flex items-center gap-1 rounded px-2 text-caption text-gray-500 hover:bg-surface-3 hover:text-gray-200 ${embedded && isNarrowEmbedded ? "h-11" : "h-9"}`}

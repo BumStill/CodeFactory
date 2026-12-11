@@ -5,7 +5,7 @@
 // composer and must never be duplicated in the workspace header.
 
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn().mockResolvedValue(undefined),
@@ -230,6 +230,9 @@ describe("composer runtime control ownership", () => {
       />,
     );
 
+    const menu = screen.getByRole("button", { name: "更多会话操作" });
+    fireEvent.click(menu);
+    fireEvent.click(screen.getByRole("button", { name: "工作区信息" }));
     expect(await screen.findByTestId("execution-workspace-badge")).toHaveTextContent(
       "受管 worktree",
     );
@@ -237,8 +240,7 @@ describe("composer runtime control ownership", () => {
       "data-cwd",
       "/Users/x/managed/objective-1",
     );
-    expect(screen.getByText(/codefactory\/objective-abc/)).toHaveTextContent(
-      "/Users/x/managed/objective-1",
-    );
+    expect(screen.getByText("codefactory/objective-abc")).toBeVisible();
+    expect(screen.getByText("/Users/x/managed/objective-1")).toBeVisible();
   });
 });

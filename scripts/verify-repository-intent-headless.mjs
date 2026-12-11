@@ -23,6 +23,10 @@ function assert(condition, message) {
 }
 
 async function firstBrowser() {
+  if (process.env.CODEFACTORY_REPOSITORY_INTENT_BROWSER) {
+    await access(process.env.CODEFACTORY_REPOSITORY_INTENT_BROWSER);
+    return process.env.CODEFACTORY_REPOSITORY_INTENT_BROWSER;
+  }
   const candidates = process.platform === "darwin"
     ? [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
@@ -85,8 +89,13 @@ async function assertWorkspace(page, tag) {
   assert((await conversation.getByText("会话执行详情", { exact: true }).count()) === 0, `[${tag}] fixed execution detail remains in conversation`);
   assert((await conversation.getByText("在会话内执行仓库需求", { exact: true }).count()) === 0, `[${tag}] delegated task leaked into conversation`);
   assert((await page.getByText("执行流", { exact: true }).count()) === 0, `[${tag}] execution stream should stay hidden in project sessions`);
-  const localGit = header.getByRole("button", { name: /本地 Git；分支 codex\/repo-owned-specs；已同步；无本地变更/ });
+  const localGit = header.getByRole("button", { name: "变更 · 1 个文件" });
   await localGit.waitFor();
+  assert(!(await header.innerText()).includes("codex/repo-owned-specs"), `[${tag}] branch leaked into header`);
+  await header.getByRole("button", { name: "更多会话操作" }).click();
+  await header.getByRole("button", { name: "工作区信息" }).click();
+  await header.getByText("codex/repo-owned-specs", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
   const delivery = header.getByRole("button", { name: /会话交付状态；PR #175；CI 通过.*已合并.*v1\.63\.0.*未验证上线/ });
   await delivery.waitFor();
   await delivery.click();
@@ -192,9 +201,18 @@ async function run() {
     page.on("pageerror", (error) => pageErrors.push(error.stack ?? String(error)));
 
     await assertWorkspace(page, "wide-workspace");
-    await page.getByRole("banner", { name: "会话工具栏" }).getByRole("button", { name: /本地 Git；分支 codex\/repo-owned-specs/ }).click();
+    await page.getByRole("banner", { name: "会话工具栏" }).getByRole("button", { name: "变更 · 1 个文件" }).click();
     const localGitDrawer = page.getByText("本地 Git", { exact: true });
     await localGitDrawer.waitFor();
+    await page.getByTestId("git-changes-file-list").getByText("example.ts", { exact: true }).click();
+    await page.getByText("export const sample = 2;", { exact: true }).waitFor();
+    for (const theme of ["light", "dark"]) {
+      await page.evaluate((theme) => document.documentElement.classList.toggle("dark", theme === "dark"), theme);
+      await page.screenshot({ path: path.join(artifactDir, `ui3-${theme}-changes.png`), fullPage: true });
+    }
+    await page.getByRole("button", { name: "检查", exact: true }).click();
+    await page.locator('[data-pane-kind="delivery"]').getByText("3373a69", { exact: true }).waitFor();
+    await page.getByRole("banner", { name: "会话工具栏" }).getByRole("button", { name: "变更 · 1 个文件" }).click();
     assert((await page.getByRole("button", { name: /恢复 \d+/ }).count()) === 0, "unchanged checkpoints should not create a recovery action");
     await page.getByTitle("远程仓库（问题与拉取请求）").click();
     await page.getByText("Repository-owned specification", { exact: true }).click();
