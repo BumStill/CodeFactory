@@ -65,7 +65,6 @@ mod trusted_git;
 mod trusted_workspace;
 pub mod usage_windows;
 
-pub mod long_term_memory;
 pub(crate) mod trusted_sandbox;
 pub(crate) mod update_recovery;
 pub mod user_context;
@@ -1260,17 +1259,6 @@ impl AgentLoop {
         if !supports_plan {
             tool_defs.retain(|definition| definition.function.name != "update_plan");
         }
-        if self.anonymous {
-            tool_defs.retain(|definition| definition.function.name != "memory_save");
-        }
-        // Anonymous runs must leave NO DB trace. The knowledge tools
-        // (kb_search / kb_get_chunk) write a `retrieval_events` audit row —
-        // including the user's query text — keyed on the session, so withhold
-        // them entirely from anonymous chats (KB access is off in no-trace mode).
-        if self.anonymous {
-            tool_defs
-                .retain(|d| d.function.name != "kb_search" && d.function.name != "kb_get_chunk");
-        }
         // Capability visibility is applied inside the shared loop on every
         // round. A mid-run user steer may legitimately move ReviewOnly ->
         // Implement/Deliver (or tighten back to ReviewOnly), so filtering once
@@ -1301,17 +1289,6 @@ impl AgentLoop {
         let user_ctx = user_context::build_prefs_and_learnings(&self.db, &cwd_str).await;
         if !user_ctx.is_empty() {
             blocks.push(context_budget::Block::new(user_ctx, 0, 2500));
-        }
-        // Anonymous runs must leave no DB trace, and reading the index records use.
-        if !self.anonymous {
-            let memories = long_term_memory::session_block(&self.db, &self.cwd).await;
-            if !memories.is_empty() {
-                blocks.push(context_budget::Block::new(
-                    memories,
-                    0,
-                    long_term_memory::INDEX_MAX_CHARS,
-                ));
-            }
         }
         first_request_latency::record("skills_memory", skills_memory_started);
         let base = if router { ROUTER_SYSTEM_PROMPT.to_string() } else { base_system_prompt(self.mode, &self.cwd) };
