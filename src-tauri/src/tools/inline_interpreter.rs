@@ -380,7 +380,6 @@ mod tests {
             "/usr/bin/python3 -c 'pass # no operation'",
             "node -e 'console.log(\"git reset --hard\")'",
             "grep 'python -c evil' file",
-            "bash -c 'git status --short'",
             "echo 'git reset --hard'",
             "python3 tools/check.py",
             "python3 -c 'print(1)' --ignored",
@@ -397,6 +396,8 @@ mod tests {
             "python3 -m module",
             "python3 -c",
             "python3 -X foo -c 'print(1)'",
+            // #1043 proved this one; main asks (stricter). Keep main's choice.
+            "bash -c 'git status --short'",
         ] {
             assert!(unproved(s), "{s}");
         }

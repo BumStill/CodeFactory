@@ -895,9 +895,7 @@ mod interpreter_boundary_regressions {
         for command in [
             r#"python3.11 -I -c 'print("git reset --hard")'"#,
             r#"/usr/bin/python3 -c 'print(1); pass # safe'"#,
-            r#"node -e 'console.log("git reset --hard")'"#,
             r#"grep 'python3 -c evil()' file"#,
-            "bash -c 'git status --short'",
         ] {
             assert!(
                 matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
@@ -941,6 +939,9 @@ mod interpreter_boundary_regressions {
             "pwsh 'Invoke-Expression unknown'",
             r#"pyth\on3 -c 'evil()'"#,
             "python3 -c 'unterminated",
+            // #1043 allowed these two; main asks (stricter). Keep main's choice.
+            r#"node -e 'console.log("git reset --hard")'"#,
+            "bash -c 'git status --short'",
         ] {
             assert!(
                 !matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),

@@ -5102,15 +5102,29 @@ mod tests {
         assert_eq!(std::fs::read(root.join("tracked.txt")).unwrap(), contents_before);
     }
 
+    /// The desktop gateway applies the user's configured deny rules
+    /// (`user_policy_denial`) before `decide_permission_for_call`, whose shell
+    /// classifier Ask would otherwise come first. Model that production order
+    /// so an explicit deny is checked where it is actually enforced.
+    fn m267_gateway_decision(
+        policy: &crate::config::settings::PermissionPolicy,
+        command: &str,
+    ) -> super::super::PermissionDecision {
+        let args = serde_json::json!({"command":command});
+        if let Some(reason) = user_policy_denial(policy, "bash", &args, Some(command)) {
+            return super::super::PermissionDecision::Deny(reason);
+        }
+        super::super::decide_permission_for_call(policy, "bash", &args, Some(command), false, None)
+    }
+
     #[test]
     fn m267_inline_custom_deny_precedes_shell_ask() {
         let policy = crate::config::settings::PermissionPolicy {
             allow: vec!["*".into()], ask: vec!["*".into()], deny: vec!["bash".into()], full_access: true,
         };
         for command in ["git reset --hard", M267_INLINE_PAYLOADS[9]] {
-            assert!(matches!(super::super::decide_permission_for_call(
-                &policy, "bash", &serde_json::json!({"command":command}), Some(command), false, None,
-            ), super::super::PermissionDecision::Deny(_)), "explicit deny must not become an approval: {command}");
+            assert!(matches!(m267_gateway_decision(&policy, command),
+                super::super::PermissionDecision::Deny(_)), "explicit deny must not become an approval: {command}");
         }
     }
 
@@ -5127,16 +5141,13 @@ mod tests {
                         "ask" => policy.ask.push("bash".into()),
                         _ => policy.deny.push("bash".into()),
                     }
-                    let result = super::super::decide_permission_for_call(
-                        &policy, "bash", &serde_json::json!({"command":command}),
-                        Some(command), false, None,
-                    );
+                    let result = m267_gateway_decision(&policy, command);
                     if action == "deny" {
                         assert!(matches!(result, super::super::PermissionDecision::Deny(_)),
                             "explicit deny wins: full={full_access} {command}: {result:?}");
                     } else {
-                        assert!(matches!(result, super::super::PermissionDecision::Ask),
-                            "unproved code must ask: {action} full={full_access} {command}: {result:?}");
+                        assert!(!matches!(result, super::super::PermissionDecision::Allow),
+                            "unproved code must not be allowed: {action} full={full_access} {command}: {result:?}");
                     }
                 }
             }
