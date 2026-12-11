@@ -33,11 +33,23 @@ const sessions: Session[] = [
   mk({ id: "p2", title: "记账 app", cwd: "/code/ledger", updated_at: 100 }),
 ];
 
+const dense = new URLSearchParams(location.search).has("dense");
+const now = new Date();
+const denseSessions = Array.from({ length: 22 }, (_, i) => mk({
+  id: `dense-${i}`,
+  title: ["审批配置调整", "验证新版启动", "检查交付结果", "更新使用说明", "整理测试记录"][i % 5] + ` ${i + 1}`,
+  title_source: "generated",
+  cwd: "/code/Example",
+  is_running: i === 1,
+  updated_at: new Date(now.getFullYear(), now.getMonth(), now.getDate() - (i < 10 ? 0 : i < 16 ? 1 : 3)).getTime() + i,
+}));
+if (dense) document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+
 useChatStore.setState({
-  sessions,
+  sessions: dense ? denseSessions : sessions,
   activeSession: sessions[1],
   draftSession: null,
-  runtime: {},
+  runtime: dense ? { "dense-0": { pendingPermission: { intentId: "fixture", toolCallId: "fixture", toolName: "fixture", args: {} } } as ReturnType<typeof useChatStore.getState>["runtime"][string] } : {},
   loadSessions: async () => sessions,
   deleteSession: async () => {},
   renameSession: async () => {},
@@ -48,18 +60,18 @@ function SidebarExpansionAcceptance() {
   const [newConversations, setNewConversations] = React.useState(0);
   const select = (id: string) => { useChatStore.setState({ draftSession: null }); setCurrent(id); };
   return (
-    <main className="flex h-screen w-[360px] max-w-full flex-col bg-surface-0 text-gray-200" aria-label="Sidebar expansion acceptance">
+    <main className={`flex h-screen ${dense ? "w-[272px]" : "w-[360px]"} max-w-full flex-col bg-surface-0 text-gray-200`} aria-label="Sidebar expansion acceptance">
       <ProjectPmEntry sessionId={current} />
       <SessionSidebar
         currentSessionId={current}
         onOpenSession={select}
         onNewConversation={() => setNewConversations((n) => n + 1)}
       />
-      <nav className="flex shrink-0 flex-wrap gap-2 p-2" aria-label="Synthetic boundary controls">
+      {!dense && <nav className="flex shrink-0 flex-wrap gap-2 p-2" aria-label="Synthetic boundary controls">
         <button onClick={() => { const draft = useChatStore.getState().beginDraft(); setCurrent(draft.id); }}>无项目草稿</button>
         <button onClick={() => { const draft = useChatStore.getState().beginDraft({cwd:"/code/CodeFactory",anonymous:true}); setCurrent(draft.id); }}>匿名草稿</button>
         <button onClick={() => select("unbound-project")}>未绑定项目</button>
-      </nav>
+      </nav>}
       <div aria-label="Sidebar expansion probe" data-current-session={current} data-new-conversations={newConversations} />
     </main>
   );

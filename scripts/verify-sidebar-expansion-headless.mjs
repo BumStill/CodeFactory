@@ -63,6 +63,7 @@ async function main() {
       label: "sidebar expansion acceptance shell",
     });
 
+    await page.getByRole("button", { name: "按项目查看会话" }).click();
     assert((await page.getByText("CodeFactory 主线", { exact: true }).count()) === 0, "project should start collapsed when quick session is active");
     await page.getByText("CodeFactory", { exact: true }).click();
     await page.getByText("CodeFactory 主线", { exact: true }).waitFor();
@@ -83,6 +84,7 @@ async function main() {
         const entry=pmPage.getByRole("button",{name:"打开当前项目 PM Bot"});
         const panel=pmPage.getByRole("region",{name:"当前项目 PM Bot"});
         assert(await entry.count()===0 && await panel.count()===0,"unavailable PM runtime must expose no entry or panel");
+        await pmPage.getByRole("button", { name: "按项目查看会话" }).click();
         await pmPage.getByText("CodeFactory",{exact:true}).click();
         await pmPage.getByText("CodeFactory 主线",{exact:true}).click();
         assert(await entry.count()===0 && await panel.count()===0,"project context must not bypass PM runtime capability gate");
@@ -93,6 +95,20 @@ async function main() {
         await pmPage.screenshot({path:path.join(artifactDir,`pm-hidden-${theme}-${viewport.width}x${viewport.height}.png`),fullPage:true});
         await pmPage.close();
       }
+    }
+    for (const theme of themes) {
+      const dense = await browser.newPage({ viewport: { width: 1366, height: 900 }, colorScheme: theme });
+      await gotoScenario(dense, `${baseUrl}?dense=1`, { landmark: dense.getByRole("main", { name: "Sidebar expansion acceptance" }), label: "grouped sidebar" });
+      const rows = await dense.locator("[data-session-row]").evaluateAll((items) => items.map((item) => {
+        const rect = item.getBoundingClientRect();
+        const rail = item.closest(".scrollbar-auto-hide").getBoundingClientRect();
+        return { height: rect.height, visible: rect.top >= rail.top && rect.bottom <= rail.bottom, fits: rect.right <= rail.right };
+      }));
+      assert(rows.length === 22 && rows.every((row) => row.height === 32 && row.fits), "expected one 32px row per session without overflow");
+      assert(rows.filter((row) => row.visible).length >= 20, "expected 20 fully visible rows at 900px");
+      for (const name of ["需要你", "进行中", "今天", "昨天", "更早"]) await dense.getByRole("region", { name, exact: true }).waitFor();
+      await dense.screenshot({ path: path.join(artifactDir, `grouped-sidebar-${theme}-1366x900.png`) });
+      await dense.close();
     }
     const receipt={status:"pass",target:"pnpm:test:sidebar-expansion:headless",artifactDir,syntheticSessions:true,native:false,provider:false,permissionProof:false,chromiumSandbox:true,viewports,themes,checks:{expandedProjectSurvivesSessionSwitch:true,projectPmHiddenWhileRuntimeUnavailable:true,noBlankPlaceholder:true,noHorizontalOverflow:true}};
     await writeFile(path.join(artifactDir,"receipt.json"),JSON.stringify(receipt,null,2));

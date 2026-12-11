@@ -184,6 +184,29 @@ async function runAcceptance() {
       await waitFor(session, `return !!document.querySelector('button[aria-label="发送"]:disabled')`, "composer stopped and cleared");
     }
     results.push({ case: "ui-r1-r2-composer-light-dark-idle-running", status: "pass" });
+    await execute(session, `document.querySelector('[data-testid="ui2-sidebar-open"]').click()`);
+    const windowRect = await command("GET", `/session/${session}/window/rect`);
+    const frameHeight = windowRect.height - await execute(session, "return innerHeight");
+    await command("POST", `/session/${session}/window/rect`, { width: 1200, height: 900 + frameHeight });
+    for (const theme of ["light", "dark"]) {
+      const metrics = await execute(session, `
+        document.documentElement.dataset.theme = arguments[0];
+        const rows = [...document.querySelectorAll('[data-session-row]')];
+        const rail = rows[0]?.closest('.scrollbar-auto-hide');
+        if (!rail) return null;
+        const bounds = rail.getBoundingClientRect();
+        return { count: rows.length, height: innerHeight, groups: [...rail.querySelectorAll('section')].map(el => el.getAttribute('aria-label')),
+          fits: rows.every(el => el.getBoundingClientRect().height === 32 && el.scrollWidth <= el.clientWidth + 1),
+          visible: rows.filter(el => {const box=el.getBoundingClientRect(); return box.top>=bounds.top && box.bottom<=bounds.bottom;}).length,
+          bg: getComputedStyle(rail.parentElement).backgroundColor };
+      `, [theme]);
+      assert(metrics && metrics.count === 22 && metrics.fits, "UI-R8: expected one 32px row per session");
+      assert(metrics.height >= 900 && metrics.visible >= 20, `UI-R8: sidebar density ${JSON.stringify(metrics)}`);
+      assert.deepEqual(metrics.groups, ["需要你", "进行中", "今天", "昨天", "更早"]);
+      assert.equal(metrics.bg, theme === "light" ? "rgb(243, 243, 241)" : "rgb(20, 20, 22)");
+      await screenshot(session, `ui-r3-sidebar-${theme}`);
+    }
+    results.push({ case: "ui-r3-r8-grouped-sidebar-light-dark", status: "pass" });
     return results;
   } catch (error) {
     await screenshot(session, `failure-${error instanceof DriverFailure ? "driver" : "assertion"}`).catch(() => {});

@@ -8,6 +8,16 @@ import { MessageList } from "../components/MessageList";
 import { ModelPicker } from "../components/ModelPicker";
 import { PermissionModePicker } from "../components/PermissionModePicker";
 import { freshRuntime, useChatStore } from "../stores/chat";
+import { SessionSidebar } from "../components/SessionSidebar";
+import type { Session } from "../lib/tauri";
+
+const now = new Date();
+const sidebarSessions: Session[] = Array.from({ length: 22 }, (_, i) => ({
+  id: `ui2-${i}`, title: `检查交付记录 ${i + 1}`, title_source: "generated",
+  kind: "project", cwd: "C:\\synthetic\\m296", model_id: "synthetic",
+  created_at: 0, updated_at: new Date(now.getFullYear(), now.getMonth(), now.getDate() - Math.floor(i / 8)).getTime() + i,
+  total_input_tokens: 0, total_output_tokens: 0, is_running: i === 1,
+}));
 
 useChatStore.setState((state) => ({ runtime: { ...state.runtime, "m296-session": { ...freshRuntime(), contextUsage: { used: 42000, limit: 100000, maxLimit: 100000 } } } }));
 
@@ -16,6 +26,7 @@ function Acceptance() {
   const [reply, setReply] = useState("");
   const [attachmentsAdded, setAttachmentsAdded] = useState(false);
   const [refreshOpen, setRefreshOpen] = useState(false);
+  const [sidebarSession, setSidebarSession] = useState<string | null>(null);
   const [running, setRunning] = useState(false);
   const [sent, setSent] = useState("");
   const openRefresh = () => {
@@ -26,10 +37,23 @@ function Acceptance() {
     });
     setRefreshOpen(true);
   };
+  if (sidebarSession) return (
+    <main className="flex h-screen bg-[var(--bg)]" data-testid="ui2-sidebar">
+      <aside className="flex w-[272px] min-w-0 flex-col" aria-label="会话列表">
+        <SessionSidebar currentSessionId={sidebarSession} onOpenSession={setSidebarSession} onNewConversation={() => {}} />
+      </aside>
+    </main>
+  );
   if (refreshOpen) {
     return (
       <main className="flex h-screen flex-col justify-end bg-[var(--bg)] p-4 text-[var(--ink)]">
         <div className="mx-auto w-full max-w-[720px]">
+          <button type="button" data-testid="ui2-sidebar-open" onClick={() => {
+            useChatStore.setState((state) => ({ sessions: sidebarSessions, loadSessions: async () => sidebarSessions,
+              runtime: { ...state.runtime, "ui2-0": { ...freshRuntime(), pendingPermission: { intentId: "fixture", toolCallId: "fixture", toolName: "fixture", args: {} } } },
+            }));
+            setSidebarSession("ui2-1");
+          }}>侧栏验收</button>
           <p className="mb-4" data-testid="ui-refresh-message">{sent || "输入区验收 · 合成会话"}</p>
           <MessageInput
             cwd={"C:\\synthetic\\m296"}
