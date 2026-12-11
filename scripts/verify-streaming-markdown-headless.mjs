@@ -151,14 +151,16 @@ async function verifyProcess(page, theme) {
   assert(await step.getAttribute("aria-expanded") === "false" && await log.count() === 0, "process must start collapsed");
   assert(await status.innerText() === "正在想下一步…", "running status must be plain language");
   await step.hover();
-  assert(await step.evaluate((node) => {
+  await page.waitForFunction(() => {
+    const node = document.querySelector('[data-tool-status] button:hover');
+    if (!node) return false;
     const sample = document.createElement("span");
     sample.style.backgroundColor = "var(--hover)";
     node.append(sample);
     const matches = getComputedStyle(node).backgroundColor === getComputedStyle(sample).backgroundColor;
     sample.remove();
     return matches;
-  }), "step hover must use --hover");
+  }, null, { timeout: 3000 });
   await assertProcessContrast(page);
   await page.mouse.move(0, 0);
   await assertProcessContrast(page);
