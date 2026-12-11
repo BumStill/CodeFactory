@@ -201,19 +201,32 @@ mod tests {
     async fn timeout_keeps_the_single_lookup_alive_for_the_next_turn() {
         let calls = Arc::new(AtomicUsize::new(0));
         let reader_calls = calls.clone();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
         let broker = CredentialBroker::new(
             Arc::new(move |_| {
-                reader_calls.fetch_add(1, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(80));
+                if reader_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    release_rx.lock().unwrap().recv().expect("release fake lookup");
+                }
                 Ok(Some("secret".into()))
             }),
             Duration::from_millis(10),
         );
-        assert_eq!(
-            broker.get("deepseek").await.unwrap_err().kind,
-            CredentialErrorKind::Unavailable
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let first = broker.get("deepseek").await;
+        release_tx.send(()).expect("fake lookup still owns its receiver");
+        assert_eq!(first.unwrap_err().kind, CredentialErrorKind::Unavailable);
+        // Wait for the broker to publish completion, not for an assumed
+        // amount of wall-clock time to pass on the blocking pool.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(broker.slots.lock().await.get("deepseek"), Some(CredentialSlot::Ready(_))) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("timed-out lookup must still publish its result");
         assert_eq!(
             broker.get("deepseek").await.unwrap().as_deref(),
             Some("secret")

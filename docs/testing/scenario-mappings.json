@@ -1,6 +1,14 @@
 {
   "schema_version": 1,
   "mappings": [
+    { "pattern": "src-tauri/src/benchmark.rs", "scenario_id": "UI-005" },
+    { "pattern": "src-tauri/src/benchmark_consistency.rs", "scenario_id": "UI-005" },
+    { "pattern": "src-tauri/src/commands/benchmark.rs", "scenario_id": "UI-005" },
+    { "pattern": "src/pages/Benchmarks/BenchmarksPage.tsx", "scenario_id": "UI-005" },
+    { "pattern": "src-tauri/src/commands/tasks.rs", "scenario_id": "KB-001" },
+    { "pattern": "src-tauri/src/tools/delegate_tasks.rs", "scenario_id": "KB-001" },
+    { "pattern": "src-tauri/src/tools/knowledge.rs", "scenario_id": "KB-001" },
+    { "pattern": "src-tauri/src/tools/pdf_text.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/agent/execution_workspace/archive.rs", "scenario_id": "RTE-004" },
     { "pattern": "src-tauri/src/unattended_smoke_cli.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/commands/models.rs", "scenario_id": "HLT-001" },
@@ -89,6 +97,7 @@
     { "pattern": "src/lib/waitingReason.ts", "scenario_id": "UI-008" },
     { "pattern": "src/pages/ControlPlane/ControlPlanePage.tsx", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/attachments.rs", "scenario_id": "UI-007" },
+    { "pattern": "src-tauri/src/credential_broker.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/model_transport.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/objective.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/cloud-node/Cargo.toml", "scenario_id": "HLT-001" },
