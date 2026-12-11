@@ -213,6 +213,8 @@ pub struct Settings {
     /// a separate, dollar-denominated budget from the CNY caps above.
     #[serde(default)]
     pub openai_api_daily_cap: crate::agent::openai_api::UsdDailyCap,
+    #[serde(default = "crate::agent::openai_api::default_monthly_cap_usd")]
+    pub openai_api_monthly_cap_usd: f64,
     /// CF-WINDOW-R1: JSON [endpoint, model] tuple keys, default unrestricted.
     #[serde(default)]
     pub model_usage_windows: HashMap<String, crate::agent::usage_windows::UsageWindow>,
@@ -300,7 +302,12 @@ impl Settings {
         endpoint_name: &str,
     ) -> Option<crate::agent::openai_api::UsdDailyCap> {
         if crate::agent::openai_api::is_usd_endpoint(endpoint_name) {
-            Some(self.openai_api_daily_cap)
+            Some(crate::agent::openai_api::UsdDailyCap {
+                monthly_cap_usd: if self.openai_api_monthly_cap_usd.is_finite() {
+                    self.openai_api_monthly_cap_usd.max(0.0)
+                } else { crate::agent::openai_api::default_monthly_cap_usd() },
+                ..self.openai_api_daily_cap
+            })
         } else {
             None
         }
@@ -492,12 +499,12 @@ fn default_delivery_ci_timeout_secs() -> u32 {
     1800
 }
 
-/// M274/R4: subscription first (no per-token bill), then the Pro-funded API
-/// route, then the independent pay-per-token providers.
+/// Default automatic route order: OpenAI API credit, then subscription,
+/// then the independent pay-per-token providers.
 fn default_endpoint_route_order() -> Vec<String> {
     vec![
-        "chatgpt".into(),
         crate::agent::openai_api::ENDPOINT_NAME.into(),
+        "chatgpt".into(),
         "deepseek".into(),
         "openrouter".into(),
     ]
@@ -816,6 +823,7 @@ impl Default for Settings {
             endpoint_daily_spend_caps: HashMap::new(),
             endpoint_route_order: default_endpoint_route_order(),
             openai_api_daily_cap: crate::agent::openai_api::UsdDailyCap::default(),
+            openai_api_monthly_cap_usd: crate::agent::openai_api::default_monthly_cap_usd(),
             vision_assistant: None,
             default_model: "anthropic/claude-opus-4-7".into(),
             default_model_policy: default_model_policy(),
