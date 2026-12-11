@@ -104,6 +104,10 @@ export interface DispatchHandlers {
   switchSession: (input: { sessionId: string }) => Promise<unknown>;
   stop: (input: { sessionId?: string }) => Promise<unknown>;
   listApprovals: () => Promise<DispatchApproval[]>;
+  listQueuedMessages?: (input: { sessionId?: string }) => Promise<unknown>;
+  pmSend?: (input: { project?: string; requestId: string; message: string }) => Promise<unknown>;
+  pmStatus?: (input: { project?: string }) => Promise<unknown>;
+  pmListDecisions?: (input: { project?: string }) => Promise<unknown>;
   resolveApproval: (input: { approvalId: string; approve: boolean; note?: string }) => Promise<unknown>;
   /** CF-BLD-R4: the panel's one-click cleanup, reachable from the background. */
   /** CF-QUOTA-R2: same reads and persistence as Settings. */
@@ -269,6 +273,28 @@ export async function applyDispatchRequest(
           sessionId: optionalString(body.session_id, "session_id"),
         });
         break;
+      case "list_queued_messages":
+        if (!handlers.listQueuedMessages) return invalid("list_queued_messages is not available");
+        result = await handlers.listQueuedMessages({
+          sessionId: optionalString(body.session_id, "session_id"),
+        });
+        break;
+      case "pm_send":
+        if (!handlers.pmSend) return invalid("pm_send is not available");
+        result = await handlers.pmSend({
+          project: optionalString(body.project, "project"),
+          requestId: requiredString(body.request_id ?? event.request_id, "request_id"),
+          message: requiredString(body.message, "message"),
+        });
+        break;
+      case "pm_status":
+        if (!handlers.pmStatus) return invalid("pm_status is not available");
+        result = await handlers.pmStatus({ project: optionalString(body.project, "project") });
+        break;
+      case "pm_list_decisions":
+        if (!handlers.pmListDecisions) return invalid("pm_list_decisions is not available");
+        result = await handlers.pmListDecisions({ project: optionalString(body.project, "project") });
+        break;
       case "list_approvals":
         result = await handlers.listApprovals();
         break;
@@ -289,6 +315,11 @@ export async function applyDispatchRequest(
       case "usage_status":
         result = await invoke("get_endpoint_spend_status");
         break;
+      case "list_models": {
+        const endpoint = body.endpoint === undefined ? "openai" : requiredString(body.endpoint, "endpoint");
+        result = await invoke("list_models", { endpointName: endpoint });
+        break;
+      }
       case "list_memories":
         result = await invoke("list_long_term_memories");
         break;

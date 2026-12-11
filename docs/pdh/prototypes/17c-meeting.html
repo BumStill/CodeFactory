@@ -1,0 +1,109 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>评审会</title>
+<style>
+body{background:#E9ECF1;padding:24px;position:relative}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.chan.mt{background:#0E7090}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.inv{padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.fld{display:grid;grid-template-columns:64px 1fr;row-gap:7px;column-gap:10px;font-size:12.5px}
+.fld>span:nth-child(odd){color:var(--muted)}
+.att{display:flex;align-items:center;gap:8px;font-size:12px;padding:4px 0}
+.att .av{width:22px;height:22px;font-size:10.5px}
+.ag{border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.ag .r{display:flex;gap:8px;padding:7px 10px;font-size:12px;border-bottom:1px solid var(--line2);align-items:flex-start}
+.ag .r:last-child{border:none}
+.ag .k{flex:none;width:44px;font-size:11px;font-weight:600;border-radius:5px;text-align:center;padding:1px 0}
+.k1{background:#F2F4F7;color:var(--ink2)}.k2{background:var(--warn-50);color:#B54708}.k3{background:var(--pri-50);color:var(--pri)}
+.mhd{background:#1D2939;color:#fff;padding:10px 14px;display:flex;align-items:center;gap:8px;font-size:12.5px}
+.rec{display:inline-flex;align-items:center;gap:5px;font-size:11px;color:#FDA29B}
+.rec::before{content:'';width:7px;height:7px;border-radius:50%;background:#F04438}
+.tiles{background:#101828;padding:10px 14px;display:flex;gap:8px}
+.tile{width:64px;height:48px;border-radius:8px;background:#344054;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:3px;color:#D0D5DD;font-size:10px}
+.tile .av{width:24px;height:24px;font-size:10.5px}
+.tile.spk{box-shadow:0 0 0 2px #32D583}
+.side{padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.st{display:flex;gap:8px;font-size:12px;align-items:flex-start;padding:3px 0}
+.ck{font-style:normal;width:15px;height:15px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:9px;color:#fff;background:var(--ok);flex:none;margin-top:1px}
+.ck.now{background:#fff;border:2px solid var(--pri)}
+.cap{border:1px solid var(--line);border-radius:10px;padding:8px 10px;display:flex;flex-direction:column;gap:4px;font-size:12px}
+.cap .t{font-size:11px;color:var(--muted)}
+.rb{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden}
+.rb .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:8px 12px;display:flex;align-items:center;gap:6px;font-size:12.5px}
+.rb .bd{padding:8px 12px;display:grid;grid-template-columns:repeat(4,1fr);gap:6px}
+.rb .bd div{font-size:11px;color:var(--muted)}
+.rb .bd b{display:block;font-size:15px;color:var(--ink)}
+</style></head><body style="width:1027px">
+<div class="shot-title"><b>原型 17c · 关键决策 · 会议</b>评审会由 PDH 起草邀请、随邀请发材料；会上记下结论并在结尾复述，结论由评审人作出</div>
+<div style="display:flex;gap:18px;align-items:flex-start">
+<div style="position:relative;width:400px;flex:0 0 auto">
+ <div class="lab"><span class="chan mt">会议</span>日历 · 评审会邀请 · 12/04 起草</div>
+ <div class="win"><div class="inv">
+  <div class="row g6"><b class="md grow">灰度准入评审会 · M3</b><span class="tag t-ai">PDH 起草</span><span class="tag t-ok">张伟确认后发出</span></div>
+  <div class="fld">
+   <span>时间</span><span>12/16 周三 10:00–11:00 · 线上 + 3 楼会议室</span>
+   <span>决策问题</span><span>是否在 12/16 向 5% 会员开放积分抵现灰度</span>
+   <span>决策人</span><span>刘洋（最终决定）· 技术事项由何峰决定</span>
+  </div>
+  <div class="divider"></div>
+  <div>
+   <b class="sm">参会人</b><span class="xs muted" style="margin-left:6px">按必须出席者的日历给出 3 个时段，张伟选定</span>
+   <div class="att"><div class="av" style="background:#7A5AF8">刘</div><span class="grow">刘洋 · 业务负责人</span><span class="tag t-pri">必须出席</span><span class="tag t-ok">已接受</span></div>
+   <div class="att"><div class="av" style="background:#475467">何</div><span class="grow">何峰 · 版本负责人</span><span class="tag t-pri">必须出席</span><span class="tag t-ok">已接受</span></div>
+   <div class="att"><div class="av" style="background:#0BA5EC">张</div><span class="grow">张伟 · 项目经理（主持）</span><span class="tag t-ok">已接受</span></div>
+   <div class="att"><div class="av" style="background:#06AED4">周</div><span class="grow">周宁 · QA（过程符合性）</span><span class="tag t-ok">已接受</span></div>
+   <div class="att"><div class="av" style="background:#EE46BC">赵</div><span class="grow">赵敏 · 测试 · 孙杰 · 对账</span><span class="tag t-ok">已接受</span></div>
+   <div class="att"><div class="av" style="background:#12B76A">李</div><span class="grow">李娜 · 支付对接</span><span class="tag t-gray">可选 · 请假</span></div>
+  </div>
+  <div class="divider"></div>
+  <div class="col g6">
+   <b class="sm">议程 · 先告知、再讨论、后决定</b>
+   <div class="ag">
+    <div class="r"><span class="k k1">告知</span><span class="grow">准入核对 6 / 7、过程符合性（周宁已确认）、本阶段技术决策 3 条 · 改为会前阅读，不占会议时间</span></div>
+    <div class="r"><span class="k k2">讨论</span><span class="grow">回归覆盖率 78% 未达标怎么处理 · 15 分钟</span></div>
+    <div class="r"><span class="k k3">决定 1</span><span class="grow">灰度期间对账出现差错是否自动回滚 · 何峰</span></div>
+    <div class="r"><span class="k k3">决定 2</span><span class="grow">是否 12/16 开放 5% 灰度 · 刘洋</span></div>
+   </div>
+  </div>
+  <div class="row g6" style="flex-wrap:wrap"><span class="src">评审材料 v2 · 12/11 随邀请发出</span><span class="src">5 / 5 评审人已读</span><span class="src">会前问题 2 条已转责任人</span></div>
+ </div></div>
+ <div class="pin" style="left:-4px;top:96px">1</div><div class="pin" style="left:-4px;top:200px">2</div><div class="pin" style="left:-4px;top:434px">3</div>
+</div>
+<div style="position:relative;width:561px;flex:0 0 auto">
+ <div class="lab"><span class="chan mt">会议</span>灰度准入评审会 · 12/16 周三 10:52 · 进行中</div>
+ <div class="win">
+  <div class="mhd"><b class="grow">灰度准入评审会 · M3</b><span class="rec">转写中</span><span style="color:#98A2B3">52:10</span></div>
+  <div class="tiles">
+   <div class="tile spk"><div class="av" style="background:#7A5AF8">刘</div>刘洋</div>
+   <div class="tile"><div class="av" style="background:#0BA5EC">张</div>张伟</div>
+   <div class="tile"><div class="av" style="background:#475467">何</div>何峰</div>
+   <div class="tile"><div class="av" style="background:#EE46BC">赵</div>赵敏</div>
+   <div class="tile"><div class="av" style="background:#F79009">孙</div>孙杰</div>
+   <div class="tile"><div class="av" style="background:#06AED4">周</div>周宁</div>
+   <div class="tile"><div class="pdh-av" style="width:24px;height:24px;font-size:10.5px">P</div>PDH · AI</div>
+  </div>
+  <div class="pdh-panel" style="border-left:none">
+   <div class="ph"><div class="pdh-av" style="width:24px;height:24px;font-size:11px">P</div><b class="grow">PDH · 会议侧栏</b><span class="tag t-gray">只记录，不表决</span></div>
+   <div class="side">
+    <div>
+     <b class="sm">议程进度</b>
+     <div class="st"><i class="ck">✓</i><span class="grow">讨论：覆盖率未达标 · 赵敏说明差的是对账异常分支</span><span class="xs muted">10:05–10:24</span></div>
+     <div class="st"><i class="ck">✓</i><span class="grow">决定 1：何峰已决定</span><span class="xs muted">10:29</span></div>
+     <div class="st"><i class="ck now"></i><span class="grow">决定 2：刘洋已表态，等待复述确认</span><span class="xs muted">10:47</span></div>
+    </div>
+    <div class="col g6">
+     <b class="sm">记下的结论 <span class="tag t-warn" style="margin-left:4px">待主持人会后确认</span></b>
+     <div class="cap"><span class="t">10:29 · 何峰</span><span>灰度期间对账差错率超过 0.1% 时自动回滚 → 记为 D-054</span><span class="row g6"><span class="src">转写 10:28</span><span class="src">取代：无</span></span></div>
+     <div class="cap"><span class="t">10:47 · 刘洋</span><span><b>带条件通过</b>。① 灰度范围不含“退款后再抵现” ② 12/23 前回归覆盖率到 80%，赵敏负责</span><span class="row g6"><span class="src">转写 10:46</span><span class="src">准入标准未改</span></span></div>
+    </div>
+    <div class="rb">
+     <div class="hd"><b class="grow">结尾复述 · 张伟请 PDH 复述</b><span class="tag t-ai">10:52</span></div>
+     <div class="bd"><div>结论<b>2 项</b></div><div>附加条件<b>2 项</b></div><div>行动项<b>3 项</b></div><div>待决<b>0 项</b></div></div>
+    </div>
+    <span class="xs muted">会后 10 分钟内，纪要和决策记录推送张伟、刘洋确认；确认后写入 PPM 里程碑与决策日志，条件建成任务，未出席的李娜收到摘要</span>
+   </div>
+  </div>
+ </div>
+ <div class="pin" style="left:-11px;top:180px">4</div><div class="pin" style="left:-11px;top:330px">5</div><div class="pin" style="left:-11px;top:500px">6</div>
+</div></div>
+<div class="legend"><span><i>1</i>邀请先写清决策问题和决策人</span><span><i>2</i>按必须出席者的日历选时段，决策人不能来就改期</span><span><i>3</i>议程按告知、讨论、决定排列，材料随邀请提前发出</span><span><i>4</i>列席并按议程跟踪待决事项</span><span><i>5</i>听到结论时记下原话出处、条件和负责人</span><span><i>6</i>结尾复述，会后经主持人确认才入库</span></div>
+</body></html>

@@ -8,6 +8,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/short_socket.rs"]
+mod short_socket;
+
 use codefactory_lib::headless_dispatch::{
     client, parse_request, socket, AuditEntry, AuditLog, DeliveryAuthorization, DispatchHost,
     ErrorBody, Request, Response, DISPATCH_SOURCE, PERMISSION_MODES,
@@ -58,7 +61,7 @@ struct Harness {
 }
 
 fn harness() -> Harness {
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = short_socket::short_socket_dir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).expect("chmod");
     let socket_path = dir.path().join("dispatch.sock");
     let audit_path = dir.path().join("dispatch-audit.log");
@@ -118,6 +121,27 @@ fn normal_path_creates_sends_sets_permission_and_reads_state() {
         r#"{"operation":"send","session_id":"s-1","message":"continue","delivery_authorized":false}"#
     )
     .ok);
+}
+
+#[test]
+fn dispatch_round_trip_with_long_space_containing_temp_root() {
+    let long_dir = tempfile::Builder::new()
+        .prefix(&"long workspace ".repeat(9))
+        .tempdir()
+        .unwrap();
+    assert!(long_dir.path().as_os_str().len() > 108);
+    assert!(long_dir.path().to_string_lossy().contains(' '));
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "normal_path_creates_sends_sets_permission_and_reads_state",
+            "--nocapture",
+        ])
+        .current_dir(long_dir.path())
+        .env("TMPDIR", long_dir.path())
+        .status()
+        .expect("run real dispatch round trip with a long cwd and TMPDIR");
+    assert!(status.success(), "dispatch round trip failed: {status}");
 }
 
 #[test]
@@ -192,7 +216,7 @@ fn counter_example_unknown_operation_and_network_transport_are_refused() {
 #[test]
 fn counter_example_another_user_or_a_public_endpoint_is_refused() {
     let uid = socket::current_uid();
-    let dir = tempfile::tempdir().unwrap();
+    let dir = short_socket::short_socket_dir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("dispatch.sock");
     let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();

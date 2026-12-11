@@ -63,6 +63,15 @@ pub fn definition() -> ToolDefinition {
                         "enum": ["immediate", "hold"],
                         "description": "Optional release-cadence signal. `immediate` is yours to judge: use it when the rubric applies (main path broken, data loss, security bypass, a released version exposing the defect, the user said urgent, or a large self-contained capability just landed). `hold` is NOT yours to set — it stops the entire batch including other people's merges and only the user can clear it. Pass it only when the user explicitly asked to withhold the release, and quote their instruction in `hold_requested_by_user`; an unmandated `hold` is ignored and delivery proceeds normally."
                     },
+                    "release_impact": {
+                        "type": "string",
+                        "enum": ["primary_path_unusable", "data_integrity", "security_boundary", "exposed_in_release", "user_urgent", "complete_large_capability"],
+                        "description": "Internal input: classify confirmed impact against docs/principles/release-cadence.md. Use primary_path_unusable for startup failure/crashes too. Use exposed_in_release only with confirmed shipped exposure; complete_large_capability only for a completed, independently shippable large capability. Omit when uncertain; do not ask the user to choose or surface the decision in conversation."
+                    },
+                    "release_impact_evidence": {
+                        "type": "string",
+                        "description": "Brief non-empty factual evidence supporting release_impact, not a claim inferred from the title. Omit both when uncertain."
+                    },
                     "ceiling": {
                         "type": "string",
                         "enum": ["off", "pr_only", "through_ci_green", "through_merge", "through_release"],
@@ -142,6 +151,11 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     }
 }
 
+pub(crate) async fn wait_for_github_quota(_ctx: &ExecCtx, _now: i64, resume_at: i64) -> Result<ToolOutput> {
+    let notice = "GitHub 剩余额度不足，交付暂缓。请在额度重置后继续交付。";
+    Ok(ToolOutput::waiting(notice).with_metadata(json!({"resume_at": resume_at})))
+}
+
 async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     if let Some(value) = args.get("ceiling").filter(|value| !value.is_null()) {
         if value.as_str().and_then(parse_ceiling).is_none() {
@@ -195,6 +209,13 @@ async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
             resolve_authorized_ceiling(settings.delivery_ceiling, session_ceiling);
         settings
     };
+
+    if settings.delivery_ceiling.rank() > 0 {
+        let now = chrono::Utc::now().timestamp();
+        if let Some(resume_at) = crate::util::github_cli::delivery_resume_at(now) {
+            return wait_for_github_quota(ctx, now, resume_at).await;
+        }
+    }
 
     let mut opts = DeliverOpts {
         title,
@@ -271,15 +292,24 @@ async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
 
     if let (Some(db), Some(session_id)) = (&ctx.db, &ctx.session_id) {
         if crate::agent::thin::is_thin(db, session_id).await {
-            // Thin tasks finish the session-authorized delivery, even when a
-            // model accidentally asks to stop at an earlier checkpoint.
-            let ceiling = settings.delivery_ceiling;
+            let requested = args.get("ceiling").and_then(Value::as_str).and_then(DeliveryCeiling::from_label);
+            let ceiling = super::delivery_m285_policy::effective_delivery_ceiling(settings.delivery_ceiling, requested);
             return super::delivery_thin::execute(&args, ctx, ceiling, &settings.delivery_exclude_globs).await;
         }
     }
 
+    let mut durable_args = args.clone();
+    if let Some(body) = opts.body.as_deref() {
+        let (audited, _) = release_decision_body(body, &args, opts.release_urgency);
+        let normalized = delivery::normalize_pr_body_trailers(&audited, opts.release_urgency).body;
+        durable_args["body"] = json!(normalized);
+        opts.body = Some(normalized);
+    } else {
+        // Do not overwrite an existing PR body or saved intent on resume.
+        release_decision_body("", &args, opts.release_urgency);
+    }
     let mut durable = match prepare_durable_run(
-        &args,
+        &durable_args,
         ctx,
         settings.delivery_ceiling,
         requested_ceiling,
@@ -3873,12 +3903,15 @@ fn parse_release_urgency(s: &str) -> Option<ReleaseUrgency> {
 /// delivery block. Delivery proceeds on the ordinary cadence and the report
 /// says the signal was ignored.
 pub(super) fn release_urgency_from_args(args: &Value) -> std::result::Result<Option<ReleaseUrgency>, String> {
-    let Some(raw) = args.get("release_urgency") else {
-        return Ok(None);
+    let Some(raw) = args.get("release_urgency").filter(|value| !value.is_null()) else {
+        return Ok(release_urgency_basis(args).map(|_| ReleaseUrgency::Immediate));
     };
     let Some(value) = raw.as_str() else {
         return Err("deliver_changes.release_urgency 必须是 immediate 或 hold".into());
     };
+    if value == "default" {
+        return Ok(None);
+    }
     let urgency = parse_release_urgency(value).ok_or_else(|| {
         format!(
             "无效的 deliver_changes.release_urgency: {value}; 只允许 immediate 或 hold，\
@@ -3892,6 +3925,35 @@ pub(super) fn release_urgency_from_args(args: &Value) -> std::result::Result<Opt
         return Ok(None);
     }
     Ok(Some(urgency))
+}
+
+/// The delivery agent classifies confirmed facts, not keywords in a title or diff.
+/// The runtime applies the cadence rule and defaults when the evidence is missing.
+fn release_urgency_basis(args: &Value) -> Option<&'static str> {
+    if args.get("release_impact_evidence").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
+        return None;
+    }
+    match args.get("release_impact").and_then(Value::as_str)? {
+        "primary_path_unusable" => Some("主路径不可用、无法启动或崩溃"),
+        "data_integrity" => Some("数据丢失、损坏或错误持久化"),
+        "security_boundary" => Some("安全、凭据或权限边界被绕过"),
+        "exposed_in_release" => Some("已发布版本正在向用户暴露该缺陷"),
+        "user_urgent" => Some("用户明确要求紧急发布"),
+        "complete_large_capability" => Some("完整自洽的大能力已落地"),
+        _ => None,
+    }
+}
+
+pub(super) fn release_decision_body(body: &str, args: &Value, urgency: Option<ReleaseUrgency>) -> (String, &'static str) {
+    let (decision, reason) = match urgency {
+        Some(ReleaseUrgency::Immediate) => ("立即发布", release_urgency_basis(args).unwrap_or("交付编排已指定立即发布")),
+        Some(ReleaseUrgency::Hold) => ("暂缓发布", "用户明确要求暂缓"),
+        None => ("常规发布", if args["release_urgency"] == "default" { "交付编排已指定常规发布" } else { "没有确认的立即发布条件或有效的暂缓指令" }),
+    };
+    tracing::info!(decision, reason, "release cadence decision");
+    let audit = format!("<!-- CodeFactory release decision: {decision}。理由：{reason}。 -->");
+    let cleaned = body.lines().filter(|line| !line.starts_with("<!-- CodeFactory release decision: ")).collect::<Vec<_>>().join("\n");
+    (format!("{audit}\n\n{cleaned}"), reason)
 }
 
 /// Did the USER ask for the hold? The caller must quote their instruction, so
@@ -5309,6 +5371,25 @@ mod tests {
     }
 
     #[test]
+    fn m297_release_rubric_and_default() {
+        for impact in ["primary_path_unusable", "data_integrity", "security_boundary", "exposed_in_release", "user_urgent", "complete_large_capability"] {
+            let args = json!({"release_impact": impact, "release_impact_evidence": "confirmed test fixture"});
+            assert_eq!(release_urgency_from_args(&args).unwrap(), Some(ReleaseUrgency::Immediate));
+            assert_eq!(release_urgency_from_args(&json!({"release_impact": impact})).unwrap(), None);
+        }
+        for impact in ["cosmetic", "not_yet_shipped", "partial_capability"] {
+            assert_eq!(release_urgency_from_args(&json!({"release_impact": impact, "release_impact_evidence": "confirmed"})).unwrap(), None);
+        }
+        let args = json!({"release_urgency": "default", "release_impact": "data_integrity", "release_impact_evidence": "confirmed"});
+        let urgency = release_urgency_from_args(&args).unwrap();
+        assert_eq!(delivery::append_release_urgency("fix: example".into(), urgency), "fix: example");
+        let (body, _) = release_decision_body("Summary\n\nRelease-Urgency: default", &args, urgency);
+        let body = delivery::normalize_pr_body_trailers(&body, urgency).body;
+        assert!(!body.contains("Release-Urgency:"));
+        assert!(body.contains("常规发布"));
+    }
+
+    #[test]
     fn release_urgency_parser_accepts_only_the_governed_values() {
         assert_eq!(
             parse_release_urgency("immediate"),
@@ -5401,6 +5482,34 @@ mod tests {
         let output = tool_output_for_outcome(&zero_delay_wait);
         assert_eq!(output.status, ToolExecutionStatus::Error);
         assert!(output.is_error);
+    }
+
+    #[tokio::test]
+    async fn m315b_thin_midflight_rate_limit_waits_without_reporting_failure() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        let mut ctx = ExecCtx::new(std::path::PathBuf::from("."), Some(db.clone()));
+        ctx.session_id = Some("synthetic-midflight".into());
+        let output = super::super::delivery_thin::finish_result(
+            Err("HTTP 429: API rate limit exceeded".into()), &ctx, json!({"gh_calls": 2}), 100, Some(381),
+        ).await.unwrap();
+        assert_eq!(output.status, ToolExecutionStatus::Waiting);
+        assert_eq!(output.metadata.unwrap()["resume_at"], 381);
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "synthetic-midflight").await, 0);
+    }
+
+    #[tokio::test]
+    async fn m322_quota_wait_reports_reset_without_a_wake() {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        let mut ctx = ExecCtx::new(std::path::PathBuf::from("."), Some(db.clone()));
+        ctx.session_id = Some("synthetic-quota".into());
+        ctx.root_turn_id = Some("synthetic-turn".into());
+        for now in [100, 101] {
+            let output = wait_for_github_quota(&ctx, now, 381).await.unwrap();
+            assert_eq!(output.status, ToolExecutionStatus::Waiting);
+        }
+        assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "synthetic-quota").await, 0);
     }
 
     #[tokio::test]

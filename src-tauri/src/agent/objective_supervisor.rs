@@ -1361,9 +1361,6 @@ pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
                 "startup: exact installed build identity unavailable; Update remains fenced"
             ),
         }
-        if let Err(error) = super::thin_derive::reconcile_waiting_on_startup(&pool).await {
-            tracing::warn!(%error, "startup: waiting PR closeout reconciliation deferred to heartbeat");
-        }
         // M186/R4: a merged PR whose wake was cancelled must settle within the
         // first minute after start, not after a 30-minute heartbeat.
         match super::thin_derive::settle_merged_sessions(&pool).await {
@@ -1418,6 +1415,55 @@ pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
             {
                 tracing::warn!(%error, "objective supervisor poll failed");
             }
+            // M287 R1/R2: the session-level lease is the cross-domain liveness
+            // invariant. Expiry is observed on every 5s supervisor pass, well
+            // inside the 60s maximum. Each violation is persisted before the
+            // related Objective is handed to the existing recovery ladder.
+            let liveness_now = chrono::Utc::now().timestamp_millis();
+            match crate::commands::liveness_store::run_supervision_cycle(&pool, liveness_now).await {
+                Ok(recoveries) => {
+                    crate::commands::liveness_store::record_supervision_success();
+                    for recovery in recoveries {
+                        let Some(objective_id) = recovery.objective_id.as_deref() else {
+                            let _ = crate::commands::liveness_store::resolve_event(
+                                &pool, &recovery.event_id, "no_recovery_path", "missing_objective", liveness_now,
+                            ).await;
+                            continue;
+                        };
+                        let resolution = match store.get(objective_id).await {
+                            Ok(Some(current)) if current.status == ObjectiveStatus::Active => {
+                                match DecisionRouter::route(
+                                    &current,
+                                    RouteSignal::TechnicalFailure {
+                                        domain: current.domain,
+                                        failure_code: "session_liveness_deadline_exceeded".into(),
+                                        failure_signature: format!("session_liveness_deadline_exceeded:{}", current.id),
+                                        next_observation_at: liveness_now + POLL_INTERVAL.as_millis() as i64,
+                                        resume_cursor: current.resume_cursor.clone().or_else(|| current.root_turn_id.clone()),
+                                    },
+                                ) {
+                                    Ok(decision) => match store.apply_decision(current.revision, decision.as_convergence()).await {
+                                        Ok(_) => ("recovered", "decision_applied"),
+                                        Err(error) if error.to_string().contains("revision conflict") => ("revision_conflict", "objective_revision_conflict"),
+                                        Err(_) => ("decision_rejected", "apply_decision_failed"),
+                                    },
+                                    Err(_) => ("no_recovery_path", "decision_route_rejected"),
+                                }
+                            }
+                            Ok(Some(_)) => ("no_recovery_path", "objective_not_active"),
+                            Ok(None) => ("no_recovery_path", "objective_missing"),
+                            Err(_) => ("decision_rejected", "objective_read_failed"),
+                        };
+                        let _ = crate::commands::liveness_store::resolve_event(
+                            &pool, &recovery.event_id, resolution.0, resolution.1, liveness_now,
+                        ).await;
+                    }
+                }
+                Err(error) => {
+                    crate::commands::liveness_store::record_supervision_failure(&error);
+                    tracing::warn!(%error, "session liveness supervision failed; health state records the continuing failure");
+                }
+            }
             // Everything above claims DUE REMEDIATIONS. An Objective that
             // stopped while `active` owns none, so no poll can ever see it —
             // that is precisely how a session becomes invisible rather than
@@ -1447,22 +1493,6 @@ pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
                 }
                 Err(error) => tracing::warn!(%error, "orphaned-Objective sweep failed"),
             }
-            // R4: thin sessions are heartbeat-only. A waiting_wake row is
-            // woken while its wake source exists, and an expired source turns
-            // into an explicit question for the user instead of silence.
-            let thin_sessions: Result<Vec<String>, _> = sqlx::query_scalar(
-                "SELECT id FROM sessions WHERE delivery_mode='thin'",
-            ).fetch_all(&pool).await;
-            if let Ok(sessions) = thin_sessions {
-                for session in sessions {
-                    if let Err(error) = super::thin_derive::heartbeat_external(&pool, &session).await {
-                        tracing::warn!(%error, session, "thin external observation heartbeat failed");
-                    }
-                    if let Err(error) = super::thin_derive::refresh(&pool, &session).await {
-                        tracing::warn!(%error, session, "thin fact-derived heartbeat failed");
-                    }
-                }
-            }
             // M273/R2: a session that ends itself (the model writes the final
             // report and the projection turns `ended`) is never a settlement
             // candidate again, so the startup sweep alone leaves its merged
@@ -1480,23 +1510,6 @@ pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
                         %error,
                         "heartbeat: merged-session settlement deferred to the next sweep"
                     ),
-                }
-            }
-            // 阶段 2 P0/R2: a `running` thin row whose executor died (crashed
-            // turn, restart race) is resumed from the heartbeat once it is past
-            // the grace window. Runs at most once a minute.
-            if polls_since_stall_sweep % 12 == 0 {
-                let resumed = super::thin_restart::resume_running_without_executor(
-                    app.clone(),
-                    &pool,
-                    super::thin_restart::ResumeOrigin::Heartbeat,
-                )
-                .await;
-                if resumed > 0 {
-                    tracing::info!(
-                        count = resumed,
-                        "thin restart heartbeat resumed running sessions with no executor"
-                    );
                 }
             }
             polls_since_stall_sweep += 1;

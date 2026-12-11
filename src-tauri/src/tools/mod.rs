@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod bash;
 pub mod background_task;
-pub mod wakeup;
 pub mod browser_session;
 pub mod web_fetch;
 pub mod delegate_tasks;
 pub mod delivery;
+#[path = "delivery_thin_m285.rs"]
 mod delivery_thin;
+mod delivery_m285_policy;
+mod delivery_m285;
+#[cfg(test)]
+mod delivery_m285_tests;
 pub mod docx;
 pub mod edit;
 pub mod file_lock;
@@ -14,6 +18,7 @@ pub mod glob;
 pub mod grep;
 pub mod knowledge;
 pub mod parallel;
+pub mod pm_runtime;
 pub mod path_sanity;
 pub mod pptx;
 pub mod pptx_edit;
@@ -179,7 +184,7 @@ impl ExecCtx {
 }
 
 pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
-    vec![
+    let mut definitions = vec![
         read::definition(),
         write::definition(),
         edit::definition(),
@@ -192,9 +197,6 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         background_task::list_definition(),
         background_task::output_definition(),
         background_task::stop_definition(),
-        wakeup::schedule_definition(),
-        wakeup::list_definition(),
-        wakeup::cancel_definition(),
         browser_session::definition(),
         web_fetch::definition(),
         pptx::definition(),
@@ -216,7 +218,10 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         parallel::definition(),
         update_plan::definition(),
         view_image::definition(),
-    ]
+    ];
+    definitions.extend(pm_runtime::definitions());
+    definitions.push(pm_runtime::observation_definition());
+    definitions
 }
 
 /// 按"当前模型是否自带视觉"裁剪工具清单。
@@ -230,6 +235,24 @@ pub fn definitions_for_capability(
         .into_iter()
         .filter(|definition| !(model_has_vision && definition.function.name == "view_image"))
         .collect()
+}
+
+pub async fn definitions_for_session(
+    db: &sqlx::SqlitePool,
+    session_id: &str,
+    model_has_vision: bool,
+) -> crate::errors::Result<Vec<crate::openrouter::types::ToolDefinition>> {
+    let is_pm = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM sessions WHERE id=? AND kind='project_pm'",
+    )
+    .bind(session_id)
+    .fetch_one(db)
+    .await?
+        == 1;
+    Ok(definitions_for_capability(model_has_vision)
+        .into_iter()
+        .filter(|definition| is_pm || !definition.function.name.starts_with("pm_"))
+        .collect())
 }
 
 pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
@@ -246,9 +269,6 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "background_task_list" => background_task::execute_list(args, ctx).await,
         "background_task_output" => background_task::execute_output(args, ctx).await,
         "background_task_stop" => background_task::execute_stop(args, ctx).await,
-        "schedule_wakeup" => wakeup::execute_schedule(args, ctx).await,
-        "wakeup_list" => wakeup::execute_list(args, ctx).await,
-        "wakeup_cancel" => wakeup::execute_cancel(args, ctx).await,
         "browser_session" => browser_session::execute(args, ctx).await,
         "web_fetch" => web_fetch::execute(args, ctx).await,
         "view_image" => Ok(view_image::execute(args, ctx).await),
@@ -267,6 +287,7 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "read_xlsx" => xlsx::execute_read(args, ctx).await,
         "edit_xlsx" => xlsx::execute_edit(args, ctx).await,
         "delegate_tasks" => delegate_tasks::execute(args, ctx).await,
+        "pm_create_work_item" | "pm_update_work_item" | "pm_start_worker" | "pm_message_worker" | "pm_worker_status" | "pm_stop_worker" | "pm_observe" => pm_runtime::execute(name, args, ctx).await,
         "deliver_changes" => delivery::execute(args, ctx).await,
         "dispatch_parallel_tasks" => parallel::execute(args, ctx).await,
         "update_plan" => update_plan::execute(args, ctx).await,

@@ -101,7 +101,7 @@ async function main() {
     }
 
     const fixture = (id) => page.locator(`[data-fixture="${id}"]`);
-    const banner = (id) => fixture(id).locator('[data-testid="turn-activity-progress"]');
+    const banner = (id) => fixture(id).locator('[data-testid="inline-turn-status"]');
 
     // CF-RSB-R3: running shows plain execution text with a real layout box.
     assert(await banner("running").isVisible(), "running fixture should show the banner");
@@ -114,7 +114,7 @@ async function main() {
 
     // CF-RSB-R2: waiting shows a truthful estimate in human units.
     assert(
-      (await banner("waiting").innerText()).includes("约 45 秒后重试"),
+      (await banner("waiting").innerText()).includes("自动重试：模型连接中断"),
       "waiting fixture should show a truthful estimate",
     );
 
@@ -131,22 +131,14 @@ async function main() {
       }
     }
 
-    // CF-RSB-R1/R2: the evidence banner — no owner, no raw label, no 0ms.
-    const overdueText = await banner("overdue").innerText();
-    assert(overdueText.includes("马上重试"), "overdue fixture should say 马上重试");
-    for (const forbidden of ["0ms", "objective-supervisor", "下次观察", "route", "退避"]) {
-      assert(!overdueText.includes(forbidden), `overdue banner must not contain "${forbidden}" (got: ${overdueText})`);
+    for (const id of ["overdue", "unknown"]) {
+      assert((await banner(id).count()) === 0, `${id} cannot be an active wait without a future deadline`);
+      assert((await fixture(id).innerText()).includes("没有可确认的恢复时间"), `${id} should explain why this turn stopped`);
     }
-
-    // CF-RSB-R2: unknown estimate shows no time at all.
-    const unknownText = await banner("unknown").innerText();
-    assert(unknownText.includes("等待"), "unknown fixture should still say it is waiting");
-    assert(!unknownText.includes("后重试"), "unknown fixture must not invent a time");
-    assert(!/ms/i.test(unknownText), "unknown fixture must not show a raw millisecond value");
 
     // CF-RSB-R4: the user is told plainly what to do.
     assert(
-      (await banner("authorization").innerText()).includes("需要你先授权才能继续"),
+      (await banner("authorization").innerText()).includes("等你批准：git status"),
       "authorization fixture should tell the user what to do",
     );
 

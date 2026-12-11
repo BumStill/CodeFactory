@@ -1,0 +1,20 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* UI-R1: values from the shared ds.css. Legacy Tailwind roles remain available
+   while subsequent refresh tasks adopt these tokens surface by surface. */
+:root {
+  --bg:#FBFBFA; --side:#F3F3F1; --panel:#FFFFFF; --line:#E7E6E3; --line2:#EFEEEC;
+  --ink:#1D1D1F; --ink2:#3A3A3E; --muted:#6E6E73; --faint:#9A9AA0;
+  --acc:#4F46E5; --acc-50:#EEF0FF; --ok:#1F9D55; --ok-50:#E9F7EF; --warn:#C27C0E; --warn-50:#FDF4E3; --bad:#D14343; --bad-50:#FCECEC;
+  --hover:#EAEAE7; --sel:#E6E6E2; --code:#F6F6F4;
+  --r-s:6px; --r:10px; --r-l:16px;
+  --font:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  --mono:"SF Mono",ui-monospace,Menlo,Consolas,monospace;
+}
+
+.dark,
+[data-theme="dark"] {
+  --bg:#1A1A1C; --side:#141416; --panel:#202023; --line:#2E2E32; --line2:#28282C;
+  --ink:#ECECEE; --ink2:#D2D2D6; --muted:#9C9CA3; --faint:#6E6E76;
+  --acc:#8B85FF; --acc-50:#26254A; --ok:#3FCB7E; --ok-50:#17301F; --warn:#E5A93A; --warn-50:#33280F; --bad:#F07070; --bad-50:#3A1C1C;
+  --hover:#232327; --sel:#2A2A2F; --code:#18181A;
+}

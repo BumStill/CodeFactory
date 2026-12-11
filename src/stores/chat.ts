@@ -7,6 +7,7 @@ import type {
   Session,
   StreamEvent,
   ModelInfo,
+  ModelCatalog,
   ReasoningEffort,
   PermissionMode,
   TurnPlanSnapshot,
@@ -42,6 +43,8 @@ export type { PendingPermission, ToolCallState, UIMessage };
  *  prevent runaway accidental enqueue. */
 export interface QueuedMessage {
   id: string;
+  /** Stable client identity used for durable enqueue idempotency. */
+  clientMessageId?: string;
   content: string;
   /** Future: attachments. Kept optional so existing call sites need no change. */
   enqueuedAt: number;
@@ -176,6 +179,8 @@ interface ChatStore {
    *  can be present and streaming at the same time. */
   runtime: Record<string, SessionRuntime>;
   models: ModelInfo[];
+  modelsEndpoint: string | null;
+  modelCatalogWarning: string | null;
   activeModel: string;
 
   loadSessions: () => Promise<Session[]>;
@@ -247,10 +252,15 @@ export function activeRuntime(s: ChatStore): SessionRuntime {
   return (id ? s.runtime[id] : undefined) ?? EMPTY_RUNTIME;
 }
 
+/** Backend-created PM workers are intentionally absent from the user sidebar.
+ * Keep an exact session only for the duration of its queued-delivery cycle so
+ * sendMessage can address it without making the child visible in `sessions`. */
+const queuedDeliverySessions = new Map<string, Session>();
+
 /** Resolve a session object by id across the active session and the list. */
 function findSession(s: ChatStore, id: string): Session | undefined {
   if (s.activeSession?.id === id) return s.activeSession;
-  return s.sessions.find((x) => x.id === id);
+  return s.sessions.find((x) => x.id === id) ?? queuedDeliverySessions.get(id);
 }
 
 function isChatRunBusyError(error: unknown): boolean {
@@ -292,6 +302,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   draftSession: null,
   runtime: {},
   models: [],
+  modelsEndpoint: null,
+  modelCatalogWarning: null,
   activeModel: "anthropic/claude-opus-4-7",
   _unlisten: {},
   _unlistenSessionUpdated: {},
@@ -600,6 +612,9 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     // row gets a terminal reason instead of disappearing with the session.
     try {
       await tauriQueuedSendPort.failPending(id, "session was deleted before delivery");
+      if (tauriQueuedSendPort.listHistory) {
+        await tauriQueuedSendPort.listHistory(id);
+      }
     } catch {
       // The session is going away either way; the failure stays in the DB.
     }
@@ -798,6 +813,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
                 queue: [
                   {
                     id: userMsg.id,
+                    clientMessageId: userMsg.id,
                     content,
                     enqueuedAt: userMsg.createdAt,
                     rootTurnId: exactRootTurnId,
@@ -968,14 +984,30 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   loadModels: async (endpoint) => {
     const requestId = get()._modelsRequestId + 1;
-    set({ _modelsRequestId: requestId, models: [] });
+    if (get().modelsEndpoint === endpoint) {
+      set({ _modelsRequestId: requestId });
+    } else {
+      set({ _modelsRequestId: requestId, modelsEndpoint: endpoint, models: [], modelCatalogWarning: null });
+    }
+    const current = () => get()._modelsRequestId === requestId;
+    const apply = (catalog: ModelCatalog | ModelInfo[]) => {
+      if (!current()) return;
+      if (Array.isArray(catalog)) set({ models: catalog, modelCatalogWarning: null });
+      else if (catalog) set({ models: catalog.models, modelCatalogWarning: catalog.warning ?? null });
+    };
     try {
-      const models = await invoke<ModelInfo[]>("list_models", { endpointName: endpoint });
-      if (get()._modelsRequestId !== requestId) return;
-      set({ models });
+      // Show the last successful catalog before waiting on credentials or the network.
+      const snapshot = await invoke<ModelCatalog | ModelInfo[]>("list_models", { endpointName: endpoint, cachedOnly: true });
+      if (!current()) return;
+      if (snapshot && !Array.isArray(snapshot)) {
+        set({ models: snapshot.models });
+      } else {
+        apply(snapshot);
+      }
+      if (Array.isArray(snapshot)) return;
+      apply(await invoke<ModelCatalog | ModelInfo[]>("list_models", { endpointName: endpoint, cachedOnly: false }));
     } catch {
-      if (get()._modelsRequestId !== requestId) return;
-      // silently ignore — user hasn't set key yet
+      if (current()) set({ modelCatalogWarning: "无法读取模型目录，请检查端点配置后重试" });
     }
   },
 
@@ -1436,6 +1468,7 @@ function recoverUndeliveredSteers(
             queue: [
               ...rest.map((m) => ({
                 id: crypto.randomUUID(),
+                clientMessageId: m.id,
                 content: m.content,
                 enqueuedAt: m.createdAt,
               })),
@@ -1467,11 +1500,14 @@ async function persistQueuedSend(
 
   // The root turn identity is minted here and persisted with the row, so a
   // restart re-sends the *same* message identity instead of inventing a new one.
+  const clientMessageId = crypto.randomUUID();
+  const rootTurnId = crypto.randomUUID();
   const outcome = await enqueueDurableQueuedSend(
     tauriQueuedSendPort,
     sessionId,
     text,
-    crypto.randomUUID(),
+    rootTurnId,
+    { clientMessageId },
   );
   if (!outcome.ok) return outcome.reason === "full" ? "full" : "unknown";
   // Never report `queued` for a row a restart would forget: the mirror is
@@ -1488,6 +1524,7 @@ async function persistQueuedSend(
             ...prev.queue,
             {
               id: record.id,
+              clientMessageId: record.clientMessageId,
               content: record.content,
               enqueuedAt: record.createdAt,
               rootTurnId: record.rootTurnId,
@@ -1574,6 +1611,7 @@ async function resumeQueuedDelivery(sessionId: string): Promise<number> {
       .filter((row) => !known.has(row.id))
       .map((row) => ({
         id: row.id,
+        clientMessageId: row.clientMessageId,
         content: row.content,
         enqueuedAt: row.createdAt,
         rootTurnId: row.rootTurnId,
@@ -1593,26 +1631,61 @@ async function resumeQueuedDelivery(sessionId: string): Promise<number> {
   return rows.length;
 }
 
+export async function superviseQueuedDeliveryCycle(): Promise<void> {
+  const sessionIds = await sessionsOwingDelivery(tauriQueuedSendPort);
+  if (!Array.isArray(sessionIds)) return;
+  for (const sessionId of sessionIds) {
+    let session = findSession(useChatStore.getState(), sessionId);
+    if (!session) {
+      try {
+        await useChatStore.getState().loadSessions();
+      } catch (error) {
+        // A failed refresh does not prove the durable backend session is gone.
+        // Keep the queued row for the next supervision cycle instead of
+        // converting a transient bridge failure into permanent message loss.
+        reportQueuedRecoveryFailure(sessionId, error);
+        continue;
+      }
+      session = findSession(useChatStore.getState(), sessionId);
+    }
+    if (!session) {
+      try {
+        session = (await invoke<Session | null>("find_session", { sessionId })) ?? undefined;
+      } catch (error) {
+        // `list_sessions` intentionally excludes PM worker children. The
+        // optional backend lookup returns null only for a truly absent row;
+        // bridge/database errors keep the durable message queued for retry.
+        reportQueuedRecoveryFailure(sessionId, error);
+        continue;
+      }
+    }
+    if (!session) {
+      await tauriQueuedSendPort.failPending(
+        sessionId,
+        "session is unavailable; queued message was not delivered",
+      );
+      continue;
+    }
+    queuedDeliverySessions.set(sessionId, session);
+    try {
+      await resumeQueuedDelivery(sessionId);
+      const runtime = useChatStore.getState().runtime[sessionId];
+      if (!turnInFlight(session, runtime)) {
+        await drainNextQueuedMessage(sessionId);
+      }
+    } finally {
+      queuedDeliverySessions.delete(sessionId);
+    }
+  }
+}
+
 /// Startup recovery (T3): sessions that still owe a delivery resume instead of
 /// forgetting, so a restart mid-queue loses nothing.
 export async function resumePendingQueuedDelivery(): Promise<void> {
-  let sessionIds: string[] = [];
   try {
-    sessionIds = await sessionsOwingDelivery(tauriQueuedSendPort);
-  } catch {
-    return;
-  }
-  if (!Array.isArray(sessionIds) || sessionIds.length === 0) return;
-  for (const sessionId of sessionIds) {
-    if (!findSession(useChatStore.getState(), sessionId)) continue;
-    // One session that cannot restore must not stop the others from resuming.
-    try {
-      await resumeQueuedDelivery(sessionId);
-    } catch (error) {
-      reportQueuedRecoveryFailure(sessionId, error);
-      continue;
-    }
-    await drainNextQueuedMessage(sessionId);
+    await superviseQueuedDeliveryCycle();
+  } catch (error) {
+    reportQueuedRecoveryFailure("startup", error);
   }
 }
 

@@ -157,6 +157,7 @@ pub const MAX_SIGNATURE_RECOVERY_ATTEMPTS: i64 = 5;
 
 /// The verdict "you finished, but the evidence does not support it".
 pub const COMPLETION_EVIDENCE_INCOMPLETE: &str = "completion_evidence_incomplete";
+const COMPLETION_BLOCKER_NOT_RECORDED: &str = "completion_blocker_not_recorded";
 
 /// CF-TRUTH-R1 (2026-10-10): the completion gate kept refusing to confirm that
 /// the checks were rerun and passed *after* the change had already been
@@ -276,13 +277,10 @@ const DEAD_ENDPOINT_RETRY_MS: i64 = 10_000;
 /// policy: wait it out, then say so honestly.
 pub const PROVIDER_TRANSPORT_UNREACHABLE: &str = "provider_transport_unreachable";
 
-/// How long one transport outage may last before the objective stops waiting
-/// and settles. Fifteen minutes is deliberately far past the events that
-/// motivate this: the 2026-10-08 DeepSeek outage recovered on its own after
-/// ~3 minutes, a Wi‑Fi switch or VPN reconnect is seconds, and a proxy restart
-/// is under a minute — while still being short enough that nobody is left
-/// watching "等待中" for an afternoon.
-const TRANSPORT_OUTAGE_WINDOW_MS: i64 = 15 * 60 * 1_000;
+/// A transport outage remains system-owned through ordinary transient failures.
+/// After a full day with no usable endpoint, the system must stop waiting and
+/// write an explicit, readable terminal explanation instead of hanging forever.
+const TRANSPORT_OUTAGE_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 
 /// How often the cheap reachability probe is repeated while the path is down.
 /// The probe is what keeps an outage from spending the recovery budget: a
@@ -343,18 +341,21 @@ async fn touch_session_in_settlement(
 pub enum TurnOrigin {
     /// 人发起的消息。
     User,
+    /// An explicit message sent by the local orchestrator.
+    Orchestrator,
     /// 系统接续：只继续当前任务，不产生取代结算。
     SystemWake,
 }
 
 impl TurnOrigin {
     pub fn is_user(self) -> bool {
-        matches!(self, TurnOrigin::User)
+        matches!(self, TurnOrigin::User | TurnOrigin::Orchestrator)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             TurnOrigin::User => "user",
+            TurnOrigin::Orchestrator => "orchestrator",
             TurnOrigin::SystemWake => "system_wake",
         }
     }
@@ -490,8 +491,7 @@ pub(crate) fn parked_incident_message(failure_code: Option<&str>) -> &'static st
 进度和上下文都已保留：可以在输入框旁换成另一个可用模型继续同一目标，不必重述需求。";
     }
     if failure_code == Some(PROVIDER_TRANSPORT_UNREACHABLE) {
-        return "网络或模型服务连不上了，本回合已停在安全边界。进度和上下文都已保留：\
-网络或服务恢复后直接回一句「继续」，就会在原来的进度上接着做。";
+        return "网络或模型服务暂时不可用，系统会在恢复后自动继续当前任务，无需手动重试。";
     }
     "本回合的自动恢复已达到安全上限，已登记为系统故障。你不需要补充输入；CodeFactory 会在恢复策略或能力更新后续接同一目标。"
 }
@@ -1051,6 +1051,15 @@ impl DecisionEnvelope {
             && !self.requires_user_action
     }
 
+    fn is_waiting_for_completion_evidence(&self) -> bool {
+        self.status == ObjectiveStatus::WaitingSystem
+            && self.decision_type == DecisionType::Waiting
+            && self.failure_code.as_deref() == Some(COMPLETION_BLOCKER_NOT_RECORDED)
+            && self.remediation_id.is_none()
+            && self.next_observation_at.is_none()
+            && !self.requires_user_action
+    }
+
     fn is_parked_wake_wait(&self) -> bool {
         self.status == ObjectiveStatus::WaitingSystem
             && self.decision_type == DecisionType::Waiting
@@ -1088,6 +1097,7 @@ impl DecisionEnvelope {
             && !self.is_parked_system_incident()
             && !self.is_parked_delivery_wait()
             && !self.is_parked_wake_wait()
+            && !self.is_waiting_for_completion_evidence()
             && (self
                 .recovery_owner
                 .as_deref()
@@ -1744,35 +1754,21 @@ pub fn decision_for_run_outcome_with_reason(
         }
     }
 
-    // M112 (2026-10-18): a plain `Blocked` stop has no typed reason, and
-    // repeating the same round cannot change whatever blocked it. Routing it as
-    // a chat-domain technical failure queued a remediation that replayed the
-    // identical round every 5s→320s against one constant failure signature,
-    // then parked the Objective as `failed / technical_recovery_exhausted`
-    // about four minutes later with nothing new to report. The only actor who
-    // can unblock it is the user (or the orchestrator acting for them), so the
-    // decision hands it over: no owner, no remediation, no observation
-    // deadline, no recovery budget — and the `resume_cursor` the user's
-    // "继续" continues from.
     if outcome.stop_reason == StopReason::Blocked && terminal_reason.is_none() {
-        let resume_cursor = objective
-            .resume_cursor
-            .clone()
-            .or_else(|| objective.root_turn_id.clone())
-            .or_else(|| objective.task_id.clone());
-        let mut decision = DecisionRouter::route(
-            objective,
-            RouteSignal::CoreInputRequired {
-                domain: RecoveryDomain::Chat,
-                request_key: format!("run-blocked:{}", objective.id),
-                missing_inputs: vec!["确认是否继续这轮被卡住的任务".into()],
-                attempted_routes: vec!["same_run_retry".into()],
-                resume_cursor,
-            },
-        )?;
-        // Keep the stable code for observation: the wait is a handoff, not a
-        // silent state, and the event stream must still name what happened.
-        decision.failure_code = Some(RUN_BLOCKED.into());
+        let mut decision = DecisionRouter::route(objective, RouteSignal::TechnicalFailure {
+            domain: RecoveryDomain::Chat,
+            failure_code: RUN_BLOCKED.into(),
+            failure_signature: RUN_BLOCKED.into(),
+            next_observation_at: 0,
+            resume_cursor: objective.resume_cursor.clone().or_else(|| objective.root_turn_id.clone()),
+        })?;
+        decision.status = ObjectiveStatus::Failed;
+        decision.decision_type = DecisionType::FailedInternal;
+        decision.next_action_authorized = false;
+        decision.recovery_owner = None;
+        decision.remediation_id = None;
+        decision.next_observation_at = None;
+        decision.visible_final_message_id = outcome.final_message_id.clone();
         return Ok(decision);
     }
 
@@ -2090,11 +2086,9 @@ const TURN_WORDING_CONSTRAINT_INSERT: &str = "INSERT INTO objective_events
             decision_type, domain, NULL, ?, ? FROM objectives WHERE id=?";
 
 fn turn_wording_constraint_detail(payload: &serde_json::Value) -> String {
-    const TURN_CONSTRAINT_DETAIL_MAX_CHARS: usize = 2048;
+    const TURN_CONSTRAINT_DETAIL_MAX_BYTES: usize = 2048;
     let mut detail = payload.to_string();
-    if detail.len() > TURN_CONSTRAINT_DETAIL_MAX_CHARS {
-        detail.truncate(TURN_CONSTRAINT_DETAIL_MAX_CHARS);
-    }
+    detail.truncate(detail.floor_char_boundary(TURN_CONSTRAINT_DETAIL_MAX_BYTES));
     detail
 }
 
@@ -2135,6 +2129,145 @@ pub(crate) async fn open_delivery_objective_id_in_tx(
         .bind(session_id)
         .fetch_optional(&mut **tx)
         .await?)
+}
+
+/// Apply an Objective write and append the canonical terminal audit event in
+/// the caller's write transaction. Callers retain their own CAS predicates and
+/// projections, and must propagate errors before committing.
+pub(crate) async fn transition_objective_in_tx<'q>(
+    tx: &mut Transaction<'_, Sqlite>,
+    objective_id: &str,
+    actor: &str,
+    reason: &str,
+    now: i64,
+    update: sqlx::query::Query<'q, Sqlite, sqlx::sqlite::SqliteArguments<'q>>,
+) -> sqlx::Result<u64> {
+    let previous: Option<String> = sqlx::query_scalar("SELECT status FROM objectives WHERE id=?")
+        .bind(objective_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    let changed = update.execute(&mut **tx).await?.rows_affected();
+    if changed == 1 {
+        let status: String = sqlx::query_scalar("SELECT status FROM objectives WHERE id=?")
+            .bind(objective_id)
+            .fetch_one(&mut **tx)
+            .await?;
+        if previous.as_deref() != Some(status.as_str())
+            && matches!(status.as_str(), "completed" | "cancelled" | "failed" | "legacy_orphan")
+        {
+            let detail = serde_json::json!({"actor": actor, "reason": reason, "previous_status": previous});
+            sqlx::query(
+                "INSERT INTO objective_events
+                 (id,objective_id,revision,event_type,status,decision_type,domain,failure_code,detail_json,created_at)
+                 SELECT ?,id,revision,'status_transition',status,decision_type,domain,failure_code,?,?
+                 FROM objectives WHERE id=?",
+            )
+            .bind(Uuid::new_v4().to_string())
+            .bind(detail.to_string())
+            .bind(now)
+            .bind(objective_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    Ok(changed)
+}
+
+async fn settle_session_terminal_residue_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    session_id: &str,
+    completion_state: &str,
+    tool_note: &str,
+    now: i64,
+) -> anyhow::Result<()> {
+    let has_messages: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let has_tools: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tool_calls'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    let has_completion_state: i64 = if has_messages == 1 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='completion_state'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        0
+    };
+    let has_tool_error: i64 = if has_tools == 1 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name='error'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        0
+    };
+    let has_tool_message_id: i64 = if has_tools == 1 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pragma_table_info('tool_calls') WHERE name='message_id'",
+        )
+        .fetch_one(&mut **tx)
+        .await?
+    } else {
+        0
+    };
+    if has_messages == 1 && has_tools == 1 && has_tool_message_id == 1 {
+        if has_tool_error == 1 {
+            sqlx::query(
+                "UPDATE tool_calls SET status='error', error=?
+                 WHERE message_id IN (SELECT id FROM messages WHERE session_id=?)
+                   AND status IN ('pending','approved','running','waiting')
+                   AND (result IS NULL OR TRIM(result)='')",
+            )
+            .bind(tool_note)
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE tool_calls SET status='error'
+                 WHERE message_id IN (SELECT id FROM messages WHERE session_id=?)
+                   AND status IN ('pending','approved','running','waiting')
+                   AND (result IS NULL OR TRIM(result)='')",
+            )
+            .bind(session_id)
+            .execute(&mut **tx)
+            .await?;
+        }
+    }
+    if has_messages == 1 && has_completion_state == 1 && completion_state != "completed" {
+        sqlx::query(
+            "UPDATE messages SET completion_state=?
+             WHERE session_id=? AND role='assistant'
+               AND (completion_state IS NULL OR completion_state='')",
+        )
+        .bind(completion_state)
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    let has_liveness: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_liveness_leases'",
+    )
+    .fetch_one(&mut **tx)
+    .await?;
+    if has_liveness == 1 {
+        sqlx::query(
+            "UPDATE session_liveness_leases SET status='settled', updated_at=?
+             WHERE session_id=? AND status='active'",
+        )
+        .bind(now)
+        .bind(session_id)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
 }
 
 impl ObjectiveStore {
@@ -2946,22 +3079,6 @@ impl ObjectiveStore {
                      ORDER BY user.created_at DESC,user.id DESC LIMIT 1")
                     .bind(session_id).bind(root_turn_id).fetch_optional(&mut **tx).await?;
                 if recovery_objective.is_none() {
-                    // M228: an assistant wait notice is not task completion. A
-                    // durable model wake names the exact settled task to resume.
-                    let has_wakes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='wakeup_schedules'").fetch_one(&mut **tx).await?;
-                    if has_wakes > 0 {
-                        recovery_objective = sqlx::query_scalar(
-                            "SELECT objective.id FROM wakeup_schedules wake
-                             JOIN chat_turn_state turn ON turn.root_turn_id=wake.root_turn_id AND turn.session_id=wake.session_id
-                             JOIN objectives objective ON objective.id=turn.objective_id AND objective.session_id=wake.session_id
-                             WHERE wake.session_id=? AND wake.status='pending' AND wake.id LIKE 'model-availability-%'
-                               AND objective.status IN ('completed','legacy_orphan')
-                               AND EXISTS (SELECT 1 FROM thin_session_state thin WHERE thin.session_id=wake.session_id AND thin.state='waiting_wake')
-                             ORDER BY wake.next_at,wake.id LIMIT 1")
-                            .bind(session_id).fetch_optional(&mut **tx).await?;
-                    }
-                }
-                if recovery_objective.is_none() {
                     // M255: merged delivery closeout reuses the exact retired
                     // identity. This is not authority to create a new task.
                     let has_refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_delivery_refs'").fetch_one(&mut **tx).await?;
@@ -3563,6 +3680,16 @@ impl ObjectiveStore {
                consecutive_failures=0,updated_at=excluded.updated_at",
         ).bind(now).bind(session_id).execute(&mut *tx).await?;
         }
+        // M293 R2：停止栅栏、thin 终态、未完成工具/回合和活性 lease 必须在
+        // 同一事务内结算。否则 UI 会从任一残留投影继续显示「正在做/等待中」。
+        settle_session_terminal_residue_in_tx(
+            &mut tx,
+            session_id,
+            "cancelled",
+            "已停止：会话结束，工具调用未完成",
+            now,
+        )
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -3832,20 +3959,15 @@ impl ObjectiveStore {
         current_process_instance: &str,
     ) -> anyhow::Result<usize> {
         let now = Utc::now().timestamp_millis();
-        let updated = sqlx::query(
-            // M151/R7：`cancel_requested` 同样是 live 状态（占着会话级排他锁），
-            // 上一进程留下的这类行必须和前一种一起回收，否则新回合永远排队。
-            "UPDATE chat_run_controls
-             SET status='completed', settled_at=?, updated_at=?
-             WHERE status IN ('active','cancel_requested')
-               AND created_process_instance<>?",
-        )
-        .bind(now)
-        .bind(now)
-        .bind(current_process_instance)
-        .execute(&self.pool)
-        .await?;
-        Ok(updated.rows_affected() as usize)
+        let owners: Vec<String> = sqlx::query_scalar("SELECT DISTINCT created_process_instance FROM chat_run_controls WHERE status IN ('active','cancel_requested') AND created_process_instance<>?")
+            .bind(current_process_instance).fetch_all(&self.pool).await?;
+        let mut retired = 0;
+        for owner in owners {
+            if !super::thin_restart::process_instance_exited(&owner) { continue; }
+            retired += sqlx::query("UPDATE chat_run_controls SET status='completed', settled_at=?, updated_at=? WHERE status IN ('active','cancel_requested') AND created_process_instance=?")
+                .bind(now).bind(now).bind(owner).execute(&self.pool).await?.rows_affected();
+        }
+        Ok(retired as usize)
     }
 
     /// Repair the v1.81.9 admission regression without asking the user to send
@@ -4034,8 +4156,10 @@ impl ObjectiveStore {
             let visible_final_message_id =
                 format!("system-incident-{}-{}", objective_id, next_revision);
             let mut tx = crate::storage::db::begin_write(&self.pool).await?;
-            let updated = sqlx::query(
-                "UPDATE objectives SET revision=?, status='failed',
+            let updated = transition_objective_in_tx(
+                &mut tx, &objective_id, OBJECTIVE_INCIDENT_CONTROLLER, "reclassify_technical_handback", now,
+                sqlx::query(
+                "UPDATE objectives SET revision=?, status=?,
                    decision_type='failed_internal', requires_user_action=0,
                    request_key=NULL, decision_key=NULL, attention_request_json=NULL,
                    failure_code=?, recovery_owner=?, remediation_id=NULL,
@@ -4046,16 +4170,16 @@ impl ObjectiveStore {
                    AND failure_code=?",
             )
             .bind(next_revision)
+            .bind(ObjectiveStatus::Failed.as_str())
             .bind(TECHNICAL_RECOVERY_EXHAUSTED)
             .bind(OBJECTIVE_INCIDENT_CONTROLLER)
             .bind(now)
             .bind(now)
             .bind(&objective_id)
             .bind(revision)
-            .bind(TECHNICAL_RECOVERY_EXHAUSTED)
-            .execute(&mut *tx)
-            .await?;
-            if updated.rows_affected() != 1 {
+            .bind(TECHNICAL_RECOVERY_EXHAUSTED),
+            ).await?;
+            if updated != 1 {
                 tx.rollback().await?;
                 continue;
             }
@@ -5373,9 +5497,6 @@ impl ObjectiveStore {
                     &text,
                 )
                 .await;
-                // U3's failed terminal, reached honestly: the objective stays
-                // `failed` with a code that explains itself. No new intermediate
-                // state is invented for the user to decode.
                 decision.decision_type = DecisionType::FailedInternal;
                 decision.status = ObjectiveStatus::Failed;
                 decision.failure_code = Some(PROVIDER_TRANSPORT_UNREACHABLE.into());
@@ -5385,6 +5506,7 @@ impl ObjectiveStore {
                 decision.next_action_authorized = false;
                 decision.requires_user_action = false;
                 decision.recovery_owner = Some(OBJECTIVE_INCIDENT_CONTROLLER.into());
+                decision.transport_probe_wait = false;
                 Ok(decision)
             }
         }
@@ -5461,7 +5583,38 @@ impl ObjectiveStore {
                 .execute(&self.pool)
                 .await?
                 .rows_affected(),
-                TransportOutageAction::Retry | TransportOutageAction::GiveUp { .. } => {
+                TransportOutageAction::GiveUp {
+                    unreachable_ms,
+                    attempts,
+                } => {
+                    let text = transport_outage_terminal_message(unreachable_ms, attempts);
+                    self.record_transport_outage_terminal(
+                        &objective_id,
+                        unreachable_ms,
+                        attempts,
+                        &text,
+                    )
+                    .await;
+                    let mut tx = crate::storage::db::begin_write(&self.pool).await?;
+                    let changed = transition_objective_in_tx(
+                        &mut tx, &objective_id, OBJECTIVE_INCIDENT_CONTROLLER, PROVIDER_TRANSPORT_UNREACHABLE, now,
+                        sqlx::query(
+                        "UPDATE objectives SET status=?, revision=revision+1, decision_type='failed_internal',
+                                failure_code=?, recovery_owner=?, remediation_id=NULL,
+                                next_observation_at=NULL, requires_user_action=0, updated_at=?
+                         WHERE id=? AND remediation_id=? AND status='waiting_system'",
+                    )
+                    .bind(ObjectiveStatus::Failed.as_str())
+                    .bind(PROVIDER_TRANSPORT_UNREACHABLE)
+                    .bind(OBJECTIVE_INCIDENT_CONTROLLER)
+                    .bind(now)
+                    .bind(&objective_id)
+                    .bind(&remediation_id),
+                    ).await?;
+                    tx.commit().await?;
+                    changed
+                }
+                TransportOutageAction::Retry => {
                     sqlx::query(
                         "INSERT INTO objective_remediations
                          (id, objective_id, binding_id, domain, status, failure_code,
@@ -5811,6 +5964,36 @@ impl ObjectiveStore {
             }
         }
 
+        // M307: exhausting retries is not evidence that a completion check
+        // failed. Without an applicable blocker, recover typed acceptance if
+        // it is already durable; otherwise record a non-terminal wait. Do not
+        // retry the same evidence-less closure or promote transcript prose.
+        // The delegated-task scheduler has its own settlement contract.
+        if decision.domain == RecoveryDomain::Chat
+            && decision.failure_code.as_deref() == Some(COMPLETION_EVIDENCE_INCOMPLETE)
+        {
+            let current = self.get(&decision.objective_id).await?
+                .ok_or_else(|| anyhow!("objective not found"))?;
+            let checks = self.latest_completion_gate_verdict(&current).await
+                .map(|(_, checks)| checks).unwrap_or_default();
+            if checks.is_empty() {
+                if let Ok(completed) = self.completion_decision_with_persisted_evidence(&current, Vec::new()).await {
+                    return Ok(completed);
+                }
+                decision.decision_type = DecisionType::Waiting;
+                decision.status = ObjectiveStatus::WaitingSystem;
+                decision.failure_code = Some(COMPLETION_BLOCKER_NOT_RECORDED.into());
+                decision.request_key = None;
+                decision.recovery_owner = None;
+                decision.remediation_id = None;
+                decision.next_observation_at = None;
+                decision.next_action_authorized = false;
+                decision.requires_user_action = false;
+                decision.attention_request = None;
+                return Ok(decision);
+            }
+        }
+
         decision.decision_type = DecisionType::FailedInternal;
         decision.status = ObjectiveStatus::Failed;
         decision.request_key = None;
@@ -6020,19 +6203,21 @@ impl ObjectiveStore {
         }
         let now = Utc::now().timestamp_millis();
         let mut tx = crate::storage::db::begin_write(&self.pool).await?;
-        sqlx::query(
-            "UPDATE objectives SET revision=revision+1, status='legacy_orphan',
-               decision_type='continue', failure_code=NULL, failure_signature=NULL,
-               remediation_id=NULL, next_observation_at=NULL,
-               requires_user_action=0, lease_owner=NULL, lease_expires_at=NULL,
-               completed_at=?, updated_at=?
-             WHERE id=? AND status NOT IN ('completed','cancelled','legacy_orphan')",
-        )
-        .bind(now)
-        .bind(now)
-        .bind(&current.id)
-        .execute(&mut *tx)
-        .await?;
+        let changed = transition_objective_in_tx(
+            &mut tx, &current.id, "objective_store", "thin_session_takeover", now,
+            sqlx::query(
+                "UPDATE objectives SET revision=revision+1, status=?,
+                   decision_type='continue', failure_code=NULL, failure_signature=NULL,
+                   remediation_id=NULL, next_observation_at=NULL,
+                   requires_user_action=0, lease_owner=NULL, lease_expires_at=NULL,
+                   completed_at=?, updated_at=?
+                 WHERE id=? AND revision=? AND status NOT IN ('completed','cancelled','failed','legacy_orphan')",
+            ).bind(ObjectiveStatus::LegacyOrphan.as_str()).bind(now).bind(now).bind(&current.id).bind(current.revision),
+        ).await?;
+        if changed == 0 {
+            tx.rollback().await?;
+            return self.get(&current.id).await;
+        }
         sqlx::query(
             "UPDATE objective_remediations SET status='superseded',
                lease_owner=NULL, lease_expires_at=NULL, updated_at=?
@@ -6773,7 +6958,11 @@ impl ObjectiveStore {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
-        let result = sqlx::query(
+        let changed = transition_objective_in_tx(
+            &mut tx, &decision.objective_id,
+            if permit.is_some() { "objective_executor" } else { "objective_store" },
+            decision.failure_code.as_deref().unwrap_or(decision.decision_type.as_str()), now,
+            sqlx::query(
             "UPDATE objectives SET
                revision=?, status=?, decision_type=?, domain=?,
                reached_acceptance=?, requires_user_action=?, request_key=?,
@@ -6813,11 +7002,24 @@ impl ObjectiveStore {
         .bind(now)
         .bind(completed_at)
         .bind(&decision.objective_id)
-        .bind(expected_revision)
-        .execute(&mut *tx)
-        .await?;
-        if result.rows_affected() != 1 {
+        .bind(expected_revision),
+        ).await?;
+        if changed != 1 {
             bail!("objective revision changed while applying decision");
+        }
+        if decision.status.is_terminal() {
+            if let Some(session_id) = current.session_id.as_deref() {
+                let completion_state = decision.status.as_str();
+                let tool_note = format!("会话已进入终态 {completion_state}：工具调用未完成");
+                settle_session_terminal_residue_in_tx(
+                    &mut tx,
+                    session_id,
+                    completion_state,
+                    &tool_note,
+                    now,
+                )
+                .await?;
+            }
         }
         if matches!(
             decision.status,
@@ -7533,6 +7735,7 @@ impl ObjectiveStore {
             && !decision.is_parked_system_incident()
             && !decision.is_parked_delivery_wait()
             && !decision.is_parked_wake_wait()
+            && !decision.is_waiting_for_completion_evidence()
             && !decision.transport_probe_wait
         {
             let model_wait = decision.failure_code.as_deref() == Some("no_model_available");
@@ -7666,9 +7869,26 @@ impl ObjectiveStore {
         .await?;
         tx.commit().await?;
 
-        self.get(&decision.objective_id)
+        let settled = self.get(&decision.objective_id)
             .await?
-            .ok_or_else(|| anyhow!("updated objective disappeared"))
+            .ok_or_else(|| anyhow!("updated objective disappeared"))?;
+        if let Some(session) = settled.session_id.as_deref() {
+            let outcome = match settled.status {
+                ObjectiveStatus::Completed => Some("done"),
+                ObjectiveStatus::Cancelled => Some("blocked"),
+                ObjectiveStatus::Failed => Some("failed"),
+                _ => None,
+            };
+            if let Some(outcome) = outcome {
+                crate::commands::pm_runtime::worker_transition(
+                    &self.pool,
+                    session,
+                    outcome,
+                    settled.failure_code.as_deref(),
+                ).await?;
+            }
+        }
+        Ok(settled)
     }
 }
 
@@ -7683,7 +7903,7 @@ impl ObjectiveStore {
         current: &ObjectiveSnapshot,
         decision: &DecisionEnvelope,
     ) -> Option<String> {
-        let attempts = self
+        let mut attempts = self
             .collect_attempt_summaries(&decision.objective_id, decision.revision)
             .await;
         let work = self.collect_preserved_work(current).await;
@@ -7696,6 +7916,15 @@ impl ObjectiveStore {
             return Some(crate::agent::failure_summary::build_delivered_unverified_report(
                 &goal, &work, &delivered,
             ));
+        }
+        if current.failure_code.as_deref() == Some(COMPLETION_EVIDENCE_INCOMPLETE) {
+            if let Some((_, checks)) = self.latest_completion_gate_verdict(current).await {
+                attempts.extend(checks.into_iter().map(|check| crate::agent::failure_summary::AttemptSummary {
+                    approach: "验收检查".into(),
+                    attempts: 1,
+                    reason: check.message,
+                }));
+            }
         }
         match crate::agent::failure_summary::build_failure_report(
             &goal,
@@ -7787,7 +8016,7 @@ impl ObjectiveStore {
         decision: &DecisionEnvelope,
         work: &crate::agent::failure_summary::PreservedWork,
     ) -> Option<crate::agent::failure_summary::DeliveredUnverified> {
-        let gate = self.latest_completion_gate_verdict(&current.id).await;
+        let gate = self.latest_completion_gate_verdict(current).await;
         let verification_was_the_gap = gate
             .as_ref()
             .is_some_and(|verdict| verdict.0 == COMPLETION_EVIDENCE_INCOMPLETE)
@@ -7840,14 +8069,14 @@ impl ObjectiveStore {
     /// no verdict to report.
     async fn latest_completion_gate_verdict(
         &self,
-        objective_id: &str,
+        objective: &ObjectiveSnapshot,
     ) -> Option<(String, Vec<crate::agent::failure_summary::UnmetCheck>)> {
         let detail: String = sqlx::query_scalar(
             "SELECT detail_json FROM objective_events
              WHERE objective_id=? AND event_type='completion_gate_verdict'
              ORDER BY created_at DESC LIMIT 1",
         )
-        .bind(objective_id)
+        .bind(&objective.id)
         .fetch_optional(&self.pool)
         .await
         .ok()
@@ -7867,6 +8096,12 @@ impl ObjectiveStore {
             .map(|blockers| {
                 blockers
                     .iter()
+                    .filter(|blocker| {
+                        !json_string(blocker, "message").trim().is_empty()
+                            && (matches!(objective.kind, ObjectiveKind::Delivery | ObjectiveKind::Live)
+                                || blocker.get("kind").and_then(serde_json::Value::as_str)
+                                    != Some("delivery_completion_open"))
+                    })
                     .map(|blocker| crate::agent::failure_summary::UnmetCheck {
                         message: json_string(blocker, "message"),
                         check: json_optional_string(blocker, "check"),
@@ -9766,6 +10001,13 @@ CREATE TABLE objectives (
                 .await
                 .unwrap();
         assert_eq!(bound, objective.id);
+    }
+
+    #[test]
+    fn m323_wording_audit_detail_respects_utf8_boundary() {
+        let prefix = "a".repeat(2046);
+        let payload = serde_json::Value::String(format!("{prefix}中文"));
+        assert_eq!(turn_wording_constraint_detail(&payload), format!("\"{prefix}"));
     }
 
     /// β fixture 6 — the wording constraint is audited durably, and the record
@@ -13398,7 +13640,7 @@ CREATE TABLE objectives (
     /// instead of queueing a remediation that spends the recovery budget and
     /// then parks as an undiagnosed `technical_recovery_exhausted`.
     #[test]
-    fn m112_blocked_run_hands_off_to_the_user() {
+    fn m112_blocked_run_stops_without_synthetic_input_request() {
         let mut objective = ObjectiveSnapshot::new(
             "objective-run-blocked",
             ObjectiveKind::LocalMutation,
@@ -13415,13 +13657,9 @@ CREATE TABLE objectives (
             stop_reason: StopReason::Blocked,
         };
         let decision = decision_for_run_outcome_with_reason(&objective, &outcome, None).unwrap();
-        assert_eq!(
-            decision.status,
-            ObjectiveStatus::WaitingCoreInput,
-            "a blocked run must ask the only actor who can unblock it"
-        );
-        assert_eq!(decision.decision_type, DecisionType::CoreInputRequired);
-        assert!(decision.requires_user_action);
+        assert_eq!(decision.status, ObjectiveStatus::Failed);
+        assert_eq!(decision.decision_type, DecisionType::FailedInternal);
+        assert!(!decision.requires_user_action);
         assert_eq!(
             decision.remediation_id, None,
             "no automatic retry: repeating the same blocked round spends the recovery budget"
@@ -13437,15 +13675,7 @@ CREATE TABLE objectives (
             Some("turn-blocked-anchor"),
             "resuming must continue the blocked turn, not start a new task"
         );
-        let request = decision
-            .attention_request
-            .expect("a blocked run must surface a user-facing request");
-        assert_eq!(request.kind, "core_input");
-        assert!(
-            request.prompt.contains("继续"),
-            "the request must name the resume action: {}",
-            request.prompt
-        );
+        assert!(decision.attention_request.is_none());
     }
 
     /// M112: the typed blocked outcomes keep their own owners. The plain-blocked
@@ -13629,6 +13859,109 @@ CREATE TABLE objectives (
             resumed.failure_code.as_deref(),
             Some("browser_pairing_restored")
         );
+    }
+
+    #[tokio::test]
+    async fn m293_session_stop_atomically_settles_inflight_tool_turn_and_liveness() {
+        let pool = pool().await;
+        sqlx::query(
+            "CREATE TABLE sessions (
+               id TEXT PRIMARY KEY, title TEXT NOT NULL, cwd TEXT NOT NULL,
+               model_id TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+               delivery_mode TEXT NOT NULL DEFAULT 'thin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE messages (
+               id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL,
+               content TEXT NOT NULL, completion_state TEXT, created_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TABLE tool_calls (
+               id TEXT PRIMARY KEY, message_id TEXT NOT NULL, tool_name TEXT NOT NULL,
+               arguments TEXT NOT NULL, result TEXT, status TEXT NOT NULL, error TEXT,
+               duration_ms INTEGER, created_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0027_session_liveness.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+             VALUES ('m293-session','Synthetic','/synthetic','synthetic',1,1,'thin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,completion_state,created_at)
+             VALUES ('m293-assistant','m293-session','assistant','',NULL,2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at)
+             VALUES ('m293-tool','m293-assistant','bash','{\"command\":\"sleep 120\"}','pending',3)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO session_liveness_leases(
+               session_id,owner_kind,owner_id,started_at,heartbeat_at,deadline_at,
+               display_kind,display_summary,status,updated_at)
+             VALUES ('m293-session','wake','m293-wake',1,1,9999999999999,
+                     'waiting','正在做','active',1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let store = ObjectiveStore::new(pool.clone());
+        store
+            .request_chat_session_cancel("m293-session")
+            .await
+            .expect("the real session-stop entry succeeds");
+
+        let state: String = sqlx::query_scalar(
+            "SELECT state FROM thin_session_state WHERE session_id='m293-session'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let tool: (String, Option<String>) = sqlx::query_as(
+            "SELECT status,error FROM tool_calls WHERE id='m293-tool'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let completion: Option<String> = sqlx::query_scalar(
+            "SELECT completion_state FROM messages WHERE id='m293-assistant'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let lease: String = sqlx::query_scalar(
+            "SELECT status FROM session_liveness_leases WHERE session_id='m293-session'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+
+        assert_eq!(state, "ended");
+        assert_eq!(tool.0, "error", "a stopped in-flight tool must be terminal");
+        assert!(tool.1.as_deref().is_some_and(|note| note.contains("已停止")));
+        assert_eq!(completion.as_deref(), Some("cancelled"));
+        assert_eq!(lease, "settled");
     }
 
     #[tokio::test]
@@ -14098,37 +14431,27 @@ CREATE TABLE objectives (
     }
 
     #[tokio::test]
-    async fn m123_availability_wait_is_not_a_repeated_failure_and_keeps_exact_wake() {
+    async fn model_exhaustion_with_known_reset_does_not_schedule_recovery() {
         let pool = pool().await;
         let store = ObjectiveStore::new(pool.clone());
-        let mut current = recovery_ceiling_objective(&pool, "synthetic-m123").await;
+        let current = recovery_ceiling_objective(&pool, "synthetic-m123").await;
         let at = Utc::now().timestamp_millis() + 3_600_250;
-        for _ in 0..4 {
-            let decision = super::super::failover::ModelUnavailable {
-                resume_at_ms: Some(at),
-                notice: "当前没有可用模型：DeepSeek 18:00 起可用；届时自动继续。".into(),
-            }.decision(&current, "turn-synthetic-m123").unwrap();
-            current = store.apply_decision(current.revision, decision).await.unwrap();
-            assert_eq!(current.status, ObjectiveStatus::WaitingSystem);
-            assert_eq!(current.next_observation_at, Some(at));
-            assert!(current.failure_signature.is_none());
-        }
-        let rows: Vec<(String, i64)> = sqlx::query_as("SELECT strategy, execution_attempt_index FROM objective_remediations WHERE objective_id=?")
-            .bind(&current.id).fetch_all(&pool).await.unwrap();
-        assert!(!rows.is_empty());
-        assert!(rows.iter().all(|(strategy, attempts)| strategy == "apply_recommended" && *attempts == 0));
         let decision = super::super::failover::ModelUnavailable {
-            resume_at_ms: None, notice: "已结束：没有可用模型；请配置 OpenRouter 凭据。".into(),
+            resume_at_ms: Some(at),
+            notice: "当前没有可用模型：DeepSeek 18:00 起可用；本轮已结束。".into(),
         }.decision(&current, "turn-synthetic-m123").unwrap();
         let ended = store.apply_decision(current.revision, decision).await.unwrap();
         assert_eq!(ended.status, ObjectiveStatus::Failed);
         assert_eq!(ended.failure_code.as_deref(), Some("no_model_available"));
         assert!(ended.next_observation_at.is_none());
         assert!(ended.remediation_id.is_none());
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_remediations WHERE objective_id=?")
+            .bind(&ended.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[tokio::test]
-    async fn m123_past_resume_time_is_scheduled_in_the_future() {
+    async fn model_exhaustion_with_expired_reset_does_not_schedule_recovery() {
         let pool = pool().await;
         let store = ObjectiveStore::new(pool.clone());
         let current = recovery_ceiling_objective(&pool, "synthetic-m123-past").await;
@@ -14140,16 +14463,9 @@ CREATE TABLE objectives (
         .decision(&current, "turn-synthetic-m123-past")
         .unwrap();
         let applied = store.apply_decision(current.revision, decision).await.unwrap();
-        assert_eq!(applied.status, ObjectiveStatus::WaitingSystem);
-        let at = applied.next_observation_at.expect("等待必须被排期");
-        assert!(
-            at > before,
-            "已在过去的唤醒时间必须推到未来，否则 supervisor 会立刻判定到期并形成重试风暴"
-        );
-        assert!(
-            at <= Utc::now().timestamp_millis() + 2_000,
-            "只应推到最近的未来，不得把等待拖长"
-        );
+        assert_eq!(applied.status, ObjectiveStatus::Failed);
+        assert!(applied.next_observation_at.is_none());
+        assert!(applied.remediation_id.is_none());
     }
 
     async fn recovery_ceiling_objective(pool: &SqlitePool, id: &str) -> ObjectiveSnapshot {
@@ -14992,6 +15308,21 @@ CREATE TABLE objectives (
         .unwrap()
     }
 
+    #[test]
+    fn m298_transport_outage_has_transient_wait_and_long_terminal_boundaries() {
+        let now = 1_700_000_000_000_i64;
+        assert!(matches!(
+            transport_outage_action(now, now - 16 * 60_000, 3, false),
+            TransportOutageAction::Wait { .. }
+        ));
+        assert!(matches!(
+            transport_outage_action(now, now - TRANSPORT_OUTAGE_WINDOW_MS - 1_000, 3, false),
+            TransportOutageAction::GiveUp { .. }
+        ));
+        assert_eq!(parked_incident_message(Some(PROVIDER_TRANSPORT_UNREACHABLE)),
+            "网络或模型服务暂时不可用，系统会在恢复后自动继续当前任务，无需手动重试。");
+    }
+
     /// U25 policy table: wait inside the window, retry the moment the path
     /// answers, give up only once the window is over.
     #[test]
@@ -15257,11 +15588,10 @@ CREATE TABLE objectives (
         );
     }
 
-    /// U25 requirement 4: an outage that outlasts the window settles honestly,
-    /// saying how long it was unreachable and how many times it was tried, and
-    /// using no internal vocabulary.
+    /// M298: an ordinary 16-minute outage is still transient and remains a
+    /// system-owned wait. The explicit terminal boundary is one full day.
     #[tokio::test]
-    async fn an_outage_past_the_window_settles_with_long_and_honest_wording() {
+    async fn an_outage_inside_the_long_window_remains_system_owned() {
         let pool = pool().await;
         let store = ObjectiveStore::new(pool.clone());
         let current = recovery_ceiling_objective(&pool, "objective-transport-window").await;
@@ -15273,13 +15603,34 @@ CREATE TABLE objectives (
 
         let after = route_transport_failure(&store, &current).await;
 
-        assert_eq!(after.status, ObjectiveStatus::Failed);
-        assert_eq!(
-            after.failure_code.as_deref(),
-            Some(PROVIDER_TRANSPORT_UNREACHABLE),
-            "the settled reason must explain itself"
-        );
+        assert_eq!(after.status, ObjectiveStatus::WaitingSystem);
+        assert_eq!(after.failure_code.as_deref(), Some(PROVIDER_TRANSPORT_UNREACHABLE));
         assert!(!after.requires_user_action);
+        assert!(after.next_observation_at.is_some());
+        assert!(after.remediation_id.is_some());
+    }
+
+    /// M298 hard boundary: after 24 hours with no usable endpoint, waiting must
+    /// terminate with readable duration/attempt evidence and no intermediate
+    /// remediation left behind.
+    #[tokio::test]
+    async fn an_outage_past_the_long_window_settles_with_honest_wording() {
+        let pool = pool().await;
+        let store = ObjectiveStore::new(pool.clone());
+        let current = recovery_ceiling_objective(&pool, "objective-transport-long-window").await;
+        let url = unreachable_local_route();
+        let now = Utc::now().timestamp_millis();
+        for offset in [25 * 60 * 60_000_i64, 12 * 60 * 60_000, 60 * 60_000, 30_000] {
+            seed_transport_failure(&pool, &current.id, &url, now - offset).await;
+        }
+
+        let after = route_transport_failure(&store, &current).await;
+
+        assert_eq!(after.status, ObjectiveStatus::Failed);
+        assert_eq!(after.failure_code.as_deref(), Some(PROVIDER_TRANSPORT_UNREACHABLE));
+        assert!(!after.requires_user_action);
+        assert!(after.remediation_id.is_none(), "terminal state keeps no intermediate remediation");
+        assert!(after.next_observation_at.is_none(), "terminal state keeps no wake");
 
         let detail: String = sqlx::query_scalar(
             "SELECT detail_json FROM objective_events
@@ -15292,7 +15643,7 @@ CREATE TABLE objectives (
         .unwrap();
         let value: serde_json::Value = serde_json::from_str(&detail).unwrap();
         let message = value["message"].as_str().unwrap();
-        assert!(message.contains("16 分钟"), "how long: {message}");
+        assert!(message.contains("1500 分钟"), "how long: {message}");
         assert!(message.contains("4 次"), "how many times: {message}");
         assert!(message.contains("保留"), "progress is kept: {message}");
         assert!(message.contains("继续"), "how to go on: {message}");
@@ -15683,6 +16034,20 @@ CREATE TABLE objectives (
         );
     }
 
+    async fn record_unmet_local_check(pool: &SqlitePool, objective_id: &str) {
+        let detail = serde_json::json!({
+            "verdict": COMPLETION_EVIDENCE_INCOMPLETE,
+            "blockers": [{"kind": "failed_verification", "message": "Local verification failed"}],
+        });
+        sqlx::query("INSERT INTO objective_events(id,objective_id,revision,event_type,domain,detail_json,created_at) VALUES (?, ?, 1, 'completion_gate_verdict', 'chat', ?, 1)")
+            .bind(format!("{objective_id}-verification"))
+            .bind(objective_id)
+            .bind(detail.to_string())
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn repeated_failure_signature_parks_a_system_owned_incident() {
         let pool = pool().await;
@@ -15691,6 +16056,7 @@ CREATE TABLE objectives (
             .unwrap();
         let store = ObjectiveStore::new(pool.clone());
         let mut current = recovery_ceiling_objective(&pool, "objective-recovery-ceiling").await;
+        record_unmet_local_check(&pool, &current.id).await;
         let delivery_process = crate::agent::delivery_run::ProcessIdentity::new(
             "process-recovery-ceiling-delivery",
             "test",
@@ -16059,6 +16425,7 @@ CREATE TABLE objectives (
         let store = ObjectiveStore::new(pool.clone());
         let mut current = recovery_ceiling_objective(&pool, "objective-user-reprompt").await;
         let signature = "sha256:user-reprompt-same-failure";
+        record_unmet_local_check(&pool, &current.id).await;
 
         while current.failure_code.as_deref() != Some(TECHNICAL_RECOVERY_EXHAUSTED) {
             current = route_technical_failure(
@@ -16199,6 +16566,7 @@ CREATE TABLE objectives (
         let store = ObjectiveStore::new(pool.clone());
         let mut current = recovery_ceiling_objective(&pool, "objective-notice-once").await;
         let signature = "sha256:notice-once-same-failure";
+        record_unmet_local_check(&pool, &current.id).await;
 
         while current.failure_code.as_deref() != Some(TECHNICAL_RECOVERY_EXHAUSTED) {
             current = route_technical_failure(
@@ -16735,6 +17103,7 @@ CREATE TABLE objectives (
         let pool = pool().await;
         let store = ObjectiveStore::new(pool.clone());
         let mut current = recovery_ceiling_objective(&pool, "objective-recovery-churn").await;
+        record_unmet_local_check(&pool, &current.id).await;
         let signatures = [
             format!("{}:Finished:none", current.id),
             format!("{}:FailedInternal:none", current.id),
@@ -16817,6 +17186,8 @@ CREATE TABLE objectives (
             })
             .await
             .unwrap();
+
+        record_unmet_local_check(&pool, &current.id).await;
 
         // The model answers every round; the gate rejects every round because
         // no ChangeSet/PostChangeValidation evidence ever appears.
@@ -17428,69 +17799,6 @@ CREATE TABLE objectives (
 
     // ── CF-TRUTH: the session state must be true after delivery ─────────────
 
-    #[tokio::test]
-    async fn thin_wait_gate_five_rounds_never_exhausts_technical_failures() {
-        for coverage in ["missing", "schedule", "process"] {
-            let pool = pool().await;
-            settlement_tables(&pool).await;
-            sqlx::query("ALTER TABLE sessions ADD COLUMN delivery_mode TEXT DEFAULT 'legacy'").execute(&pool).await.unwrap();
-            let store = ObjectiveStore::new(pool.clone());
-            let mut current = recovery_ceiling_objective(&pool, "thin-wait").await;
-            let session = current.session_id.clone().unwrap();
-            sqlx::query("INSERT INTO sessions VALUES (?, 'synthetic', '.', 'synthetic', 0, 0, 'thin')")
-                .bind(&session).execute(&pool).await.unwrap();
-            let covered = coverage != "missing";
-            let process_dir = tempfile::tempdir().unwrap();
-            if coverage == "process" {
-                super::super::background_tasks::start(&pool, super::super::background_tasks::StartRequest {
-                    session_id: session.clone(), root_turn_id: None,
-                    cwd: process_dir.path().to_path_buf(), output_dir: process_dir.path().join("logs"),
-                    command: "sleep 30".into(), source: super::super::background_tasks::TaskSource::AgentDecided,
-                    timeout_sec: Some(60),
-                }).await.unwrap();
-            }
-            if coverage == "schedule" {
-                super::super::background_tasks::schedule_wakeup_at(&pool,
-                    super::super::background_tasks::WakeupRequest {
-                        root_turn_id: None, session_id: session.clone(), prompt: "synthetic CI observation".into(),
-                        after_sec: Some(180), every_sec: None,
-                        source: super::super::background_tasks::TaskSource::AgentDecided,
-                    }, chrono::Utc::now().timestamp()).await.unwrap();
-            }
-            // Phase 2 P0: this used to apply five legacy
-            // `completion_evidence_incomplete` waits to a thin Objective. A thin
-            // session owns `thin_session_state`, so the first legacy decision
-            // retires the Objective instead — the legacy wait gate never runs
-            // and there is no attempt budget left to exhaust.
-            let decision = DecisionRouter::route(&current, RouteSignal::TechnicalFailure {
-                domain: RecoveryDomain::Chat, failure_code: COMPLETION_EVIDENCE_INCOMPLETE.into(),
-                failure_signature: "synthetic:wait".into(), next_observation_at: Utc::now().timestamp_millis() + 5_000,
-                resume_cursor: current.root_turn_id.clone(),
-            }).unwrap();
-            let retired = store.apply_decision(current.revision, decision).await.unwrap();
-            assert_eq!(retired.status, ObjectiveStatus::LegacyOrphan);
-            assert!(retired.failure_signature.is_none(), "waiting is not a technical failure");
-            assert!(retired.next_observation_at.is_none(), "only the wake source should resume the wait");
-            assert!(retired.remediation_id.is_none(), "no system nudge while covered");
-            let legacy_decisions: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM objective_decisions WHERE objective_id=?")
-                    .bind(&retired.id)
-                    .fetch_one(&pool)
-                    .await
-                    .unwrap();
-            assert_eq!(legacy_decisions, 0, "a thin session takes no legacy decision");
-            if covered {
-                assert!(
-                    super::super::background_tasks::wake_source_cover(&pool, &session).await.is_covered(),
-                    "retiring the legacy Objective must leave the thin wake source intact"
-                );
-            }
-            if coverage == "process" {
-                super::super::background_tasks::reclaim_session(&pool, &session).await;
-                assert!(!super::super::background_tasks::wake_source_cover(&pool, &session).await.is_covered());
-            }
-        }
-    }
 
     #[tokio::test]
     async fn thin_three_identical_failures_end_with_summary_without_legacy_budget() {
@@ -17933,9 +18241,44 @@ CREATE TABLE objectives (
         parked.validate(&current).unwrap();
     }
 
-    /// CF-TRUTH-R1 acceptance case 2: nothing was delivered, so the same
-    /// exhausted gate is still an honest failure. The delivered wait must never
-    /// become a way to launder a genuinely unfinished task into "waiting".
+    #[tokio::test]
+    async fn m307_local_acceptance_with_queued_followup_requires_a_real_blocker_to_fail() {
+        for (blockers, expected) in [
+            (None, ObjectiveStatus::WaitingSystem),
+            (Some(serde_json::json!([])), ObjectiveStatus::WaitingSystem),
+            (Some(serde_json::json!([{"kind":"delivery_completion_open", "message":"Awaiting remote delivery"}])), ObjectiveStatus::WaitingSystem),
+            (Some(serde_json::json!([{"message":"Byte verification failed", "command":"cmp expected c.txt"}])), ObjectiveStatus::Failed),
+        ] {
+            let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+            let store = ObjectiveStore::new(pool.clone());
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('session-truth','M307','.','test',1,1,'legacy')")
+                .execute(&pool).await.unwrap();
+            let signature = "m307-finished-without-completion-evidence";
+            completion_gate_fixture(&pool, "m307", "m307-turn", signature).await;
+            sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at,objective_id) VALUES ('m307-turn','session-truth','working','active',1,1,'m307')")
+                .execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m307-final','session-truth','assistant','FINAL_ACCEPTANCE=PASS',2)")
+                .execute(&pool).await.unwrap();
+            crate::commands::queued_delivery::enqueue(&pool, "session-truth", "follow-up", "m307-next", None)
+                .await.unwrap();
+            if let Some(blockers) = blockers {
+                let detail = serde_json::json!({"verdict": COMPLETION_EVIDENCE_INCOMPLETE, "blockers": blockers});
+                sqlx::query("INSERT INTO objective_events(id,objective_id,revision,event_type,domain,detail_json,created_at) VALUES ('m307-verdict','m307',1,'completion_gate_verdict','chat',?,2)")
+                    .bind(detail.to_string()).execute(&pool).await.unwrap();
+            }
+            let current = store.get("m307").await.unwrap().unwrap();
+            let decision = gate_exhaustion_decision(&current, signature);
+            let result = store.apply_decision(current.revision, decision).await.unwrap();
+            assert_eq!(result.status, expected);
+            if expected == ObjectiveStatus::Failed {
+                let summary: String = sqlx::query_scalar("SELECT content FROM messages WHERE session_id='session-truth' ORDER BY seq DESC LIMIT 1")
+                    .fetch_one(&pool).await.unwrap();
+                assert!(summary.contains("Byte verification failed"), "{summary}");
+            }
+        }
+    }
+
+    /// An undelivered change with a recorded unmet local check still fails.
     #[tokio::test]
     async fn an_undelivered_change_still_settles_as_a_failure() {
         let pool = pool().await;
@@ -17944,6 +18287,7 @@ CREATE TABLE objectives (
         completion_gate_fixture(&pool, "objective-undelivered", "turn-undelivered", &signature)
             .await;
 
+        record_unmet_local_check(&pool, "objective-undelivered").await;
         let current = store.get("objective-undelivered").await.unwrap().unwrap();
         let decision = gate_exhaustion_decision(&current, &signature);
         let parked = store.bound_system_recovery(decision).await.unwrap();

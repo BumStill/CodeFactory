@@ -18,6 +18,25 @@
 
 use std::path::{Path, PathBuf};
 
+// This module also compiles directly with rustc in host-side acceptance tests,
+// without the desktop crate or Tokio. Keep the probe's extension std-only.
+trait SandboxProbeNoWindow {
+    fn no_window(self) -> Self;
+}
+impl SandboxProbeNoWindow for std::process::Command {
+    fn no_window(self) -> Self {
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let mut command = self;
+            command.creation_flags(0x0800_0000);
+            command
+        }
+        #[cfg(not(windows))]
+        { self }
+    }
+}
+
 /// Seatbelt 运行时在 macOS 上的固定路径。
 pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -91,6 +110,16 @@ impl CommandSandbox {
         blocked: Vec<WritablePath>,
         network: NetworkPolicy,
     ) -> Result<Self, String> {
+        Self::build(workspace, writable, blocked, network, Path::new(MACOS_SANDBOX_EXEC))
+    }
+
+    fn build(
+        workspace: &Path,
+        writable: Vec<WritablePath>,
+        blocked: Vec<WritablePath>,
+        network: NetworkPolicy,
+        runtime: &Path,
+    ) -> Result<Self, String> {
         if !workspace.is_absolute() {
             return Err(format!(
                 "M224：工作区必须是绝对路径，收到 {}（系统自动重试也不会绕过该检查）",
@@ -98,7 +127,7 @@ impl CommandSandbox {
             ));
         }
         let canonical_workspace = canonical(workspace)?;
-        let runtime = probe_program(MACOS_SANDBOX_EXEC)?;
+        let runtime = probe_program(runtime.to_str().ok_or("沙箱运行时路径无效")?)?;
         let mut canonical_writable = Vec::with_capacity(writable.len());
         for entry in writable {
             canonical_writable.push(canonical_entry(&entry.path, entry.recursive)?);
@@ -121,6 +150,34 @@ impl CommandSandbox {
             runtime,
             profile,
         })
+    }
+
+    /// R7: distinguish profile construction from verified runtime enforcement.
+    pub fn new_with_runtime(
+        workspace: &Path,
+        writable: Vec<WritablePath>,
+        blocked: Vec<WritablePath>,
+        network: NetworkPolicy,
+        runtime: &Path,
+    ) -> Result<Self, String> {
+        let sandbox = Self::build(workspace, writable, blocked, network, runtime)?;
+        sandbox.verify_runtime(runtime)?;
+        Ok(sandbox)
+    }
+
+    pub fn verify_runtime(&self, runtime: &Path) -> Result<(), String> {
+        let runtime = probe_program(runtime.to_str().ok_or("沙箱运行时路径无效")?)?;
+        let mut probe = std::process::Command::new(&runtime).no_window();
+        probe.args(["-p", self.profile(), "/bin/sh", "-c", "exit 37"]);
+        let output = probe.output().map_err(|error| format!("沙箱探测启动失败：{error}"))?;
+        if output.status.code() != Some(37) {
+            return Err(format!(
+                "沙箱探测失败（{}）：{}；退回审批，不视为已生效",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
     }
 
     /// 生成的 Seatbelt 策略文本（同时用于诊断与测试断言）。
@@ -238,7 +295,41 @@ pub fn gate_bypass(command: &str) -> Option<String> {
         ));
     }
 
+    if git_global_config(command) {
+        return Some(
+            "M302：禁止在信任模式命令中修改全局 Git 配置；该操作超出本会话工作区边界。请使用仓库内受控配置，或由用户单独决定系统级配置变更。"
+                .to_string(),
+        );
+    }
+
+    if trust_root_write(command) {
+        return Some(
+            "M302：禁止通过 bash 修改仓库信任根；请保持治理注册表、validator 与 workflow 不变，并使用受控文件工具处理规格明确允许的映射文件。"
+                .to_string(),
+        );
+    }
+
     None
+}
+
+fn git_global_config(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    lower.contains("git config --global") || lower.contains("git --global config")
+}
+
+fn trust_root_write(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    let mentions_root = [
+        "docs/testing/scenario-registry.json",
+        "tools/governance/",
+        ".github/workflows/",
+    ]
+    .iter()
+    .any(|path| lower.contains(path));
+    mentions_root
+        && [">", "sed -i", "perl -pi", "tee ", "rm ", "mv ", "cp ", "git add", "git checkout", "git restore"]
+            .iter()
+            .any(|shape| lower.contains(shape))
 }
 
 /// Parse shell command boundaries without interpreting expansions. Quoted prose
@@ -422,6 +513,21 @@ fn build_profile(
     profile.push_str("(allow signal (target same-sandbox))\n");
     profile.push_str("(allow ipc-posix-sem)\n");
     profile.push_str("(allow file-read*)\n");
+    // M324-R4: unrestricted reads must not expose SSH credentials. Resolve the
+    // real home as well as its canonical spelling; never rely on shell text.
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        let ssh = home.join(".ssh");
+        let mut paths = vec![ssh.clone()];
+        if let Ok(real) = ssh.canonicalize() {
+            paths.push(real);
+        } else if let Ok(real_home) = home.canonicalize() {
+            paths.push(real_home.join(".ssh"));
+        }
+        for path in paths {
+            let path = escape(&path.to_string_lossy());
+            profile.push_str(&format!("(deny file-read* (literal \"{path}\") (subpath \"{path}\"))\n"));
+        }
+    }
     profile.push_str("(deny file-write*)\n");
     // R3：白名单先写"登记工作区"，再写调用方显式登记的支撑路径；写在 deny 之后才生效。
     let mut entries = vec![WritablePath::tree(workspace.to_path_buf())];
@@ -468,10 +574,25 @@ mod tests {
 
     #[test]
     fn gate_bypass_flags_protected_operations() {
-        assert!(gate_bypass("git commit --no-verify -m x").is_some());
-        assert!(gate_bypass("git config --unset core.hooksPath").is_some());
-        assert!(gate_bypass("git config core.hooksPath .githooks").is_none());
-        assert!(gate_bypass("cargo test").is_none());
+        for (command, expected) in [
+            ("git commit --no-verify", "--no-verify"),
+            ("CODEFACTORY_SKIP_SYNC_GATE=1 git commit", "CODEFACTORY_SKIP_SYNC_GATE"),
+            ("git config core.hooksPath /tmp/hooks", "core.hooksPath"),
+            ("git config --global user.name synthetic", "全局 Git 配置"),
+            ("printf '{}' > docs/testing/scenario-registry.json", "信任根"),
+            ("git add .github/workflows/ci.yml", "信任根"),
+        ] {
+            let reason = gate_bypass(command).expect("protected operation must be denied");
+            assert!(reason.contains(expected), "{command}: {reason}");
+        }
+        for command in [
+            "git config core.hooksPath .githooks",
+            "git config user.name synthetic",
+            "grep -n scenario docs/testing/scenario-registry.json",
+            "git add docs/testing/scenario-mappings.json",
+        ] {
+            assert!(gate_bypass(command).is_none(), "allowed/read-only shape: {command}");
+        }
     }
 
     #[test]

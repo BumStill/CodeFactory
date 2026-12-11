@@ -129,7 +129,7 @@ function App() {
         </Panel>
 
         <Panel name="Conversation" hint="会话里可见等待状态">
-          <MessageList messages={conversation} streaming={true} turnActive={true} turnExecutionActive={true} cwd="/proj" />
+          <MessageList messages={conversation} streaming turnView={{ status: "running", detail: "正在执行工具", started_at: conversation[0].createdAt }} cwd="/proj" />
         </Panel>
       </div>
     </main>

@@ -1,0 +1,101 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>周报管理</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.body{display:grid;grid-template-columns:230px 1fr 330px;min-height:0}
+.lst{background:#fff;border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:4px}
+.lst .it{padding:9px 10px;border-radius:8px;display:flex;flex-direction:column;gap:2px}
+.lst .it.on{background:var(--pri-50)}
+.main{padding:18px 20px;display:flex;flex-direction:column;gap:14px}
+.sec{padding:14px 16px}
+.sec h4{font-size:14px;margin-bottom:10px;display:flex;align-items:center;gap:8px}
+.tl{display:flex;align-items:center;gap:6px}
+.tl .s{border:1px solid var(--line);border-radius:8px;padding:6px 10px;font-size:12px;background:#fff}
+.tl .ar{color:var(--faint)}
+table.t{width:100%;border-collapse:collapse;font-size:12.5px}
+.t th{text-align:left;font-size:11.5px;color:var(--muted);font-weight:600;padding:7px 8px;background:#F9FAFB;border-bottom:1px solid var(--line)}
+.t td{padding:9px 8px;border-bottom:1px solid var(--line2);vertical-align:top}
+.rule{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;padding:4px 0}
+.ck{width:16px;height:16px;border-radius:4px;background:var(--pri);color:#fff;font-size:11px;display:flex;align-items:center;justify-content:center;flex:none;margin-top:2px}
+.side{background:#fff;border-left:1px solid var(--line);padding:16px;display:flex;flex-direction:column;gap:14px}
+.hist{display:flex;align-items:center;gap:8px;font-size:12.5px;padding:7px 0;border-bottom:1px solid var(--line2)}
+</style></head><body>
+<div class="shot-title"><b>原型 08 · 周报管理（PPM 内的 PDH 应用）</b>周报发在 IM 和邮件里，配置、审阅、归档和效果追踪在这里：节奏、版本与受众、数据来源与授权层级、内容规则</div>
+<div class="app">
+ <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span>计划</span><span>风险</span><span>变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab on">✦ PDH 数字人</span></div><div class="grow"></div><span class="xs" style="color:#AEB8CF">张伟 · 项目经理</span></div>
+ <div class="ppm-sub"><span>驾驶舱</span><span>价值中心</span><span>记忆与决策</span><span class="on">报告与推送</span><span>智能体任务</span><span>设置</span></div>
+ <div class="body">
+  <div class="lst">
+   <div class="xs muted b" style="padding:4px 10px">报告计划</div>
+   <div class="it on"><b>项目周报</b><span class="xs muted">每周五 · 3 个版本</span></div>
+   <div class="it"><b>每日站会摘要</b><span class="xs muted">工作日 09:30 · IM 群</span></div>
+   <div class="it"><b>月度价值简报</b><span class="xs muted">每月 1 日 · 邮件</span></div>
+   <div class="it"><b>里程碑报告</b><span class="xs muted">事件触发</span></div>
+   <div class="it"><b>个人每日提醒</b><span class="xs muted">合并到 1 条私聊</span></div>
+   <span class="btn ghost" style="justify-content:flex-start">＋ 新建报告计划</span>
+  </div>
+  <div class="main">
+   <div class="row g10"><span class="lg b grow">项目周报</span><span class="tag t-ok">已启用</span><span class="tag t-gray">下次：12/11 周五</span><span class="btn">预览本周草稿</span><span class="btn p">保存</span></div>
+   <div class="card sec">
+    <h4>节奏</h4>
+    <div class="tl"><div class="s"><b>周五 14:30</b> 数据冻结</div><span class="ar">→</span><div class="s"><b>14:33</b> 起草</div><span class="ar">→</span><div class="s" style="border-color:#9DB5FF;background:#F5F8FF"><b>15:00</b> 推送 PM 审阅（IM 卡片）</div><span class="ar">→</span><div class="s"><b>16:00</b> 发布</div><span class="ar">→</span><div class="s"><b>下周一 10:00</b> 跟进求助</div></div>
+    <div class="rule" style="margin-top:10px"><span class="ck">✓</span><span>审阅超时：15:45 仍未审阅时再提醒 PM 一次；<b>业务方版和管理层版不会自动发出</b>，团队版可按原稿发布</span></div>
+   </div>
+   <div class="card sec" style="padding-bottom:6px">
+    <h4>版本与受众</h4>
+    <table class="t">
+     <tr><th>版本</th><th>渠道</th><th>受众</th><th>最高数据层级</th><th>审阅人</th><th>模板</th></tr>
+     <tr><td><b>团队版</b><div class="xs muted">谁欠谁、本周决策</div></td><td><span class="chan">IM 项目群</span></td><td>项目群 12 人</td><td><span class="tag t-gray">D0</span></td><td>张伟</td><td class="muted">团队周报 v3</td></tr>
+     <tr><td><b>业务方版</b><div class="xs muted">结论、价值影响、求助</div></td><td><span class="chan">邮件</span></td><td>刘洋、吴可、周倩</td><td><span class="tag t-pri">D1</span></td><td>张伟</td><td class="muted">业务周报 v2</td></tr>
+     <tr><td><b>管理层一页纸</b><div class="xs muted">RAG + 需要拍板的事</div></td><td><span class="chan">IM 私聊</span> <span class="chan" style="background:#475467">PPM 门户</span></td><td>部门负责人</td><td><span class="tag t-pri">D1</span></td><td>张伟</td><td class="muted">按人聚合多项目</td></tr>
+    </table>
+   </div>
+   <div class="row g12" style="align-items:stretch">
+    <div class="card sec grow">
+     <h4>数据来源</h4>
+     <div class="rule"><span class="ck">✓</span><span>PPM：计划基线、任务与缺陷、风险、变更、预算 <span class="native">PPM 原生</span></span></div>
+     <div class="rule"><span class="ck">✓</span><span>CodeHub：提交、合并请求、CI 与覆盖率</span></div>
+     <div class="rule"><span class="ck">✓</span><span>BI 指标：复购率、等级活跃（D1 授权至 03/31）</span></div>
+     <div class="rule"><span class="ck">✓</span><span>PDH 记忆：会议决策、群聊承诺、邮件承诺</span></div>
+     <div class="rule"><span class="ck" style="background:#D0D5DD">–</span><span class="muted">合同与供应商报价（D2，未授权给周报）</span></div>
+    </div>
+    <div class="card sec grow">
+     <h4>内容规则</h4>
+     <div class="rule"><span class="ck">✓</span><span>第一句话给结论与 RAG，并说明与上周的变化</span></div>
+     <div class="rule"><span class="ck">✓</span><span>每个数字带来源；求助事项必须写截止日期</span></div>
+     <div class="rule"><span class="ck">✓</span><span>不出现对个人的绩效评价</span></div>
+     <div class="rule"><span class="ck">✓</span><span>业务方版把交付进展换算成价值影响</span></div>
+     <div class="rule"><span class="ck">✓</span><span>RAG 由规则计算，PM 可以改，修改记入审计</span></div>
+    </div>
+   </div>
+  </div>
+  <div class="side">
+   <div><b class="md">W49 发送结果</b><div class="xs muted">12/04 16:00 发布 · 张伟审阅时改了 1 句</div></div>
+   <div class="col g6 sm">
+    <div class="row"><span class="chan">IM 项目群</span><span class="grow"></span><span>已读 11 / 12</span></div>
+    <div class="row"><span class="chan">邮件</span><span class="grow"></span><span>已打开 3 / 3 · 回复 1</span></div>
+    <div class="row"><span class="chan">IM 私聊</span><span class="grow"></span><span>已读 · 点了“约 PM”</span></div>
+   </div>
+   <div class="card" style="padding:10px 12px;background:#FCFCFD"><b class="sm">求助事项跟进</b><div class="row g6 sm" style="margin-top:6px"><span class="tag t-ok">已响应</span><span class="grow">支付中心字段确认</span><span class="xs muted">刘洋 · 周六</span></div><div class="xs muted" style="margin-top:4px">检查点 12/09 · 已关联 PPM R-019</div></div>
+   <div>
+    <b class="sm">PM 审阅改动量</b>
+    <svg viewBox="0 0 290 70" width="100%"><path d="M10 14 L80 30 L150 44 L220 52 L280 58" fill="none" stroke="#2F6BFF" stroke-width="2"/><g fill="#2F6BFF"><circle cx="10" cy="14" r="3"/><circle cx="80" cy="30" r="3"/><circle cx="150" cy="44" r="3"/><circle cx="220" cy="52" r="3"/><circle cx="280" cy="58" r="3"/></g><g font-size="10" fill="#98A2B3"><text x="2" y="68">W45</text><text x="266" y="68">W49</text><text x="16" y="12">31%</text><text x="248" y="50">4%</text></g></svg>
+    <div class="xs muted">改动越少，说明草稿越贴合 PM 的口径；连续 4 周低于 5% 时，可以考虑把团队版改为自动发布</div>
+   </div>
+   <div>
+    <b class="sm">历史周报</b>
+    <div class="hist"><span class="dot" style="background:var(--warn)"></span><span class="grow">W49 · 11/30–12/04</span><span class="src">打开</span></div>
+    <div class="hist"><span class="dot" style="background:var(--ok)"></span><span class="grow">W48 · 11/23–11/27</span><span class="src">打开</span></div>
+    <div class="hist"><span class="dot" style="background:var(--ok)"></span><span class="grow">W47 · 11/16–11/20</span><span class="src">打开</span></div>
+   </div>
+  </div>
+ </div>
+</div>
+<div class="pin" style="left:1110px;top:58px">1</div>
+<div class="pin" style="left:262px;top:240px">2</div>
+<div class="pin" style="left:262px;top:345px">3</div>
+<div class="pin" style="left:262px;top:520px">4</div>
+<div class="pin" style="left:1410px;top:150px">5</div>
+<div class="pin" style="left:1410px;top:430px">6</div>
+<div class="legend"><span><i>1</i>PDH 作为 PPM 里的一个应用，与 PPM 原生模块并列</span><span><i>2</i>节奏与审阅规则可配；对外版本不会因为超时自动发出</span><span><i>3</i>每个版本绑定渠道、受众和允许的最高数据层级</span><span><i>4</i>数据来源分清 PPM 原生数据与 PDH 记忆，并显示授权有效期</span><span><i>5</i>发送结果和求助事项的跟进状态</span><span><i>6</i>用 PM 改动量衡量草稿质量，作为放权的依据</span></div>
+</body></html>

@@ -12,27 +12,14 @@ pub(crate) fn external_pending(pr: &serde_json::Value) -> bool {
     }))
 }
 
-/// Observe GitHub once, never persist a second source of delivery truth.
+/// Read the durable PR observation; only the heartbeat calls GitHub.
 pub(crate) async fn external_wait_hint(db: &sqlx::SqlitePool, session: &str) -> Option<String> {
-    let reference: Option<(String, i64)> = sqlx::query_as("SELECT branch,pr_number FROM thin_delivery_refs WHERE session_id=?")
-        .bind(session).fetch_optional(db).await.ok().flatten();
-    let Some((_branch, number)) = reference else { return None; };
-    let cwd: String = sqlx::query_scalar("SELECT cwd FROM sessions WHERE id=?")
-        .bind(session).fetch_one(db).await.ok()?;
-    let raw = tokio::task::spawn_blocking(move || {
-        super::delivery::bounded_delivery_output(super::delivery::dev_command("gh")
-            .current_dir(cwd).args(["pr", "view", &number.to_string(), "--json", "state,statusCheckRollup"]))
-    }).await;
-    tracing::info!(session_id=session, gh_calls=1, step="completion_observe", "thin_delivery");
-    let pending = match raw {
-        Ok(Ok(raw)) => serde_json::from_str::<serde_json::Value>(&raw).map(|pr| external_pending(&pr)).unwrap_or(true),
-        _ => true,
-    };
+    let pending = super::thin_derive::unfinished_delivery(db, session).await.ok().flatten().is_some();
     super::background_tasks::external_wait_completion_hint(db, session, pending).await
 }
 
 /// R5：外部事项（PR/CI/发版/部署/流水线）是**模型自己能监视**的对象
-/// （`gh pr view`、`gh run watch`、`background_task_start`、`schedule_wakeup`）。
+/// External delivery is checked in the current turn.
 /// 它们绝不能走 R3 的「等一个人」分类——那会把「等 CI」升级成给用户的问题
 /// （v1.91.1 会话 6f5e87a2 的现场：03:33 停在 waiting_user，
 /// 问题写着「我在等「交付 PR / CI」，但这不是我能自己确认的对象」）。
@@ -138,18 +125,17 @@ mod phase2_state_tests {
         let ended = thin_state::after_final(WaitNeed::None, "本会话记录");
         assert_eq!(ended.state, SessionState::Ended);
         let watched = thin_state::after_final(WaitNeed::External { what: "PR #774 合并".into(), covered: true }, "");
-        assert_eq!(watched.state, SessionState::WaitingWake);
-        // R5（v1.91.1 会话 6f5e87a2 现场）：外部事项没有唤醒源时不再向用户发问，
-        // 而是停在 `waiting_wake` 并写明该挂什么监视——工具结果层面已经提示过
-        // background_task_start / schedule_wakeup；R4 的 30 分钟失效守卫兜底。
+        assert_eq!(watched.state, SessionState::Ended);
+        assert!(watched.question.is_none());
         let unwatched = thin_state::after_final(WaitNeed::External { what: "浏览器只读任务".into(), covered: false }, "");
-        assert_eq!(unwatched.state, SessionState::WaitingWake);
-        assert!(unwatched.question.is_none(), "外部事项不得升级成用户问题：{:?}", unwatched.question);
-        assert!(unwatched.reason.as_deref().unwrap_or_default().contains("schedule_wakeup"));
-        assert_eq!(unwatched.waiting_for.as_deref(), Some("浏览器只读任务"));
+        assert_eq!(unwatched.state, SessionState::Ended);
+        assert!(unwatched.question.is_none());
+        assert!(unwatched.reason.as_deref().unwrap_or_default().contains("尚未确认结果"));
+        assert!(unwatched.wake_source.is_none());
         let self_invented = thin_state::after_final(WaitNeed::Unwatched { what: "确认范围".into() }, "");
-        assert_eq!(self_invented.state, SessionState::WaitingUser);
-        assert!(self_invented.question.is_some());
+        assert_eq!(self_invented.state, SessionState::Ended);
+        assert!(self_invented.question.is_none());
+        assert!(self_invented.reason.as_deref().unwrap().contains("确认范围"));
     }
 
     #[test]
@@ -165,7 +151,7 @@ mod phase2_state_tests {
     }
 
     #[tokio::test]
-    async fn thin_state_round_trips_and_expired_wake_becomes_a_user_question() {
+    async fn thin_state_round_trips_and_expired_wake_ends_without_a_question() {
         let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
         thin_state::ensure(&db).await.unwrap();
         // Persist a legacy expired wait directly: new source-free writes are rejected by R4.
@@ -175,7 +161,9 @@ mod phase2_state_tests {
         let swept = thin_state::sweep(&db, i64::MAX / 4).await.unwrap();
         assert_eq!(swept, 1);
         let expired = thin_state::load(&db, "synthetic-session").await.unwrap().unwrap();
-        assert_eq!(expired.state, SessionState::WaitingUser);
-        assert!(expired.question.as_deref().unwrap_or_default().contains("已失效"));
+        assert_eq!(expired.state, SessionState::Ended);
+        assert!(expired.question.is_none());
+        let reason = expired.reason.as_deref().unwrap();
+        assert!(reason.contains("CI 结束") && reason.contains("已失效"));
     }
 }

@@ -26,7 +26,8 @@ struct Local<'a>(&'a Path);
 impl Commands for Local<'_> {
     fn git(&mut self, args: &[&str]) -> Result<String, String> { delivery::git(self.0, args) }
     fn gh(&mut self, args: &[&str]) -> Result<String, String> {
-        delivery::bounded_delivery_output(delivery::dev_command("gh").current_dir(self.0).args(args))
+        crate::util::github_cli::admit("thin_delivery", true)?;
+        delivery::bounded_delivery_output(delivery::dev_command_in("gh", self.0).current_dir(self.0).args(args))
     }
     fn stage(&mut self, excludes: &[String]) -> Result<Vec<String>, String> { delivery::stage_scoped(self.0, excludes) }
     fn precheck_governance(&mut self) -> Result<(Vec<String>, u64), String> {
@@ -280,7 +281,8 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
     let requested_body = args.get("body").and_then(Value::as_str).unwrap_or("");
     let (warnings, elapsed_ms) = commands.precheck_governance()?;
     log.step("governance_precheck", &format!("{elapsed_ms} ms"));
-    let mut checked_body = requested_body.to_string();
+    let (mut checked_body, reason) = super::delivery::release_decision_body(requested_body, args, urgency);
+    log.step("release_decision", &format!("{}: {reason}", urgency.map(|value| value.as_str()).unwrap_or("routine")));
     if !warnings.is_empty() {
         let warning = format!("治理预检警告（校验器不可用，未执行部分校验）：\n{}", warnings.join("\n"));
         log.step("governance_warning", &warning);
@@ -311,17 +313,29 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
     }
     let pr = if let Some(pr) = existing {
         let number = pr["number"].as_u64().ok_or("PR number missing")?.to_string();
-        // M132 R3: update only with a title that says something, so a re-delivery
-        // can never turn a usable PR title back into the branch name.
-        let keep_title = !usable_title(&title, &branch)
-            && pr["title"].as_str().is_some_and(|existing| usable_title(existing, &branch));
-        let title = if keep_title {
-            pr["title"].as_str().unwrap_or_default().to_string()
+        // F6: preserve remote title/body when reusing an existing PR unless explicitly provided.
+        // Title: only update when caller passed a title; still avoid downgrading to a branch-echo.
+        if args.get("title").and_then(Value::as_str).is_some() {
+            let keep_title = !usable_title(&title, &branch)
+                && pr["title"].as_str().is_some_and(|existing| usable_title(existing, &branch));
+            let new_title = if keep_title {
+                pr["title"].as_str().unwrap_or_default().to_string()
+            } else {
+                title.clone()
+            };
+            if pr["title"].as_str() != Some(new_title.as_str()) {
+                log.gh(commands, &["pr", "edit", &number, "--title", &new_title])?;
+            }
         } else {
-            title
-        };
-        if pr["title"].as_str() != Some(title.as_str()) || pr["body"].as_str() != Some(body.as_str()) {
-            log.gh(commands, &["pr", "edit", &number, "--title", &title, "--body", &body])?;
+            // No explicit title in args: only improve a non-usable remote title when we have a usable derived one.
+            let remote_title_ok = pr["title"].as_str().is_some_and(|t| usable_title(t, &branch));
+            if !remote_title_ok && usable_title(&title, &branch) && pr["title"].as_str() != Some(title.as_str()) {
+                log.gh(commands, &["pr", "edit", &number, "--title", &title])?;
+            }
+        }
+        // Body: only update when caller passed a body; reconciled text is used on create.
+        if args.get("body").and_then(Value::as_str).is_some() && pr["body"].as_str() != Some(body.as_str()) {
+            log.gh(commands, &["pr", "edit", &number, "--body", &body])?;
         }
         log.step("pr", "reused");
         pr.clone()
@@ -334,6 +348,11 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
     let number = pr["number"].as_u64().ok_or("PR number missing")?;
     log.pr_number = Some(number);
     let number_arg = number.to_string();
+    let clear_stale_blocked = args.get("clear_stale_blocked").and_then(Value::as_bool) == Some(true);
+    if clear_stale_blocked {
+        log.gh(commands, &["pr", "edit", &number_arg, "--remove-label", "merge-queue: blocked"])?;
+        log.step("queue", "stale blocked cleared");
+    }
     if ceiling.rank() >= DeliveryCeiling::ThroughMerge.rank() {
         let raw = log.gh(commands, &["pr", "view", &number_arg, "--json", "labels"])?;
         let labels: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
@@ -363,16 +382,7 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
     Ok(json!({"state":"waiting", "pr_url":pr["url"], "pr_number":number,
         "effective_ceiling":ceiling.label(), "ceiling_note":ceiling_note,
         "branch":branch,"commit_sha":sha,"ci":ci,
-        // M149 R3：M142 起系统对已交付 PR 低频心跳监视（≥180 秒）。结果必须说出来，
-        // 否则模型会去自建监视源（`gh --watch` 被拒后本回合就没有唤醒源）。
-        "session_state":"waiting_wake",
-        "system_watch":{"source":"system","pr_number":number,"min_interval_secs":180},
-        "next_action":format!(
-            "系统已在监视 PR #{number}（心跳间隔 ≥180 秒）：CI 失败、合并冲突、被合并队列退回或\
-             合并成功时都会自动唤醒本会话，你可以结束本回合等待唤醒。不要自己轮询\
-             （`gh --watch` 会被拒绝，也不需要 schedule_wakeup）；合并由合并队列完成，\
-             不要直接合并。被唤醒后需要动作时再调用 deliver_changes。"
-        )}))
+        "next_action":format!("PR #{number} 已提交；交付结果仍未确定。请在当前回合查验，GitHub 查询间隔不少于 180 秒；若到达等待上限，报告最后确认的状态，不承诺自动开启新回合。")}))
 }
 
 fn session_release_args(args: &Value, session_urgency: &str) -> Value {
@@ -401,15 +411,117 @@ pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeilin
     }
     let result = run(&mut Local(&ctx.cwd), &effective_args, ceiling, excludes, &mut log);
     if let (Some(db), Some(session), Some(number)) = (&ctx.db, &ctx.session_id, log.pr_number) {
+        let mut tx = crate::storage::db::begin_write(db).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_heads(session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL)")
+            .execute(&mut *tx).await?;
         sqlx::query("INSERT INTO thin_delivery_refs (session_id,branch,pr_number,ceiling) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET branch=excluded.branch,pr_number=excluded.pr_number,ceiling=excluded.ceiling")
-            .bind(session).bind(&log.branch).bind(number as i64).bind(format!("{ceiling:?}")).execute(db).await?;
+            .bind(session).bind(&log.branch).bind(number as i64).bind(format!("{ceiling:?}")).execute(&mut *tx).await?;
+        if let Some(head) = result.as_ref().ok().and_then(|value| value["commit_sha"].as_str()) {
+            sqlx::query("INSERT INTO thin_delivery_heads VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET branch=excluded.branch,pr_number=excluded.pr_number,head_sha=excluded.head_sha")
+                .bind(session).bind(&log.branch).bind(number as i64).bind(head).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
     }
-    let mut metadata = json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps});
+    if result.as_ref().err().is_some_and(|error| delivery::remote_error_is_rate_limited(error)) {
+        // A real GitHub rejection can arrive after the preflight snapshot.
+        let cwd = ctx.cwd.clone();
+        if let Some(snapshot) = tokio::task::spawn_blocking(move || {
+            delivery::gh_remote_for(&cwd)?.observed_rate_limit()
+        }).await.ok().flatten() {
+            delivery::github_api_budget::record_rate_limit(snapshot);
+        }
+    }
+    let result = wait_for_delivery_result(result, ctx, ceiling).await;
+    let now = chrono::Utc::now().timestamp();
+    finish_result(result, ctx, json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps}), now, crate::util::github_cli::delivery_resume_at(now)).await
+}
+
+const DELIVERY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(180);
+
+async fn wait_for_delivery_result(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> Result<Value, String> {
+    wait_for_delivery_result_with(result, ctx, ceiling, |cwd, pr| async move {
+        tokio::task::spawn_blocking(move || {
+            crate::util::github_cli::admit("thin_delivery_poll", false)?;
+            delivery::bounded_delivery_output(delivery::dev_command_in("gh", &cwd)
+                .current_dir(&cwd)
+                .args(["pr", "view", &pr, "--json", "state,statusCheckRollup,mergeable,labels"]))
+        }).await.map_err(|error| error.to_string())?
+    }, DELIVERY_POLL_INTERVAL).await
+}
+
+async fn wait_for_delivery_result_with<F, Fut>(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling, mut observe: F, interval: std::time::Duration) -> Result<Value, String>
+where
+    F: FnMut(std::path::PathBuf, String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+{
+    let mut value = result?;
+    let Some(number) = value["pr_number"].as_u64().filter(|_| value["state"] == "waiting") else { return Ok(value); };
+    let ceiling = value["effective_ceiling"].as_str()
+        .and_then(DeliveryCeiling::from_label)
+        .filter(|effective| effective.rank() <= ceiling.rank())
+        .unwrap_or(ceiling);
+    if ceiling == DeliveryCeiling::PrOnly {
+        value["state"] = json!("delivered");
+        value["next_action"] = json!("本轮授权只到打开 PR；未承诺检查通过或合并。");
+        return Ok(value);
+    }
+    let number_arg = number.to_string();
+    for attempt in 0..=5 {
+        let facts = &value["ci"];
+        let checks = facts["statusCheckRollup"].as_array();
+        let ci_green = checks.is_some_and(|checks| !checks.is_empty() && checks.iter().all(|check| {
+            matches!(check["conclusion"].as_str().or_else(|| check["state"].as_str()), Some("SUCCESS" | "NEUTRAL" | "SKIPPED"))
+        }));
+        let ci_failed = checks.is_some_and(|checks| checks.iter().any(|check| {
+            matches!(check["conclusion"].as_str().or_else(|| check["state"].as_str()), Some("FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"))
+        }));
+        let merge_ceiling = ceiling.rank() >= DeliveryCeiling::ThroughMerge.rank();
+        if (ceiling != DeliveryCeiling::ThroughRelease && facts["state"] == "MERGED") || (!merge_ceiling && ci_green) {
+            value["state"] = json!("delivered");
+            value["next_action"] = if merge_ceiling { json!("已确认 PR 合并；请在本回合核对授权边界并收尾。") } else { json!("本回合已确认 CI 全绿。") };
+            return Ok(value);
+        }
+        if facts["state"] == "CLOSED" || facts["mergeable"] == "CONFLICTING" || ci_failed || facts["labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label["name"] == "merge-queue: blocked")) {
+            value["state"] = json!("blocked");
+            value["next_action"] = json!("PR 已关闭、检查失败、存在冲突或队列拒绝；根据当前结果在本回合诊断，不要报告已交付。");
+            return Ok(value);
+        }
+        if attempt == 5 { break; }
+        if let Some(session) = ctx.session_id.as_deref() {
+            use crate::agent::turn_view::{self, Actor, TurnView};
+            let now = turn_view::now();
+            if let Some(view) = TurnView::waiting(format!("等 PR #{number} 的检查或合并结果"), Actor::System, now + 180_000, now) {
+                turn_view::progress(session, view);
+            }
+        }
+        tokio::time::sleep(interval).await;
+        match observe(ctx.cwd.clone(), number_arg.clone()).await {
+            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(facts) => value["ci"] = facts,
+                Err(error) => { value["observation_error"] = json!(error.to_string()); break; }
+            },
+            Err(error) => { value["observation_error"] = json!(error); break; }
+        }
+    }
+    value["state"] = json!("blocked");
+    value["next_action"] = json!(format!("本回合已停止等待 PR #{number}；最后确认的状态见 ci，未确认达到交付目标。GitHub 仍负责已入队的工作；需要再次处理时，应先重新查验该 PR，而不是新建 PR。"));
+    Ok(value)
+}
+
+pub(in crate::tools) async fn finish_result(result: Result<Value, String>, ctx: &ExecCtx, mut metadata: Value, now: i64, reset: Option<i64>) -> crate::errors::Result<ToolOutput> {
     let output = match result {
         Ok(value) => {
             metadata["delivery"] = value.clone();
             if value["state"] == "waiting" { ToolOutput::waiting(value.to_string()) }
+            else if value["state"] == "blocked" { ToolOutput::blocked(value.to_string()) }
             else { ToolOutput::ok(value.to_string()) }
+        }
+        Err(error) if delivery::remote_error_is_rate_limited(&error) => {
+            let resume_at = reset.unwrap_or_else(|| now.saturating_add(300));
+            let waiting = super::delivery::wait_for_github_quota(ctx, now, resume_at).await?;
+            metadata["quota_wait"] = json!({"resume_at": resume_at});
+            tracing::info!(session_id=?ctx.session_id, evidence=%metadata, "thin_delivery deferred by GitHub");
+            return Ok(waiting);
         }
         Err(error) => { metadata["error"] = json!(error); ToolOutput::err(error) }
     };
@@ -613,20 +725,34 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!((forge.pushes,forge.creates,forge.merges), (0,0,0));
     }
+    #[tokio::test]
+    async fn m326_same_turn_ci_stops_on_failure_and_times_out_without_claiming_success() {
+        let ctx = ExecCtx::new(std::path::PathBuf::from("."), None);
+        let pending = json!({"state":"waiting","pr_number":42,"ci":{"state":"OPEN"}});
+        for (check, expected, calls) in [("FAILURE", "blocked", 1), ("SUCCESS", "delivered", 1), ("PENDING", "blocked", 5)] {
+            let mut observed = 0;
+            let result = wait_for_delivery_result_with(Ok(pending.clone()), &ctx, DeliveryCeiling::ThroughCiGreen, |_, pr| {
+                observed += 1;
+                assert_eq!(pr, "42");
+                std::future::ready(Ok(json!({"state":"OPEN","statusCheckRollup":[{"state":check}]}).to_string()))
+            }, std::time::Duration::ZERO).await.unwrap();
+            assert_eq!(result["state"], expected);
+            assert_eq!(result["ci"]["statusCheckRollup"][0]["state"], check);
+            assert_eq!(observed, calls);
+        }
+        assert_eq!(DELIVERY_POLL_INTERVAL.as_secs(), 180);
+    }
+
     #[test]
-    fn m149_waiting_result_says_the_system_already_watches_the_pr() {
-        // M149 R3：M142 起系统对已交付 PR 低频心跳监视。结果文案必须说出来，
-        // 否则模型又会自己去造监视源（`gh --watch`→被拒→没有唤醒源→回合结束）。
+    fn pending_pr_result_requires_same_turn_observation() {
         let mut forge = Forge { pushed:true, pr:true, armed:true, ..Default::default() };
         let result = deliver(&mut forge).unwrap();
         assert_eq!(result["state"], "waiting");
         let next = result["next_action"].as_str().unwrap();
-        assert!(next.contains("系统已在监视 PR #"), "{next}");
-        assert!(next.contains("唤醒"), "{next}");
-        assert!(next.contains("结束本回合"), "{next}");
-        assert!(!next.contains("请用后台任务监视"), "{next}");
-        assert_eq!(result["session_state"], "waiting_wake");
-        assert_eq!(result["system_watch"]["source"], "system");
+        assert!(next.contains("当前回合"), "{next}");
+        assert!(next.contains("180 秒"), "{next}");
+        assert!(result.get("system_watch").is_none());
+        assert!(result.get("session_state").is_none());
     }
     #[test]
     fn merged_same_head_is_delivered_without_new_pr_or_label() {

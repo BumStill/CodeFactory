@@ -119,7 +119,8 @@ describe("Workspace virtual draft", () => {
     expect(within(composer).getAllByRole("toolbar", { name: "输入工具" })).toHaveLength(1);
     expect(toolbar).toHaveClass("min-w-0", "max-w-full", "flex-wrap");
     expect(toolbar.className).toMatch(/overflow-(?:x-)?(?:hidden|clip)/);
-    expect(within(toolbar).getByRole("button", { name: /选择项目/ })).toBeInTheDocument();
+    expect(within(composer).getByRole("button", { name: /选择项目/ })).toBeInTheDocument();
+    expect(within(toolbar).queryByRole("button", { name: /选择项目/ })).not.toBeInTheDocument();
     expect(within(toolbar).getByRole("button", { name: "选择模型" })).toHaveTextContent("模型：model");
     expect(within(composer).queryByRole("group", { name: "下一回合控制" })).not.toBeInTheDocument();
     expect(within(workspaceHeader).queryByRole("button", { name: "选择模型" })).not.toBeInTheDocument();

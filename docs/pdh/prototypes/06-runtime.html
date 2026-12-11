@@ -1,0 +1,61 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>智能体任务</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);height:726px;display:flex;flex-direction:column}
+.topbar{height:56px;background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 24px;gap:22px}
+.topbar .tb{font-size:13.5px;color:var(--ink2);height:56px;display:flex;align-items:center}
+.topbar .tb.on{color:var(--pri);font-weight:600;box-shadow:inset 0 -2px 0 var(--pri)}
+.main{flex:1;padding:18px 24px;display:flex;flex-direction:column;gap:14px;min-height:0}
+.strip{display:grid;grid-template-columns:1.3fr 1fr 1fr 1fr;gap:12px}
+.board{flex:1;display:grid;grid-template-columns:repeat(4,1fr);gap:12px;min-height:0}
+.colm{background:#EEF0F4;border-radius:12px;padding:10px;display:flex;flex-direction:column;gap:10px;overflow:hidden}
+.colm h5{font-size:13px;display:flex;align-items:center;gap:6px;padding:2px 4px}
+.tk{background:#fff;border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;font-size:12px}
+.tk .ttl{font-weight:600;font-size:13px}
+.mand{background:#F9FAFB;border-radius:8px;padding:6px 8px;display:grid;grid-template-columns:52px 1fr;row-gap:3px;font-size:11.5px}
+.mand span:nth-child(odd){color:var(--muted)}
+</style></head><body>
+<div class="shot-title"><b>原型 06 · 智能体任务（参考 DSH Super-agent）</b>给 PM 与平台管理员：Router 派单、Worker 按 mandate 干活、Watchdog 守护</div>
+<div class="app">
+ <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span>计划</span><span>风险</span><span>变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab on">✦ PDH 数字人</span></div><div class="grow"></div><span class="xs" style="color:#AEB8CF">张伟 · 项目经理</span></div>
+ <div class="ppm-sub"><span>驾驶舱</span><span>价值中心</span><span>记忆与决策</span><span>报告与推送</span><span class="on">智能体任务</span><span>设置</span><div class="grow"></div><div class="row g8"><span class="tag t-gray">模式：auto（第 3 周起）· 前 2 周 observe</span></div></div>
+ <div class="main">
+  <div class="strip">
+   <div class="card pad row g12"><div class="pdh-av">R</div><div class="col grow"><div class="row g6"><span class="b">Router · 协调者</span><span class="tag t-ok">在线 6 天 14 小时</span></div><span class="xs muted">待处理事件 3（已合并 11 条群消息）· 首次响应 P95 2.1 秒</span><div class="row g6" style="margin-top:6px"><span class="xs muted" style="width:72px">上下文占用</span><div class="bar grow"><i style="width:38%;background:var(--pri)"></i></div><span class="xs">38%</span></div></div></div>
+   <div class="card pad"><span class="muted sm">今日智能体任务</span><div class="xl b">27</div><span class="xs muted">完成 21 · 运行中 3 · 待审批 2 · 失败重试 1</span></div>
+   <div class="card pad"><span class="muted sm">今日 token / 预算</span><div class="xl b">1.84M <span class="sm muted" style="font-weight:400">/ 4M</span></div><div class="bar" style="margin-top:6px"><i style="width:46%;background:var(--ok)"></i></div></div>
+   <div class="card pad"><span class="muted sm">Watchdog</span><div class="xl b">1 <span class="sm muted" style="font-weight:400">次干预</span></div><span class="xs muted">10:21 回收超时任务 T-1182 并重试</span></div>
+  </div>
+  <div class="board">
+   <div class="colm"><h5>排队 <span class="tag t-gray">2</span></h5>
+    <div class="tk"><div class="row"><span class="tag t-gray">T-1190</span><div class="grow"></div><span class="xs muted">触发：定时 11:00</span></div><span class="ttl">核对供应商门户的到货状态</span><span class="xs muted">交付分析师 · 环境：云浏览器（只读，录屏回放）</span></div>
+    <div class="tk"><div class="row"><span class="tag t-gray">T-1191</span><div class="grow"></div><span class="xs muted">触发：邮件</span></div><span class="ttl">抽取供应商邮件中的承诺</span><span class="xs muted">先经隔离抽取器，不带工具</span></div>
+   </div>
+   <div class="colm"><h5>运行中 <span class="tag t-pri">3</span></h5>
+    <div class="tk" style="border-color:#9DB5FF"><div class="row"><span class="tag t-pri">T-1187</span><div class="grow"></div><span class="xs muted">已运行 2 分 40 秒</span></div><span class="ttl">起草 W49 周报（业务方版）</span>
+     <div class="mand"><span>自主级别</span><span>L2 · 发布前需 PM 审阅</span><span>工具</span><span>读：记忆、指标　写：无</span><span>执行环境</span><span>代码沙箱 · 无网络</span><span>可见范围</span><span>项目全员 + 业务方</span><span>预算</span><span><div class="row g6"><div class="bar grow"><i style="width:55%;background:var(--pri)"></i></div>66k / 120k</div></span></div>
+     <span class="xs" style="color:var(--pri)">↳ 10:31 张伟插话：“价值部分写简短一点”，已在检查点读取</span>
+    </div>
+    <div class="tk"><div class="row"><span class="tag t-pri">T-1188</span><div class="grow"></div><span class="xs muted">40 秒</span></div><span class="ttl">回答陈晨：换券为什么延期</span><span class="xs muted">Worker：沟通官 · 引用 D-048</span></div>
+    <div class="tk"><div class="row"><span class="tag t-warn">T-1182</span><div class="grow"></div><span class="xs muted">重试 1/2</span></div><span class="ttl">重算依赖图与蒙特卡洛</span><span class="xs" style="color:#B54708">Watchdog：首次运行超时 5 分钟已回收，从检查点重启</span></div>
+   </div>
+   <div class="colm"><h5>待人审批 <span class="tag t-warn">2</span></h5>
+    <div class="tk"><div class="row"><span class="tag t-warn">T-1185</span><div class="grow"></div><span class="xs muted">等待 28 分钟</span></div><span class="ttl">关键路径应对方案（A/B/C）</span><span class="xs muted">审批人：张伟 · 渠道：IM 私聊卡片</span><div class="row g6"><span class="btn p">去审批</span><span class="btn">查看推理</span></div></div>
+    <div class="tk"><div class="row"><span class="tag t-warn">T-1186</span><div class="grow"></div><span class="xs muted">等待 12 分钟</span></div><span class="ttl">在 PPM 创建 Mock 联调子任务</span><span class="xs muted">写操作 · 由执行器执行 · 策略：L2 需确认</span></div>
+   </div>
+   <div class="colm"><h5>已完成 <span class="tag t-ok">21</span></h5>
+    <div class="tk"><div class="row"><span class="tag t-ok">T-1184</span><div class="grow"></div><span class="xs muted">10:07 · 38 秒</span></div><span class="ttl">分析 A-112 阻塞的影响</span><span class="xs muted">结果：P85 12/19 → 12/24 · 生成 3 个选项</span></div>
+    <div class="tk"><div class="row"><span class="tag t-ok">T-1183</span><div class="grow"></div><span class="xs muted">10:01 · 9 秒</span></div><span class="ttl">记录李娜的阻塞回复</span><span class="xs muted">写入记忆：A-112 阻塞 → 等待 A-113</span></div>
+    <div class="tk"><div class="row"><span class="tag t-ok">T-1179</span><div class="grow"></div><span class="xs muted">09:12 · 22 秒</span></div><span class="ttl">今日到期提醒 ×4</span><span class="xs muted">L3 自动 · 打扰预算检查通过</span></div>
+    <div class="tk"><div class="row"><span class="tag t-gray">T-1176</span><div class="grow"></div><span class="xs muted">observe 日志</span></div><span class="ttl">“本来会做”：提醒陈晨原型延期</span><span class="xs muted">因打扰预算用完，已合并到次日摘要</span></div>
+   </div>
+  </div>
+ </div>
+</div>
+<div class="pin" style="left:30px;top:186px">1</div>
+<div class="pin" style="left:376px;top:336px">2</div>
+<div class="pin" style="left:700px;top:516px">3</div>
+<div class="pin" style="left:1410px;top:186px">4</div>
+<div class="pin" style="left:1046px;top:336px">5</div>
+<div class="legend"><span><i>1</i>Router 常驻只对人和派单，合并积压事件，上下文占用可见</span><span><i>2</i>每个智能体任务带不可变 mandate：自主级别、工具、执行环境、可见范围、预算</span><span><i>3</i>全双工：人可随时插话，Worker 在检查点读取并调整</span><span><i>4</i>Watchdog 回收卡死的智能体任务、从检查点重启</span><span><i>5</i>写操作统一由执行器执行，按策略进入人工审批</span></div>
+</body></html>

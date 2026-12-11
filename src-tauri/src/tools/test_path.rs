@@ -21,13 +21,13 @@ pub fn is_test_path(path: &Path) -> bool {
     let s = path.to_string_lossy().replace('\\', "/").to_lowercase();
 
     // Whole-segment directories that scream "tests live here."
-    for seg in ["/tests/", "/test/", "/__tests__/", "/spec/", "/specs/"] {
+    for seg in ["/tests/", "/test/", "/__tests__/"] {
         if s.contains(seg) {
             return true;
         }
     }
     // Path starting with the directory (no leading slash).
-    for prefix in ["tests/", "test/", "__tests__/", "spec/", "specs/"] {
+    for prefix in ["tests/", "test/", "__tests__/"] {
         if s.starts_with(prefix) {
             return true;
         }
@@ -118,6 +118,8 @@ mod tests {
         assert!(!is_test_path(&p("src/util.ts")));
         assert!(!is_test_path(&p("README.md")));
         assert!(!is_test_path(&p("src/components/Widget.tsx")));
+        assert!(!is_test_path(&p("docs/specs/parallel-text-work-items.md")));
+        assert!(!is_test_path(&p("docs/spec/architecture.md")));
         assert!(!is_test_path(&p("backend/models.py")));
         assert!(!is_test_path(&p("cmd/server/main.go")));
         // "testing" in the name shouldn't trigger — too loose

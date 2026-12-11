@@ -21,21 +21,37 @@ try {
     await new Promise(resolve => setTimeout(resolve,200));
   }
   assert(ready,"Vite readiness timeout");
-  let executablePath;
-  for (const candidate of ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge","/usr/bin/chromium","/usr/bin/google-chrome"]) {
+  let executablePath = process.env.CODEFACTORY_CHROMIUM_PATH;
+  for (const candidate of [chromium.executablePath(),...(process.platform === "win32" ? [path.join(process.env.ProgramFiles ?? "C:/Program Files", "Google/Chrome/Application/chrome.exe"), path.join(process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)", "Microsoft/Edge/Application/msedge.exe")] : []),"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge","/usr/bin/chromium","/usr/bin/google-chrome"]) {
+    if (executablePath) break;
     try {await access(candidate); executablePath=candidate;break;} catch {}
   }
   assert(executablePath,"No installed browser found");
   browser = await chromium.launch({executablePath,headless:true,args:process.env.CI ? ["--no-sandbox"] : []});
+  const scenarios = [["model", "model"], ["model-no-reset", "model"]];
+  if (!process.argv.includes("--model-only")) scenarios.unshift(["stopped",null],["settled",null],["waiting","waiting_wake"],["running","running"]);
   for (const [theme,width] of [["light",1366],["dark",1366],["light",375],["dark",375]]) {
-    for (const [scenario,expected] of [["settled",null],["waiting","waiting_wake"],["running","running"]]) {
+    for (const [scenario,expected] of scenarios) {
       const page = await browser.newPage({viewport:{width,height:768}});
       await page.goto(`${url}?theme=${theme}&case=${scenario}`);
       await page.getByText("合成回答").waitFor();
       const box = await page.getByText("合成回答").boundingBox();
       assert(box && box.y >= 0 && box.y + box.height <= 768,"answer is not on screen, so the page proves nothing");
       const strip = page.getByTestId("thin-state");
-      if (expected) assert(await strip.getAttribute("data-thin-state") === expected,`${scenario} lost its status`);
+      if (expected === "model") {
+        const status = page.getByTestId("inline-turn-status");
+        await status.waitFor();
+        await page.locator("aside").getByText("等模型", { exact: true }).waitFor();
+        const content = await status.innerText();
+        const phrases = ["充值后自动继续", "OpenRouter 缺少可用凭据"];
+        if (scenario === "model") phrases.push("ChatGPT 订阅用量已达上限", "OpenAI 今日预算已用完", "自动尝试继续");
+        else assert(!/最早|自动尝试继续|Invalid Date/.test(content), "model notice invented a recovery time");
+        for (const phrase of phrases) assert(content.includes(phrase), `missing ${phrase}`);
+        assert(await status.getByRole("button").count() === 0, "model notice offered a recovery button");
+        assert(!/SUBSCRIPTION_QUOTA_CAP|DAILY_BUDGET_EXHAUSTED|QUOTA_EXCEEDED|CREDENTIAL_UNAVAILABLE/i.test(content), "raw failure code leaked");
+        const bounds = await status.boundingBox();
+        assert(bounds && bounds.y >= box.y + box.height && bounds.y + bounds.height <= 768, "model notice is outside the conversation viewport");
+      } else if (expected) assert(await strip.getAttribute("data-thin-state") === expected,`${scenario} lost its status`);
       else {
         await page.getByTestId("settled-turn-status").waitFor();
         assert(await strip.count() === 0,"settled turn still claims it is running");

@@ -6,6 +6,8 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { invoke } from "./tauri";
+vi.mock("./tauri", () => ({ invoke: vi.fn(async () => ({})) }));
 
 import {
   applyDispatchRequest,
@@ -46,6 +48,29 @@ function stubHandlers(): DispatchHandlers & { calls: string[] } {
     resolveApproval: record("resolveApproval") as DispatchHandlers["resolveApproval"],
   };
 }
+
+describe("PDH-1 machine-local dispatch", () => {
+  it.each([undefined, "C:/synthetic/legacy-repo"])("routes all three PM operations with legacy project %s", async (project) => {
+    const pmSend = vi.fn(async () => "receipt");
+    const pmStatus = vi.fn(async () => ({ items: [] }));
+    const pmListDecisions = vi.fn(async () => []);
+    const handlers = { ...stubHandlers(), pmSend, pmStatus, pmListDecisions };
+    const body = project === undefined ? {} : { project };
+    expect((await applyDispatchRequest(request("pm_send", { ...body, message: "Review the queue" }), handlers)).ok).toBe(true);
+    expect(pmSend.mock.calls).toEqual([[{ project, requestId: "req-1", message: "Review the queue" }]]);
+    expect((await applyDispatchRequest(request("pm_status", body), handlers)).ok).toBe(true);
+    expect(pmStatus.mock.calls).toEqual([[{ project }]]);
+    expect((await applyDispatchRequest(request("pm_list_decisions", body), handlers)).ok).toBe(true);
+    expect(pmListDecisions.mock.calls).toEqual([[{ project }]]);
+  });
+
+  it("rejects a malformed legacy project before calling the PM handler", async () => {
+    const pmSend = vi.fn(async () => "receipt");
+    const result = await applyDispatchRequest(request("pm_send", { project: 42, message: "Review the queue" }), { ...stubHandlers(), pmSend });
+    expect(result.ok).toBe(false);
+    expect(pmSend).not.toHaveBeenCalled();
+  });
+});
 
 describe("M137 release urgency", () => {
   it.each(["create_and_send", "send"])("%s forwards every supported urgency and rejects invalid values", async (operation) => {
@@ -198,6 +223,21 @@ describe("本地派单入口的前端路由", () => {
       (await applyDispatchRequest(request("status", { session_id: "s-1" }), handlers)).ok,
     ).toBe(true);
     expect(handlers.calls[handlers.calls.length - 1]).toBe("status");
+  });
+
+  it("M286 list_models 复用 Tauri 目录命令并默认 openai 端点", async () => {
+    const handlers = stubHandlers();
+    const invokeMock = vi.mocked(invoke);
+    invokeMock.mockResolvedValueOnce([{ id: "gpt-6.1-terra", pricing: { prompt: "0.5", completion: "2" } }]);
+    const outcome = await applyDispatchRequest(request("list_models"), handlers);
+    expect(outcome).toEqual({ ok: true, result: [{ id: "gpt-6.1-terra", pricing: { prompt: "0.5", completion: "2" } }] });
+    expect(invokeMock).toHaveBeenCalledWith("list_models", { endpointName: "openai" });
+    invokeMock.mockResolvedValueOnce([]);
+    const explicit = await applyDispatchRequest(request("list_models", { endpoint: "openai-secondary" }), handlers);
+    expect(explicit.ok).toBe(true);
+    expect(invokeMock).toHaveBeenLastCalledWith("list_models", { endpointName: "openai-secondary" });
+    const bad = await applyDispatchRequest(request("list_models", { endpoint: " " }), handlers);
+    expect(bad.ok).toBe(false);
   });
 
   it("交付授权缺失时请求被拒绝，且不会碰到任何界面动作（M48）", async () => {

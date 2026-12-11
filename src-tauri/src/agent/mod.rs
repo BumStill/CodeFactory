@@ -22,6 +22,10 @@ pub(crate) mod thin;
 pub(crate) mod thin_derive;
 pub(crate) mod thin_restart;
 pub(crate) mod thin_state;
+pub(crate) mod turn_view;
+#[cfg(test)]
+#[path = "../../tests/support/retired_schedule_fixture.rs"]
+pub(crate) mod retired_schedule_fixture;
 pub(crate) use execution_workspace::workspace_recovery_budget;
 pub mod daily_spend_live;
 #[cfg(test)]
@@ -166,7 +170,11 @@ enum PermissionResponse {
 enum StreamPoll<T> {
     Item(Option<T>),
     Cancelled,
+    TimedOut,
 }
+
+const MODEL_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const MODEL_CALL_TOTAL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 async fn wait_for_cancellation(cancel: Option<&Arc<AtomicBool>>) {
     loop {
@@ -184,10 +192,26 @@ async fn next_stream_item<S>(
 where
     S: Stream + Unpin,
 {
+    next_stream_item_with_timeout(stream, cancel, MODEL_STREAM_IDLE_TIMEOUT).await
+}
+
+async fn next_stream_item_with_timeout<S>(
+    stream: &mut S,
+    cancel: Option<&Arc<AtomicBool>>,
+    idle_timeout: Duration,
+) -> StreamPoll<S::Item>
+where
+    S: Stream + Unpin,
+{
     tokio::select! {
         item = stream.next() => StreamPoll::Item(item),
         _ = wait_for_cancellation(cancel), if cancel.is_some() => StreamPoll::Cancelled,
+        _ = tokio::time::sleep(idle_timeout) => StreamPoll::TimedOut,
     }
+}
+
+fn model_http_client_with_timeout(total_timeout: Duration) -> Client {
+    Client::builder().timeout(total_timeout).build().expect("build bounded model HTTP client")
 }
 
 async fn await_permission_response(
@@ -393,33 +417,13 @@ in the spec, is a hard failure of the engineering contract.\n\
 # Local governance precheck\n\
 Before pushing, deliver_changes runs local governance checks: OBJECTIVE_MANUAL_TECHNICAL_HANDOFF means system technical states must say 系统自动重试/自愈; manual actions are only for product-level user decisions. Fix reported rule violations before delivery.\n\
 \n\
-# Never leave a wait unwatched\n\
-When you would otherwise wait on something outside this turn — CI, the merge\n\
-queue, a release, a long build or test run, a deploy, a periodic status check\n\
-— put it in the background and keep going. Two tools exist for that:\n\
-`background_task_start` (wakes you with the exit code and output tail when the\n\
-command ends) and `schedule_wakeup` (wakes you after N seconds or every N\n\
-seconds, 60s–6h; `wakeup_list` / `wakeup_cancel` inspect or stop it). Use them\n\
-whenever your own judgement says the wait is long, and whenever the user asks\n\
-you to watch something (\"watch this PR and tell me when it merges\", \"check the\n\
-site every hour\", \"run that test in the background and ping me\"): those\n\
-records carry source `user_requested`, anything you chose yourself carries\n\
-`agent_decided`. When the user asked, say in your reply what you created and\n\
-how to stop it.\n\
-\n\
-After you open a delivery PR, watch its CI in the background (`gh pr checks\n\
-<n> --watch`, or a polling script with an interval of at least 180s so you do\n\
-not burn the GitHub API budget). `deliver_changes` itself never waits on CI: it\n\
-returns `waiting` with the PR number, so this background watch is what keeps\n\
-the wait alive. When you are woken: failures -> fix and push;\n\
-a trust-root-only self-modification -> say you are waiting for the orchestrator\n\
-to lift the gate; all green -> apply `merge-queue: armed`.\n\
-\n\
-Before you end a turn while something outside is still in flight (CI, merge\n\
-queue, release), there must already be a background task or a scheduled\n\
-wakeup that will call you back; if there is none, create one first. This rule\n\
-governs your own next step only: act on it silently, in plain operational\n\
-language, and never show internal gate vocabulary to the user.";
+# Keep waits in the current turn\n\
+Use `background_task_start` for a bounded command with visible progress and a\n\
+result in this turn. After opening a PR, use `deliver_changes` or `gh pr checks`\n\
+with at least 180 seconds between polls. Fix failures in this turn; green checks\n\
+can enter `merge-queue: armed` if authorized. At the deadline report the last\n\
+confirmed state and the next responsible party; never promise a later turn.\n\
+Use `agent_decided` for your own commands and `user_requested` for user requests.";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SYSTEM_PROMPT_AUTONOMOUS — used by subagents executing approved tasks.
@@ -506,28 +510,13 @@ prose without verification is wasted tokens. Verify, then summarize.\n\
 # Local governance precheck\n\
 Before pushing, deliver_changes runs local governance checks: OBJECTIVE_MANUAL_TECHNICAL_HANDOFF means system technical states must say 系统自动重试/自愈; manual actions are only for product-level user decisions. Fix reported rule violations before delivery.\n\
 \n\
-# Never leave a wait unwatched\n\
-Waits happen inside a delivered task too: CI, the merge queue, a release, a\n\
-long build or test run, a deploy, a periodic status check. Put them in the\n\
-background instead of blocking: `background_task_start` wakes you with the\n\
-exit code and output tail when the command ends; `schedule_wakeup` wakes you\n\
-after N seconds or every N seconds (60s–6h), and `wakeup_list` /\n\
-`wakeup_cancel` inspect or stop it. Both survive an app restart, and every\n\
-record carries its source: `agent_decided` when you chose it, `user_requested`\n\
-when the user asked.\n\
-\n\
-After you open a delivery PR, watch its CI in the background (`gh pr checks\n\
-<n> --watch`, or polling with an interval of at least 180s to protect the\n\
-GitHub API budget). `deliver_changes` itself never waits on CI: it returns\n\
-`waiting` with the PR number, so this background watch is what keeps the wait\n\
-alive. When woken: failures -> fix and push; trust-root-only\n\
-self-modification -> report that you are waiting for the orchestrator; all\n\
-green -> apply `merge-queue: armed`.\n\
-\n\
-Before you end this run while something outside is still in flight, a\n\
-background task or scheduled wakeup must already be in place to call you\n\
-back. Create one first if there is none, and keep it in operational language\n\
-only.";
+# Keep waits in the current turn\n\
+Use `background_task_start` for a bounded command with visible progress and a\n\
+result in this turn. After opening a PR, use `deliver_changes` or `gh pr checks`\n\
+with at least 180 seconds between polls. Fix failures in this turn; green checks\n\
+can enter `merge-queue: armed` if authorized. At the deadline report the last\n\
+confirmed state and the next responsible party; never promise a later turn.\n\
+Use `agent_decided` for your own commands and `user_requested` for user requests.";
 
 // ─────────────────────────────────────────────────────────────────────────────
 // SYSTEM_PROMPT_EXECUTE — one chat turn when the user wants action now:
@@ -588,29 +577,13 @@ implement, change, publish, deploy, or otherwise act now. Carry it out NOW.\n\
 # Local governance precheck\n\
 Before pushing, deliver_changes runs local governance checks: OBJECTIVE_MANUAL_TECHNICAL_HANDOFF means system technical states must say 系统自动重试/自愈; manual actions are only for product-level user decisions. Fix reported rule violations before delivery.\n\
 \n\
-# Never leave a wait unwatched\n\
-Waits beyond this turn — CI, the merge queue, a release, a long build, a long\n\
-test run, a deploy, a periodic status check — belong in the background, not in\n\
-a spin. `background_task_start` wakes you with the exit code and output tail\n\
-when the command ends; `schedule_wakeup` wakes you after N seconds or every N\n\
-seconds (60s–6h), with `wakeup_list` / `wakeup_cancel` to inspect or stop it.\n\
-Use them on your own judgement, and whenever the user asks you to watch\n\
-something: those records carry source `user_requested`, anything you chose\n\
-yourself carries `agent_decided`, and your reply says what you created and how\n\
-to stop it.\n\
-\n\
-After you open a delivery PR, watch its CI in the background (`gh pr checks\n\
-<n> --watch`, or polling with an interval of at least 180s for the GitHub API\n\
-budget). `deliver_changes` itself never waits on CI: it returns `waiting` with\n\
-the PR number, so this background watch is what keeps the wait alive. When\n\
-woken: failures -> fix and push; trust-root-only\n\
-self-modification -> state that you are waiting for the orchestrator; all\n\
-green -> apply `merge-queue: armed`.\n\
-\n\
-Before you end this turn while something outside is still in flight, a\n\
-background task or scheduled wakeup must already be in place to call you back.\n\
-Create one first if there is none — silently, in operational language, without\n\
-internal gate vocabulary.";
+# Keep waits in the current turn\n\
+Use `background_task_start` for a bounded command with visible progress and a\n\
+result in this turn. After opening a PR, use `deliver_changes` or `gh pr checks`\n\
+with at least 180 seconds between polls. Fix failures in this turn; green checks\n\
+can enter `merge-queue: armed` if authorized. At the deadline report the last\n\
+confirmed state and the next responsible party; never promise a later turn.\n\
+Use `agent_decided` for your own commands and `user_requested` for user requests.";
 
 const STRUCTURED_EXECUTION_ROUTE_PROMPT: &str = "\
 \n\n# Structured execution route\n\
@@ -1000,7 +973,7 @@ impl AgentLoop {
             api_style,
             route_state,
             cwd,
-            http: Client::new(),
+            http: model_http_client_with_timeout(MODEL_CALL_TOTAL_TIMEOUT),
             settings,
             pending_permissions,
             mcp_manager,
@@ -1088,7 +1061,7 @@ impl AgentLoop {
             api_style,
             route_state,
             cwd,
-            http: Client::new(),
+            http: model_http_client_with_timeout(MODEL_CALL_TOTAL_TIMEOUT),
             settings,
             pending_permissions,
             mcp_manager,
@@ -1255,9 +1228,21 @@ impl AgentLoop {
             .find(|message| message.role == "user" && message.completion_state.is_none())
             .map(|message| message.id.clone());
         self.events.bind_root_turn(root_turn_id.as_deref());
-        let mut tool_defs = tools::all_definitions();
-        // Append MCP tools as additional tool definitions
-        let mcp_tools = self.mcp_manager.list_all_tools().await;
+        let mut tool_defs = tools::definitions_for_session(&self.db, &self.session_id, false)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, session_id = %self.session_id, "session tool visibility lookup failed closed for PM tools");
+                tools::all_definitions()
+                    .into_iter()
+                    .filter(|definition| !definition.function.name.starts_with("pm_"))
+                    .collect()
+            });
+        let router = crate::commands::pm_runtime::is_local_router(&self.db, &self.session_id).await.unwrap_or(true);
+        if router {
+            tool_defs.retain(|definition| crate::commands::pm_runtime::router_tool_allowed(&definition.function.name));
+        }
+        // Never let a Router execute an MCP tool, even when its name collides with a native read tool.
+        let mcp_tools = if router { Vec::new() } else { self.mcp_manager.list_all_tools().await };
         for mcp_tool in &mcp_tools {
             tool_defs.push(mcp_tool_to_definition(mcp_tool));
         }
@@ -1271,7 +1256,7 @@ impl AgentLoop {
         ) {
             tool_defs.retain(|definition| definition.function.name != "delegate_tasks");
         }
-        let supports_plan = supports_structured_plan(self.app.is_some(), self.anonymous);
+        let supports_plan = !router && supports_structured_plan(self.app.is_some(), self.anonymous);
         if !supports_plan {
             tool_defs.retain(|definition| definition.function.name != "update_plan");
         }
@@ -1329,23 +1314,22 @@ impl AgentLoop {
             }
         }
         first_request_latency::record("skills_memory", skills_memory_started);
-        let mut system_prompt = context_budget::assemble(
-            base_system_prompt(self.mode, &self.cwd),
-            blocks,
-            SYSTEM_PROMPT_BUDGET,
-        );
+        let base = if router { ROUTER_SYSTEM_PROMPT.to_string() } else { base_system_prompt(self.mode, &self.cwd) };
+        let mut system_prompt = context_budget::assemble(base, blocks, SYSTEM_PROMPT_BUDGET);
         first_request_latency::record("context_assembly", context_started);
         if supports_plan {
             system_prompt.push_str(STRUCTURED_EXECUTION_ROUTE_PROMPT);
         }
         // Model-aware reinforcement for post-approval Execute turns (no-op for
         // high-compliance models and all non-Execute turns).
-        system_prompt.push_str(compliance_booster(self.mode, &self.model_id));
+        if !router {
+            system_prompt.push_str(compliance_booster(self.mode, &self.model_id));
+        }
         // Delivery-chain readiness: surface a broken chain (e.g. missing
         // GitHub token) in the model's FIRST reply instead of letting it be
         // discovered when deliver_changes blocks after the work is done.
         let delivery_started = std::time::Instant::now();
-        {
+        if !router {
             let settings = self.settings.read().await;
             if let Some(note) = delivery::delivery_readiness_note(&self.cwd, &settings) {
                 system_prompt.push_str(&note);
@@ -1620,7 +1604,15 @@ impl AgentLoop {
         // `Done` only settles the transport turn. The caller must feed this
         // typed outcome into the Objective control plane before it may project
         // a business completion or a durable system-owned continuation.
-        Ok(codefactory_agent_loop::run::run_agent_loop(inputs, config, svc).await?)
+        // M286/M298 Windows: the unattended worker starts on a 1 MiB main
+        // thread. Heap-allocate the entire shared loop future at the desktop
+        // adapter boundary; boxing only its nested provider call is too late,
+        // because constructing this outer future already embeds the routed
+        // retry state machine and can overflow before phase one is observable.
+        Ok(Box::pin(codefactory_agent_loop::run::run_agent_loop(
+            inputs, config, svc,
+        ))
+        .await?)
     }
 
     /// OpenAI/ChatGPT: compress history, recover transient overloads, expandable window.
@@ -2856,6 +2848,15 @@ fn render_system_prompt_at(
 /// Fixed agent contract plus the exact project root for this session. Keeping
 /// cwd in the non-evictable base prevents the model from guessing container
 /// conventions such as `/workspace` before its first tool call.
+const ROUTER_SYSTEM_PROMPT: &str = "你是这台电脑唯一的项目数字人。只读查证、分诊、安排工作、验收和汇报；不写文件、不改仓库、不交付，也不开通用子任务。要改东西请先立工作项，交给工作会话。\n\
+回复写法：\n\
+1. 先说结论：第一句说明好了没、要不要你管。\n\
+2. 一般 1–3 句；再多就把细节收进「看细节」。\n\
+3. 用人话，不露内部术语。\n\
+4. 一次只问一件事，说明选择的后果。\n\
+5. 不需要人操作时，明说「不用你做什么」。\n\
+6. 原因、证据和时间线都收进「看细节」。";
+
 fn base_system_prompt(mode: AgentMode, cwd: &Path) -> String {
     format!(
         "{}\n\n{}\n\n{}\n\n{SELF_RECOVERY_CONTRACT}\n# Repository-Owned Intent\n\
@@ -3166,19 +3167,51 @@ fn decide_permission(
     PermissionDecision::Ask
 }
 
-/// Simple glob matcher: supports `*` (any chars) and exact prefix matching like `bash(git *)`.
+/// Simple glob matcher: supports `*` as any sequence anywhere in the pattern,
+/// including configured command rules such as `bash(git stash*)`.
 fn glob_match(pattern: &str, input: &str) -> bool {
-    if pattern == input {
+    if pattern == "*" {
         return true;
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return input.starts_with(prefix);
+    let mut parts = pattern.split('*').peekable();
+    let mut rest = input;
+    let mut first = true;
+    while let Some(part) = parts.next() {
+        if part.is_empty() {
+            first = false;
+            continue;
+        }
+        if first && !pattern.starts_with('*') {
+            let Some(stripped) = rest.strip_prefix(part) else {
+                return false;
+            };
+            rest = stripped;
+        } else if let Some(index) = rest.find(part) {
+            rest = &rest[index + part.len()..];
+        } else {
+            return false;
+        }
+        first = false;
+        if parts.peek().is_none() && !pattern.ends_with('*') && !rest.is_empty() {
+            return false;
+        }
     }
-    false
+    pattern.ends_with('*') || rest.is_empty()
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_glob_matches_wildcards_inside_tool_parentheses() {
+        assert!(glob_match(
+            "bash(git stash*)",
+            "bash(git stash push -- a.txt)"
+        ));
+        assert!(glob_match("bash(*stash*)", "bash(git stash list)"));
+        assert!(!glob_match("bash(git stash*)", "bash(git status)"));
+        assert!(!glob_match("bash(git stash*)", "edit_file(git stash push)"));
+    }
+
     fn durable_context_authorization(
         objective: &super::objective::ObjectiveSnapshot,
         permit: &codefactory_agent_loop::tool::MutationPermit,
@@ -3673,6 +3706,41 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn m287_pending_stream_hits_the_idle_deadline() {
+        let mut stream = futures_util::stream::pending::<u8>();
+        assert!(matches!(
+            next_stream_item_with_timeout(&mut stream, None, Duration::from_millis(5)).await,
+            StreamPoll::TimedOut
+        ));
+    }
+
+    #[tokio::test]
+    async fn m287_model_http_client_has_a_total_deadline() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind hanging fixture");
+        let url = format!("http://{}", listener.local_addr().expect("fixture addr"));
+        let fixture = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept fixture request");
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request);
+            std::thread::sleep(Duration::from_millis(100));
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            );
+        });
+
+        let error = model_http_client_with_timeout(Duration::from_millis(10))
+            .get(url)
+            .send()
+            .await
+            .expect_err("hanging model request must hit the total deadline");
+        assert!(error.is_timeout(), "expected reqwest timeout, got {error:#}");
+        fixture.join().expect("fixture thread");
+    }
+
     #[test]
     fn cancellation_selects_only_the_unstarted_tool_suffix() {
         let cancel = Arc::new(AtomicBool::new(true));
@@ -3861,14 +3929,12 @@ mod tests {
     fn chatgpt_responses_payload_contains_bytes_from_a_local_image_attachment() {
         let dir = tempfile::tempdir().unwrap();
         let image_path = dir.path().join("screen.png");
-        let png_bytes = [
-            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78,
-            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-        ];
-        std::fs::write(&image_path, png_bytes).unwrap();
+        use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+        let mut png_bytes = Vec::new();
+        PngEncoder::new(&mut png_bytes)
+            .write_image(&[0, 0, 0, 0], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+        std::fs::write(&image_path, &png_bytes).unwrap();
         let markdown = format!(
             "识别这张图：\n![screen](file://{})\n只回答图中内容",
             image_path.display()
@@ -4831,10 +4897,8 @@ mod tests {
             ("autonomous", SYSTEM_PROMPT_AUTONOMOUS),
         ] {
             for anchor in [
-                "Never leave a wait unwatched",
+                "Keep waits in the current turn",
                 "background_task_start",
-                "schedule_wakeup",
-                "wakeup_cancel",
                 "gh pr checks",
                 "merge-queue: armed",
                 "agent_decided",
@@ -4850,8 +4914,6 @@ mod tests {
         let template = include_str!("../../../docs/agent-task-template.md");
         for anchor in [
             "background_task_start",
-            "schedule_wakeup",
-            "wakeup_cancel",
             "gh pr checks",
             "merge-queue: armed",
             "agent_decided",

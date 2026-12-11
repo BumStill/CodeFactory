@@ -384,7 +384,7 @@ pub async fn collect_evidence_pack(
                 if parts.len() == 5 {
                     git_commits_out.push(serde_json::json!({
                         "hash": parts[0],
-                        "short_hash": &parts[0][..7.min(parts[0].len())],
+                        "short_hash": parts[0].chars().take(7).collect::<String>(),
                         "message": parts[1],
                         "author": parts[2],
                         "email": parts[3],

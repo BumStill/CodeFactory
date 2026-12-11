@@ -26,6 +26,7 @@
 //! Matching convention: CJK cues are matched as substrings (no word
 //! boundaries in Chinese); English cues are matched as whole tokens so
 //! "go" doesn't fire on "google" and "approve" doesn't fire on "disapprove".
+#![deny(clippy::string_slice)]
 
 use super::{AgentMode, TurnCapability};
 
@@ -513,7 +514,9 @@ fn is_cjk_ideograph(ch: char) -> bool {
 /// Does the forbidden verb end here, or does the next character make it the
 /// first syllable of a longer word (`改写`, `改名`, `执行顺序`)?
 fn action_ends_word(text: &str, end: usize) -> bool {
-    let after = &text[end..];
+    let Some(after) = text.get(end..) else {
+        return false;
+    };
     let Some(next) = after.chars().next() else {
         return true; // message ends on the verb: `先别修改`
     };
@@ -529,18 +532,15 @@ fn action_ends_word(text: &str, end: usize) -> bool {
 /// must be a complete word, and the cue must not itself be revoked ("别只审视
 /// 了，继续做" revokes the restraint instead of imposing it).
 fn read_only_cue_offset(text: &str, cue: &str, action: &str) -> Option<usize> {
-    let mut from = 0;
-    while let Some(offset) = text[from..].find(cue) {
-        let start = from + offset;
+    for (start, _) in text.match_indices(cue) {
         let end = start + cue.len();
-        let before = text[..start].trim_end();
+        let before = text.get(..start)?.trim_end();
         let revoked = CUE_REVOCATIONS
             .iter()
             .any(|revocation| before.ends_with(revocation));
         if !revoked && (action.is_empty() || action_ends_word(text, end)) {
             return Some(start);
         }
-        from = end;
     }
     None
 }
@@ -553,26 +553,21 @@ fn read_only_cue_offset(text: &str, cue: &str, action: &str) -> Option<usize> {
 /// (「只分析，不要提交代码」 stays review-only).
 fn has_write_intent(text: &str) -> bool {
     WRITE_INTENT_VERBS.iter().any(|verb| {
-        let mut from = 0;
-        while let Some(offset) = text[from..].find(verb) {
-            let start = from + offset;
-            let before = &text[..start];
-            let negated = NEGATION_PREFIXES.iter().any(|negation| {
-                before.len() >= negation.len()
-                    && before[before.len() - negation.len()..].ends_with(negation)
-            });
+        text.match_indices(verb).any(|(start, _)| {
+            let Some(before) = text.get(..start) else {
+                return false;
+            };
+            let negated = NEGATION_PREFIXES
+                .iter()
+                .any(|negation| before.ends_with(negation));
             // `实现` doubles as a noun after 的/个/该/此 (`当前分支的实现`).
             let nominal = *verb == "实现"
                 && before
                     .chars()
                     .next_back()
                     .is_some_and(|ch| matches!(ch, '的' | '个' | '该' | '此' | '一'));
-            if !negated && !nominal {
-                return true;
-            }
-            from = start + verb.len();
-        }
-        false
+            !negated && !nominal
+        })
     })
 }
 
@@ -598,7 +593,7 @@ fn instruction_paragraph(message: &str) -> &str {
         }
         end += line.len();
     }
-    message[..end].trim()
+    message.get(..end).unwrap_or_default().trim()
 }
 
 /// The text the read-only scan reads: first instruction paragraph, lowercased,
@@ -617,27 +612,18 @@ fn read_only_scan_text(user_msg: &str) -> String {
 
 /// The clause a cue matched, for the refusal text (R4): the user must be able
 /// to see which of their own words locked the turn.
-fn clause_around(text: &str, offset: usize) -> String {
+fn clause_around(text: &str, offset: usize) -> Option<String> {
     const BREAKS: &[char] = &['。', '；', ';', '，', ',', '\n'];
-    let start = text[..offset]
+    let start = text.get(..offset)?
         .char_indices()
         .rev()
         .find(|(_, ch)| BREAKS.contains(ch))
-        .map(|(index, ch)| index + ch.len_utf8())
-        .unwrap_or(0);
-    let end = text[offset..]
-        .char_indices()
-        .find(|(_, ch)| BREAKS.contains(ch))
-        .map(|(index, _)| offset + index)
-        .unwrap_or(text.len());
-    let clause = text[start..end].trim();
+        .map_or(0, |(index, ch)| index + ch.len_utf8());
+    let end = text.get(offset..)?
+        .find(BREAKS)
+        .map_or(text.len(), |index| offset + index);
     // Keep it quotable: a long clause would drown the denial.
-    let capped: String = clause.chars().take(48).collect();
-    if capped.is_empty() {
-        clause.to_string()
-    } else {
-        capped
-    }
+    Some(text.get(start..end)?.trim().chars().take(48).collect())
 }
 
 /// The read-only directive this message actually enforces, if any.
@@ -650,7 +636,8 @@ pub fn read_only_trigger(user_msg: &str) -> Option<String> {
     if has_write_intent(&text) {
         return None;
     }
-    Some(clause_around(&text, offset))
+    // A formatting failure must never turn a matched restraint into permission.
+    Some(clause_around(&text, offset).unwrap_or_default())
 }
 
 /// Wording only: where the first read-only cue with a complete action word sits.
@@ -723,16 +710,13 @@ fn declared_ceiling_word(lowercased: &str) -> Option<&'static str> {
     ];
     let mut widest: Option<&'static str> = None;
     for (index, _) in lowercased.match_indices("ceiling") {
-        let rest = lowercased[index + "ceiling".len()..].trim_start_matches(|c: char| {
+        let rest = lowercased.get(index + "ceiling".len()..)?.trim_start_matches(|c: char| {
             c.is_whitespace() || matches!(c, ':' | '：' | '=' | '(' | '（')
         });
         let Some((_, label)) = WORDS.iter().find(|(word, _)| {
-            rest.starts_with(word)
-                && rest[word.len()..]
-                    .chars()
-                    .next()
-                    .map(|next| !next.is_alphanumeric())
-                    .unwrap_or(true)
+            rest.strip_prefix(word).is_some_and(|tail| {
+                tail.chars().next().is_none_or(|next| !next.is_alphanumeric())
+            })
         }) else {
             continue;
         };
@@ -1446,6 +1430,43 @@ pub fn decide_chat_mode(prev_assistant: Option<&str>, user_msg: &str) -> AgentMo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn m323_mixed_dispatch_message_preserves_write_intent() {
+        // Preserve the incident's wording shape and byte alignment, not the
+        // original private dispatch. The old six-byte lookback lands inside `，`.
+        let header = "only review; 不要修改 `src/a.rs`，不提交。Inspect `src/a.rs` ";
+        let message = format!("{header}{}，then 修复 `src/a.rs`。", "a".repeat(297 - header.len()));
+        assert!(has_write_intent(&message));
+        let scanned = read_only_scan_text(&message);
+        assert!(read_only_wording_offset(&scanned).is_some());
+        assert!(has_write_intent(&scanned));
+        assert_eq!(read_only_trigger(&message), None);
+    }
+
+    #[test]
+    fn m323_mixed_unicode_write_intent_matches_generated_directives() {
+        // Reproducible random prefixes and suffixes that cannot add an intent
+        // or a negation. Vary byte alignment, including four-byte scalars.
+        let noise = ["中", "文", "，", "a", "bc", "🚀", "e\u{301}", "`src/a.rs`", " "];
+        let mut state = 0x323_u64;
+        let mut next = |limit: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as usize
+        };
+        for case in 0..2048 {
+            let prefix: String = (0..next(16)).map(|_| noise[next(noise.len())]).collect();
+            let suffix: String = (0..next(16)).map(|_| noise[next(noise.len())]).collect();
+            let verb = WRITE_INTENT_VERBS[next(WRITE_INTENT_VERBS.len())];
+            let negation = NEGATION_PREFIXES[next(NEGATION_PREFIXES.len())];
+            let message = format!("{prefix}{negation}{verb}{suffix}");
+            assert!(!has_write_intent(&message), "case {case}: {message:?}");
+            let message = format!("{message}；then `{verb}`{suffix}");
+            assert!(has_write_intent(&message), "case {case}: {message:?}");
+        }
+    }
 
     #[test]
     fn m175_authorized_inline_template_cannot_remove_write_authority() {
@@ -2361,39 +2382,24 @@ pub(crate) async fn load_delivery_receipt(
     if persisted == 0 {
         return Ok(None);
     }
-    super::background_tasks::ensure_wake_schema(db).await?;
-    let next_at: Option<i64> = sqlx::query_scalar(
-        "SELECT next_at FROM wakeup_schedules WHERE id=? AND session_id=? AND root_turn_id=? AND status='pending'",
-    )
-    .bind(format!("model-availability-{session}"))
-    .bind(session)
-    .bind(root)
-    .fetch_optional(db)
-    .await?;
     let turn_exists: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM chat_turn_state WHERE root_turn_id=? AND session_id=?")
             .bind(root)
             .bind(session)
             .fetch_one(db)
             .await?;
-    if next_at.is_none() {
-        if turn_exists == 0 { return Ok(None); }
-        let started: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE root_turn_id=? AND session_id=? AND status='active' AND created_process_instance=?")
-            .bind(root).bind(session).bind(crate::agent::objective::current_process_instance()).fetch_one(db).await?;
-        let answered: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages answer JOIN messages user ON user.id=? WHERE answer.session_id=user.session_id AND answer.role='assistant' AND answer.created_at>=user.created_at")
-            .bind(root).fetch_one(db).await?;
-        if started == 0 && answered == 0 { return Ok(None); }
-    }
+    if turn_exists == 0 { return Ok(None); }
+    let started: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE root_turn_id=? AND session_id=? AND status='active' AND created_process_instance=?")
+        .bind(root).bind(session).bind(crate::agent::objective::current_process_instance()).fetch_one(db).await?;
+    let answered: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages answer JOIN messages user ON user.id=? WHERE answer.session_id=user.session_id AND answer.role='assistant' AND answer.created_at>=user.created_at")
+        .bind(root).fetch_one(db).await?;
+    if started == 0 && answered == 0 { return Ok(None); }
     Ok(Some(DurableDispatchReceipt {
         session_id: session.into(),
         root_turn_id: root.into(),
-        status: if next_at.is_some() {
-            "queued_waiting_model"
-        } else {
-            "started"
-        },
-        next_at,
-        turn_exists: turn_exists > 0,
+        status: "started",
+        next_at: None,
+        turn_exists: true,
     }))
 }
 
@@ -2421,34 +2427,15 @@ mod m200_receipt_tests {
     }
 
     #[tokio::test]
-    async fn m200_receipt_requires_the_exact_persisted_row_and_reports_a_pending_model_wake() {
-        let db = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        super::super::background_tasks::ensure_wake_schema(&db)
-            .await
-            .unwrap();
-        sqlx::raw_sql(
-            "CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL);
-            CREATE TABLE chat_turn_state (root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
-            INSERT INTO messages VALUES ('root-1','synthetic','user','synthetic task');
-            INSERT INTO chat_turn_state VALUES ('root-1','synthetic');
-            INSERT INTO wakeup_schedules (id,session_id,root_turn_id,prompt,source,next_at,status,created_at)
-              VALUES ('model-availability-synthetic','synthetic','root-1','retry','model_availability',2000000000,'pending',1);",
-        )
-        .execute(&db)
-        .await
-        .unwrap();
-        let receipt = load_delivery_receipt(&db, "synthetic", "root-1", "synthetic task")
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (receipt.status, receipt.next_at, receipt.turn_exists),
-            ("queued_waiting_model", Some(2000000000), true)
-        );
+    async fn legacy_model_schedule_does_not_count_as_dispatch_receipt() {
+        let db = crate::storage::db::connect_startup("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('synthetic','Fixture','/synthetic','fixture',1,1);
+            INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('root-1','synthetic','user','synthetic task',2);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('root-1','synthetic','running','running',2,2);")
+            .execute(&db).await.unwrap();
+        crate::agent::retired_schedule_fixture::legacy_wake_query!("{legacy_wake_row}(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) VALUES ('model-availability-synthetic','synthetic','root-1','retry','agent_decided',2000000000,'pending',1)")
+            .execute(&db).await.unwrap();
+        assert!(load_delivery_receipt(&db, "synthetic", "root-1", "synthetic task").await.unwrap().is_none());
         assert!(load_delivery_receipt(&db, "synthetic", "root-1", "different task")
             .await
             .unwrap()

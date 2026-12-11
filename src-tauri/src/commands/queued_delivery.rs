@@ -47,6 +47,7 @@ pub struct QueuedDispatchMessage {
     pub id: String,
     pub session_id: String,
     pub content: String,
+    pub client_message_id: String,
     pub root_turn_id: String,
     pub status: String,
     pub attempts: i64,
@@ -77,6 +78,23 @@ pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
     )
     .execute(db)
     .await?;
+    let _ = sqlx::query(
+        "ALTER TABLE queued_dispatch_messages ADD COLUMN client_message_id TEXT",
+    )
+    .execute(db)
+    .await;
+    sqlx::query(
+        "UPDATE queued_dispatch_messages SET client_message_id=root_turn_id \
+         WHERE client_message_id IS NULL OR client_message_id=''",
+    )
+    .execute(db)
+    .await?;
+    sqlx::raw_sql(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_queued_dispatch_client_message
+            ON queued_dispatch_messages(session_id, client_message_id);",
+    )
+    .execute(db)
+    .await?;
     Ok(())
 }
 
@@ -85,6 +103,7 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow, position: Option<i64>) -> Queue
         id: row.get("id"),
         session_id: row.get("session_id"),
         content: row.get("content"),
+        client_message_id: row.get("client_message_id"),
         root_turn_id: row.get("root_turn_id"),
         status: row.get("status"),
         attempts: row.get("attempts"),
@@ -104,19 +123,41 @@ pub async fn enqueue(
     db: &SqlitePool,
     session_id: &str,
     content: &str,
+    client_message_id: &str,
     root_turn_id: Option<&str>,
 ) -> Result<QueuedDispatchMessage, AppError> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return Err(AppError::Other("queued message cannot be empty".into()));
     }
+    if client_message_id.trim().is_empty() {
+        return Err(AppError::Other("queued client message id cannot be empty".into()));
+    }
     ensure_schema(db).await?;
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    if let Some(row) = sqlx::query(
+        "SELECT * FROM queued_dispatch_messages WHERE session_id=? AND client_message_id=?",
+    )
+    .bind(session_id)
+    .bind(client_message_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    {
+        let existing = row_to_message(&row, None);
+        // Internal event producers can replay a stable key with regenerated
+        // text; keep the first receipt. An explicit root binds exact input.
+        if root_turn_id.is_some_and(|root| root != existing.root_turn_id || existing.content != trimmed) {
+            return Err(AppError::Other("queued message identity/content mismatch".into()));
+        }
+        tx.commit().await?;
+        return Ok(existing);
+    }
     let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM queued_dispatch_messages \
          WHERE session_id=? AND status IN ('queued','delivering')",
     )
     .bind(session_id)
-    .fetch_one(db)
+    .fetch_one(&mut *tx)
     .await?;
     if pending >= QUEUED_DISPATCH_MAX {
         return Err(AppError::Other(QUEUE_FULL.to_string()));
@@ -128,21 +169,24 @@ pub async fn enqueue(
     let at = now_ms();
     sqlx::query(
         "INSERT INTO queued_dispatch_messages \
-         (id, session_id, content, root_turn_id, status, attempts, created_at, updated_at) \
-         VALUES (?, ?, ?, ?, 'queued', 0, ?, ?)",
+         (id, session_id, content, client_message_id, root_turn_id, status, attempts, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'queued', 0, ?, ?)",
     )
     .bind(&id)
     .bind(session_id)
     .bind(trimmed)
+    .bind(client_message_id)
     .bind(&root_turn_id)
     .bind(at)
     .bind(at)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     Ok(QueuedDispatchMessage {
         id,
         session_id: session_id.to_string(),
         content: trimmed.to_string(),
+        client_message_id: client_message_id.to_string(),
         root_turn_id,
         status: "queued".into(),
         attempts: 0,
@@ -161,7 +205,7 @@ pub async fn pending(
     ensure_schema(db).await?;
     let rows = sqlx::query(
         "SELECT * FROM queued_dispatch_messages \
-         WHERE session_id=? AND status IN ('queued','delivering') ORDER BY created_at, id",
+         WHERE session_id=? AND status IN ('queued','delivering') ORDER BY created_at, rowid",
     )
     .bind(session_id)
     .fetch_all(db)
@@ -180,6 +224,21 @@ pub async fn claim_next(
     db: &SqlitePool,
     session_id: &str,
 ) -> Result<Option<QueuedDispatchMessage>, AppError> {
+    claim_next_inner(db, session_id, false).await
+}
+
+pub(crate) async fn claim_next_background(
+    db: &SqlitePool,
+    session_id: &str,
+) -> Result<Option<QueuedDispatchMessage>, AppError> {
+    claim_next_inner(db, session_id, true).await
+}
+
+async fn claim_next_inner(
+    db: &SqlitePool,
+    session_id: &str,
+    exclusive: bool,
+) -> Result<Option<QueuedDispatchMessage>, AppError> {
     ensure_schema(db).await?;
     let at = now_ms();
     sqlx::query(
@@ -194,7 +253,7 @@ pub async fn claim_next(
 
     let row = sqlx::query(
         "SELECT * FROM queued_dispatch_messages \
-         WHERE session_id=? AND status='queued' ORDER BY created_at, id LIMIT 1",
+         WHERE session_id=? AND status='queued' ORDER BY created_at, rowid LIMIT 1",
     )
     .bind(session_id)
     .fetch_optional(db)
@@ -203,10 +262,13 @@ pub async fn claim_next(
     let id: String = row.get("id");
     let claimed = sqlx::query(
         "UPDATE queued_dispatch_messages \
-         SET status='delivering', attempts=attempts+1, updated_at=? WHERE id=? AND status='queued'",
+         SET status='delivering', attempts=attempts+1, updated_at=? WHERE id=? AND status='queued'\
+         AND (NOT ? OR NOT EXISTS (SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND status='delivering'))",
     )
     .bind(at)
     .bind(&id)
+    .bind(exclusive)
+    .bind(session_id)
     .execute(db)
     .await?;
     if claimed.rows_affected() != 1 {
@@ -305,10 +367,12 @@ pub async fn status_of(
         let created_at: i64 = row.get("created_at");
         let ahead: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM queued_dispatch_messages \
-             WHERE session_id=? AND status IN ('queued','delivering') AND created_at<?",
+             WHERE session_id=? AND status IN ('queued','delivering')
+               AND (created_at, rowid) < (?, (SELECT rowid FROM queued_dispatch_messages WHERE id=?))",
         )
         .bind(session_id)
         .bind(created_at)
+        .bind(id)
         .fetch_one(db)
         .await?;
         Some(ahead + 1)
@@ -356,17 +420,31 @@ pub async fn has_fresh_pending(
     fresh > 0
 }
 
+pub(crate) async fn restore_interrupted_claims(db: &SqlitePool) -> Result<(), AppError> {
+    ensure_schema(db).await?;
+    sqlx::query("UPDATE queued_dispatch_messages SET status='queued' WHERE status='delivering'")
+        .execute(db).await?;
+    Ok(())
+}
+
+pub(crate) async fn release_claim(db: &SqlitePool, row: &QueuedDispatchMessage) -> Result<(), AppError> {
+    sqlx::query("UPDATE queued_dispatch_messages SET status='queued' WHERE id=? AND status='delivering' AND attempts=?")
+        .bind(&row.id).bind(row.attempts).execute(db).await?;
+    Ok(())
+}
+
 pub const QUEUE_FULL: &str = "queue is full";
 
 #[command]
 pub async fn enqueue_queued_dispatch_message(
     session_id: String,
     content: String,
+    client_message_id: String,
     root_turn_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<QueuedDispatchMessage, AppError> {
     let db = state.db.read().await.clone();
-    enqueue(&db, &session_id, &content, root_turn_id.as_deref()).await
+    enqueue(&db, &session_id, &content, &client_message_id, root_turn_id.as_deref()).await
 }
 
 #[command]
@@ -376,6 +454,35 @@ pub async fn list_queued_dispatch_messages(
 ) -> Result<Vec<QueuedDispatchMessage>, AppError> {
     let db = state.db.read().await.clone();
     pending(&db, &session_id).await
+}
+
+pub async fn history(
+    db: &SqlitePool,
+    session_id: Option<&str>,
+) -> Result<Vec<QueuedDispatchMessage>, AppError> {
+    ensure_schema(db).await?;
+    let rows = if let Some(session_id) = session_id {
+        sqlx::query(
+            "SELECT * FROM queued_dispatch_messages WHERE session_id=? ORDER BY created_at, rowid",
+        )
+        .bind(session_id)
+        .fetch_all(db)
+        .await?
+    } else {
+        sqlx::query("SELECT * FROM queued_dispatch_messages ORDER BY created_at, rowid")
+            .fetch_all(db)
+            .await?
+    };
+    Ok(rows.iter().map(|row| row_to_message(row, None)).collect())
+}
+
+#[command]
+pub async fn list_queued_dispatch_message_history(
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Vec<QueuedDispatchMessage>, AppError> {
+    let db = state.db.read().await.clone();
+    history(&db, session_id.as_deref()).await
 }
 
 #[command]
@@ -394,7 +501,13 @@ pub async fn mark_queued_dispatch_message_delivered(
     state: State<'_, AppState>,
 ) -> Result<QueuedDispatchMessage, AppError> {
     let db = state.db.read().await.clone();
-    mark_delivered(&db, &session_id, &id).await
+    let row = status_of(&db, &session_id, &id).await?
+        .ok_or_else(|| AppError::Other(format!("queued message {id} does not exist")))?;
+    if row.status != "delivered" {
+        release_claim(&db, &row).await?;
+        return Err(AppError::Other("queued message has no committed turn; retrying delivery".into()));
+    }
+    Ok(row)
 }
 
 #[command]
@@ -457,7 +570,7 @@ mod tests {
     async fn enqueue_persists_and_restart_keeps_message() {
         let dir = std::env::temp_dir().join(format!("m236-{}", uuid::Uuid::new_v4()));
         let db = temp_db(&dir).await;
-        let queued = enqueue(&db, "s1", " 不要合并 ", Some("root-1"))
+        let queued = enqueue(&db, "s1", " 不要合并 ", "client-1", Some("root-1"))
             .await
             .unwrap();
         assert_eq!(queued.status, "queued");
@@ -492,8 +605,8 @@ mod tests {
     async fn claim_is_fifo_and_never_double_claims() {
         let dir = std::env::temp_dir().join(format!("m236-{}", uuid::Uuid::new_v4()));
         let db = temp_db(&dir).await;
-        let first = enqueue(&db, "s1", "one", None).await.unwrap();
-        let second = enqueue(&db, "s1", "two", None).await.unwrap();
+        let first = enqueue(&db, "s1", "one", "client-1", None).await.unwrap();
+        let second = enqueue(&db, "s1", "two", "client-2", None).await.unwrap();
         let claimed = claim_next(&db, "s1").await.unwrap().unwrap();
         assert_eq!(claimed.id, first.id);
         // A second drain in the same state must not hand the same row over again.
@@ -508,9 +621,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("m236-{}", uuid::Uuid::new_v4()));
         let db = temp_db(&dir).await;
         for index in 0..QUEUED_DISPATCH_MAX {
-            enqueue(&db, "s1", &format!("msg-{index}"), None).await.unwrap();
+            enqueue(&db, "s1", &format!("msg-{index}"), &format!("client-{index}"), None).await.unwrap();
         }
-        let full = enqueue(&db, "s1", "overflow", None).await;
+        let full = enqueue(&db, "s1", "overflow", "client-overflow", None).await;
         assert!(full.is_err());
 
         let failed = fail_pending(&db, "s1", "session was stopped before delivery")
@@ -529,7 +642,7 @@ mod tests {
     async fn a_fresh_queued_message_outranks_a_wake_but_a_stale_one_does_not() {
         let dir = std::env::temp_dir().join(format!("m236-{}", uuid::Uuid::new_v4()));
         let db = temp_db(&dir).await;
-        let queued = enqueue(&db, "s1", "先听我的", None).await.unwrap();
+        let queued = enqueue(&db, "s1", "先听我的", "client-wake", None).await.unwrap();
         let now = now_ms();
         assert!(has_fresh_pending(&db, "s1", now, DELIVERING_STALE_MS * 2).await);
         assert!(!has_fresh_pending(&db, "s1", queued.created_at + DELIVERING_STALE_MS * 4, DELIVERING_STALE_MS * 2).await);
@@ -540,10 +653,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_message_id_is_idempotent_and_history_keeps_failures() {
+        let dir = std::env::temp_dir().join(format!("m291-{}", uuid::Uuid::new_v4()));
+        let db = temp_db(&dir).await;
+        let first = enqueue(&db, "s1", "one", "client-same", Some("root-1"))
+            .await
+            .unwrap();
+        let duplicate = enqueue(&db, "s1", "one", "client-same", Some("root-1"))
+            .await
+            .unwrap();
+        assert_eq!(duplicate.id, first.id);
+        assert_eq!(pending(&db, "s1").await.unwrap().len(), 1);
+        fail_pending(&db, "s1", "session deleted").await.unwrap();
+        let rows = history(&db, Some("s1")).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, "failed");
+        assert_eq!(rows[0].client_message_id, "client-same");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn stale_handoff_returns_to_queue() {
         let dir = std::env::temp_dir().join(format!("m236-{}", uuid::Uuid::new_v4()));
         let db = temp_db(&dir).await;
-        let queued = enqueue(&db, "s1", "retry me", None).await.unwrap();
+        let queued = enqueue(&db, "s1", "retry me", "client-retry", None).await.unwrap();
         claim_next(&db, "s1").await.unwrap().unwrap();
         sqlx::query("UPDATE queued_dispatch_messages SET updated_at=? WHERE id=?")
             .bind(now_ms() - DELIVERING_STALE_MS - 1_000)

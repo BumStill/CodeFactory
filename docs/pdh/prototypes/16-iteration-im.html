@@ -1,0 +1,86 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>迭代节奏</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.msgs{padding:12px;display:flex;flex-direction:column;gap:10px}
+.m{display:flex;gap:8px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 11px;font-size:12.5px;max-width:330px}
+.me{flex-direction:row-reverse}.me .bub{background:#3E68F0;color:#fff;border-radius:12px 4px 12px 12px}
+.pc{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;width:330px}
+.pc .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:9px 12px;display:flex;align-items:center;gap:6px}
+.pc .bd{padding:9px 12px;display:flex;flex-direction:column;gap:5px;font-size:12px}
+.pc .ft{border-top:1px solid var(--line2);padding:8px 12px;display:flex;gap:6px}
+.time{align-self:center;font-size:11px;color:var(--faint);background:#F2F4F7;border-radius:10px;padding:1px 10px}
+.kpi{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+.kpi div{border:1px solid var(--line);border-radius:8px;padding:5px 7px;font-size:10.5px;color:var(--muted)}
+.kpi b{display:block;font-size:13px;color:var(--ink);white-space:nowrap}
+.li{display:flex;gap:6px;align-items:flex-start}
+.ck{font-style:normal;width:15px;height:15px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:9px;color:#fff;background:var(--ok);flex:none;margin-top:1px}
+.ck.w{background:#fff;border:2px solid var(--warn);color:var(--warn)}
+</style></head><body style="width:866px">
+<div class="shot-title"><b>原型 16 · 迭代节奏 · IM</b>迭代开始前起草计划，结束时汇总评审，回顾前备好数据、回顾后跟踪改进项</div>
+<div style="display:flex;gap:18px;align-items:flex-start">
+<div style="position: relative; width: 400px; flex: 0 0 auto;">
+ <div class="lab"><span class="chan">IM 研发群</span>星河会员中台 2.0 · 研发群</div>
+ <div class="win"><div class="msgs">
+  <span class="time">11/25 周三 17:30 · 迭代 4 开始前 2 个工作日</span>
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+   <div class="pc">
+    <div class="hd"><b class="grow">迭代 4 计划草案 · 11/30–12/11</b><span class="tag t-ai">AI</span></div>
+    <div class="bd">
+     <div class="kpi"><div>可用人力<b>38 人日</b>已扣请假、值班</div><div>近 3 迭代吞吐<b>9–11 项</b>CodeHub + PPM</div><div>建议承诺<b>9 项</b>P85 能完成</div></div>
+     <div class="li"><i class="ck w">!</i><span>A-121、A-123 还没有验收标准，建议先不排入</span></div>
+     <div class="li"><i class="ck w">!</i><span>A-118 依赖支付中心接口，跨迭代，单列跟踪</span></div>
+     <div class="li"><i class="ck">✓</i><span>上迭代未完成的 A-114 已顺延，排在首位</span></div>
+    </div>
+    <div class="ft"><span class="btn p" style="height:26px">在 PPM 查看草案</span><span class="btn" style="height:26px">计划会上再定</span></div>
+   </div></div>
+  <span class="time">11/27 周五 16:30 · 迭代 3 评审后</span>
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+   <div class="pc">
+    <div class="hd"><b class="grow">迭代 3 评审小结</b><span class="tag t-ai">AI</span></div>
+    <div class="bd">
+     <span>完成 10 / 11 项，演示 3 项；A-114 兑换页原型顺延</span>
+     <span>上线日 P85：12/18 → <b style="color:#B54708">12/19</b>，主因支付接口联调推迟</span>
+     <span>刘洋的反馈“积分抵扣上限要可配置”已记为待办候选，待张伟归类</span>
+     <div class="row g6" style="margin-top:2px"><span class="src">评审会转写 11/27</span><span class="src">PPM 迭代 3</span></div>
+    </div>
+   </div></div>
+ </div></div>
+ <div class="pin" style="left: -4px; top: 70px;">1</div><div class="pin" style="left: -4px; top: 352px;">2</div>
+</div>
+<div style="position: relative; width: 400px; flex: 0 0 auto;">
+ <div class="lab"><span class="chan">IM 研发群</span>迭代 3 回顾 · 11/27 周五</div>
+ <div class="win"><div class="msgs">
+  <span class="time">17:00 回顾会前</span>
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+   <div class="pc">
+    <div class="hd"><b class="grow">回顾素材 · 迭代 3</b><span class="tag t-ai">AI</span></div>
+    <div class="bd">
+     <div class="kpi"><div>评审等待中位数<b style="color:#B54708">1.8 天 ↑</b>上迭代 1.1 天</div><div>返工<b>2 项</b>都在对账模块</div><div>阻塞<b>3 次</b>2 次为外部接口</div></div>
+     <b style="margin-top:2px">上次改进项 2 / 3 完成</b>
+     <div class="li"><i class="ck">✓</i><span>合并请求控制在 400 行以内</span></div>
+     <div class="li"><i class="ck">✓</i><span>联调前一天对齐接口文档</span></div>
+     <div class="li"><i class="ck w">!</i><span>CI 失败修复轮值：排了表，执行 2 / 5 次</span></div>
+     <span class="xs muted">只有团队数据，不按人排名。回顾由何峰主持，需要数据时 @我</span>
+    </div>
+   </div></div>
+  <div class="m me"><div class="av" style="background:#0BA5EC;width:26px;height:26px">张</div><div class="bub">@PDH 评审等待主要卡在哪几类合并请求？</div></div>
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div><div class="bub">对账模块的 6 个合并请求平均等 2.6 天，只有 1 位评审人熟悉这块；其他模块平均 1.2 天。<span class="src" style="margin-left:4px">CodeHub 11/16–11/27</span></div></div>
+  <span class="time">17:50 回顾会后</span>
+  <div class="m"><div class="pdh-av" style="width:26px;height:26px">P</div>
+   <div class="pc">
+    <div class="hd"><b class="grow">已记录 3 条改进项</b><span class="tag t-ok">已建任务</span></div>
+    <div class="bd">
+     <span>· 对账模块增加第二评审人 · 孙杰带周婷 · 12/04</span>
+     <span>· CI 轮值改为值班机器人提醒 · 何峰 · 12/01</span>
+     <span>· 外部接口联调前 3 天发联调清单 · 李娜 · 12/07</span>
+     <span class="xs muted">已写入 PPM 迭代 4；我会在迭代 4 回顾前汇报执行情况</span>
+    </div>
+   </div></div>
+ </div></div>
+ <div class="pin" style="left: -4px; top: 70px;">3</div><div class="pin" style="left: -4px; top: 520px;">4</div>
+</div></div>
+<div class="legend"><span><i>1</i>开始前 2 天按可用人力和历史吞吐起草计划，标出未就绪与跨迭代依赖</span><span><i>2</i>评审后汇总完成情况、预测变化和干系人反馈</span><span><i>3</i>回顾前备好团队数据与上次改进项，不按人排名，回顾由人主持</span><span><i>4</i>改进项建成任务并跟踪到下次回顾</span></div>
+</body></html>

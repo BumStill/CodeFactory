@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { forwardRef, useRef, useState, useEffect, useImperativeHandle, ChangeEvent, KeyboardEvent, ClipboardEvent, DragEvent, type ReactNode } from "react";
+import { forwardRef, useRef, useState, useEffect, useId, useImperativeHandle, KeyboardEvent, ClipboardEvent, type ReactNode } from "react";
 import { recallHistory, pushHistory } from "./messageHistory";
 import { Send, Square, Paperclip, X, Loader2, Check } from "lucide-react";
 import {
@@ -8,7 +8,9 @@ import {
   type ParsedSlashCommand,
 } from "../stores/slashCommands";
 import { invoke } from "../lib/tauri";
-import { convertFileSrc } from "@tauri-apps/api/core";
+import { convertFileSrc, Channel } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getCurrentWindow, type DragDropEvent } from "@tauri-apps/api/window";
 import { ImagePreview } from "./ImagePreview";
 import { ComposerControlBar } from "./ComposerControlBar";
 import { MessageFileArtifactCard } from "./MessageFileArtifactCard";
@@ -31,9 +33,16 @@ interface AttachmentChip {
   sizeBytes: number;
 }
 
+interface AttachmentLimits {
+  max_bytes: number;
+  max_mebibytes: number;
+  max_clipboard_bytes: number;
+  max_clipboard_mebibytes: number;
+  max_model_image_bytes: number;
+  max_model_image_mebibytes: number;
+}
+
 const IMAGE_EXTS = ["png", "jpg", "jpeg", "gif", "webp"];
-const ACCEPT_ATTR = "*/*";
-const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
 function extOf(name: string): string {
   const i = name.lastIndexOf(".");
@@ -119,16 +128,21 @@ export function readComposerText(
 
 export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
   const [value, setValue] = useState("");
+  const stopDescriptionId = useId();
   const ref = useRef<HTMLTextAreaElement>(null);
   const [attachments, setAttachments] = useState<AttachmentChip[]>([]);
   const [pendingUploads, setPendingUploads] = useState(0);
+  const [copyProgress, setCopyProgress] = useState<{ copyId: string; name: string; bytesCopied: number; totalBytes: number } | null>(null);
+  const activeCopyIdRef = useRef<string | null>(null);
   const uploading = pendingUploads > 0;
   const [dragOver, setDragOver] = useState(false);
+  const [dragFileCount, setDragFileCount] = useState(0);
+  const dragDepthRef = useRef(0);
+  const limitsRef = useRef<AttachmentLimits | null>(null);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [guidanceState, setGuidanceState] = useState<
     { kind: "idle" } | { kind: "pending" } | { kind: "success"; message: string } | { kind: "error"; message: string }
   >({ kind: "idle" });
-  const fileInputRef = useRef<HTMLInputElement>(null);
   // Shell-style input history: sent messages this session + where we are in it.
   // Seeded from the session's prior user messages (the component is keyed by
   // session, so this re-seeds on switch).
@@ -146,14 +160,22 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
 
   // ── Attachment plumbing ──────────────────────────────────────────────
   //
-  // Both paste and drag-drop funnel through saveAttachmentFile: turn a
-  // File into base64 → invoke the Tauri save_session_attachment command →
-  // get back the on-disk path → add a chip. The actual markdown link
-  // is appended at SEND time, not now, so chips can be removed without
-  // hunting through the textarea content.
+  // Native picker/drop paths are copied by Rust with a bounded buffer. Only
+  // clipboard File objects (which have no trustworthy filesystem path) use
+  // the byte/base64 fallback and its independent 20 MiB ceiling.
+  const getAttachmentLimits = async (): Promise<AttachmentLimits> => {
+    if (limitsRef.current) return limitsRef.current;
+    const limits = await invoke<AttachmentLimits>("attachment_metadata", { path: null });
+    limitsRef.current = limits;
+    return limits;
+  };
+
   const saveAttachmentFile = async (file: File): Promise<void> => {
-    if (file.size > MAX_ATTACHMENT_BYTES) {
-      setAttachError((prev) => [prev, `${file.name} 超过 25MB 上限，已跳过`].filter(Boolean).join("\n"));
+    const limits = await getAttachmentLimits();
+    const clipboardMaxBytes = limits.max_clipboard_bytes ?? limits.max_bytes;
+    const clipboardMaxMebibytes = limits.max_clipboard_mebibytes ?? limits.max_mebibytes;
+    if (file.size > clipboardMaxBytes) {
+      setAttachError((prev) => [prev, `${file.name} 超过 ${clipboardMaxMebibytes}MiB 剪贴板上限，请用添加附件或拖入`].filter(Boolean).join("\n"));
       return;
     }
     const filename = file.name || `粘贴图片-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${file.type.split("/")[1]?.replace("jpeg", "jpg") || "png"}`;
@@ -189,7 +211,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     setPendingUploads((n) => n + 1);
     try {
       const saved = await invoke<{ path: string; name: string; size_bytes: number; error?: string }[]>(
-        "paste_session_attachments", { cwd: cwd ?? null, sessionId: sessionId ?? null },
+        "paste_session_attachments", { cwd: cwd ?? null, sessionId: sessionId ?? null, paths: null },
       );
       for (const item of saved ?? []) {
         if (item.error) setAttachError((prev) => [prev, item.error].filter(Boolean).join("\n"));
@@ -205,6 +227,118 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
   const enqueueFiles = (files: File[]) => {
     for (const file of files) void saveAttachmentFile(file);
   };
+
+  const addSavedAttachments = (saved: { path: string; name: string; size_bytes: number; error?: string }[]) => {
+    for (const item of saved ?? []) {
+      if (item.error) setAttachError((prev) => [prev, item.error].filter(Boolean).join("\n"));
+      else setAttachments((prev) => [...prev, { id: crypto.randomUUID(), path: item.path, name: item.name, sizeBytes: item.size_bytes }]);
+    }
+  };
+
+  const enqueueNativePaths = async (paths: string[], source: "选择" | "拖放" = "拖放") => {
+    if (disabled) {
+      setAttachError("当前输入框不可用，请先打开或新建会话后再添加附件");
+      return;
+    }
+    const copyId = crypto.randomUUID();
+    activeCopyIdRef.current = copyId;
+    const progress = new Channel<{ copy_id: string; name: string; bytes_copied: number; total_bytes: number }>();
+    progress.onmessage = (event) => {
+      setCopyProgress({ copyId: event.copy_id, name: event.name, bytesCopied: event.bytes_copied, totalBytes: event.total_bytes });
+    };
+    setPendingUploads((n) => n + 1);
+    try {
+      const saved = await invoke<{ path: string; name: string; size_bytes: number; error?: string }[]>(
+        "copy_session_attachments", { cwd: cwd ?? null, sessionId: sessionId ?? null, paths, copyId, progress },
+      );
+      addSavedAttachments(saved);
+    } catch (error) {
+      setAttachError((prev) => [prev, `${source}附件读取失败：${String(error)}`].filter(Boolean).join("\n"));
+    } finally {
+      activeCopyIdRef.current = null;
+      setCopyProgress(null);
+      setPendingUploads((n) => n - 1);
+    }
+  };
+
+  useEffect(() => {
+    const hasFiles = (event: globalThis.DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes("Files");
+    const resetDrag = () => {
+      dragDepthRef.current = 0;
+      setDragOver(false);
+      setDragFileCount(0);
+    };
+    const onWindowDragEnter = (event: globalThis.DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      dragDepthRef.current += 1;
+      setDragFileCount(event.dataTransfer?.files?.length || event.dataTransfer?.items?.length || 1);
+      setDragOver(true);
+    };
+    const onWindowDragOver = (event: globalThis.DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "copy";
+    };
+    const onWindowDragLeave = (event: globalThis.DragEvent) => {
+      if (!hasFiles(event)) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) resetDrag();
+    };
+    const onWindowDrop = (event: globalThis.DragEvent) => {
+      if (!hasFiles(event)) return;
+      event.preventDefault();
+      const directoryNames = Array.from(event.dataTransfer?.items ?? [])
+        .filter((item) => item.kind === "file" && item.webkitGetAsEntry?.()?.isDirectory)
+        .map((item) => item.getAsFile()?.name || "文件夹");
+      const files = Array.from(event.dataTransfer?.files ?? []);
+      resetDrag();
+      if (disabled) {
+        setAttachError("当前输入框不可用，请先打开或新建会话后再添加附件");
+        return;
+      }
+      if (directoryNames.length > 0) {
+        setAttachError((prev) => [prev, ...directoryNames.map((name) => `${name} 是文件夹，暂不支持添加`)].filter(Boolean).join("\n"));
+      }
+      const directorySet = new Set(directoryNames);
+      enqueueFiles(files.filter((file) => !directorySet.has(file.name)));
+    };
+    const onWindowBlur = () => resetDrag();
+
+    let nativeUnlisten: (() => void) | undefined;
+    const tauriInternals = (window as typeof window & {
+      __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } };
+    }).__TAURI_INTERNALS__;
+    if (tauriInternals?.metadata?.currentWindow?.label) {
+      void getCurrentWindow().onDragDropEvent((event: { payload: DragDropEvent }) => {
+        if (event.payload.type === "over") {
+          setDragFileCount(1);
+          setDragOver(true);
+        } else if (event.payload.type === "drop") {
+          resetDrag();
+          void enqueueNativePaths(event.payload.paths);
+        } else {
+          resetDrag();
+        }
+      }).then((unlisten) => { nativeUnlisten = unlisten; }).catch((error) => {
+        setAttachError(`文件拖放监听失败：${String(error)}`);
+      });
+    }
+
+    window.addEventListener("dragenter", onWindowDragEnter);
+    window.addEventListener("dragover", onWindowDragOver);
+    window.addEventListener("dragleave", onWindowDragLeave);
+    window.addEventListener("drop", onWindowDrop);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      nativeUnlisten?.();
+      window.removeEventListener("dragenter", onWindowDragEnter);
+      window.removeEventListener("dragover", onWindowDragOver);
+      window.removeEventListener("dragleave", onWindowDragLeave);
+      window.removeEventListener("drop", onWindowDrop);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [disabled, cwd, sessionId]);
 
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const data = e.clipboardData;
@@ -226,23 +360,20 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     }
   };
 
-  const onDrop = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    setDragOver(false);
-    enqueueFiles(Array.from(e.dataTransfer?.files ?? []));
+  const onPickFiles = async () => {
+    try {
+      const selected = await openDialog({ multiple: true, directory: false });
+      const paths = typeof selected === "string" ? [selected] : selected ?? [];
+      if (paths.length > 0) await enqueueNativePaths(paths, "选择");
+    } catch (error) {
+      setAttachError(`打开文件选择器失败：${String(error)}`);
+    }
   };
 
-  const onPickFiles = (e: ChangeEvent<HTMLInputElement>) => {
-    enqueueFiles(Array.from(e.target.files ?? []));
-    // Reset so picking the same file again still fires onChange.
-    e.target.value = "";
+  const cancelCopy = () => {
+    const copyId = activeCopyIdRef.current;
+    if (copyId) void invoke("cancel_attachment_copy", { copyId });
   };
-
-  const onDragOver = (e: DragEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    if (!dragOver) setDragOver(true);
-  };
-  const onDragLeave = () => setDragOver(false);
 
   const removeAttachment = (id: string) => {
     setAttachments((prev) => prev.filter((a) => a.id !== id));
@@ -439,14 +570,18 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     : hasContent && (!disabled || Boolean(commandCandidate));
 
   return (
-    <div
-      className={`transition-colors ${
-        dragOver ? "rounded-xl bg-status-progress-soft" : ""
-      }`}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
-    >
+    <div className="group relative">
+      {dragOver && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="fixed inset-3 z-[100] flex items-center justify-center rounded-2xl border-2 border-dashed border-accent bg-surface-0/90 text-center shadow-2xl backdrop-blur-sm pointer-events-none"
+        >
+          <div className="rounded-xl bg-surface-2 px-6 py-4 text-reading font-medium text-accent">
+            松开以添加 {dragFileCount} 个文件
+          </div>
+        </div>
+      )}
       {suggestions.length > 0 && !streaming && (
         <div className="mb-2 max-h-48 overflow-auto rounded-lg border border-border bg-surface-2 shadow-xl">
           {suggestions.map((command) => (
@@ -515,8 +650,11 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
             )
           ))}
           {uploading && (
-            <span className="inline-flex items-center gap-1 text-note text-gray-500">
-              <Loader2 size={14} className="animate-spin motion-reduce:animate-none" /> 保存中…
+            <span role="status" aria-live="polite" className="inline-flex min-w-52 items-center gap-2 text-note text-gray-500">
+              <Loader2 size={14} className="animate-spin motion-reduce:animate-none" />
+              <span>{copyProgress ? `${copyProgress.name} ${Math.min(100, Math.round(copyProgress.bytesCopied / Math.max(1, copyProgress.totalBytes) * 100))}%` : "保存中…"}</span>
+              {copyProgress && <progress aria-label="附件复制进度" value={copyProgress.bytesCopied} max={copyProgress.totalBytes} className="w-24" />}
+              {activeCopyIdRef.current && <button type="button" onClick={cancelCopy} className="rounded px-2 py-1 text-status-danger hover:bg-status-danger-soft">取消</button>}
             </span>
           )}
           {attachError && (
@@ -529,27 +667,9 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
       )}
       <div
         data-testid="message-input-control-row"
-        className="group rounded-2xl border border-border/40 bg-surface-2 shadow-sm transition-shadow focus-within:shadow-md"
+        className="composer-card"
       >
-        <div className="flex items-end gap-2 px-3 py-2.5">
-        <input
-          ref={fileInputRef}
-          type="file"
-          multiple
-          accept={ACCEPT_ATTR}
-          className="hidden"
-          onChange={onPickFiles}
-        />
-        <button
-          type="button"
-          onClick={() => fileInputRef.current?.click()}
-          disabled={uploading}
-          aria-label="附加文件"
-          className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-lg text-gray-500 transition-colors enabled:hover:bg-surface-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
-          title="附加文件（图片 / pptx / docx / pdf / xlsx）"
-        >
-          <Paperclip size={16} />
-        </button>
+        <div className="flex px-3 pt-2">
         <textarea
           ref={ref}
           value={value}
@@ -583,45 +703,8 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
               ? "选择项目，或输入 /cwd <path>"
               : "描述任务或继续对话…"
           }
-          className="min-h-8 max-h-[200px] flex-1 resize-none bg-transparent py-1 text-reading leading-6 text-gray-200 outline-none placeholder:text-gray-600 disabled:opacity-40"
+          className="composer-text min-h-8 max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-1 text-reading leading-6 outline-none disabled:opacity-40"
         />
-        {/* Two buttons during streaming: queue-send (default, primary)
-            and cancel-stream (secondary, square icon). Outside streaming
-            it's just the regular send. */}
-        {streaming && submitReady && (
-          <button
-            type="button"
-            onClick={() => void submit({ forceQueue: true })}
-            disabled={!submitReady}
-            aria-label="排到当前执行之后"
-            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-lg bg-status-progress-soft text-status-progress transition-colors enabled:hover:brightness-95 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:h-[36px] lg:w-[36px]"
-            title="排到当前执行之后"
-          >
-            <Send size={16} />
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={streaming ? onCancel : () => void submit()}
-          disabled={!streaming && !submitReady}
-          aria-label={streaming ? "停止后续生成" : guidanceActive && steeringActive ? "引导当前执行" : guidanceActive ? "当前步骤结束后读取" : "发送"}
-          className={`flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-lg transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:opacity-30 lg:h-[36px] lg:w-[36px] ${
-            streaming
-              ? "bg-status-danger-soft text-status-danger hover:brightness-95"
-              : submitReady
-                ? "bg-accent text-white shadow-sm hover:bg-accent-hover"
-                : "text-gray-600"
-          }`}
-          title={streaming ? "停止后续生成" : "发送(Enter)"}
-        >
-          {streaming ? (
-            <Square size={16} />
-          ) : guidanceState.kind === "pending" ? (
-            <Loader2 size={16} className="animate-spin motion-reduce:animate-none" />
-          ) : (
-            <Send size={16} />
-          )}
-        </button>
         </div>
         <ComposerControlBar
           shortcutHint={guidanceActive && steeringActive && hasPendingSteer
@@ -632,14 +715,58 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
             ? "Enter 当前步骤结束后读取 · Shift+Enter 换行"
             : "Enter 发送 · Shift+Enter 换行"}
         >
-          {toolbar}
+        <button
+          type="button"
+          onClick={() => void onPickFiles()}
+          disabled={uploading}
+          aria-label="附加文件"
+          className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
+          title="附加文件（图片 / pptx / docx / pdf / xlsx）"
+        >
+          <Paperclip size={16} />
+        </button>
+        {toolbar}
+        <div className="ml-auto flex shrink-0 items-center gap-1">
+        {/* Two buttons during streaming: queue-send (default, primary)
+            and cancel-stream (secondary, square icon). Outside streaming
+            it's just the regular send. */}
+        {streaming && submitReady && (
+          <button
+            type="button"
+            onClick={() => void submit({ forceQueue: true })}
+            disabled={!submitReady}
+            aria-label="排到当前执行之后"
+            className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center lg:h-[36px] lg:w-[36px]"
+            title="排到当前执行之后"
+          >
+            <Send size={16} />
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={streaming ? onCancel : () => void submit()}
+          disabled={!streaming && !submitReady}
+          aria-label={streaming ? "停止后续生成" : guidanceActive && steeringActive ? "引导当前执行" : guidanceActive ? "当前步骤结束后读取" : "发送"}
+          className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
+          title={streaming ? "停止后续生成不会撤销已经完成的修改、提交或推送" : "Enter 发送 · Shift+Enter 换行"}
+          aria-describedby={streaming ? stopDescriptionId : undefined}
+        >
+          {streaming ? (
+            <Square size={16} />
+          ) : guidanceState.kind === "pending" ? (
+            <Loader2 size={16} className="animate-spin motion-reduce:animate-none" />
+          ) : (
+            <Send size={16} />
+          )}
+        </button>
+        {streaming && (
+          <span id={stopDescriptionId} className="sr-only">停止后续生成不会撤销已经完成的修改、提交或推送</span>
+        )}
+        </div>
         </ComposerControlBar>
       </div>
-      {(streaming || guidanceState.kind !== "idle") && (
+      {guidanceState.kind !== "idle" && (
         <div className="mt-1 flex min-h-4 items-center gap-2 text-caption text-gray-600 select-none">
-        {streaming && (
-          <span>停止后续生成不会撤销已经完成的修改、提交或推送</span>
-        )}
         {guidanceState.kind === "success" && (
           <span aria-live="polite" className="flex items-center gap-1 text-status-success">
             <Check size={14} /> {guidanceState.message}

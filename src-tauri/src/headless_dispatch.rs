@@ -129,6 +129,15 @@ pub enum Request {
     },
     /// CF-HDE-R6: list pending approval requests.
     ListApprovals {},
+    /// M291/R4: inspect queued, delivered and failed messages, including deleted sessions.
+    ListQueuedMessages {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
+    /// PM1-R5: persistent project-PM background entry points.
+    PmSend { project: Option<String>, request_id: String, message: String },
+    PmStatus { project: Option<String> },
+    PmListDecisions { project: Option<String> },
     /// CF-HDE-R6: approve/deny one pending request. Approving still goes
     /// through the same permission rules — this is not a blanket grant.
     ///
@@ -157,6 +166,9 @@ pub enum Request {
     SetUsageWindow { endpoint: String, #[serde(default)] model: Option<String>, rule: Option<crate::agent::usage_windows::UsageWindow> },
     GetQuota {},
     UsageStatus {},
+    /// M286/R8: read-only model catalog through the lock-screen-safe local entry.
+    /// The response contains model ids and prices only.
+    ListModels { #[serde(default)] endpoint: Option<String> },
     /// M235: same data and actions as the Settings memory page.
     ListMemories {},
     DeleteMemory { id: String },
@@ -357,6 +369,16 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
             }
         }
         Request::ListApprovals {} => {}
+        Request::ListQueuedMessages { session_id } => {
+            if let Some(session_id) = session_id {
+                require_non_empty("session_id", session_id)?;
+            }
+        }
+        Request::PmSend { request_id, message, .. } => {
+            require_non_empty("request_id", request_id)?;
+            require_non_empty("message", message)?;
+        }
+        Request::PmStatus { .. } | Request::PmListDecisions { .. } => {},
         Request::ResolveApproval { approval_id, note, .. } => {
             require_non_empty("approval_id", approval_id)?;
             crate::agent::permission_intent::normalize_permission_note(note.clone())
@@ -371,6 +393,9 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
             if let Some(rule) = rule { rule.validate().map_err(ErrorBody::invalid)?; }
         }
         Request::CleanBuildCache {} | Request::GetQuota {} | Request::UsageStatus {} => {}
+        Request::ListModels { endpoint } => {
+            if let Some(endpoint) = endpoint { require_non_empty("endpoint", endpoint)?; }
+        }
         Request::ListMemories {} | Request::SetMemoryEnabled { .. } => {}
         Request::DeleteMemory { id } => require_non_empty("id", id)?,
         Request::SetQuotaCap { endpoint, five_hour_percent, weekly_percent } => {
@@ -489,6 +514,7 @@ impl AuditEntry {
             Request::SetPermission { session_id, .. }
             | Request::CloseObjective { session_id, .. }
             | Request::Status { session_id }
+            | Request::ListQueuedMessages { session_id: Some(session_id) }
             | Request::SwitchSession { session_id } => {
                 entry.session_id = Some(session_id.clone());
             }
@@ -503,13 +529,15 @@ impl AuditEntry {
             Request::SetUsageWindow { endpoint, model, rule } => {
                 entry.message = Some(format!("endpoint={endpoint}; model={}; rule={}", model.as_deref().unwrap_or("<endpoint>"), serde_json::to_string(rule).unwrap_or_default()));
             }
-            Request::GetQuota {} | Request::UsageStatus {} | Request::ListMemories {} => {}
+            Request::GetQuota {} | Request::UsageStatus {} | Request::ListModels { .. } | Request::ListMemories {} | Request::ListQueuedMessages { session_id: None } => {}
             Request::DeleteMemory { id } => entry.message = Some(format!("id={id}")),
             Request::SetMemoryEnabled { enabled } => entry.message = Some(format!("enabled={enabled}")),
             Request::SetQuotaCap { endpoint, five_hour_percent, weekly_percent } => {
                 entry.message = Some(format!("endpoint={endpoint}; five_hour_percent={five_hour_percent:?}; weekly_percent={weekly_percent:?}"));
             }
             Request::ListApprovals {} | Request::FocusMainDisplay {} | Request::CleanBuildCache {} => {}
+            Request::PmSend { project, message, .. } => { entry.project = project.clone(); entry.message = Some(message.clone()); }
+            Request::PmStatus { project } | Request::PmListDecisions { project } => entry.project = project.clone(),
             Request::ResolveApproval { approval_id, note, .. } => {
                 // The note's text is the user's words, not audit metadata: the
                 // audit line records only that an explanation came with the
@@ -536,6 +564,10 @@ pub fn operation_of(request: &Request) -> &'static str {
         Request::SwitchSession { .. } => "switch_session",
         Request::Stop { .. } => "stop",
         Request::ListApprovals {} => "list_approvals",
+        Request::ListQueuedMessages { .. } => "list_queued_messages",
+        Request::PmSend { .. } => "pm_send",
+        Request::PmStatus { .. } => "pm_status",
+        Request::PmListDecisions { .. } => "pm_list_decisions",
         Request::ResolveApproval { .. } => "resolve_approval",
         Request::FocusMainDisplay {} => "focus_main_display",
         Request::CleanBuildCache {} => "clean_build_cache",
@@ -544,6 +576,7 @@ pub fn operation_of(request: &Request) -> &'static str {
         Request::SetUsageWindow { .. } => "set_usage_window",
         Request::GetQuota {} => "get_quota",
         Request::UsageStatus {} => "usage_status",
+        Request::ListModels { .. } => "list_models",
         Request::ListMemories {} => "list_memories",
         Request::DeleteMemory { .. } => "delete_memory",
         Request::SetMemoryEnabled { .. } => "set_memory_enabled",
@@ -1026,7 +1059,14 @@ pub fn run_client_cli() -> bool {
         eprintln!("could not resolve the local task entry point path");
         std::process::exit(2);
     };
-    match client::request(&socket_path, &payload) {
+    match launch_retry::dispatch_with_launch(
+        &socket_path,
+        &payload,
+        client::request,
+        launch_retry::launch_app,
+        launch_retry::endpoint_ready,
+        launch_retry::READY_TIMEOUT,
+    ) {
         Ok(response) => {
             println!(
                 "{}",
@@ -1042,6 +1082,106 @@ pub fn run_client_cli() -> bool {
             eprintln!("{}: {}", error.code, error.message);
             std::process::exit(2);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// M277 R2: launch the app when the task entry point is not listening
+// ---------------------------------------------------------------------------
+
+/// `--dispatch` used to fail with a bare `Connection refused` whenever the app
+/// was not running. R2: on a refused connection, start the app in the
+/// background, wait for the entry point to answer, and retry the exact same
+/// request once. Only *refused* connections trigger this — a request that was
+/// actually delivered never relaunches the app.
+#[cfg(unix)]
+pub mod launch_retry {
+    use super::{client, socket, ErrorBody, Response};
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    /// How long a freshly launched app gets to publish its entry point.
+    pub const READY_TIMEOUT: Duration = Duration::from_secs(60);
+    const POLL: Duration = Duration::from_millis(100);
+
+    /// True only for "nothing is listening on that path" failures.
+    pub fn is_connection_refused(error: &ErrorBody) -> bool {
+        const MARKERS: [&str; 5] = [
+            "Connection refused",
+            "No such file or directory",
+            "os error 2",
+            "os error 61",
+            "os error 111",
+        ];
+        MARKERS.iter().any(|marker| error.message.contains(marker))
+    }
+
+    /// Send the request; when the socket refuses it, launch once, wait for the
+    /// entry point, and retry once. Everything is injected so the retry contract
+    /// is testable without starting a real app.
+    pub fn dispatch_with_launch<Req, Launch, Ready>(
+        socket_path: &Path,
+        payload: &str,
+        mut request: Req,
+        mut launch: Launch,
+        ready: Ready,
+        ready_timeout: Duration,
+    ) -> Result<Response, ErrorBody>
+    where
+        Req: FnMut(&Path, &str) -> Result<Response, ErrorBody>,
+        Launch: FnMut() -> Result<(), String>,
+        Ready: Fn(&Path) -> bool,
+    {
+        let first = match request(socket_path, payload) {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        if !is_connection_refused(&first) {
+            return Err(first);
+        }
+        let launch_note = match launch() {
+            Ok(()) => "launched CodeFactory in the background and retried once".to_string(),
+            Err(error) => format!(
+                "tried to launch CodeFactory in the background ({error}) and retried once"
+            ),
+        };
+        let deadline = Instant::now() + ready_timeout;
+        while Instant::now() < deadline && !ready(socket_path) {
+            std::thread::sleep(POLL);
+        }
+        match request(socket_path, payload) {
+            Ok(response) => Ok(response),
+            Err(retry) => Err(ErrorBody::internal(format!(
+                "{launch_note}; still not reachable at {}: first attempt: {}; retry: {}",
+                socket_path.display(),
+                first.message,
+                retry.message
+            ))),
+        }
+    }
+
+    /// Start this same executable with no arguments (the GUI entry point),
+    /// detached from the calling terminal.
+    pub fn launch_app() -> Result<(), String> {
+        use std::process::{Command, Stdio};
+        let exe = std::env::current_exe()
+            .map_err(|error| format!("could not resolve the app executable: {error}"))?;
+        use crate::util::no_window::NoWindow;
+        let mut command = Command::new(&exe).no_window();
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+            .spawn()
+            .map(|_child| ())
+            .map_err(|error| format!("could not start {}: {error}", exe.display()))
+    }
+
+    /// The entry point answers only after the app finished binding it.
+    pub fn endpoint_ready(socket_path: &Path) -> bool {
+        let uid = socket::current_uid();
+        socket::validate_socket(socket_path, uid, uid).is_ok()
     }
 }
 
@@ -1411,6 +1551,14 @@ mod tests {
     }
 
     #[test]
+    fn m286_list_models_dispatch_is_read_only_and_credential_free() {
+        let request = parse_request(r#"{"operation":"list_models","endpoint":"openai"}"#).unwrap();
+        assert_eq!(operation_of(&request), "list_models");
+        let serialized = serde_json::to_string(&AuditEntry::for_request(&request, chrono::Utc::now())).unwrap();
+        assert!(!serialized.contains("api_key"));
+    }
+
+    #[test]
     fn build_cache_cleanup_is_reachable_from_the_background_entry() {
         // CF-BLD-R4: reclaiming the build cache must not need the GUI (or an
         // unlocked screen). It is an ordinary forwarded operation that takes no
@@ -1490,13 +1638,17 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+#[path = "../tests/support/short_socket.rs"]
+mod short_socket;
+
+#[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
 
     fn private_dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_socket::short_socket_dir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
@@ -1663,6 +1815,151 @@ mod unix_tests {
             logged.contains("status") && !logged.contains("\"operation\":\"exec\""),
             "only parsed requests are audited: {logged}"
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod m277_launch_retry_tests {
+    use super::launch_retry::{dispatch_with_launch, is_connection_refused};
+    use super::{ErrorBody, Response};
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::time::Duration;
+
+    const SOCKET: &str = "/tmp/m277-synthetic.sock";
+    const TIMEOUT: Duration = Duration::from_millis(20);
+
+    fn refused() -> ErrorBody {
+        ErrorBody::internal(format!(
+            "CodeFactory is not accepting local tasks ({SOCKET}): Connection refused (os error 61)"
+        ))
+    }
+
+    /// M277 R2 T3: a refused first connection launches the app once, waits for
+    /// the entry point and retries exactly once — then the request succeeds.
+    #[test]
+    fn m277_refused_connection_launches_and_retries_once() {
+        let attempts = Cell::new(0);
+        let launches = Cell::new(0);
+        let waited = Cell::new(0);
+        let result = dispatch_with_launch(
+            Path::new(SOCKET),
+            "{}",
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() == 1 {
+                    Err(refused())
+                } else {
+                    Ok(Response::ok(serde_json::json!({ "dispatched": true })))
+                }
+            },
+            || {
+                launches.set(launches.get() + 1);
+                Ok(())
+            },
+            |_| {
+                waited.set(waited.get() + 1);
+                true
+            },
+            TIMEOUT,
+        );
+        let response = result.expect("retry after launch must succeed");
+        assert!(response.ok);
+        assert_eq!(attempts.get(), 2, "exactly one retry");
+        assert_eq!(launches.get(), 1, "the app is launched once");
+        assert!(waited.get() >= 1, "the retry waits for the entry point");
+    }
+
+    /// M277 R2 T4: when both attempts fail the error names the launch attempt
+    /// and keeps both causes instead of a bare `Connection refused`.
+    #[test]
+    fn m277_failure_after_launch_states_it_launched_and_retried() {
+        let attempts = Cell::new(0);
+        let launches = Cell::new(0);
+        let error = dispatch_with_launch(
+            Path::new(SOCKET),
+            "{}",
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                Err(refused())
+            },
+            || {
+                launches.set(launches.get() + 1);
+                Ok(())
+            },
+            |_| false,
+            TIMEOUT,
+        )
+        .expect_err("both attempts are refused");
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(launches.get(), 1);
+        assert!(
+            error.message.contains("launched CodeFactory in the background and retried once"),
+            "must state the launch attempt: {}",
+            error.message
+        );
+        assert!(
+            error.message.contains("first attempt") && error.message.contains("retry"),
+            "must keep both causes: {}",
+            error.message
+        );
+    }
+
+    /// M277 R2 T5: an error that is not a refused connection (here a malformed
+    /// reply) must never launch the app or retry.
+    #[test]
+    fn m277_non_connection_error_never_launches() {
+        let attempts = Cell::new(0);
+        let launches = Cell::new(0);
+        let error = dispatch_with_launch(
+            Path::new(SOCKET),
+            "{}",
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                Err(ErrorBody::internal("malformed reply: expected value"))
+            },
+            || {
+                launches.set(launches.get() + 1);
+                Ok(())
+            },
+            |_| true,
+            TIMEOUT,
+        )
+        .expect_err("the request failed");
+        assert_eq!(attempts.get(), 1, "no retry for a delivered request");
+        assert_eq!(launches.get(), 0, "no launch for a delivered request");
+        assert_eq!(error.message, "malformed reply: expected value");
+    }
+
+    /// M277 R2 T6: a healthy first attempt has zero side effects.
+    #[test]
+    fn m277_healthy_first_attempt_does_not_launch() {
+        let launches = Cell::new(0);
+        let result = dispatch_with_launch(
+            Path::new(SOCKET),
+            "{}",
+            |_, _| Ok(Response::ok(serde_json::json!({ "dispatched": true }))),
+            || {
+                launches.set(launches.get() + 1);
+                Ok(())
+            },
+            |_| true,
+            TIMEOUT,
+        );
+        assert!(result.is_ok());
+        assert_eq!(launches.get(), 0);
+    }
+
+    /// M277 R2: only "the app is not listening" errors are retried, and the
+    /// classifier must not swallow business failures.
+    #[test]
+    fn m277_connection_refused_classifier() {
+        assert!(is_connection_refused(&refused()));
+        assert!(is_connection_refused(&ErrorBody::internal(
+            "could not connect (os error 2): No such file or directory"
+        )));
+        assert!(!is_connection_refused(&ErrorBody::internal("malformed reply: x")));
+        assert!(!is_connection_refused(&ErrorBody::denied("task was denied")));
     }
 }
 

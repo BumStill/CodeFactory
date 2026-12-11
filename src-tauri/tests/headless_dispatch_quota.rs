@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CF-QUOTA-R2: public protocol + real local socket + audit, with synthetic usage.
 #![cfg(unix)]
+
+#[path = "support/short_socket.rs"]
+mod short_socket;
 use codefactory_lib::headless_dispatch::{self as dispatch, client, socket, AuditLog, DispatchHost, ErrorBody, Request};
 use std::{os::unix::fs::PermissionsExt, sync::{Arc, Mutex}};
 
@@ -50,7 +53,7 @@ fn quota_protocol_rejects_invalid_caps_and_unknown_fields() {
 
 #[test]
 fn quota_socket_round_trip_preserves_partial_caps_and_audits_updates() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = short_socket::short_socket_dir();
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.path().join("dispatch.sock");
     let audit = dir.path().join("dispatch-audit.log");

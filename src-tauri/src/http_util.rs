@@ -222,7 +222,7 @@ pub async fn check_status(response: Response) -> Result<Response> {
     // Anthropic uses
     //   { "type": "error", "error": { "type": "...", "message": "..." } }
     // OpenRouter sometimes returns a plain string. Try each shape; on miss,
-    // fall through to the raw body capped to 500 chars.
+    // fall through to the raw body capped to 500 UTF-8 bytes.
     let detail = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
         .and_then(|v| {
@@ -243,7 +243,8 @@ pub async fn check_status(response: Response) -> Result<Response> {
         .unwrap_or_else(|| {
             let trimmed = body.trim();
             if trimmed.len() > 500 {
-                format!("{}…", &trimmed[..500])
+                let head = trimmed.get(..trimmed.floor_char_boundary(500)).unwrap_or_default();
+                format!("{head}…")
             } else {
                 trimmed.to_string()
             }
@@ -338,6 +339,24 @@ mod tests {
         });
 
         (url, hits)
+    }
+
+    #[tokio::test]
+    async fn m323_provider_error_preview_respects_utf8_boundary() {
+        let prefix = "a".repeat(499);
+        let body = format!("{prefix}中文");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert_ne!(stream.read(&mut request).unwrap(), 0);
+            write!(stream, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let response = Client::builder().no_proxy().build().unwrap().get(url).send().await.unwrap();
+        server.join().unwrap();
+        let error = check_status(response).await.unwrap_err().to_string();
+        assert!(error.ends_with(&format!("{prefix}…")));
     }
 
     #[tokio::test]

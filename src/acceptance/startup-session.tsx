@@ -8,6 +8,7 @@ import App from "../App";
 import { useChatStore } from "../stores/chat";
 import { useSettingsStore } from "../stores/settings";
 import type { MessagePage, Session, Settings } from "../lib/tauri";
+import type { TurnView } from "../lib/turnView";
 
 type Scenario = "with-history" | "history-continue" | "empty";
 
@@ -72,6 +73,10 @@ const emptyPage: MessagePage = {
 };
 
 function installTauriMock() {
+  const views = new Map<unknown, TurnView>();
+  const callbacks = new Map<number, (event: unknown) => void>();
+  const listeners = new Map<number, { event: string; handler: number }>();
+  let nextId = 0;
   const sessions = scenario === "empty" ? [] : [latestSession, olderSession];
   (window as typeof window & { __HISTORY_CONTINUE_ADMISSIONS__?: unknown[] })
     .__HISTORY_CONTINUE_ADMISSIONS__ = [];
@@ -89,8 +94,15 @@ function installTauriMock() {
       const payload = args?.message?.payload ?? args ?? {};
       const sessionId = payload.sessionId ?? payload.session_id;
       switch (cmd) {
-        case "plugin:event|listen": return 1;
-        case "plugin:event|unlisten": return null;
+        case "plugin:event|listen": {
+          const id = ++nextId;
+          listeners.set(id, { event: String(payload.event), handler: Number(payload.handler) });
+          return id;
+        }
+        case "plugin:event|unlisten":
+          listeners.delete(Number(payload.eventId));
+          return null;
+        case "turn_view": return views.get(sessionId) ?? { status: "ended", reason: "" };
         case "get_settings": return settings;
         case "list_sessions": return sessions;
         case "get_session": return sessions.find((session) => session.id === sessionId) ?? latestSession;
@@ -113,12 +125,21 @@ function installTauriMock() {
           };
           (window as typeof window & { __HISTORY_CONTINUE_ADMISSIONS__?: unknown[] })
             .__HISTORY_CONTINUE_ADMISSIONS__?.push(admission);
+          views.set(sessionId, { status: "running", detail: "正在调用 test-model", started_at: Date.now() });
+          const event = `turn-view:${sessionId}`;
+          for (const [id, listener] of listeners) {
+            if (listener.event === event) callbacks.get(listener.handler)?.({ event, id, payload: null });
+          }
           return null;
         }
         default: return null;
       }
     },
-    transformCallback: () => 1,
+    transformCallback: (callback: (event: unknown) => void) => {
+      const id = ++nextId;
+      callbacks.set(id, callback);
+      return id;
+    },
   };
 }
 
