@@ -29,6 +29,20 @@ pub(super) mod standalone_shell_policy;
 /// then judge the segment's own subcommand. Anything we cannot parse safely
 /// stays sensitive (fail closed).
 pub(super) fn sensitive(command: &str) -> bool {
+    sensitive_in(ShellDialect::host(), command)
+}
+
+/// Windows (WPT-R1/R2): the `bash` tool runs PowerShell there, so the command is
+/// also read as PowerShell. Only a shape that translates *exactly* can lift the
+/// prompt, and only when its POSIX equivalent is not sensitive; the original
+/// POSIX reading still applies to everything, so this can never make a command
+/// stricter or looser than before except through that exact translation.
+pub(super) fn sensitive_in(dialect: ShellDialect, command: &str) -> bool {
+    sensitive_posix(command)
+        && powershell_judged(dialect, command).is_none_or(|posix| sensitive_posix(&posix))
+}
+
+fn sensitive_posix(command: &str) -> bool {
     if has_unquoted_heredoc(command) {
         return !python_heredoc_proved(None, command);
     }
@@ -58,6 +72,17 @@ pub(super) enum GitEntry {
 /// a search pattern, a variable name or a path that merely contains `git` is
 /// data and never makes this a Git operation.
 pub(super) fn git_entry(command: &str) -> GitEntry {
+    // WPT-R1: a command the POSIX reading cannot unfold is named by its exact
+    // PowerShell translation when it has one (the prompt reason then says what
+    // the command really does instead of "could not unfold").
+    match git_entry_posix(command) {
+        GitEntry::Unprovable => powershell_judged(ShellDialect::host(), command)
+            .map_or(GitEntry::Unprovable, |posix| git_entry_posix(&posix)),
+        entry => entry,
+    }
+}
+
+fn git_entry_posix(command: &str) -> GitEntry {
     let Some(segments) = executable_segments(command) else {
         return GitEntry::Unprovable;
     };
@@ -91,7 +116,7 @@ fn segment_git_entry(words: &[String]) -> GitEntry {
     }
     if SHELL_INTERPRETERS.contains(&name.as_str()) {
         if let Some(payload) = inline_payload(args, &["-c", "-lc", "-ec", "-ic"]) {
-            return git_entry(&payload);
+            return git_entry_posix(&payload);
         }
     }
     if INLINE_CODE_INTERPRETERS.contains(&name.as_str())
@@ -1113,7 +1138,7 @@ fn segment_is_sensitive(words: &[String]) -> bool {
     }
     if SHELL_INTERPRETERS.contains(&name.as_str()) {
         return inline_payload(args, &["-c", "-lc", "-ec", "-ic"])
-            .is_some_and(|payload| sensitive(&payload));
+            .is_some_and(|payload| sensitive_posix(&payload));
     }
     if INLINE_CODE_INTERPRETERS.contains(&name.as_str()) {
         return inline_payload(args, &["-e", "-c", "-p", "--eval", "--print"])
@@ -2485,6 +2510,19 @@ fn prove(
     cwd: &Path,
     command: &str,
 ) -> Option<Vec<(std::path::PathBuf, Vec<String>)>> {
+    // WPT-R1: on Windows an exact PowerShell translation is a second chance to
+    // prove the same command; the original reading is tried first, unchanged.
+    prove_text(roots, cwd, command).or_else(|| {
+        powershell_judged(ShellDialect::host(), command)
+            .and_then(|posix| prove_text(roots, cwd, &posix))
+    })
+}
+
+fn prove_text(
+    roots: &[std::path::PathBuf],
+    cwd: &Path,
+    command: &str,
+) -> Option<Vec<(std::path::PathBuf, Vec<String>)>> {
     let roots: Vec<_> = roots
         .iter()
         .map(|p| p.canonicalize())
@@ -2552,7 +2590,7 @@ fn prove(
                 standalone_shell_policy::classify_command(standalone),
                 standalone_shell_policy::ShellCommandPolicy::Allow { .. }
             ) && !codefactory_agent_loop::policy::is_delivery_command(standalone)
-                && !sensitive(standalone)
+                && !sensitive_posix(standalone)
             {
                 continue;
             }
@@ -3435,6 +3473,614 @@ mod m221b_quoted_double_angle {
             python_heredoc_proof(Some(&root), &command).is_err(),
             "not a heredoc, so the interpreter proof has nothing to prove: {command}"
         );
+    }
+}
+
+/// Which shell the `bash` tool really runs on this host (WPT-R1). On Windows it
+/// is PowerShell (`util::command_env::windows_shell_invocation`), elsewhere a
+/// POSIX shell. Tests pass the dialect explicitly so both readings run on every
+/// platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellDialect {
+    Posix,
+    PowerShell,
+}
+
+impl ShellDialect {
+    pub(super) fn host() -> Self {
+        if cfg!(windows) {
+            ShellDialect::PowerShell
+        } else {
+            ShellDialect::Posix
+        }
+    }
+}
+
+/// The POSIX reading of a PowerShell command, when it has an exact one.
+fn powershell_judged(dialect: ShellDialect, command: &str) -> Option<String> {
+    match dialect {
+        ShellDialect::Posix => None,
+        ShellDialect::PowerShell => powershell_to_posix(command),
+    }
+}
+
+pub(super) use trusted_powershell::{powershell_remove_item_plain, powershell_to_posix};
+
+/// WPT: translate the PowerShell shapes the agent writes every day into the
+/// POSIX command the existing judges already understand. It is structure-only
+/// and fail-closed: anything whose effect cannot be read statically — script
+/// blocks, subexpressions, a dynamic command word, loops, comments, line
+/// continuations, environment variables that redirect Git or program lookup —
+/// returns `None`, and the caller keeps its previous reading. No command name
+/// is whitelisted here; the translated text goes through the same judges.
+mod trusted_powershell {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Tok {
+        /// A word and whether any part of it was quoted (quoted text is never an
+        /// operator, a variable or a keyword).
+        Word { text: String, quoted: bool },
+        /// `$name =` / `$env:NAME =` at statement start.
+        Assign(String),
+        Sep,
+        Pipe,
+        And,
+        Or,
+        Call,
+        LParen,
+        RParen,
+        LBrace,
+        RBrace,
+        /// A redirection already in POSIX form (`>/dev/null`, `2>&1`, `>> out.txt`).
+        Redirect(String),
+    }
+
+    fn word_char(c: char) -> bool {
+        !c.is_whitespace() && !matches!(c, ';' | '|' | '&' | '(' | ')' | '{' | '}' | '<' | '>' | '\'' | '"' | '`' | ',')
+    }
+
+    fn tokens(command: &str) -> Option<Vec<Tok>> {
+        let chars: Vec<char> = command.chars().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        let at_statement_start = |out: &Vec<Tok>| {
+            matches!(out.last(), None | Some(Tok::Sep) | Some(Tok::LBrace) | Some(Tok::And) | Some(Tok::Or))
+        };
+        while i < chars.len() {
+            let c = chars[i];
+            match c {
+                '\r' => i += 1,
+                '\n' | ';' => {
+                    out.push(Tok::Sep);
+                    i += 1;
+                }
+                ' ' | '\t' => i += 1,
+                '|' if chars.get(i + 1) == Some(&'|') => {
+                    out.push(Tok::Or);
+                    i += 2;
+                }
+                '|' => {
+                    out.push(Tok::Pipe);
+                    i += 1;
+                }
+                '&' if chars.get(i + 1) == Some(&'&') => {
+                    out.push(Tok::And);
+                    i += 2;
+                }
+                // The call operator only makes sense where a command starts; a
+                // trailing `&` is a background job in PowerShell 7.
+                '&' if at_statement_start(&out) || matches!(out.last(), Some(Tok::Pipe)) => {
+                    out.push(Tok::Call);
+                    i += 1;
+                }
+                '(' => {
+                    out.push(Tok::LParen);
+                    i += 1;
+                }
+                ')' => {
+                    out.push(Tok::RParen);
+                    i += 1;
+                }
+                '{' => {
+                    out.push(Tok::LBrace);
+                    i += 1;
+                }
+                '}' => {
+                    out.push(Tok::RBrace);
+                    i += 1;
+                }
+                '>' => {
+                    let (redirect, used) = redirect(&chars, i, "")?;
+                    out.push(Tok::Redirect(redirect));
+                    i += used;
+                }
+                '#' => return None,
+                _ => {
+                    // Stream-numbered redirection: `2>`, `2>&1`, `1>>`.
+                    if matches!(c, '1' | '2') && chars.get(i + 1) == Some(&'>') {
+                        let (redirect, used) = redirect(&chars, i + 1, &c.to_string())?;
+                        out.push(Tok::Redirect(redirect));
+                        i += 1 + used;
+                        continue;
+                    }
+                    let mut text = String::new();
+                    let mut quoted = false;
+                    loop {
+                        match chars.get(i) {
+                            Some('\'') => {
+                                quoted = true;
+                                i += 1;
+                                loop {
+                                    match chars.get(i) {
+                                        None => return None,
+                                        Some('\'') if chars.get(i + 1) == Some(&'\'') => {
+                                            text.push('\'');
+                                            i += 2;
+                                        }
+                                        Some('\'') => {
+                                            i += 1;
+                                            break;
+                                        }
+                                        Some(ch) => {
+                                            text.push(*ch);
+                                            i += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            Some('"') => {
+                                quoted = true;
+                                i += 1;
+                                loop {
+                                    match chars.get(i) {
+                                        None => return None,
+                                        Some('"') if chars.get(i + 1) == Some(&'"') => {
+                                            text.push('"');
+                                            i += 2;
+                                        }
+                                        Some('"') => {
+                                            i += 1;
+                                            break;
+                                        }
+                                        Some('`') => {
+                                            let escaped = *chars.get(i + 1)?;
+                                            text.push(match escaped {
+                                                'n' => '\n',
+                                                't' => '\t',
+                                                'r' => '\r',
+                                                '0' => return None,
+                                                other => other,
+                                            });
+                                            i += 2;
+                                        }
+                                        // `"$x"`, `"$env:X"` and `"$(…)"` expand at run
+                                        // time: the value is unknown here, so it can
+                                        // never be judged as literal text.
+                                        Some('$') if chars.get(i + 1).is_some_and(|next| !next.is_whitespace() && *next != '"') => return None,
+                                        Some(ch) => {
+                                            text.push(*ch);
+                                            i += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            Some(ch) if word_char(*ch) => {
+                                // `$(…)`, `@(…)`, `@{…}`, `@"…"` and splatting are
+                                // expressions, not words.
+                                if (*ch == '$' || *ch == '@')
+                                    && matches!(chars.get(i + 1), Some('(') | Some('{') | Some('"') | Some('\''))
+                                {
+                                    return None;
+                                }
+                                if *ch == '@' && text.is_empty() && !quoted {
+                                    return None;
+                                }
+                                // `$name=` with no spaces is an assignment too.
+                                if *ch == '=' && !quoted && text.starts_with('$') && at_statement_start(&out) {
+                                    break;
+                                }
+                                text.push(*ch);
+                                i += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if text.is_empty() && !quoted {
+                        // A lone character no rule above accepts (`<`, `` ` ``, `,`).
+                        return None;
+                    }
+                    // Statement-start `$name =` becomes an assignment marker.
+                    let rest_is_assign = |mut j: usize| {
+                        while matches!(chars.get(j), Some(' ') | Some('\t')) {
+                            j += 1;
+                        }
+                        (chars.get(j) == Some(&'=') && chars.get(j + 1) != Some(&'=')).then_some(j + 1)
+                    };
+                    if !quoted && text.starts_with('$') && at_statement_start(&out) {
+                        if let Some(next) = rest_is_assign(i) {
+                            out.push(Tok::Assign(text[1..].to_string()));
+                            i = next;
+                            continue;
+                        }
+                    }
+                    // Windows PowerShell 5.1 rebuilds a native command line from
+                    // these words; an embedded `"`, an empty string or a trailing
+                    // backslash changes how the program splits its arguments, so
+                    // the words we read would not be the words it receives.
+                    if quoted && (text.is_empty() || text.contains('"') || text.ends_with('\\')) {
+                        return None;
+                    }
+                    // A variable argument is a runtime value, not literal text
+                    // (`git -C $dir commit`). Only the fixed spellings below carry
+                    // no value the judges would need.
+                    if !quoted
+                        && text.contains('$')
+                        && !matches!(text.to_ascii_lowercase().as_str(), "$?" | "!$?" | "-confirm:$false")
+                    {
+                        return None;
+                    }
+                    // `--%` hands the rest of the line to the program unparsed.
+                    if !quoted && text == "--%" {
+                        return None;
+                    }
+                    out.push(Tok::Word { text, quoted });
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// `>` / `>>` / `>&1` at `chars[at]`, prefixed by an optional stream number.
+    /// Returns the POSIX redirection and the characters consumed (the target
+    /// word included).
+    fn redirect(chars: &[char], at: usize, stream: &str) -> Option<(String, usize)> {
+        let mut i = at + 1;
+        let mut op = format!("{stream}>");
+        if chars.get(i) == Some(&'>') {
+            op.push('>');
+            i += 1;
+        }
+        if chars.get(i) == Some(&'&') {
+            let target = *chars.get(i + 1)?;
+            if !matches!(target, '1' | '2') || op.ends_with(">>") {
+                return None;
+            }
+            return Some((format!("{op}&{target}"), i + 2 - at));
+        }
+        while matches!(chars.get(i), Some(' ') | Some('\t')) {
+            i += 1;
+        }
+        let start = i;
+        let mut target = String::new();
+        let quote = chars.get(i).copied().filter(|c| *c == '\'' || *c == '"');
+        if let Some(q) = quote {
+            i += 1;
+            loop {
+                match chars.get(i) {
+                    None => return None,
+                    Some(c) if *c == q => {
+                        i += 1;
+                        break;
+                    }
+                    Some('`') | Some('$') if q == '"' => return None,
+                    Some(c) => {
+                        target.push(*c);
+                        i += 1;
+                    }
+                }
+            }
+        } else {
+            while let Some(c) = chars.get(i).filter(|c| word_char(**c)) {
+                target.push(*c);
+                i += 1;
+            }
+        }
+        if i == start || target.is_empty() {
+            return None;
+        }
+        let target = if quote.is_none() && target.eq_ignore_ascii_case("$null") {
+            "/dev/null".to_string()
+        } else if target.starts_with('$') || target.starts_with('@') {
+            return None;
+        } else {
+            quote_word(&target)
+        };
+        Some((format!("{op}{target}"), i - at))
+    }
+
+    /// POSIX spelling of a literal word: bare when it is plainly safe, otherwise
+    /// single-quoted so backslashes, `$` and spaces stay data.
+    fn quote_word(text: &str) -> String {
+        if !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | ':' | '=' | '@' | '%' | '+' | '-'))
+        {
+            text.to_string()
+        } else {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+    }
+
+    /// Environment variables whose value changes which repository Git touches
+    /// or which program a later command word resolves to.
+    fn redirecting_env(name: &str) -> bool {
+        let upper = name.to_ascii_uppercase();
+        upper.starts_with("GIT_")
+            || matches!(upper.as_str(), "PATH" | "PATHEXT" | "COMSPEC" | "PSMODULEPATH" | "HOME" | "USERPROFILE")
+            || upper.contains("HOOK")
+    }
+
+    fn identifier(name: &str) -> bool {
+        let mut chars = name.chars();
+        matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    /// One literal value: a single word that is not a variable or expression.
+    fn literal(tokens: &[Tok]) -> Option<String> {
+        match tokens {
+            [Tok::Word { text, quoted }] if *quoted || !text.starts_with('$') => Some(text.clone()),
+            _ => None,
+        }
+    }
+
+    /// A pipeline (`a | b`, with `&&`/`||` between pipelines) of literal words.
+    fn pipeline(tokens: &[Tok]) -> Option<String> {
+        let mut out = String::new();
+        let mut expect_command = true;
+        let mut called = false;
+        for token in tokens {
+            match token {
+                Tok::Word { text, quoted } => {
+                    if expect_command {
+                        if !*quoted && text.starts_with('$') {
+                            return None;
+                        }
+                        // A bare keyword here is a construct we do not unfold.
+                        let lower = text.to_ascii_lowercase();
+                        if !*quoted
+                            && matches!(
+                                lower.as_str(),
+                                "if" | "elseif" | "else" | "foreach" | "for" | "while" | "do" | "until"
+                                    | "switch" | "function" | "filter" | "try" | "catch" | "finally"
+                                    | "trap" | "return" | "break" | "continue" | "throw" | "exit"
+                                    | "param" | "begin" | "process" | "end" | "%" | "?"
+                            )
+                        {
+                            return None;
+                        }
+                        expect_command = false;
+                        called = false;
+                    }
+                    if !out.is_empty() {
+                        out.push(' ');
+                    }
+                    out.push_str(&quote_word(text));
+                }
+                Tok::Call => {
+                    if !expect_command || called {
+                        return None;
+                    }
+                    called = true;
+                }
+                Tok::Redirect(redirect) => {
+                    if expect_command {
+                        return None;
+                    }
+                    out.push(' ');
+                    out.push_str(redirect);
+                }
+                Tok::Pipe | Tok::And | Tok::Or => {
+                    if expect_command {
+                        return None;
+                    }
+                    out.push_str(match token {
+                        Tok::Pipe => " |",
+                        Tok::And => " &&",
+                        _ => " ||",
+                    });
+                    expect_command = true;
+                }
+                _ => return None,
+            }
+        }
+        (!expect_command && !out.is_empty()).then_some(out)
+    }
+
+    /// Split at top-level separators. Braces must balance; parentheses only
+    /// appear inside the recognised `if ($?)` head.
+    fn statements(tokens: &[Tok]) -> Option<Vec<&[Tok]>> {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0;
+        for (index, token) in tokens.iter().enumerate() {
+            match token {
+                Tok::LBrace => depth += 1,
+                Tok::RBrace => depth = depth.checked_sub(1)?,
+                Tok::Sep if depth == 0 => {
+                    out.push(&tokens[start..index]);
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        out.push(&tokens[start..]);
+        Some(out.into_iter().filter(|s| !s.is_empty()).collect())
+    }
+
+    enum Stmt {
+        /// Translated command text; `None` for a statement with no command
+        /// (a literal assignment).
+        Plain(Option<String>),
+        IfOk(String),
+        IfFail(String),
+    }
+
+    fn statement(tokens: &[Tok]) -> Option<Stmt> {
+        if let [Tok::Word { text, quoted: false }, Tok::LParen, rest @ ..] = tokens {
+            if !text.eq_ignore_ascii_case("if") {
+                return None;
+            }
+            let (ok, after) = match rest {
+                [Tok::Word { text, quoted: false }, Tok::RParen, after @ ..] if text == "$?" => (true, after),
+                [Tok::Word { text: not, quoted: false }, Tok::Word { text, quoted: false }, Tok::RParen, after @ ..]
+                    if not.eq_ignore_ascii_case("-not") && text == "$?" =>
+                {
+                    (false, after)
+                }
+                [Tok::Word { text, quoted: false }, Tok::RParen, after @ ..] if text == "!$?" => (false, after),
+                _ => return None,
+            };
+            let [Tok::LBrace, body @ .., Tok::RBrace] = after else {
+                return None;
+            };
+            let mut parts = Vec::new();
+            for inner in statements(body)? {
+                match statement(inner)? {
+                    Stmt::Plain(Some(text)) => parts.push(text),
+                    Stmt::Plain(None) => {}
+                    _ => return None,
+                }
+            }
+            if parts.is_empty() {
+                return None;
+            }
+            let body = parts.join(" && ");
+            return Some(if ok { Stmt::IfOk(body) } else { Stmt::IfFail(body) });
+        }
+        if let [Tok::Assign(name), value @ ..] = tokens {
+            if let Some(env) = name.strip_prefix("env:").or_else(|| name.strip_prefix("Env:")).or_else(|| name.strip_prefix("ENV:")) {
+                if !identifier(env) || redirecting_env(env) {
+                    return None;
+                }
+                let value = literal(value)?;
+                return Some(Stmt::Plain(Some(format!("{env}={}", quote_word(&value)))));
+            }
+            if !identifier(name) {
+                return None;
+            }
+            if literal(value).is_some() {
+                return Some(Stmt::Plain(None));
+            }
+            return pipeline(value).map(|text| Stmt::Plain(Some(text)));
+        }
+        pipeline(tokens).map(|text| Stmt::Plain(Some(text)))
+    }
+
+    /// WPT-R1/R2: the exact POSIX equivalent, or `None` when there is none.
+    pub(in super::super) fn powershell_to_posix(command: &str) -> Option<String> {
+        let tokens = tokens(command)?;
+        let mut out = String::new();
+        let mut last_was_command = false;
+        for tokens in statements(&tokens)? {
+            match statement(tokens)? {
+                Stmt::Plain(Some(text)) => {
+                    if !out.is_empty() {
+                        out.push_str("; ");
+                    }
+                    out.push_str(&text);
+                    last_was_command = true;
+                }
+                Stmt::Plain(None) => last_was_command = false,
+                // `if ($?)` reads the status of the statement right before it;
+                // after an assignment or at the start it has nothing to read.
+                Stmt::IfOk(body) if last_was_command => {
+                    out.push_str(" && ");
+                    out.push_str(&body);
+                }
+                Stmt::IfFail(body) if last_was_command => {
+                    out.push_str(" || ");
+                    out.push_str(&body);
+                }
+                _ => return None,
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// WPT-R4: a single `Remove-Item` call rewritten into the shape the
+    /// workspace-delete proof (`trusted_workspace::local_delete`) reads:
+    /// `Remove-Item [-Recurse] [-Force] <relative/path>...`. Only parameters that
+    /// do not change *what* is deleted are dropped; anything else returns `None`.
+    pub(in super::super) fn powershell_remove_item_plain(command: &str) -> Option<String> {
+        let tokens = tokens(command)?;
+        let mut words = Vec::new();
+        for token in &tokens {
+            match token {
+                Tok::Word { text, quoted } => words.push((text.as_str(), *quoted)),
+                _ => return None,
+            }
+        }
+        let ((program, false), args) = words.split_first()? else {
+            return None;
+        };
+        if !matches!(
+            program.to_ascii_lowercase().as_str(),
+            "remove-item" | "rm" | "ri" | "del" | "erase" | "rd" | "rmdir"
+        ) {
+            return None;
+        }
+        let (mut recurse, mut force) = (false, false);
+        let mut targets = Vec::new();
+        let mut index = 0;
+        while index < args.len() {
+            let (word, quoted) = args[index];
+            index += 1;
+            if !quoted && word.starts_with('-') {
+                match word.to_ascii_lowercase().as_str() {
+                    "-recurse" | "-r" => recurse = true,
+                    "-force" | "-fo" => force = true,
+                    "-confirm:$false" => {}
+                    "-path" | "-literalpath" | "-lp" => {
+                        let (target, _) = *args.get(index)?;
+                        index += 1;
+                        targets.push(target);
+                    }
+                    "-erroraction" | "-ea" => {
+                        let (value, _) = *args.get(index)?;
+                        index += 1;
+                        if !matches!(
+                            value.to_ascii_lowercase().as_str(),
+                            "silentlycontinue" | "ignore" | "continue" | "stop" | "0" | "1" | "2" | "4"
+                        ) {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                }
+                continue;
+            }
+            targets.push(word);
+        }
+        if targets.is_empty() {
+            return None;
+        }
+        let mut plain = vec!["Remove-Item".to_string()];
+        if recurse {
+            plain.push("-Recurse".into());
+        }
+        if force {
+            plain.push("-Force".into());
+        }
+        for target in targets {
+            let mut path = target.replace('\\', "/");
+            while let Some(rest) = path.strip_prefix("./") {
+                path = rest.to_string();
+            }
+            let safe = !path.is_empty()
+                && !path.starts_with('/')
+                && !path.starts_with('-')
+                && path.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '-' | '+' | '@' | '%' | '='))
+                && path.split('/').all(|part| part != "..");
+            if !safe {
+                return None;
+            }
+            plain.push(path);
+        }
+        Some(plain.join(" "))
     }
 }
 
