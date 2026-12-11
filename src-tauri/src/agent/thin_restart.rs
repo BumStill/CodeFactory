@@ -25,13 +25,36 @@ pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Resu
     let previous = sqlx::query_as::<_, (String, String, String)>(
         "SELECT turn.root_turn_id,turn.session_id,control.created_process_instance
          FROM chat_turn_state turn JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
-         WHERE control.status='active' AND control.created_process_instance<>?
-           AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL",
-    ).bind(crate::agent::objective::current_process_instance()).fetch_all(db).await?;
+         JOIN sessions session ON session.id=turn.session_id
+         WHERE control.created_process_instance<>? AND turn.completed_at IS NULL
+           AND ((control.status='active' AND turn.terminal_reason IS NULL)
+             OR (control.status IN ('active','completed') AND session.delivery_mode='thin'
+                 AND turn.status='waiting' AND turn.terminal_revision IS NULL
+                 AND turn.terminal_reason IN ('permission_channel_closed','permission_timed_out')))
+           AND NOT EXISTS (SELECT 1 FROM chat_run_controls live
+             WHERE live.root_turn_id=turn.root_turn_id AND live.created_process_instance=?
+               AND live.status IN ('active','cancel_requested'))",
+    ).bind(crate::agent::objective::current_process_instance())
+        .bind(crate::agent::objective::current_process_instance()).fetch_all(db).await?;
     for (root, session, owner) in previous {
         if !process_instance_exited(&owner) { continue; }
+        let now = chrono::Utc::now().timestamp_millis();
+        let mut tx = crate::storage::db::begin_write(db).await?;
         sqlx::query("INSERT OR IGNORE INTO thin_restart_interruptions(root_turn_id,session_id,process_instance) VALUES (?,?,?)")
-            .bind(root).bind(session).bind(owner).execute(db).await?;
+            .bind(&root).bind(&session).bind(&owner).execute(&mut *tx).await?;
+        // A pending approval is a live waiter only while its response channel
+        // exists. Close the dead channel before restart admission, even when
+        // its wall-clock TTL has not elapsed. Never carry approval forward.
+        sqlx::query("UPDATE permission_intents
+            SET status='channel_closed', failure_code='permission_channel_closed', decided_at=?, updated_at=?
+            WHERE session_id=? AND created_process_instance=? AND status='pending'
+              AND EXISTS (SELECT 1 FROM sessions WHERE id=permission_intents.session_id AND delivery_mode='thin')")
+            .bind(now).bind(now).bind(&session).bind(&owner).execute(&mut *tx).await?;
+        sqlx::query("UPDATE chat_turn_state SET terminal_reason=NULL, waiting_reason=NULL, revision=revision+1
+            WHERE root_turn_id=? AND status='waiting' AND completed_at IS NULL AND terminal_revision IS NULL
+              AND terminal_reason IN ('permission_channel_closed','permission_timed_out')")
+            .bind(&root).execute(&mut *tx).await?;
+        tx.commit().await?;
     }
     Ok(())
 }
@@ -82,6 +105,10 @@ async fn filter_restart_candidates(
                AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL
                AND ((control.status='active' AND control.created_process_instance<>?)
                  OR (control.status<>'active' AND interrupted.root_turn_id IS NOT NULL))
+                   AND NOT EXISTS (SELECT 1 FROM permission_intents denied
+                     WHERE denied.session_id=turn.session_id AND denied.status='denied'
+                       AND denied.created_at>=turn.started_at
+                       AND denied.created_process_instance=control.created_process_instance)
                AND NOT EXISTS (SELECT 1 FROM messages answer WHERE answer.session_id=turn.session_id
                  AND answer.role='assistant' AND answer.created_at>=turn.started_at
                  AND TRIM(answer.content)<>''
@@ -755,9 +782,9 @@ mod tests {
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('awaiting','fixture','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         seed_interruption(&db, "awaiting", now - 66_000).await;
         // Use a minimal approval table so this test only exercises the scanner's predicate.
-        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER);")
+        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, created_process_instance TEXT);")
             .execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO permission_intents VALUES ('i1','awaiting','pending',?,1)")
+        sqlx::query("INSERT INTO permission_intents VALUES ('i1','awaiting','pending',?,1,NULL)")
             .bind(now + 120_000).execute(&db).await.unwrap();
         assert!(
             running_interrupted_by_restart(&db, now, |_| false).await.unwrap().is_empty(),
@@ -796,6 +823,29 @@ mod tests {
             vec!["awaiting".to_string()],
             "过期审批不得把会话永久钉住"
         );
+    }
+
+    #[tokio::test]
+    async fn m332_restart_admits_an_unexpired_prompt_from_the_exited_executor() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m332','fixture','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        seed_interruption(&db, "m332", now - 1000).await;
+        sqlx::raw_sql("DROP TABLE permission_intents;
+            CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT,
+                expires_at INTEGER, created_at INTEGER, created_process_instance TEXT,
+                decided_at INTEGER, updated_at INTEGER, failure_code TEXT);
+            INSERT INTO permission_intents(intent_id, session_id, status, expires_at, created_at, created_process_instance)
+            VALUES ('old-approval','m332','pending',9223372036854775807,1,'2147483647:unknown-process-start');")
+            .execute(&db).await.unwrap();
+        sqlx::query("UPDATE chat_turn_state SET status='waiting', terminal_reason='permission_channel_closed' WHERE root_turn_id='root-m332'")
+            .execute(&db).await.unwrap();
+        capture_restart_interruptions(&db).await.unwrap();
+        assert_eq!(running_interrupted_by_restart(&db, now, |_| false).await.unwrap(), vec!["m332"]);
+        assert!(claim_restart(&db, "m332", "root-m332").await.unwrap().is_some());
+        let status: String = sqlx::query_scalar("SELECT status FROM permission_intents WHERE intent_id='old-approval'")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(status, "channel_closed", "the old prompt must not grant authority");
     }
 
     /// R2：有活执行者、用户已要求停止、已经结束的会话都不在启动扫描里。

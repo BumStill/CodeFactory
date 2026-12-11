@@ -1189,7 +1189,7 @@ mod tests {
         #[cfg(windows)]
         {
             format!(
-                "$p = Start-Process -FilePath powershell -PassThru -ArgumentList '-NoProfile','-Command','Start-Sleep 60'; Set-Content -LiteralPath '{}' -Value $p.Id -Encoding Ascii; Wait-Process -Id $p.Id",
+                "$ErrorActionPreference = 'Stop'; $p = Start-Process -FilePath powershell -PassThru -ArgumentList '-NoProfile','-Command','Start-Sleep 180'; Set-Content -LiteralPath '{}' -Value $p.Id -Encoding Ascii; Wait-Process -Id $p.Id",
                 path.replace('\'', "''")
             )
         }
@@ -1211,20 +1211,26 @@ mod tests {
         )
         .await
         .unwrap();
-        // 等孙进程把 pid 写出来。
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while std::fs::read_to_string(&child_pid_path)
-            .map(|text| text.trim().is_empty())
-            .unwrap_or(true)
-        {
-            assert!(std::time::Instant::now() < deadline, "grandchild pid never appeared");
+        // Windows starts two PowerShell processes. Under the parallel CI suite,
+        // startup can take longer than 10 s; wait for readiness, not a fixed sleep.
+        let readiness_secs = if cfg!(windows) { 90 } else { 10 };
+        let deadline = std::time::Instant::now() + Duration::from_secs(readiness_secs);
+        let child_pid: u32 = loop {
+            if let Some(pid) = std::fs::read_to_string(&child_pid_path)
+                .ok().and_then(|text| text.trim().parse().ok())
+            {
+                break pid;
+            }
+            let task = get(&pool, &started.id).await.unwrap().unwrap();
+            if task.is_terminal() || std::time::Instant::now() >= deadline {
+                let output = output_tail(Path::new(&task.output_path), 2_000);
+                let cleanup = stop(&pool, "s1", &started.id).await;
+                let _ = std::fs::remove_dir_all(&dir);
+                assert!(cleanup.is_ok(), "fixture cleanup failed: {cleanup:?}");
+                panic!("grandchild PID never appeared: {:?}, exit {:?}, output: {output}", task.status, task.exit_code);
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        let child_pid: u32 = std::fs::read_to_string(&child_pid_path)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
+        };
         assert!(alive(child_pid));
 
         let stopped = stop(&pool, "s1", &started.id).await.unwrap();

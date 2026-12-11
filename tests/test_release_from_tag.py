@@ -2,7 +2,7 @@ import unittest
 import tempfile
 from pathlib import Path
 from tools.release.stamp_tag_version import MANIFESTS, stamp
-from tools.release.require_main_checks import missing_checks
+from tools.release.require_main_checks import live_rules_violate_baseline, missing_checks
 
 ROOT = Path(__file__).resolve().parents[1]
 SHA = 'a' * 40
@@ -18,6 +18,18 @@ class TagReleaseTests(unittest.TestCase):
                              dict(scenario, conclusion='skipped'), dict(scenario, status='in_progress')):
             self.assertEqual(missing_checks(required, [rust, incompatible], SHA), ['scenario-gate-pr'])
         self.assertEqual(missing_checks(required, [rust, scenario, dict(scenario, id=3, conclusion='failure')], SHA), ['scenario-gate-pr'])
+
+    def test_only_the_scenario_gate_may_be_removed_from_live_rules(self):
+        baseline = {('check-rust', 15368), ('scenario-gate-pr', 15368), ('check-frontend', 15368)}
+        self.assertFalse(live_rules_violate_baseline(baseline, set(baseline)))
+        self.assertFalse(live_rules_violate_baseline(baseline, baseline - {('scenario-gate-pr', 15368)}))
+        self.assertFalse(live_rules_violate_baseline(baseline, baseline | {('extra', 15368)}))
+        self.assertTrue(live_rules_violate_baseline(baseline, baseline - {('check-rust', 15368)}))
+        self.assertTrue(live_rules_violate_baseline(
+            baseline, baseline - {('scenario-gate-pr', 15368), ('check-frontend', 15368)}))
+        self.assertTrue(live_rules_violate_baseline(set(), {('check-rust', 15368)}))
+        self.assertTrue(live_rules_violate_baseline(baseline, set(baseline) | {('check-rust', None)}))
+        self.assertTrue(live_rules_violate_baseline(baseline, set(baseline) | {('check-rust', 1)}))
 
     def test_all_four_manifests_are_stamped_without_touching_other_bytes(self):
         with tempfile.TemporaryDirectory() as directory:
