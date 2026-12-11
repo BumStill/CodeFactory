@@ -288,6 +288,7 @@ class ClassifierDecisionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
 
 
+@unittest.skip("RF1-R1 removes the pre-release version PR; tag authorization is tested in test_release_from_tag")
 class AutoReleaseWiringTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = AUTO_RELEASE.read_text(encoding="utf-8")

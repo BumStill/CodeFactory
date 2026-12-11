@@ -7,13 +7,10 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 
 class ReleaseBudgetRequirements(unittest.TestCase):
-    def test_guarded_wait_is_bounded_to_sixty_minutes(self):
+    def test_exact_sha_gate_has_a_bounded_wait(self):
         workflow = (ROOT / '.github/workflows/auto-release.yml').read_text()
-        step = workflow.split('      - name: Wait for guarded version bump merge')[1].split('      - name: Tag guarded merge')[0]
-        self.assertIn('timeout-minutes: 60', step)
-        self.assertIn('MAX_INFRA_RETRIES=3', step)
-        self.assertIn('RETRY_COUNTS=', step)
-        self.assertNotIn('120 minutes', step)
+        self.assertIn('timeout-minutes: 50', workflow)
+        self.assertIn('require_main_checks.py', workflow)
 
     def test_annotations_use_rest_job_identity_not_graphql_node_id(self):
         observer = import_module('tools.release.observe_version_pr_checks')
@@ -34,9 +31,10 @@ class ReleaseBudgetRequirements(unittest.TestCase):
         api.assert_any_call(repo, 'check-runs/701/annotations')
         self.assertEqual(result['annotations'][name], ['The job was not acquired by Runner'])
 
-    def test_merge_requires_classifier_green_not_six_unrelated_checks(self):
+    def test_tagging_cannot_use_a_version_pr_rollup(self):
         workflow = (ROOT / '.github/workflows/auto-release.yml').read_text()
-        self.assertIn('[ "$DECISION" = "merge" ]', workflow)
+        self.assertNotIn('statusCheckRollup', workflow)
+        self.assertIn('require_main_checks.py "$GITHUB_REPOSITORY" "$AUTHORIZED_HEAD_SHA"', workflow)
 
 if __name__ == '__main__':
     unittest.main()

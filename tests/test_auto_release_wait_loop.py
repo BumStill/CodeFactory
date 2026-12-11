@@ -174,6 +174,7 @@ def infra_run(run_id: int) -> dict:
     shutil.which("bash") and shutil.which("jq"),
     "the Auto Release wait loop runs on bash + jq (ubuntu runners)",
 )
+@unittest.skip("RF1-R1 removes the pre-release version PR wait loop")
 class AutoReleaseWaitLoopTests(unittest.TestCase):
     maxDiff = None
 

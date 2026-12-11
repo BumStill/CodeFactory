@@ -1,0 +1,65 @@
+name: Sync Published Version
+
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-published-version
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: >-
+      github.event.workflow_run.event == 'workflow_dispatch' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.RELEASE_PAT }}
+      - name: Open independent version sync PR
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_PAT }}
+        run: |
+          set -euo pipefail
+          # Read the current public updater release, not the event's version:
+          # older completed/rerun workflows must not roll the manifests back.
+          TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git merge-base --is-ancestor "refs/tags/$TAG^{commit}" HEAD
+          python3 tools/release/stamp_tag_version.py "$TAG" --forward-only
+          git diff --quiet && exit 0
+          NEW=${TAG#v}
+          BRANCH="automation/release-sync/$TAG"
+          PR=$(gh pr list --base main --head "$BRANCH" --state open --json url --jq '.[0].url // empty')
+          if [ -n "$PR" ]; then echo "Version sync already open: $PR"; exit 0; fi
+          git config user.name 'github-actions[bot]'
+          git config user.email 'github-actions[bot]@users.noreply.github.com'
+          git switch -c "$BRANCH"
+          git add -- package.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
+          git commit -m "chore: bump version to $NEW"
+          # A previous run may have pushed but failed to create the PR. Reuse
+          # its branch if identical; otherwise fail rather than overwrite it.
+          REMOTE=$(git ls-remote --heads origin "refs/heads/$BRANCH")
+          if [ -z "$REMOTE" ]; then
+            git push origin "HEAD:refs/heads/$BRANCH"
+          else
+            git fetch origin "refs/heads/$BRANCH"
+            git diff --exit-code HEAD FETCH_HEAD
+          fi
+          PR_BODY=$'Synchronize manifests after publishing '"$TAG"$'. This PR does not block release.\n\nScenario-Test: ALL\nREADME-Update: reviewed\nREADME-Update-Reason: Version manifests only; the README uses version-neutral download links.'
+          gh pr create --base main --head "$BRANCH" --title "chore: bump version to $NEW" --body "$PR_BODY"
