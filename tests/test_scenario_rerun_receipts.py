@@ -97,7 +97,8 @@ class RerunReceiptTests(unittest.TestCase):
         self.assertIn("name: affected-scenario-receipt-${{ github.event.pull_request.head.sha }}-attempt-${{ github.run_attempt }}", workflow)
         self.assertIn("pattern: affected-scenario-runner-*", workflow)
         self.assertIn("merge-multiple: false", workflow)
-        self.assertIn("ref: ${{ github.event.pull_request.base.sha }}", workflow)
+        self.assertIn("ref: ${{ github.event.pull_request.base.sha || github.event.before }}", workflow)
+        self.assertIn("name: affected-scenario-receipt-${{ github.sha }}-attempt-${{ github.run_attempt }}", workflow)
 
     @patch.object(execution, "_github_bytes")
     @patch.object(execution, "_github_json")
