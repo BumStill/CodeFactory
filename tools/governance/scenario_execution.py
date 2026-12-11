@@ -647,6 +647,7 @@ def await_github_receipt(
     repository: str,
     workflow: str,
     token: str,
+    event: str = "pull_request",
     timeout_seconds: int = 2700,
 ) -> list[str]:
     """Wait for the unprivileged execution workflow and validate its artifact."""
@@ -663,7 +664,7 @@ def await_github_receipt(
     api_root = f"https://api.github.com/repos/{repository}"
     runs_url = (
         f"{api_root}/actions/workflows/{encoded_workflow}/runs"
-        "?event=pull_request&per_page=100"
+        f"?event={event}&head_sha={plan['head_sha']}&per_page=100"
     )
     deadline = time.monotonic() + timeout_seconds
     last_state = "not-started"
@@ -678,7 +679,7 @@ def await_github_receipt(
             run
             for run in payload.get("workflow_runs") or []
             if run.get("head_sha") == plan.get("head_sha")
-            and run.get("event") == "pull_request"
+            and run.get("event") == event
         ]
         if not candidates:
             last_state = "execution workflow has not started for this head SHA"
@@ -757,6 +758,7 @@ def main() -> int:
     await_parser.add_argument("--head-sha", required=True)
     await_parser.add_argument("--repository", required=True)
     await_parser.add_argument("--workflow", default="scenario-execution.yml")
+    await_parser.add_argument("--event", choices=("pull_request", "push"), default="pull_request")
     await_parser.add_argument("--token-env", default="GITHUB_TOKEN")
 
     args = parser.parse_args()
@@ -811,6 +813,7 @@ def main() -> int:
             plan,
             repository=args.repository,
             workflow=args.workflow,
+            event=args.event,
             token=os.environ.get(args.token_env, ""),
         )
     else:

@@ -236,8 +236,13 @@ class ReadmeContractTests(unittest.TestCase):
             ci,
             r"- name: README contract\n\s+if: \$\{\{ !cancelled\(\) \}\}",
         )
-        self.assertIn("README-Update: reviewed", auto_release)
-        self.assertEqual(auto_release.count('--body "$PR_BODY"'), 2)
+        sync = (REPO_ROOT / ".github/workflows/sync-release-version.yml").read_text(
+            encoding="utf-8"
+        )
+        self.assertNotIn('gh pr create', auto_release)
+        self.assertIn("README-Update: reviewed", sync)
+        self.assertIn("README-Update-Reason:", sync)
+        self.assertEqual(sync.count('--body "$PR_BODY"'), 1)
 
     def test_template_and_monthly_review_do_not_auto_edit_readme(self) -> None:
         template = (REPO_ROOT / ".github/pull_request_template.md").read_text(
