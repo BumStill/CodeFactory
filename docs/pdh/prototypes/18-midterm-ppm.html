@@ -1,0 +1,67 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>项目中期审视</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.main{padding:16px 18px;display:flex;flex-direction:column;gap:14px}
+.sec{background:#fff;border:1px solid var(--line);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:10px}
+.sec h4{font-size:14px;display:flex;align-items:center;gap:8px}
+.rate{display:flex;gap:4px}
+.rate div{flex:1;height:30px;border-radius:6px;display:flex;align-items:center;justify-content:center;font-size:11.5px;color:var(--muted);background:#F2F4F7;white-space:nowrap}
+.rate div.on{color:#fff;font-weight:700;background:#F79009;box-shadow:0 0 0 2px #FEC84B}
+.dims{display:grid;grid-template-columns:repeat(5,1fr);gap:10px}
+.dm{border:1px solid var(--line);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:5px;font-size:12px}
+.dm .h{display:flex;align-items:center;gap:6px;font-weight:600;font-size:12.5px}
+table.o{width:100%;border-collapse:collapse;font-size:12px}
+.o th{text-align:left;font-size:11px;color:var(--muted);font-weight:600;padding:6px;background:#F9FAFB;border-bottom:1px solid var(--line)}
+.o td{padding:8px 6px;border-bottom:1px solid var(--line2);vertical-align:top}
+.two{display:grid;grid-template-columns:1fr 300px;gap:14px}
+.ck{display:flex;gap:8px;font-size:12px;align-items:flex-start}
+.ck i{font-style:normal;width:16px;height:16px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:10px;color:#fff;background:var(--ok);flex:none;margin-top:1px}
+.ck i.w{background:#fff;border:2px solid var(--warn);color:var(--warn)}
+</style></head><body style="width:1027px">
+<div class="shot-title"><b>原型 18 · 项目中期审视 · PPM</b>工期过半时做一次全面体检：把握度评级、五个维度、分级建议与落实复查</div>
+<div style="display:flex;gap:18px;align-items:flex-start"><div style="position: relative; width: 979px; flex: 0 0 auto;">
+  <div class="lab"><span class="chan" style="background:#14213D">PPM</span>PDH 数字人 › 驾驶舱 › 中期审视</div>
+  <div class="app">
+   <div class="ppm-hd"><span class="ppm-logo">PPM</span><span class="ppm-proj">星河会员中台 2.0 ▾</span><div class="ppm-nav"><span>概览</span><span>计划</span><span>风险</span><span>变更</span><span>预算</span><span>文档</span><span>报告</span><span class="pdh-tab on">✦ PDH 数字人</span></div></div>
+   <div class="ppm-sub"><span class="on">驾驶舱</span><span>价值中心</span><span>记忆与决策</span><span>报告与推送</span><span>智能体任务</span><span>设置</span><span class="grow"></span><span class="xs muted">工期 10/15–12/18 · 11/17 起草（已过 51%）· 11/19 评审</span></div>
+   <div class="main">
+    <div class="sec">
+     <h4>中期审视 · 交付把握度 <span class="tag t-ai">PDH 起草</span><span class="tag t-ok">已评审 · 11/19 刘洋确认</span><span class="grow"></span><span class="btn" style="height:26px">导出评审材料</span></h4>
+     <div class="rate"><div>绿：很可能按期达成</div><div>黄绿</div><div class="on">黄：可达成，需处理两项隐患</div><div>黄红</div><div>红：现有计划难以达成</div></div>
+     <span class="sm">按 11/17 的节奏，12/18 上线的把握约 70%。两项隐患都在支付对接：联调环境尚未就绪，回归自动化跟不上进度。价值假设整体成立，但 H-3 还没有数据。</span>
+    </div>
+    <div class="dims">
+     <div class="dm"><div class="h"><span class="dot" style="background:var(--ok)"></span>交付</div><span>SPI 0.97 · P85 12/20</span><span class="xs muted">比基线晚 2 天</span></div>
+     <div class="dm"><div class="h"><span class="dot" style="background:var(--warn)"></span>价值</div><span>收益追踪 2 / 3 已接 BI</span><span class="xs muted">H-3 灰度前无数据</span></div>
+     <div class="dm"><div class="h"><span class="dot" style="background:var(--ok)"></span>范围与变更</div><span>2 个变更，+3 人日</span><span class="xs muted">都有决策记录</span></div>
+     <div class="dm"><div class="h"><span class="dot" style="background:var(--warn)"></span>风险</div><span>8 项，高 2 项</span><span class="xs muted">R-001 支付依赖已开 5 周</span></div>
+     <div class="dm"><div class="h"><span class="dot" style="background:var(--warn)"></span>团队与协作</div><span>对账模块只有 1 人熟悉</span><span class="xs muted">评审等待在上升</span></div>
+    </div>
+    <div class="two">
+     <div class="sec">
+      <h4>建议 <span class="xs muted" style="font-weight:400">评审后已建成 PPM 任务 · 状态截至 12/11</span></h4>
+      <table class="o"><tbody>
+       <tr><th style="width:56px">级别</th><th>建议</th><th style="width:60px">负责人</th><th style="width:52px">截止</th><th style="width:62px">状态</th></tr>
+       <tr><td><span class="tag t-bad">关键</span></td><td>支付中心联调环境 11/30 前未就绪，就改用 Mock 联调并预留 5 天缓冲 <span class="src">经验库 · 支付依赖晚 4 天</span></td><td>李娜</td><td>11/30</td><td><span class="tag t-warn">12/02 已触发</span></td></tr>
+       <tr><td><span class="tag t-bad">关键</span></td><td>回归自动化覆盖率在灰度准入前达到 80% <span class="src">CodeHub 覆盖率趋势</span></td><td>赵敏</td><td>12/11</td><td><span class="tag t-warn">78%</span></td></tr>
+       <tr><td><span class="tag t-warn">一般</span></td><td>对账模块安排第二位熟悉的人，降低单点依赖</td><td>何峰</td><td>12/04</td><td><span class="tag t-ok">已完成</span></td></tr>
+       <tr style="border:none"><td><span class="tag t-warn">一般</span></td><td>为假设 H-3 设灰度观察点，灰度 2 周后复核 <span class="src">价值树 H-3</span></td><td>刘洋</td><td>12/30</td><td><span class="tag t-gray">未到期</span></td></tr>
+      </tbody></table>
+     </div>
+     <div class="sec">
+      <h4>依据与复查</h4>
+      <div class="ck"><i>✓</i><span>对照项目宪章：目标、范围、里程碑</span></div>
+      <div class="ck"><i>✓</i><span>对照价值树：3 项收益、4 条假设</span></div>
+      <div class="ck"><i>✓</i><span>累计风险、变更、决策与 3 次迭代回顾</span></div>
+      <div class="ck"><i class="w">!</i><span>个人负载只用于协调，不出现在评审材料里</span></div>
+      <div class="divider"></div>
+      <span class="sm"><b>12/15 落实复查</b>：只看建议执行情况，不重新评级；关键建议未完成时提醒刘洋</span>
+     </div>
+    </div>
+   </div>
+  </div>
+ <div class="pin" style="left: 968px; top: 160px;">1</div><div class="pin" style="left: 968px; top: 290px;">2</div><div class="pin" style="left: -11px; top: 450px;">3</div><div class="pin" style="left: 968px; top: 450px;">4</div></div></div>
+<div class="legend"><span><i>1</i>五档把握度评级，PDH 起草、评审人确认</span><span><i>2</i>交付、价值、范围、风险、团队五个维度，每个数字可追溯</span><span><i>3</i>建议分关键 / 一般，评审后建成任务并跟踪</span><span><i>4</i>一个月内做落实复查，只看建议执行，不重新评级</span></div>
+</body></html>

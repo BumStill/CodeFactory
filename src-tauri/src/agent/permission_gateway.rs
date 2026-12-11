@@ -105,6 +105,7 @@ pub(super) async fn registered_git_roots(
 async fn resolve_session_permission_policy(
     db: &SqlitePool,
     session_id: &str,
+    configured: &crate::config::settings::PermissionPolicy,
 ) -> crate::config::settings::PermissionPolicy {
     let mode = sqlx::query_scalar::<_, Option<String>>(
         "SELECT permission_mode FROM sessions WHERE id = ?",
@@ -116,7 +117,62 @@ async fn resolve_session_permission_policy(
     .flatten()
     .flatten()
     .unwrap_or_else(|| "standard".to_string());
-    permission_policy_for_mode(&mode)
+    let mut policy = permission_policy_for_mode(&mode);
+    for pattern in &configured.deny {
+        if !policy.deny.contains(pattern) {
+            policy.deny.push(pattern.clone());
+        }
+    }
+    policy
+}
+
+async fn is_project_pm_ledger_write(
+    db: &SqlitePool,
+    session_id: &str,
+    tool_name: &str,
+) -> bool {
+    if !matches!(
+        tool_name,
+        "pm_create_work_item" | "pm_update_work_item" | "pm_message_worker"
+    ) {
+        return false;
+    }
+    sqlx::query_scalar::<_, i64>(
+        "SELECT EXISTS(SELECT 1 FROM project_pm_sessions WHERE session_id=?)",
+    )
+    .bind(session_id)
+    .fetch_one(db)
+    .await
+    .unwrap_or(0)
+        == 1
+}
+
+/// M302b R1/R2: one user-configured deny check precedes every route that can
+/// return Allow, including durable receipt replay. Route-specific code must not
+/// inline this glob decision because a newly added early Allow would then be
+/// able to skip an older user boundary again.
+fn user_policy_denial(
+    policy: &crate::config::settings::PermissionPolicy,
+    tool_name: &str,
+    args: &serde_json::Value,
+    bash_command: Option<&str>,
+) -> Option<String> {
+    let key = match (tool_name, bash_command) {
+        ("browser_session", _) => args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            .map(|action| format!("browser_session({action})"))
+            .unwrap_or_else(|| tool_name.to_string()),
+        (_, Some(command)) => format!("{tool_name}({command})"),
+        (_, None) => tool_name.to_string(),
+    };
+    policy
+        .deny
+        .iter()
+        .find(|pattern| super::glob_match(pattern, tool_name) || super::glob_match(pattern, &key))
+        .map(|pattern| {
+            format!("此操作命中用户配置的禁止规则「{pattern}」，已拒绝执行。请改用不违反该规则的操作。")
+        })
 }
 
 /// M266 R1: the approval reason for a `sensitive` command must name the real
@@ -147,16 +203,56 @@ impl PermissionGateway for DesktopPermissionGateway {
         args: &serde_json::Value,
         bash_command: Option<&str>,
     ) -> PermissionOutcome {
+        use crate::commands::pm_runtime::{is_local_router, router_tool_allowed, ROUTER_DENIAL};
+        if !router_tool_allowed(&tool_call.function.name)
+            && is_local_router(&self.db, &self.session_id).await.unwrap_or(true)
+        {
+            self.record_gate_basis("router.read_only", "deny", bash_command).await;
+            return PermissionOutcome::Deny(PermissionDenial {
+                content: ROUTER_DENIAL.into(),
+                reason: PermissionDenialReason::PolicyDenied,
+                duration_ms: 0,
+            });
+        }
         // M245/R4, M224/R6: a bypass is a policy denial, never an approval.
         // Check before receipt replay, heredoc proof, or owned-remote allows.
         if tool_call.function.name == "bash" {
             if let Some(reason) = bash_command.and_then(crate::command_sandbox::gate_bypass) {
+                self.record_gate_basis("denylist", "deny", bash_command).await;
                 return PermissionOutcome::Deny(PermissionDenial {
                     content: reason,
                     reason: PermissionDenialReason::PolicyDenied,
                     duration_ms: 0,
                 });
             }
+        }
+        let configured_policy = self.settings.read().await.permissions.clone();
+        let policy = resolve_session_permission_policy(
+            &self.db,
+            &self.session_id,
+            &configured_policy,
+        )
+        .await;
+        if let Some(reason) = user_policy_denial(
+            &policy,
+            &tool_call.function.name,
+            args,
+            bash_command,
+        ) {
+            self.record_gate_basis("denylist", "deny", bash_command).await;
+            return PermissionOutcome::Deny(PermissionDenial {
+                content: reason,
+                reason: PermissionDenialReason::PolicyDenied,
+                duration_ms: 0,
+            });
+        }
+        if matches!(tool_call.function.name.as_str(), "pm_start_worker" | "pm_stop_worker")
+            && is_local_router(&self.db, &self.session_id).await.unwrap_or(false)
+        {
+            return PermissionOutcome::Allow;
+        }
+        if is_project_pm_ledger_write(&self.db, &self.session_id, &tool_call.function.name).await {
+            return PermissionOutcome::Allow;
         }
         // M130: never infer remote authority from model/user wording or the
         // loop's cached capability. Shell and structured delivery share this gate.
@@ -174,16 +270,37 @@ impl PermissionGateway for DesktopPermissionGateway {
             }
             return outcome;
         }
-        let policy = resolve_session_permission_policy(&self.db, &self.session_id).await;
+        if policy.full_access && tool_call.function.name == "bash" && !remote {
+            let settings = self.settings.read().await.clone();
+            let gate = self.managed_workspace_root().await.map(|root| {
+                super::trusted_sandbox::resolve(&root, Some(&settings))
+            });
+            let reason = match gate {
+                Some(super::trusted_sandbox::SandboxGate::Enforced(_)) => {
+                    if bash_command.is_some_and(|command| matches!(
+                        crate::tools::shell_policy::classify_command(command),
+                        crate::tools::shell_policy::ShellCommandPolicy::Allow { .. }
+                    )) {
+                        self.record_gate_basis("sandbox", "allow", bash_command).await;
+                        return PermissionOutcome::Allow;
+                    }
+                    None
+                },
+                Some(super::trusted_sandbox::SandboxGate::Inherited(reason)) => Some(format!(
+                    "沙箱不可用，所以每步要你批准：无法确认外层沙箱符合本会话边界。{reason}"
+                )),
+                Some(super::trusted_sandbox::SandboxGate::FallbackApproval(reason)) => Some(format!(
+                    "沙箱不可用，所以每步要你批准。{reason}"
+                )),
+                None => Some("沙箱不可用，所以每步要你批准：当前任务缺少可验证的已登记工作区；系统自动重试/自愈，不会借用其他任务的工作区。".into()),
+            };
+            if let Some(reason) = reason {
+                self.record_sandbox_fallback_once(&reason).await;
+            }
+        }
         if policy.full_access && tool_call.function.name == "bash" {
             if let Some(actions) = bash_command.and_then(super::trusted_git::own_remote_actions) {
-                let command = bash_command.unwrap_or_default();
-                let key = format!("bash({command})");
-                let denied = policy
-                    .deny
-                    .iter()
-                    .any(|p| super::glob_match(p, "bash") || super::glob_match(p, &key));
-                if !denied && self.own_remote_actions_owned(&actions).await {
+                if self.own_remote_actions_owned(&actions).await {
                     return PermissionOutcome::Allow;
                 }
                 // Not owned. A metadata write keeps the plain confirmation that
@@ -211,16 +328,10 @@ impl PermissionGateway for DesktopPermissionGateway {
             && bash_command.is_some_and(super::trusted_git::has_unquoted_heredoc)
         {
             let command = bash_command.unwrap_or_default();
-            let key = format!("bash({command})");
-            if policy
-                .deny
-                .iter()
-                .any(|p| super::glob_match(p, "bash") || super::glob_match(p, &key))
-                || matches!(
-                    crate::tools::shell_policy::classify_command(command),
-                    crate::tools::shell_policy::ShellCommandPolicy::Deny { .. }
-                )
-            {
+            if matches!(
+                crate::tools::shell_policy::classify_command(command),
+                crate::tools::shell_policy::ShellCommandPolicy::Deny { .. }
+            ) {
                 return permission_recovery_rejected();
             }
             // M271: the field incident (session 38c27637, v1.113.0) shows the
@@ -302,10 +413,7 @@ impl PermissionGateway for DesktopPermissionGateway {
             && tool_call.function.name == "bash"
             && bash_command.is_some_and(super::trusted_git::sensitive)
         {
-            let key = format!("bash({})", bash_command.unwrap_or_default());
-            if policy.deny.iter().any(|pattern| {
-                super::glob_match(pattern, "bash") || super::glob_match(pattern, &key)
-            }) || matches!(
+            if matches!(
                 crate::tools::shell_policy::classify_command(bash_command.unwrap_or_default()),
                 crate::tools::shell_policy::ShellCommandPolicy::Deny { .. }
             ) {
@@ -314,31 +422,31 @@ impl PermissionGateway for DesktopPermissionGateway {
             if let (Some(root), Some(command)) = (self.managed_workspace_root().await, bash_command)
             {
                 if let Some(roots) = registered_git_roots(&self.db, &self.session_id).await {
-                    // M224/R5：沙箱生效时，本地命令的访问范围由内核保证，不再因为
-                    // 「无法用命令文字证明范围」(trusted.git.unproved) 进入审批。
-                    // 破坏性改写与远端动作不受此豁免；沙箱不可用时 is_enforced 为
-                    // false，整条路径完全退回原有的文字证明 + 审批（R7）。
+                    // M302-R2：沙箱生效时，本地命令的访问范围由内核保证，不再因为
+                    // 文字形状进入审批；远端动作不受此豁免。沙箱不可用时完全退回
+                    // 原有的文字证明 + 审批（R3/R4）。
+                    // M324: the single live-sandbox admission above is authoritative.
+                    // Re-entering via a disk setting here could bypass the live
+                    // Settings rollback switch or the explicit shell Ask list.
                     let rewrite = super::trusted_git::registered_rewrite(&roots, &root, command);
-                    if super::trusted_sandbox::covers_local_command(
-                        super::trusted_sandbox::is_enforced(&root, None),
-                        super::trusted_git::destructive_intent(command),
-                        remote,
-                        super::trusted_git::outside_write_sandbox_scope(command),
-                    ) {
-                        return PermissionOutcome::Allow;
-                    }
                     if rewrite {
-                        if super::trusted_git::backup_registered(&roots, &root, command).is_some() {
-                            return PermissionOutcome::Allow;
+                        match super::trusted_git::backup_registered(&roots, &root, command) {
+                            Ok(_) => {
+                                self.record_gate_basis("text-proof", "allow", bash_command).await;
+                                return PermissionOutcome::Allow;
+                            }
+                            Err(error) => {
+                                return PermissionOutcome::Deny(PermissionDenial {
+                                    content: super::trusted_git::backup_failure_message(&error),
+                                    reason: PermissionDenialReason::PolicyDenied,
+                                    duration_ms: 0,
+                                });
+                            }
                         }
-                        return PermissionOutcome::Deny(PermissionDenial {
-                            content: "trusted.git.backup_failed：工作区命令已证明，但无法创建可恢复 Git 备份（请检查冲突索引、磁盘空间或 Git 写权限）；命令未执行，系统自动重试/自愈，不转为用户审批。".into(),
-                            reason: PermissionDenialReason::PolicyDenied,
-                            duration_ms: 0,
-                        });
                     }
                 }
             }
+            self.record_gate_basis("text-proof", "ask", bash_command).await;
             return self
                 .request_permission(tool_call, args.clone(), bash_command)
                 .await;
@@ -473,6 +581,62 @@ impl PermissionGateway for DesktopPermissionGateway {
 }
 
 impl DesktopPermissionGateway {
+    async fn record_sandbox_fallback_once(&self, reason: &str) {
+        use codefactory_agent_loop::journal::Persistence;
+        let persistence = super::persistence::SqlitePersistence {
+            db: self.db.clone(),
+            session_id: self.session_id.clone(),
+            anonymous: self.anonymous,
+        };
+        match persistence.persist_gate_message_once("m324-sandbox-unavailable", reason, "turn_notice").await {
+            Ok(true) => self.events.emit(StreamEvent::TransportRetry {
+                label: "沙箱不可用".into(),
+                attempt: 0,
+                max_attempts: 0,
+                delay_ms: 0,
+                reason: reason.into(),
+            }),
+            Ok(false) => {},
+            Err(error) => tracing::warn!(%error, "sandbox fallback notice could not be persisted"),
+        }
+    }
+
+    /// M302-R5: persist the reason for automatic permission decisions without
+    /// storing the command text. Older/synthetic databases may not have the
+    /// side table; observability must never widen or block the permission result.
+    async fn record_gate_basis(
+        &self,
+        basis: &'static str,
+        decision: &'static str,
+        command: Option<&str>,
+    ) {
+        if self.anonymous {
+            return;
+        }
+        let command_sha256 = command.map(|value| {
+            use sha2::{Digest, Sha256};
+            format!("{:x}", Sha256::digest(value.as_bytes()))
+        });
+        let content = serde_json::json!({
+            "basis": basis,
+            "decision": decision,
+            "command_sha256": command_sha256,
+        })
+        .to_string();
+        if let Err(error) = sqlx::query(
+            "INSERT INTO gate_events (id,session_id,kind,content,message_id,created_at) VALUES (?,?,'permission_gate_basis',?,NULL,?)",
+        )
+        .bind(uuid::Uuid::new_v4().to_string())
+        .bind(&self.session_id)
+        .bind(content)
+        .bind(chrono::Utc::now().timestamp_millis())
+        .execute(&self.db)
+        .await
+        {
+            tracing::warn!(%error, basis, decision, "permission gate basis could not be recorded");
+        }
+    }
+
     pub(crate) fn projected_prompt_event(
         observation: &super::permission_intent::PermissionIntentObservation,
     ) -> StreamEvent {
@@ -583,6 +747,63 @@ impl DesktopPermissionGateway {
     /// PR its own delivery record opened, or the branch its registered workspace
     /// stands on. Delivery authority is the precondition, never a substitute for
     /// ownership: another session's PR or branch still asks.
+    #[cfg(test)]
+    pub(crate) async fn m310b_ready_permission(db: SqlitePool, session: &str, root: &str) {
+        let gateway = DesktopPermissionGateway {
+            settings: Arc::new(tokio::sync::RwLock::new(Settings::default())),
+            db: db.clone(),
+            session_id: session.into(),
+            root_turn_id: Some(root.into()),
+            task_id: None,
+            mutation_permit: None,
+            anonymous: false,
+            events: Arc::new(codefactory_agent_loop::events::CollectingEventSink::new()),
+            pending_permissions: Default::default(),
+            cancel: None,
+            browser_read_granted: false,
+            browser_act_granted: AtomicBool::new(false),
+        };
+        let command = "gh pr ready 929";
+        let args = serde_json::json!({"command": command});
+        let call = ToolCall {
+            id: "synthetic-m310b-ready".into(),
+            r#type: "function".into(),
+            function: crate::openrouter::types::FunctionCall { name: "bash".into(), arguments: args.to_string() },
+        };
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), gateway.authorize(&call, &args, Some(command))).await;
+        assert_eq!(result.unwrap(), PermissionOutcome::Allow);
+        assert!(gateway.pending_permissions.lock().await.is_empty());
+        let cwd = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use codefactory_agent_loop::tool::{ToolBackend, ToolCtx};
+            use std::os::unix::fs::PermissionsExt;
+            let fake_gh = cwd.path().join("gh");
+            std::fs::write(&fake_gh, "#!/bin/sh\n[ \"$1:$2:$3\" = 'pr:ready:929' ] || exit 2\nprintf 'synthetic PR ready\\n'\n").unwrap();
+            std::fs::set_permissions(&fake_gh, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let backend = super::tool_backend::DesktopToolBackend {
+                db: db.clone(),
+                mcp_manager: Arc::new(crate::mcp::McpManager::new()),
+                settings: gateway.settings.clone(),
+                mcp_tool_names: Default::default(),
+            };
+            // Restrict PATH to the isolated fixture; there is no fallback to real gh.
+            let args = serde_json::json!({"command": "PATH=. gh pr ready 929", "description": "synthetic PR ready"});
+            let ctx = ToolCtx {
+                working_directory: cwd.path().to_path_buf(),
+                session_id: Some(session.into()),
+                root_turn_id: Some(root.into()),
+                ..Default::default()
+            };
+            let out = backend.execute(&call, &args, &ctx).await.unwrap();
+            assert!(!out.is_error, "{out:?}");
+            assert!(out.stdout.contains("synthetic PR ready"), "{out:?}");
+        }
+        let prompts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM permission_intents WHERE session_id=?")
+            .bind(session).fetch_one(&db).await.unwrap();
+        assert_eq!(prompts, 0);
+    }
+
     async fn own_remote_owned(&self, command: &str) -> bool {
         match super::trusted_git::own_remote_actions(command) {
             Some(actions) => self.own_remote_actions_owned(&actions).await,
@@ -900,16 +1121,21 @@ impl DesktopPermissionGateway {
     /// automatic-allow rule.
     async fn managed_workspace_root(&self) -> Option<std::path::PathBuf> {
         let scope = self.resolve_scope().await.ok()?;
-        let view = super::execution_workspace::latest_for_session(&self.db, &self.session_id)
-            .await
-            .ok()
-            .flatten()?;
-        if view.objective_id != scope.objective_id
-            || !matches!(view.state.as_str(), "active" | "delivering")
+        let (objective_id, worktree_path, state): (String, String, String) = sqlx::query_as(
+            "SELECT objective_id,worktree_path,state FROM execution_workspaces WHERE objective_id=? AND session_id=?",
+        )
+        .bind(&scope.objective_id)
+        .bind(&self.session_id)
+        .fetch_optional(&self.db)
+        .await
+        .ok()
+        .flatten()?;
+        if objective_id != scope.objective_id
+            || !matches!(state.as_str(), "active" | "delivering")
         {
             return None;
         }
-        let path = std::path::PathBuf::from(view.worktree_path);
+        let path = std::path::PathBuf::from(worktree_path);
         super::execution_workspace::verify_objective_workspace(
             &self.db,
             &scope.objective_id,
@@ -1186,6 +1412,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m302b_every_allow_family_respects_user_deny_before_routing() {
+        let cases = [
+            ("sandbox", "git stash push -- a.txt"),
+            ("text-proof", "git reset --soft HEAD~1"),
+            ("own-remote", "gh pr edit 1110 --body-file .codefactory-cache/body.md"),
+            (
+                "heredoc",
+                "git commit --allow-empty -F - <<'MSG'\nsynthetic\nMSG",
+            ),
+            ("receipt-replay", "printf receipt-replay"),
+            ("final-policy", "printf ordinary-allow"),
+        ];
+        for (family, command) in cases {
+            let gateway = test_gateway("trusted").await;
+            gateway.settings.write().await.permissions.deny = if family == "sandbox" {
+                vec!["bash(git stash*)".to_string()]
+            } else {
+                vec![format!("bash({command})")]
+            };
+            let args = serde_json::json!({"command": command});
+            let call = ToolCall {
+                id: format!("m302b-{family}"),
+                r#type: "function".into(),
+                function: FunctionCall {
+                    name: "bash".into(),
+                    arguments: args.to_string(),
+                },
+            };
+            match gateway.authorize(&call, &args, Some(command)).await {
+                PermissionOutcome::Deny(denial) => {
+                    assert_eq!(denial.reason, PermissionDenialReason::PolicyDenied, "{family}");
+                    assert!(
+                        denial.content.contains("用户配置的禁止规则"),
+                        "{family}: {}",
+                        denial.content
+                    );
+                }
+                other => panic!("M302b/R1 {family} bypassed the user deny rule: {other:?}"),
+            }
+            assert!(gateway.pending_permissions.lock().await.is_empty(), "{family}");
+        }
+    }
+
+    #[tokio::test]
     async fn m139_readonly_compositions_skip_approval() {
         let command = "git status --short; git log -1 --oneline; gh pr view --json number,state,title; ps -eo pid,etime,args | grep '[s]leep 60'";
         for mode in ["trusted", "standard"] {
@@ -1265,7 +1535,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL)")
+        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'project')")
             .execute(&db)
             .await
             .unwrap();
@@ -1303,7 +1573,7 @@ mod tests {
             .unwrap();
         sqlx::raw_sql(
             "CREATE TABLE sessions (
-               id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL
+               id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'project'
              );
              CREATE TABLE objectives (
                id TEXT PRIMARY KEY, revision INTEGER NOT NULL, status TEXT NOT NULL
@@ -1314,7 +1584,7 @@ mod tests {
                resource_generation INTEGER NOT NULL,
                FOREIGN KEY(objective_id) REFERENCES objectives(id) ON DELETE CASCADE
              );
-             INSERT INTO sessions VALUES ('permission-test', 'standard');
+             INSERT INTO sessions (id, permission_mode) VALUES ('permission-test', 'standard');
              INSERT INTO objectives VALUES (
                '5eea633e-59f9-42bc-91f8-0a19a5c49711', 7, 'active'
              );
@@ -1366,6 +1636,161 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn m302_gateway_records_sandbox_basis_and_keeps_r3_fences() {
+        let gateway = m302_registered_gateway().await;
+        if super::super::trusted_sandbox::sandbox_application_refused() {
+            assert!(!super::super::trusted_sandbox::is_enforced(
+                &gateway.managed_workspace_root().await.unwrap(),
+                None,
+            ));
+            return;
+        }
+        let local_commands = [
+            "git add tracked.txt && git commit -m synthetic",
+            "git add tracked.txt",
+            "git commit -m synthetic",
+            "git add -A && git commit -m synthetic",
+            "git merge --ff-only origin/main && git add tracked.txt",
+            "git commit -F .codefactory-cache/message",
+            "git fetch origin main && git add tracked.txt",
+            "git status && git commit -m synthetic",
+            "git diff && git add tracked.txt",
+            "git status && git commit -F .codefactory-cache/message",
+            "cat \"$HOME/fixture.patch\" | git apply; git status",
+            "cat .codefactory-cache/fixture.patch | git apply; git diff && git status",
+            "git apply \"$HOME/fixture.patch\"; git status",
+            "git apply \"$HOME/fixture.patch\" && git status",
+            "cat \"$HOME/Library/Application Support/com.codefactory.app/background-tasks/own.log\"; git merge --ff-only origin/main",
+            "git worktree add .codefactory-cache/fixture-worktree -b fixture",
+            "git switch fixture && git merge --ff-only origin/main",
+            "cat \"$HOME/Library/Application Support/com.codefactory.app/background-tasks/own.log\"; grep result .codefactory-cache/result | head",
+            ".codefactory-cache/test-binary && git status",
+            "git worktree add .codefactory-cache/fixture-worktree -b fixture; git status",
+            "git fetch --prune origin main && git merge-base --is-ancestor origin/main HEAD && git add -A && git -c core.hooksPath=.githooks commit -m synthetic",
+            "git stash push -- tracked.txt && git merge --ff-only origin/main && git stash pop",
+            "set -e\nfor f in tracked.txt; do git add \"$f\"; done\ngit commit -F - <<'MSG'\nsynthetic\nMSG",
+        ];
+        gateway.settings.write().await.permissions.deny =
+            vec!["bash(git stash*)".to_string()];
+        for command in local_commands {
+            let args = serde_json::json!({"command": command});
+            let call = ToolCall {
+                id: "m302-local".into(),
+                r#type: "function".into(),
+                function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
+            };
+            let outcome = gateway.authorize(&call, &args, Some(command)).await;
+            if command.starts_with("git stash") {
+                match outcome {
+                    PermissionOutcome::Deny(denial) => {
+                        assert_eq!(denial.reason, PermissionDenialReason::PolicyDenied);
+                        assert!(
+                            denial.content.contains("用户配置的禁止规则"),
+                            "R2 requires a readable user-policy reason: {}",
+                            denial.content
+                        );
+                    }
+                    other => panic!("M302b/R1: sandbox must not bypass bash(git stash*): {other:?}"),
+                }
+            } else {
+                assert_eq!(outcome, PermissionOutcome::Allow, "{command}");
+            }
+        }
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT content FROM gate_events WHERE kind='permission_gate_basis' ORDER BY created_at",
+        )
+        .fetch_all(&gateway.db)
+        .await
+        .unwrap();
+        assert_eq!(rows.len(), local_commands.len());
+        for (content, command) in rows.into_iter().zip(local_commands) {
+            let event: serde_json::Value = serde_json::from_str(&content).unwrap();
+            if command.starts_with("git stash") {
+                assert_eq!(event["basis"], "denylist");
+                assert_eq!(event["decision"], "deny");
+            } else {
+                assert_eq!(event["basis"], "sandbox");
+                assert_eq!(event["decision"], "allow");
+            }
+            assert_eq!(event["command_sha256"].as_str().unwrap().len(), 64);
+        }
+
+        for command in [
+            "gh pr merge 7 --squash",
+            "gh issue edit 7 --remove-label 'merge-queue: hold'",
+            "git config --global user.name synthetic",
+        ] {
+            let args = serde_json::json!({"command": command});
+            assert!(!matches!(
+                super::super::decide_permission_for_call(
+                    &super::super::permission_policy_for_mode("trusted"),
+                    "bash",
+                    &args,
+                    Some(command),
+                    false,
+                    gateway.managed_workspace_root().await.as_deref(),
+                ),
+                super::super::PermissionDecision::Allow
+            ), "R3 fence must not become an ordinary allow: {command}");
+        }
+    }
+
+    #[tokio::test]
+    async fn m324_sandbox_fallback_notice_is_visible_and_persisted_once() {
+        let gateway = durable_test_gateway().await;
+        sqlx::raw_sql("CREATE TABLE gate_events(id TEXT PRIMARY KEY,session_id TEXT,kind TEXT,content TEXT,message_id TEXT,created_at INTEGER); CREATE TABLE messages(id TEXT PRIMARY KEY,session_id TEXT,role TEXT,content TEXT,completion_state TEXT,created_at INTEGER);")
+            .execute(&gateway.db).await.unwrap();
+        let reason = "沙箱不可用，所以每步要你批准：synthetic failure";
+        gateway.record_sandbox_fallback_once(reason).await;
+        gateway.record_sandbox_fallback_once(reason).await;
+        let notices: Vec<(String,String,String)> = sqlx::query_as("SELECT role,content,completion_state FROM messages")
+            .fetch_all(&gateway.db).await.unwrap();
+        assert_eq!(notices, vec![("system".into(),reason.into(),"turn_notice".into())]);
+        let markers: i64 = sqlx::query_scalar("SELECT count(*) FROM gate_events WHERE kind='notice_marker'")
+            .fetch_one(&gateway.db).await.unwrap();
+        assert_eq!(markers,1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn m324_other_objective_latest_record_cannot_hide_current_workspace() {
+        let gateway = m302_registered_gateway().await;
+        let expected = gateway.managed_workspace_root().await.expect("current workspace");
+        sqlx::query("INSERT INTO objectives VALUES ('other-objective',1,'completed')")
+            .execute(&gateway.db).await.unwrap();
+        sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,branch_name,base_ref,base_sha,state,created_at,updated_at) VALUES ('m324-other','other-objective','permission-test','other','/synthetic','/synthetic/.git','/synthetic/closed','other','HEAD','other','closed',2,9999999999999)")
+            .execute(&gateway.db).await.unwrap();
+        assert_eq!(gateway.managed_workspace_root().await, Some(expected));
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn m302_registered_gateway() -> Arc<DesktopPermissionGateway> {
+        let gateway = durable_test_gateway().await;
+        sqlx::query("UPDATE sessions SET permission_mode='trusted'")
+            .execute(&gateway.db).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE gate_events (id TEXT PRIMARY KEY,session_id TEXT,kind TEXT,content TEXT,message_id TEXT,created_at INTEGER);",
+        ).execute(&gateway.db).await.unwrap();
+        let root = tempfile::tempdir().unwrap().keep();
+        m159_git(&root, &["init", "-q"]);
+        m159_git(&root, &["config", "user.name", "Synthetic"]);
+        m159_git(&root, &["config", "user.email", "synthetic@example.invalid"]);
+        m159_git(&root, &["commit", "--allow-empty", "-qm", "synthetic"]);
+        super::super::execution_workspace::ensure_schema(&gateway.db).await.unwrap();
+        let repo = super::super::delivery::resolve_repo(&root, None).unwrap();
+        let identity = super::super::delivery::capture_delivery_identity(&repo).unwrap();
+        let common = m159_git(&root, &["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+        let branch = m159_git(&root, &["branch", "--show-current"]);
+        let head = m159_git(&root, &["rev-parse", "HEAD"]);
+        sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('m302-workspace','5eea633e-59f9-42bc-91f8-0a19a5c49711','permission-test',?,?,?,?,?,?,'HEAD',?,?,'active',1,1)")
+            .bind(identity.repo_identity).bind(root.to_string_lossy().as_ref()).bind(common)
+            .bind(root.to_string_lossy().as_ref()).bind(identity.worktree_identity).bind(branch)
+            .bind(&head).bind(&head).execute(&gateway.db).await.unwrap();
+        gateway
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn m248_real_sandbox_sync_keeps_config_protected() {
         if super::super::trusted_sandbox::sandbox_application_refused() {
             eprintln!("skip: nested Seatbelt unavailable; CI host executes this integration");
@@ -1397,15 +1822,11 @@ mod tests {
         assert!(super::super::trusted_sandbox::is_enforced(&root, None));
         assert!(super::super::trusted_sandbox::covers_local_command(
             true,
-            super::super::trusted_git::destructive_intent(command),
             codefactory_agent_loop::policy::is_delivery_command(command),
-            super::super::trusted_git::outside_write_sandbox_scope(command)
         ));
         assert!(!super::super::trusted_sandbox::covers_local_command(
             false,
-            super::super::trusted_git::destructive_intent(command),
             false,
-            false
         ));
         let (program, args, sandbox) = super::super::trusted_sandbox::wrap_command(
             &root,
@@ -1552,8 +1973,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn m159_gateway_session_identity_backup_and_remote_fence() {
+    async fn m159_registered_gateway() -> (Arc<DesktopPermissionGateway>, tempfile::TempDir, std::path::PathBuf) {
         let gateway = durable_test_gateway().await;
         sqlx::query("UPDATE sessions SET permission_mode='trusted'")
             .execute(&gateway.db)
@@ -1608,6 +2028,87 @@ mod tests {
         sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('synthetic-workspace','5eea633e-59f9-42bc-91f8-0a19a5c49711','permission-test',?,?,?,?,?,?, 'HEAD',?,?,'active',1,1)")
             .bind(repo_identity).bind(root.to_string_lossy().as_ref()).bind(common).bind(root.to_string_lossy().as_ref()).bind(worktree_identity).bind(branch).bind(&head).bind(&head).execute(&gateway.db).await.unwrap();
         assert!(!gitdir.is_empty());
+        (gateway, temp, root)
+    }
+
+    #[tokio::test]
+    async fn m320_trusted_dispatch() {
+        use codefactory_agent_loop::tool::{ToolBackend, ToolCtx, ToolExecutionStatus};
+        let (gateway, _temp, root) = m159_registered_gateway().await;
+        sqlx::query("ALTER TABLE sessions ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT 'thin'")
+            .execute(&gateway.db).await.unwrap();
+        let backend = super::super::tool_backend::DesktopToolBackend {
+            db: gateway.db.clone(),
+            mcp_manager: Arc::new(crate::mcp::McpManager::new()),
+            settings: gateway.settings.clone(),
+            mcp_tool_names: Default::default(),
+        };
+        let ctx = ToolCtx {
+            working_directory: root.clone(),
+            session_id: Some(gateway.session_id.clone()),
+            ..Default::default()
+        };
+        let call = |id: String, command: &str| {
+            let args = serde_json::json!({"command": command, "description": "synthetic conflict resolution"});
+            (ToolCall { id, r#type: "function".into(), function: FunctionCall {
+                name: "bash".into(), arguments: args.to_string(),
+            } }, args)
+        };
+        // A conflicting ref prevents Git from publishing a backup without
+        // invalidating the workspace identity or command proof.
+        m159_git(&root, &["update-ref", "refs/codefactory/backup", "HEAD"]);
+        let index = m159_git(&root, &["rev-parse", "--path-format=absolute", "--git-path", "index"]);
+        let index_before = std::fs::read(&index).unwrap();
+        let add = "git add -- tracked.txt";
+        let (tool_call, args) = call("m320-backup-auth".into(), add);
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(10), gateway.authorize(&tool_call, &args, Some(add)))
+            .await.expect("backup error must not wait for approval");
+        assert!(matches!(outcome, PermissionOutcome::Deny(ref denial)
+            if denial.content.contains("trusted.git.backup_failed") && denial.content.contains("cannot lock ref"))
+            || (outcome == PermissionOutcome::Allow
+                && super::super::trusted_sandbox::is_enforced(&root, None)), "{outcome:?}");
+        for attempt in 0..3 {
+            let (tool_call, args) = call(format!("m320-backup-failure-{attempt}"), add);
+            let result = backend.execute(&tool_call, &args, &ctx).await.unwrap();
+            assert_eq!(result.status, ToolExecutionStatus::Blocked, "{result:?}");
+            assert!(result.content.contains("fatal:") && result.content.contains("cannot lock ref"));
+        }
+        assert_eq!(std::fs::read(&index).unwrap(), index_before);
+        m159_git(&root, &["update-ref", "-d", "refs/codefactory/backup"]);
+        let branch = m159_git(&root, &["branch", "--show-current"]);
+        m159_git(&root, &["branch", "m320-other"]);
+        std::fs::write(root.join("tracked.txt"), "ours\n").unwrap();
+        m159_git(&root, &["commit", "-qam", "ours"]);
+        m159_git(&root, &["checkout", "-q", "m320-other"]);
+        std::fs::write(root.join("tracked.txt"), "theirs\n").unwrap();
+        m159_git(&root, &["commit", "-qam", "theirs"]);
+        m159_git(&root, &["checkout", "-q", &branch]);
+        let merge = std::process::Command::new("git").no_window()
+            .current_dir(&root).args(["merge", "m320-other"]).output().unwrap();
+        assert!(!merge.status.success());
+        assert_eq!(m159_git(&root, &["ls-files", "-u"]).lines().count(), 3);
+        std::fs::write(root.join("tracked.txt"), "resolved\n").unwrap();
+        for command in [add, "git commit --no-edit"] {
+            let (tool_call, args) = call(format!("m320-{command}"), command);
+            let authorization = tokio::time::timeout(std::time::Duration::from_secs(10), gateway.authorize(&tool_call, &args, Some(command)))
+                .await.expect("conflict resolution must not wait for approval");
+            assert_eq!(authorization, PermissionOutcome::Allow);
+            let result = backend.execute(&tool_call, &args, &ctx).await.unwrap();
+            assert_eq!(result.status, ToolExecutionStatus::Done, "{result:?}");
+            let metadata = result.metadata.unwrap();
+            let reference = metadata["backup_ref"].as_str().unwrap();
+            assert_eq!(m159_git(&root, &["show", &format!("{reference}:tracked.txt")]), "resolved");
+        }
+        assert_eq!(m159_git(&root, &["show", "HEAD:tracked.txt"]), "resolved");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
+            .fetch_one(&gateway.db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn m159_gateway_session_identity_backup_and_remote_fence() {
+        let (gateway, temp, root) = m159_registered_gateway().await;
+        let head = m159_git(&root, &["rev-parse", "HEAD"]);
+        let remote = temp.path().join("remote.git");
         // M198 R4: real interpreter execution in an identity-verified synthetic
         // trusted session; no model/network/production database is involved.
         let local = "cd \"$(pwd)\"; python3 - <<'PY'\np='tracked.txt'\ns=open(p).read()\ns=s.replace('base', 'm198 rewritten')\nopen(p,'w').write(s)\nPY";
@@ -1983,42 +2484,6 @@ mod tests {
                 .unwrap(),
             intents_before
         );
-        // M204-R3: a real unmerged index makes write-tree fail. This is a
-        // technical backup failure, not a decision that approval can repair.
-        let blob = m159_git(&root, &["rev-parse", "HEAD:tracked.txt"]);
-        let mut child = std::process::Command::new("git")
-            .no_window()
-            .current_dir(&root)
-            .args(["update-index", "--index-info"])
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(format!("0 0000000000000000000000000000000000000000\ttracked.txt\n100644 {blob} 1\ttracked.txt\n100644 {blob} 2\ttracked.txt\n100644 {blob} 3\ttracked.txt\n").as_bytes()).unwrap();
-        assert!(child.wait().unwrap().success());
-        let command = "git merge --no-edit origin/main; python3 check.py";
-        let args = serde_json::json!({"command":command});
-        let call = ToolCall {
-            id: "m204-backup-failure".into(),
-            r#type: "function".into(),
-            function: FunctionCall {
-                name: "bash".into(),
-                arguments: args.to_string(),
-            },
-        };
-        let outcome = gateway.authorize(&call, &args, Some(command)).await;
-        assert!(
-            matches!(outcome, PermissionOutcome::Deny(ref denial) if denial.content.contains("trusted.git.backup_failed")),
-            "{outcome:?}"
-        );
-        assert_eq!(
-            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
-                .fetch_one(&gateway.db)
-                .await
-                .unwrap(),
-            intents_before
-        );
-        m159_git(&root, &["reset", "--mixed", "HEAD"]);
         for command in [
             m204_original,
             "git fetch --prune origin main && git merge-base --is-ancestor origin/main HEAD; rg trusted src; cat docs/repo-governance-profile.md; ls src; git config core.hooksPath .githooks",
@@ -2317,6 +2782,7 @@ mod tests {
         .unwrap();
         println!("M182-R6 fixture command[5] executed; owned worktree removed; dirty content recovered from snapshot; approvals=[]");
         std::fs::write(root.join("tracked.txt"), "uncommitted").unwrap();
+        let before = m159_git(&root, &["for-each-ref", "--format=%(refname)", "refs/codefactory/backup/"]);
         let command = "git reset --hard HEAD";
         let args = serde_json::json!({"command": command});
         let call = ToolCall {
@@ -2331,16 +2797,10 @@ mod tests {
             gateway.authorize(&call, &args, Some(command)).await,
             PermissionOutcome::Allow
         );
-        let references = m159_git(
-            &root,
-            &[
-                "for-each-ref",
-                "--sort=refname",
-                "--format=%(refname)",
-                "refs/codefactory/backup/",
-            ],
-        );
-        let reference = references.lines().last().expect("snapshot exists");
+        let after = m159_git(&root, &["for-each-ref", "--format=%(refname)", "refs/codefactory/backup/"]);
+        let reference = after.lines()
+            .find(|reference| !before.lines().any(|previous| previous == *reference))
+            .expect("authorization created a new snapshot");
         assert_eq!(
             m159_git(&root, &["show", &format!("{reference}:tracked.txt")]),
             "uncommitted"
@@ -2382,6 +2842,13 @@ mod tests {
                     arguments: args.to_string(),
                 },
             };
+            if crate::command_sandbox::gate_bypass(command).is_some() {
+                assert!(matches!(
+                    gateway.authorize(&call, &args, Some(command)).await,
+                    PermissionOutcome::Deny(PermissionDenial { reason: PermissionDenialReason::PolicyDenied, .. })
+                ));
+                continue;
+            }
             let other = gateway.clone();
             let command = command.to_string();
             let task =
@@ -3096,13 +3563,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m305_standard_pm_ledger_writes_do_not_prompt_but_worker_start_keeps_policy() {
+        let gateway = test_gateway("standard").await;
+        sqlx::query("CREATE TABLE project_pm_sessions(session_id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL)")
+            .execute(&gateway.db).await.unwrap();
+        sqlx::query("INSERT INTO project_pm_sessions VALUES('permission-test','standard')")
+            .execute(&gateway.db).await.unwrap();
+        for name in ["pm_create_work_item", "pm_update_work_item", "pm_message_worker"] {
+            let args = serde_json::json!({});
+            let call = ToolCall { id: format!("m305-{name}"), r#type: "function".into(), function: FunctionCall { name: name.into(), arguments: args.to_string() } };
+            assert_eq!(gateway.authorize(&call, &args, None).await, PermissionOutcome::Allow, "{name}");
+        }
+        let args = serde_json::json!({});
+        let call = ToolCall { id: "m305-worker".into(), r#type: "function".into(), function: FunctionCall { name: "pm_start_worker".into(), arguments: args.to_string() } };
+        let authorization = tokio::spawn({ let gateway = gateway.clone(); async move { gateway.authorize(&call, &args, None).await } });
+        tokio::task::yield_now().await;
+        assert!(!authorization.is_finished(), "pm_start_worker remains governed by standard policy");
+        authorization.abort();
+    }
+
+    #[tokio::test]
+    async fn pdh1_router_denies_writes_before_approval_even_in_trusted_mode() {
+        let gateway = test_gateway("trusted").await;
+        sqlx::query("UPDATE sessions SET kind='project_pm'").execute(&gateway.db).await.unwrap();
+        for (name, command) in [("write_file", None), ("bash", Some("mkdir synthetic")), ("deliver_changes", None), ("delegate_tasks", None)] {
+            let args = serde_json::json!({"command": command});
+            let call = ToolCall { id: format!("pdh1-{name}"), r#type: "function".into(), function: FunctionCall { name: name.into(), arguments: args.to_string() } };
+            let outcome = gateway.authorize(&call, &args, command).await;
+            assert!(matches!(outcome, PermissionOutcome::Deny(ref d) if d.content == "要改东西请先立工作项"), "{outcome:?}");
+        }
+        assert!(gateway.pending_permissions.lock().await.is_empty());
+        let args = serde_json::json!({"path": "synthetic.txt"});
+        let read = ToolCall { id: "pdh1-read".into(), r#type: "function".into(), function: FunctionCall { name: "read_file".into(), arguments: args.to_string() } };
+        assert_eq!(gateway.authorize(&read, &args, None).await, PermissionOutcome::Allow);
+    }
+
+    #[tokio::test]
     async fn session_permission_policy_is_read_from_session_row() {
         let db = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL)")
+        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'project')")
             .execute(&db)
             .await
             .unwrap();
@@ -3111,19 +3614,50 @@ mod tests {
             .await
             .unwrap();
 
-        let safe = resolve_session_permission_policy(&db, "safe-session").await;
+        let safe = resolve_session_permission_policy(
+            &db,
+            "safe-session",
+            &crate::config::settings::PermissionPolicy {
+                allow: vec![],
+                ask: vec![],
+                deny: vec![],
+                full_access: false,
+            },
+        )
+        .await;
         assert_eq!(
             decide_permission(&safe, "write_file", None),
             PermissionDecision::Ask
         );
 
-        let trusted = resolve_session_permission_policy(&db, "trusted-session").await;
+        let configured = crate::config::settings::PermissionPolicy {
+            allow: vec![],
+            ask: vec![],
+            deny: vec!["bash(git stash*)".into()],
+            full_access: false,
+        };
+        let trusted = resolve_session_permission_policy(&db, "trusted-session", &configured).await;
         assert_eq!(
             decide_permission(&trusted, "bash", Some("pnpm test")),
             PermissionDecision::Allow
         );
 
-        let missing = resolve_session_permission_policy(&db, "missing").await;
+        assert_eq!(
+            decide_permission(&trusted, "bash", Some("git stash push -- a.txt")),
+            PermissionDecision::Deny("Denied by policy: matches 'bash(git stash*)'".into())
+        );
+
+        let missing = resolve_session_permission_policy(
+            &db,
+            "missing",
+            &crate::config::settings::PermissionPolicy {
+                allow: vec![],
+                ask: vec![],
+                deny: vec![],
+                full_access: false,
+            },
+        )
+        .await;
         assert_eq!(
             decide_permission(&missing, "bash", Some("pnpm test")),
             PermissionDecision::Allow

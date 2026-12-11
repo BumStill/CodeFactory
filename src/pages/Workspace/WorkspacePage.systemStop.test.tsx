@@ -3,7 +3,7 @@
 // streaming ended but recovery kept the Objective alive, the composer fell back
 // to "发送" and the only visible affordance started ANOTHER turn — so the
 // 2026-08-13 sessions could not be ended at all, and resumed on every restart.
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
@@ -64,7 +64,12 @@ const chatState = {
   deleteSession: vi.fn(),
   loadSessions: vi.fn(),
 };
-const invokeMock = vi.hoisted(() => vi.fn(async () => false));
+const invokeMock = vi.hoisted(() => vi.fn<(command: string, args?: unknown) => Promise<unknown>>());
+const running = { status: "running", detail: "正在连接模型", started_at: 1 } as const;
+const ended = { status: "ended", reason: "会话已结束" } as const;
+function backend(view: import("../../lib/turnView").TurnView = ended) {
+  invokeMock.mockImplementation(async (command) => command === "turn_view" ? view : false);
+}
 
 vi.mock("../../stores/chat", () => ({
   useChatStore: Object.assign(
@@ -112,16 +117,14 @@ vi.mock("../../components/CheckpointsPanel", () => ({ CheckpointsPanel: () => nu
 vi.mock("../../components/ExecutionStream", () => ({ ExecutionStream: () => null }));
 vi.mock("../../components/MessageList", () => ({
   MessageList: ({
-    turnActive,
-    turnExecutionActive,
+    turnView,
   }: {
-    turnActive?: boolean;
-    turnExecutionActive?: boolean;
+    turnView?: { status: string } | null;
   }) => (
     <div>
-      <div data-testid="body-turn-state">{turnActive ? "正文运行中" : "正文空闲"}</div>
+      <div data-testid="body-turn-state">{turnView && turnView.status !== "ended" ? "正文运行中" : "正文空闲"}</div>
       <div data-testid="body-turn-execution">
-        {turnExecutionActive ? "正文执行中" : "正文未执行"}
+        {turnView?.status === "running" ? "正文执行中" : "正文未执行"}
       </div>
     </div>
   ),
@@ -161,7 +164,8 @@ function assistantMessage(objectiveStatus?: string): RuntimeMessage {
   };
 }
 
-describe("system-owned turns stay stoppable", () => {
+describe("authoritative turns stay stoppable", () => {
+  beforeEach(() => backend());
   it("M8 hides Stop for a parked merged delivery", () => {
     runtime.streaming = true;
     runtime.messages = [{ ...assistantMessage("waiting_system"), turnActivity: { objectiveStatus: "waiting_system", terminalReason: "delivery_awaiting_acceptance" } }];
@@ -169,22 +173,24 @@ describe("system-owned turns stay stoppable", () => {
     expect(screen.getByTestId("composer-mode")).toHaveTextContent("发送");
   });
 
-  it("offers stop while recovery still owns the turn, even though streaming ended", () => {
+  it("offers stop for a bounded CI wait even though streaming ended", async () => {
+    backend({ status: "waiting", on: "等 CI：PR #12", actor: "system", until: Date.now() + 60000, started_at: Date.now() });
     runtime.streaming = false;
     runtime.messages = [assistantMessage("waiting_system")];
 
     renderWorkspace();
 
-    expect(screen.getByTestId("composer-mode")).toHaveTextContent("停止后续生成");
+    await waitFor(() => expect(screen.getByTestId("composer-mode")).toHaveTextContent("停止后续生成"));
   });
 
-  it("keeps offering stop for an active objective that is between model rounds", () => {
+  it("keeps offering stop for a live executor between model rounds", async () => {
+    backend(running);
     runtime.streaming = false;
     runtime.messages = [assistantMessage("active")];
 
     renderWorkspace();
 
-    expect(screen.getByTestId("composer-mode")).toHaveTextContent("停止后续生成");
+    await waitFor(() => expect(screen.getByTestId("composer-mode")).toHaveTextContent("停止后续生成"));
   });
 
   it("returns to send once the objective reaches a terminal state", () => {
@@ -218,7 +224,7 @@ describe("system-owned turns stay stoppable", () => {
   it("uses the backend session summary when the live objective is outside the loaded page", async () => {
     runtime.streaming = false;
     runtime.messages = [assistantMessage(undefined)];
-    invokeMock.mockResolvedValueOnce(true);
+    backend(running);
 
     renderWorkspace();
 
@@ -235,11 +241,11 @@ describe("system-owned turns stay stoppable", () => {
       ...assistantMessage(undefined),
       turnSettledAt: 10,
     }];
-    invokeMock.mockResolvedValueOnce(true);
+    backend(ended);
 
     renderWorkspace();
 
-    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("is_chat_running", {
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("turn_view", {
       sessionId: "session-1",
     }));
     expect(screen.getByTestId("composer-mode")).toHaveTextContent("发送");
@@ -281,7 +287,8 @@ describe("system-owned turns stay stoppable", () => {
     expect(screen.getByTestId("body-turn-state")).toHaveTextContent("正文空闲");
   });
 
-  it("keeps a genuinely active next root independent from an older incident", () => {
+  it("keeps a genuinely active next root independent from an older incident", async () => {
+    backend(running);
     runtime.streaming = false;
     runtime.messages = [
       {
@@ -310,7 +317,7 @@ describe("system-owned turns stay stoppable", () => {
 
     renderWorkspace();
 
-    expect(screen.getByTestId("composer-mode")).toHaveTextContent("停止后续生成");
+    await waitFor(() => expect(screen.getByTestId("composer-mode")).toHaveTextContent("停止后续生成"));
     expect(screen.getByTestId("body-turn-state")).toHaveTextContent("正文运行中");
   });
 
@@ -318,6 +325,7 @@ describe("system-owned turns stay stoppable", () => {
     const user = userEvent.setup();
     runtime.streaming = false;
     runtime.messages = [assistantMessage("waiting_system")];
+    backend(running);
     chatState.cancelStream.mockResolvedValueOnce(true);
 
     renderWorkspace();

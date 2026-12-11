@@ -1,0 +1,90 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>IM 群聊 · 会后纪要</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.win{height:860px}
+.win{flex:1;display:flex;border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:#fff}
+.rail{width:64px;background:#1D2433;display:flex;flex-direction:column;align-items:center;padding-top:18px;gap:18px}
+.rail i{width:34px;height:34px;border-radius:10px;background:#2E3748;display:block}
+.rail i.on{background:#3E68F0}
+.list{width:280px;border-right:1px solid var(--line);background:#FAFBFC}
+.list h3{padding:18px 16px 10px;font-size:15px}
+.chat{display:flex;gap:10px;padding:10px 16px;align-items:center}
+.chat.on{background:#E8EEFF}
+.chat .nm{font-weight:600;font-size:13px}
+.main{flex:1;display:flex;flex-direction:column;position:relative}
+.top{height:60px;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:0 20px;gap:10px}
+.msgs{flex:1;padding:18px 24px;display:flex;flex-direction:column;gap:16px;overflow:hidden;background:#fff}
+.m{display:flex;gap:10px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 12px;max-width:560px;font-size:13.5px}
+.who{font-size:12px;color:var(--muted);margin-bottom:4px;display:flex;gap:6px;align-items:center}
+.pcard{width:640px;border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;background:#fff;box-shadow:0 1px 2px rgba(16,24,40,.05)}
+.pcard .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:12px 16px;display:flex;align-items:center;gap:8px}
+.pcard .bd{padding:12px 16px;display:flex;flex-direction:column;gap:12px}
+.sec h5{font-size:12px;color:var(--muted);font-weight:600;margin-bottom:6px}
+.li{display:flex;gap:8px;align-items:flex-start;padding:5px 0;font-size:13px}
+.li .k{flex:none;font-size:11px;font-weight:600;color:var(--muted);width:44px;padding-top:1px}
+.ft{border-top:1px solid var(--line2);padding:10px 16px;display:flex;align-items:center;gap:8px;background:#FCFCFD}
+.input{height:56px;border-top:1px solid var(--line);padding:14px 20px;color:var(--faint);font-size:13px}
+.side{width:300px;border-left:1px solid var(--line);background:#FAFBFC;padding:18px 16px;display:flex;flex-direction:column;gap:14px}
+</style></head><body>
+<div class="shot-title"><b>原型 01 · IM 项目群</b>会后纪要卡片 + 群内追问决策缘由</div>
+<div class="win">
+  <div class="rail"><i class="on"></i><i></i><i></i><i></i></div>
+  <div class="list">
+    <h3>消息</h3>
+    <div class="chat on"><div class="av" style="background:#3E68F0">星</div><div class="col grow"><div class="row"><span class="nm grow">星河会员中台 2.0</span><span class="xs faint">15:12</span></div><div class="xs muted">PDH：会议纪要（待确认）</div></div></div>
+    <div class="chat"><div class="pdh-av">P</div><div class="col grow"><div class="row"><span class="nm grow">PDH · 项目数字人</span><span class="xs faint">14:05</span></div><div class="xs muted">今日 3 件事需要你关注</div></div></div>
+    <div class="chat"><div class="av" style="background:#12B76A">支</div><div class="col grow"><div class="row"><span class="nm grow">支付中心对接群</span><span class="xs faint">昨天</span></div><div class="xs muted">王磊：回调字段已更新</div></div></div>
+    <div class="chat"><div class="av" style="background:#F79009">李</div><div class="col grow"><div class="row"><span class="nm grow">李娜</span><span class="xs faint">昨天</span></div><div class="xs muted">好的，我周三前提测</div></div></div>
+    <div class="chat"><div class="av" style="background:#7A5AF8">产</div><div class="col grow"><div class="row"><span class="nm grow">产品评审群</span><span class="xs faint">周一</span></div><div class="xs muted">陈晨：原型 v3 已上传</div></div></div>
+  </div>
+  <div class="main">
+    <div class="top"><div class="av" style="background:#3E68F0">星</div><div class="col"><span class="b md">星河会员中台 2.0</span><span class="xs muted">12 名成员 · 含 PDH（项目数字人）</span></div><div class="grow"></div><span class="tag t-ai">PDH 自主级别 L2 · 发言需确认</span></div>
+    <div class="msgs">
+            <div class="m"><div class="pdh-av">P</div><div>
+        <div class="who"><b style="color:var(--ink)">PDH</b><span class="tag t-ai">AI 生成</span><span>15:12 · 会议结束后 9 分钟</span></div>
+        <div class="pcard">
+          <div class="hd"><span class="b md grow">会议纪要 · 积分兑换方案评审（11/27 14:00–15:03）</span><span class="tag t-warn">待主持人张伟确认</span></div>
+          <div class="bd">
+            <div class="sec"><h5>决策（2）</h5>
+              <div class="li"><span class="k">D-047</span><span class="grow">积分兑换改用<b>方案 B（异步记账 + 对账补偿）</b>，替代 D-031 的同步扣减方案</span><span class="src">▶ 转写 14:32</span></div>
+              <div class="li"><span class="k">D-048</span><span class="grow">首期只开放“积分抵现”，“积分换券”放到二期</span><span class="src">▶ 转写 14:51</span></div>
+            </div>
+            <div class="sec"><h5>行动项（3）</h5>
+              <div class="li"><span class="k">A-112</span><span class="grow">李娜：完成积分记账服务与支付中心联调</span><span class="tag t-gray">12/03 周四</span></div>
+              <div class="li"><span class="k">A-113</span><span class="grow">王磊：提供对账补偿接口文档</span><span class="tag t-gray">12/01 周二</span></div>
+              <div class="li"><span class="k">A-114</span><span class="grow">陈晨：更新兑换页原型，去掉“换券”入口</span><span class="tag t-gray">11/30 周一</span></div>
+            </div>
+            <div class="sec"><h5>风险（1）</h5>
+              <div class="li"><span class="dot" style="background:var(--warn);margin-top:6px"></span><span class="grow">对账补偿依赖支付中心新接口，排期未确认 → 可能影响 12/18 上线</span><span class="src">▶ 转写 14:44</span></div>
+            </div>
+          </div>
+          <div class="ft"><span class="xs muted grow">确认后：发布纪要 · 在 PPM 创建 3 个任务 · 决策写入决策日志</span><span class="btn">修改</span><span class="btn p">确认并发布</span></div>
+        </div>
+      </div></div>
+      <div class="m"><div class="av" style="background:#7A5AF8">陈</div><div><div class="who">陈晨 <span>15:14</span></div><div class="bub">@PDH 之前不是定了同步扣减吗，为什么改？</div></div></div>
+      <div class="m"><div class="pdh-av">P</div><div><div class="who"><b style="color:var(--ink)">PDH</b><span class="tag t-ai">AI 生成</span><span>15:14</span></div>
+        <div class="bub" style="background:#F5F3FF;max-width:620px">D-031（11/08 架构会）定的是同步扣减。今天改为方案 B，原因有两点：①压测显示大促峰值下同步扣减 P99 超过 800ms；②支付中心可以提供对账补偿接口。代价是需要增加对账任务，预计多投入 3 人天。<div class="row g6" style="margin-top:6px"><span class="src">决策 D-031</span><span class="src">压测报告 v2 · 第 4 页</span><span class="src">转写 14:32–14:38</span></div></div>
+      </div></div>
+    </div>
+    <div class="input">输入消息，@PDH 提问…</div>
+  </div>
+  <div class="side">
+    <div class="b md">群公告 · 项目快照</div>
+    <div class="card pad col g8">
+      <div class="row"><span class="grow muted sm">健康度</span><span class="tag t-warn">关注</span></div>
+      <div class="row"><span class="grow muted sm">上线日 P50 / P85</span><span class="b sm">12/16 · 12/19</span></div>
+      <div class="row"><span class="grow muted sm">本周到期承诺</span><span class="b sm">7（已完成 4）</span></div>
+      <div class="row"><span class="grow muted sm">价值绩效 VPI</span><span class="b sm">0.81</span></div>
+    </div>
+    <div class="b sm" style="margin-top:6px">PDH 可以帮你</div>
+    <div class="col g6 sm muted"><span>· “这个需求是谁拍板的？”</span><span>· “我离开一周，帮我补课”</span><span>· “如果推迟 A-112，会影响什么？”</span><span>· “生成给业务方的周报草稿”</span></div>
+  </div>
+</div>
+<div class="pin" style="left:1100px;top:78px">1</div>
+<div class="pin" style="left:1082px;top:175px">2</div>
+<div class="pin" style="left:1082px;top:277px">3</div>
+<div class="pin" style="left:1082px;top:520px">4</div>
+<div class="pin" style="left:1064px;top:688px">5</div>
+<div class="legend"><span><i>1</i>明示 AI 身份与当前自主级别，L2 时群发言需确认</span><span><i>2</i>会后约 10 分钟出纪要，先给主持人确认再发布</span><span><i>3</i>每条决策、风险都能点回原始转写片段</span><span><i>4</i>确认后的副作用写清楚：发纪要、建 PPM 任务、写决策日志</span><span><i>5</i>回答带引用，能追溯决策链（D-031 → D-047）</span></div>
+</body></html>

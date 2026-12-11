@@ -27,7 +27,7 @@ fn effective_ceiling_is_the_lower_authorized_and_requested_value() {
 fn draft_and_removed_arm_are_readable_revocations() {
     let draft =
         existing_pr_merge_refusal(true, true, false, DeliveryCeiling::ThroughMerge).unwrap();
-    assert!(draft.contains("草稿") && draft.contains("撤回"));
+    assert!(draft.contains("草稿") && draft.contains("未打 merge-queue: armed"));
     let removed =
         existing_pr_merge_refusal(false, true, false, DeliveryCeiling::ThroughMerge).unwrap();
     assert!(removed.contains("摘掉") && removed.contains("明确授权"));
@@ -58,7 +58,7 @@ ARMED=$(cat "$A"); DRAFT=$(cat "$D"); HOLD=$(cat "$H"); BLOCKED=$(cat "$B"); BLO
 if [ -f "$BASE.fail_list_once" ] && [ "$1 $2" = "pr list" ] && [ ! -f "$BASE.failed_once" ]; then touch "$BASE.failed_once"; exit 2; fi
 case "$1 $2" in
  "pr list") echo "$@" >> "$L"; LABELS='[]'; [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]'; [ "$BLOCKED" = true ] && LABELS='[{{"name":"merge-queue: blocked"}}]'; [ "$HOLD" = true ] && LABELS='[{{"name":"merge-queue: hold"}}]'; COMMENTS='[]'; [ "$BLOCKED_HEAD" != none ] && COMMENTS='[{{"body":"<!-- merge-queue:blocked head='"$BLOCKED_HEAD"' at=2026-11-27T00:00:00Z -->"}}]'; echo "[{{\"number\":101,\"url\":\"https://forge.invalid/pr/101\",\"title\":\"fix: remote\",\"body\":\"R | 是否完成 | 证据\",\"state\":\"OPEN\",\"headRefOid\":\"$BLOCKED_HEAD\",\"isDraft\":$DRAFT,\"labels\":$LABELS,\"comments\":$COMMENTS}}]";;
- "pr view") echo "$@" >> "$L"; if echo "$@" | grep -q labels; then [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]' || LABELS='[]'; echo "{{\"labels\":$LABELS}}"; elif echo "$@" | grep -q number,url; then echo '{{"number":101,"url":"https://forge.invalid/pr/101"}}'; else echo '{{"state":"OPEN","statusCheckRollup":[{{"status":"IN_PROGRESS"}}]}}'; fi;;
+ "pr view") echo "$@" >> "$L"; if echo "$@" | grep -q labels; then [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]' || LABELS='[]'; echo "{{\"labels\":$LABELS}}"; elif echo "$@" | grep -q number,url; then echo '{{"number":101,"url":"https://forge.invalid/pr/101"}}'; else echo '{{"state":"MERGED","statusCheckRollup":[{{"status":"COMPLETED","conclusion":"SUCCESS"}}]}}'; fi;;
  "pr edit") echo "$@" >> "$L"; echo "$@" | grep -q -- --add-label && echo true > "$A" || :; echo "$@" | grep -q -- --remove-label && echo false > "$B" || :;;
  "pr ready") echo "$@" >> "$L";;
  "pr create") echo "$@" >> "$L";;
@@ -103,7 +103,7 @@ if "%1 %2"=="pr view" (
   echo %*>>"!L!"
   echo %*| findstr /C:"labels" >nul && (set "LABELS=[]" & if "!ARMED!"=="true" set "LABELS=[{""name"":""merge-queue: armed""}]" & echo {"labels":!LABELS!} & exit /b 0)
   echo %*| findstr /C:"number,url" >nul && (echo {"number":101,"url":"https://forge.invalid/pr/101"} & exit /b 0)
-  echo {"state":"OPEN","statusCheckRollup":[{"status":"IN_PROGRESS"}]}
+  echo {"state":"MERGED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
   exit /b 0
 )
 if "%1 %2"=="pr edit" (
@@ -219,7 +219,7 @@ exit /b 3
         .unwrap();
         assert_eq!(
             o.status,
-            crate::tools::ToolExecutionStatus::Waiting,
+            crate::tools::ToolExecutionStatus::Done,
             "{}",
             o.content
         );
@@ -230,7 +230,7 @@ exit /b 3
             .contains("--add-label"));
     }
     #[tokio::test]
-    async fn draft_revocation_persists_across_restart_until_new_authorization() {
+    async fn draft_snapshot_blocks_delivery_without_persisting_a_revocation() {
         let (d, _b, db, state) = setup().await;
         fs::write(state.with_extension("draft"), "true").unwrap();
         sqlx::query("INSERT INTO thin_delivery_refs VALUES('s','feature',101,'ThroughMerge')")
@@ -252,13 +252,17 @@ exit /b 3
         )
         .await
         .unwrap();
-        assert!(b.is_error && b.content.contains("撤回"), "{}", b.content);
+        assert!(b.is_error && b.content.contains("草稿"), "{}", b.content);
+        let log = fs::read_to_string(state.with_extension("log")).unwrap();
+        assert!(!log.contains("--add-label") && !log.contains("pr ready"));
+        assert!(!b.content.contains("已撤回"), "{}", b.content);
         assert_eq!(
             sqlx::query_scalar::<_, i64>("SELECT delivery_authorized FROM sessions WHERE id='s'")
                 .fetch_one(&db)
                 .await
                 .unwrap(),
-            0
+            1,
+            "a draft snapshot is not evidence of a human converting the PR to draft"
         );
     }
     #[tokio::test]
@@ -359,7 +363,7 @@ exit /b 3
         .unwrap();
         assert_eq!(
             o.status,
-            crate::tools::ToolExecutionStatus::Waiting,
+            crate::tools::ToolExecutionStatus::Done,
             "{}",
             o.content
         );

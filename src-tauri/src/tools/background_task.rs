@@ -28,14 +28,7 @@ fn definition(name: &str, description: &str, parameters: Value) -> ToolDefinitio
 pub fn start_definition() -> ToolDefinition {
     definition(
         "background_task_start",
-        format!("Start a shell command in this session's working directory as a background task and return a task_id immediately. \
-         When the command ends (success, failure or timeout) the system wakes this session with the exit code and the output tail. \
-         Use it for anything you would otherwise wait on: CI, long builds, deploys, long test runs, periodic status checks. \
-         A delivered PR is already watched by the system: CI failure, a merge conflict, a queue rejection and the merge \
-         itself all wake this session, so no watcher of your own is needed. If you still need a bounded watch, run it \
-         here with at least 180 seconds between checks, e.g. \
-         `for i in $(seq 1 40); do sleep 180; gh pr checks <PR> --json bucket; done` — tight polling and `gh --watch` \
-         are refused because they burn the shared API quota. {}",
+        format!("Run a shell command with live progress and a bounded timeout. The result returns in this turn. For CI polling, allow at least 180 seconds between checks. {}",
             crate::util::command_env::shell_description()).as_str(),
         json!({
             "type": "object",
@@ -179,25 +172,29 @@ pub async fn execute_start(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
                 .map(str::trim)
                 .filter(|text| !text.is_empty())
                 .unwrap_or(args.command.trim());
-            Ok(ToolOutput::ok(format!(
-                "已在后台启动 {summary}\n\
-                 task_id: {}\npid: {}\n输出文件: {}\n\
-                 命令结束（成功/失败/超时）后会自动唤醒本会话，并带上退出码与输出尾部。\
-                 需要提前停止时用 background_task_stop task_id={}；查看进度用 background_task_output。",
-                started.id,
-                started
-                    .pid
-                    .map(|pid| pid.to_string())
-                    .unwrap_or_else(|| "未知".to_string()),
-                started.output_path,
-                started.id
-            ))
-            .with_metadata(json!({
-                "task_id": started.id,
-                "pid": started.pid,
-                "output_path": started.output_path,
-                "source": source.as_str(),
-            })))
+            let deadline = tokio::time::Instant::now()
+                + std::time::Duration::from_secs(args.timeout_sec.unwrap_or(DEFAULT_TASK_SECS) + 10);
+            loop {
+                let task = match background_tasks::get(&pool, &started.id).await {
+                    Ok(Some(task)) => task,
+                    Ok(None) => return Ok(ToolOutput::err(format!("命令记录 {} 已不存在。", started.id))),
+                    Err(error) => return Ok(ToolOutput::err(error)),
+                };
+                if task.status.as_str() != "running" {
+                    let tail = background_tasks::output_tail(std::path::Path::new(&task.output_path), OUTPUT_TOOL_LIMIT);
+                    let text = format!("{summary}: {} (task_id: {}, exit_code: {:?})\n{tail}", task.status.as_str(), task.id, task.exit_code);
+                    let output = if task.status == background_tasks::TaskStatus::Exited && task.exit_code == Some(0) {
+                        ToolOutput::ok(text)
+                    } else {
+                        ToolOutput::err(text)
+                    };
+                    return Ok(output.with_metadata(json!({"task_id": task.id, "status": task.status.as_str(), "exit_code": task.exit_code})));
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(ToolOutput::err(format!("等待 {summary} ({}) 超时；最后核验仍在运行，未取得退出码。需要重新核验命令状态。", started.id)));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
         }
         Err(message) => Ok(ToolOutput::err(message)),
     }
@@ -322,14 +319,12 @@ mod tests {
     }
 
     #[test]
-    fn m149_start_definition_teaches_the_bounded_watch_shape() {
-        // M149 R2：只说不允许，模型就没有下一步。可执行的形态必须出现在模型一定看得到的
-        // 地方（工具描述），并说明已交付 PR 由系统监视，不必自己轮询。
+    fn start_definition_explains_same_turn_completion() {
         let description = start_definition().function.description;
-        assert!(description.contains("already watched by the system"), "{description}");
-        assert!(description.contains("sleep 180"), "{description}");
+        assert!(description.contains("result returns in this turn"), "{description}");
+        assert!(description.contains("bounded timeout"), "{description}");
         assert!(description.contains("180 seconds"), "{description}");
-        assert!(description.contains("gh --watch"), "{description}");
+        assert!(!description.contains("wakes"), "{description}");
     }
 
     #[tokio::test]

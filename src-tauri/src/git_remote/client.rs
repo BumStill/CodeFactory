@@ -45,8 +45,10 @@ impl RemoteGitClient {
         if !status.is_success() {
             return Err(format!("HTTP {}: {}", status, text.trim()));
         }
-        serde_json::from_str(&text)
-            .map_err(|e| format!("JSON parse error: {}: {}", e, &text[..text.len().min(200)]))
+        serde_json::from_str(&text).map_err(|e| {
+            let preview = text.get(..text.floor_char_boundary(200)).unwrap_or_default();
+            format!("JSON parse error: {e}: {preview}")
+        })
     }
 
     pub async fn post(&self, path: &str, body: Value) -> Result<Value, String> {
@@ -107,5 +109,42 @@ impl RemoteGitClient {
             return Ok(Value::Null);
         }
         serde_json::from_str(&text).map_err(|e| format!("JSON parse error: {}", e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[tokio::test]
+    async fn m323_git_json_error_preview_respects_utf8_boundary() {
+        let prefix = "a".repeat(199);
+        let body = format!("{prefix}中文");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert_ne!(stream.read(&mut request).unwrap(), 0);
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let client = RemoteGitClient {
+            inner: Client::builder().no_proxy().build().unwrap(),
+            base_url: url,
+            provider: GitProvider::Github,
+            token: String::new(),
+        };
+        let result = client.get("/").await;
+        server.join().unwrap();
+        let error = result.unwrap_err();
+        assert!(error.starts_with("JSON parse error:"));
+        assert!(error.ends_with(&prefix));
     }
 }

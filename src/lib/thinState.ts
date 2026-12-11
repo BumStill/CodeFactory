@@ -33,7 +33,7 @@ export function projectThinState(activity: {
   return {
     state,
     label: activity.label ?? null,
-    question: state === "waiting_user" ? activity.waitingReason ?? activity.label ?? null : null,
+    question: state === "waiting_user" ? activity.waitingReason ?? null : null,
     isThin: true,
   };
 }
@@ -64,7 +64,7 @@ export function thinStateCopy(projection: ThinProjection): string | null {
     case "waiting_wake":
       return prefixed(projection.label, "等唤醒");
     case "waiting_user":
-      return prefixed(projection.question, "需要你决定");
+      return projection.question;
     case "ended":
       return projection.label ? `已结束：${projection.label}` : "已结束";
   }

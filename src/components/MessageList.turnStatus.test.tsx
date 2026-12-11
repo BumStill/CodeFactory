@@ -11,6 +11,8 @@ vi.mock("../lib/tauri", () => ({ invoke: invokeMock }));
 import { MessageList } from "./MessageList";
 
 const NOW = new Date("2026-08-18T10:00:00.000Z").getTime();
+const running = (detail: string, elapsed = 84_000) => ({ status: "running" as const, detail, started_at: NOW - elapsed });
+const waiting = (on: string) => ({ status: "waiting" as const, on, actor: "system" as const, until: NOW + 30_000, started_at: NOW - 84_000 });
 
 function assistant(overrides: Partial<UIMessage> = {}): UIMessage {
   return {
@@ -37,13 +39,13 @@ describe("inline active-turn status", () => {
       <MessageList
         messages={[assistant()]}
         streaming
-        turnActive
+        turnView={running("正在调用模型")}
         cwd={null}
       />,
     );
 
     const status = screen.getByTestId("inline-turn-status");
-    expect(status).toHaveTextContent("Thinking · 01:24");
+    expect(status).toHaveTextContent("正在调用模型 · 已 01:24");
     expect(screen.queryByText("正在处理")).not.toBeInTheDocument();
     expect(screen.queryByText(/^运行中/)).not.toBeInTheDocument();
   });
@@ -56,7 +58,7 @@ describe("inline active-turn status", () => {
       }),
     ],
     [
-      "等待推进",
+      "等你批准：bash",
       assistant({
         toolCalls: [{ id: "tool", name: "bash", args: "{}", status: "waiting_permission" }],
       }),
@@ -82,14 +84,23 @@ describe("inline active-turn status", () => {
       <MessageList
         messages={[message]}
         streaming
-        turnActive
+        turnView={label.startsWith("等") ? { ...waiting(label), actor: "user" } : running(label)}
         cwd={null}
       />,
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      `${label} · 01:24`,
+      new RegExp(`${label}.*已 01:24`),
     );
+  });
+
+  it("shows model waits as a status, without inventing a deadline", () => {
+    render(<MessageList messages={[assistant({ content: "上次进度" })]} streaming={false} cwd={null}
+      turnView={{ status: "waiting", kind: "model", on: "DeepSeek 余额不足，充值后自动继续", actor: "user", until: null, started_at: NOW }} />);
+    const status = screen.getByTestId("inline-turn-status");
+    expect(status).toHaveTextContent("等模型");
+    expect(status).toHaveTextContent("DeepSeek 余额不足，充值后自动继续");
+    expect(status).not.toHaveTextContent(/审批截止|Invalid Date/);
   });
 
   it("stays visible for a durable turn between stream segments", () => {
@@ -97,14 +108,12 @@ describe("inline active-turn status", () => {
       <MessageList
         messages={[assistant()]}
         streaming={false}
-        turnActive
+        turnView={running("正在整理上下文")}
         cwd={null}
       />,
     );
 
-    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "等待推进 · 01:24",
-    );
+    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("正在整理上下文 · 已 01:24");
   });
 
   it("shows a durable long-running delivery tool as executing", () => {
@@ -126,14 +135,13 @@ describe("inline active-turn status", () => {
           }),
         ]}
         streaming={false}
-        turnActive
-        turnExecutionActive
+        turnView={running("正在执行工具：deliver_changes")}
         cwd={null}
       />,
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "执行中 · 01:24",
+      "正在执行工具：deliver_changes · 已 01:24",
     );
   });
 
@@ -157,14 +165,13 @@ describe("inline active-turn status", () => {
           }),
         ]}
         streaming={false}
-        turnActive
-        turnExecutionActive
+        turnView={waiting("等 CI：PR #12")}
         cwd={null}
       />,
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "等待推进 · 01:24",
+      /等 CI：PR #12.*已 01:24/,
     );
   });
 
@@ -188,15 +195,13 @@ describe("inline active-turn status", () => {
           }),
         ]}
         streaming={false}
-        turnActive
-        turnExecutionActive={false}
+        turnView={{ status: "ended", reason: "上一次执行已中断" }}
         cwd={null}
       />,
     );
 
-    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "等待推进 · 01:24",
-    );
+    expect(screen.queryByTestId("inline-turn-status")).toBeNull();
+    expect(screen.getByText("上一次执行已中断")).toBeVisible();
   });
 
   it("stays visible when a durable turn owns an otherwise empty conversation", () => {
@@ -204,13 +209,13 @@ describe("inline active-turn status", () => {
       <MessageList
         messages={[]}
         streaming={false}
-        turnActive
+        turnView={running("正在准备模型请求", 0)}
         cwd={null}
       />,
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "等待推进 · 00:00",
+      "正在准备模型请求 · 已 00:00",
     );
   });
 
@@ -238,14 +243,13 @@ describe("inline active-turn status", () => {
             }),
           ]}
           streaming={streaming}
-          turnActive
-          turnExecutionActive
+          turnView={running("正在执行工具：bash")}
           cwd={null}
         />,
       );
 
       expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-        "执行中 · 01:24",
+        "正在执行工具：bash · 已 01:24",
       );
     },
   );
@@ -276,13 +280,13 @@ describe("inline active-turn status", () => {
           }),
         ]}
         streaming
-        turnActive
+        turnView={running("正在调用模型", 120_000)}
         cwd={null}
       />,
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "Thinking · 02:00",
+      "正在调用模型 · 已 02:00",
     );
   });
 
@@ -324,13 +328,13 @@ describe("inline active-turn status", () => {
           }),
         ]}
         streaming
-        turnActive
+        turnView={running("正在调用模型", 120_000)}
         cwd={null}
       />,
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "Thinking · 02:00",
+      "正在调用模型 · 已 02:00",
     );
   });
 

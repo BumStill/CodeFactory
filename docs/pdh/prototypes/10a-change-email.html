@@ -1,0 +1,48 @@
+<!doctype html><html lang="zh"><head><meta charset="utf-8"><link rel="stylesheet" href="common.css"><title>变更驱动</title>
+<style>
+body{width:1440px;background:#E9ECF1;padding:24px;position:relative}
+.cols{display:grid;grid-template-columns:400px 1fr;gap:18px;align-items:start}
+.lab{display:flex;align-items:center;gap:8px;margin-bottom:8px;font-size:12.5px;color:#475467}
+.win{background:#fff;border-radius:14px;overflow:hidden;box-shadow:0 10px 30px rgba(16,24,40,.10);border:1px solid var(--line)}
+.msgs{padding:12px;display:flex;flex-direction:column;gap:10px}
+.m{display:flex;gap:8px;align-items:flex-start}
+.bub{background:#F2F4F7;border-radius:4px 12px 12px 12px;padding:8px 11px;font-size:12.5px;max-width:320px}
+.me{flex-direction:row-reverse}.me .bub{background:#3E68F0;color:#fff;border-radius:12px 4px 12px 12px}
+.pc{border:1px solid #D9E1FF;border-radius:12px;overflow:hidden;width:320px}
+.pc .hd{background:linear-gradient(90deg,#EEF3FF,#F4F0FF);padding:9px 12px;display:flex;align-items:center;gap:6px}
+.pc .bd{padding:9px 12px;display:flex;flex-direction:column;gap:5px;font-size:12px}
+.pc .ft{border-top:1px solid var(--line2);padding:8px 12px;display:flex;gap:6px;flex-wrap:wrap}
+.mail{padding:12px 14px;font-size:12.5px;line-height:1.7}
+.app{border-radius:14px;overflow:hidden;box-shadow:0 10px 40px rgba(16,24,40,.12);background:var(--bg);display:flex;flex-direction:column}
+.pg{display:grid;grid-template-columns:1fr 400px}
+.rec{padding:16px 18px;display:flex;flex-direction:column;gap:12px}
+.flow{display:flex;align-items:center;gap:0}
+.fs{display:flex;align-items:center;gap:6px;white-space:nowrap;font-size:12px;color:var(--muted)}
+.fs .c{width:20px;height:20px;border-radius:50%;border:2px solid var(--line);display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:700;background:#fff}
+.fs.done{color:var(--ink)}.fs.done .c{background:var(--ok);border-color:var(--ok);color:#fff}
+.fs.cur{color:#B54708;font-weight:600}.fs.cur .c{border-color:var(--warn);color:var(--warn)}
+.fl{flex:1;height:2px;background:var(--line);margin:0 8px;min-width:16px}.fl.done{background:var(--ok)}
+.fld{display:grid;grid-template-columns:84px 1fr;row-gap:8px;column-gap:10px;font-size:12.5px}
+.fld>span:nth-child(odd){color:var(--muted)}
+.vt{display:flex;align-items:center;gap:8px;padding:7px 0;border-bottom:1px solid var(--line2);font-size:12.5px}
+.pp{padding:12px 14px;display:flex;flex-direction:column;gap:12px}
+.dim{display:grid;grid-template-columns:repeat(5,1fr);gap:6px}
+.dim div{border:1px solid var(--line);border-radius:8px;padding:6px 7px;font-size:10.5px;color:var(--muted)}
+.dim b{display:block;font-size:13px;color:var(--ink);white-space:nowrap}
+table.o{width:100%;border-collapse:collapse;font-size:12px}
+.o th{text-align:left;font-size:11px;color:var(--muted);font-weight:600;padding:6px;background:#F9FAFB;border-bottom:1px solid var(--line)}
+.o td{padding:7px 6px;border-bottom:1px solid var(--line2)}
+.o tr.r td{background:#F5F8FF}
+.fx{font-size:12px;padding:3px 0;display:flex;gap:6px}
+.ext{border:1px dashed #B9A8FF;background:#FAF8FF;border-radius:12px;padding:10px 14px}
+.ext .eg{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin-top:8px}
+.ext .eg div{font-size:11px;color:var(--muted)}
+.ext .eg b{display:block;font-size:13.5px;color:var(--ink);margin-top:2px;white-space:nowrap}
+</style></head><body style="width:448px">
+<div class="shot-title"><b>原型 10a · 变更驱动 · 邮件</b>业务方在邮件里提出范围外需求，抄送 PDH</div>
+<div style="display:flex;gap:18px;align-items:flex-start"><div style="position: relative; width: 400px; flex: 0 0 auto;">
+   <div class="lab"><span class="chan">邮件</span>刘洋 → 张伟（抄送 PDH）· 12/02 16:40</div>
+   <div class="win"><div class="mail"><b>主题：</b>混合支付能不能这期做？<br>张伟你好，市场反馈用户希望<span style="background:#FFF3C4">积分不够时可以补现金一起付</span>，竞品已经上了。<span style="background:#FFF3C4">这个能不能这期一起做？</span>双 12 前上最好。</div></div>
+  <div class="pin" style="left: -12px; top: 50px;">1</div></div></div>
+<div class="legend"><span><i>1</i>从邮件识别“范围外”需求</span></div>
+</body></html>

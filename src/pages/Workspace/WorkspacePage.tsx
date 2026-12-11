@@ -47,7 +47,7 @@ import { useTasksStore } from "../../stores/tasks";
 import type { BrowserSession, TaskRun, VerificationResult } from "../../lib/tauri";
 import type { ExternalJobState, TurnTimingProfile } from "../../lib/chatPlan";
 import { parseVerification, verificationSummary } from "../../lib/verification";
-import { currentTurnOwnership } from "../../lib/turnOwnership";
+import { useTurnView } from "../../lib/turnView";
 import { dispatchSend } from "../../lib/dispatchActions";
 import { useDesktopMenuBridge } from "../../lib/useDesktopMenuBridge";
 
@@ -157,27 +157,7 @@ export function WorkspacePage({
     historyTruncated,
   } = useChatStore(activeRuntime);
   const isAnonymous = activeSession?.kind === "anonymous";
-  const persistedRunActive = useTasksStore((state) => state.running[sessionId] ?? false);
-  const [durableTurnActive, setDurableTurnActive] = useState(false);
-  useEffect(() => {
-    setDurableTurnActive(false);
-    if (activeDraft) {
-      return;
-    }
-    if (streaming) return;
-    let current = true;
-    void (async () => {
-      try {
-        const running = await invoke<boolean>("is_chat_running", { sessionId });
-        if (current) setDurableTurnActive(running);
-      } catch {
-        // Hydrated turn activity remains the conservative fallback.
-      }
-    })();
-    return () => {
-      current = false;
-    };
-  }, [activeDraft, sessionId, streaming]);
+  const turnView = useTurnView(activeDraft ? null : sessionId);
   const [pendingInsert, setPendingInsert] = useState<string | undefined>(undefined);
   const [deliveryState, setDeliveryState] = useState<WorkspaceDeliveryState>({
     snapshot: null,
@@ -255,32 +235,10 @@ export function WorkspacePage({
       return next;
     });
   };
-  // Steering covers both in-flight surfaces: a streaming chat turn and an
-  // autonomous task run. Same keystroke, same meaning, same queue — which of
-  // the two happens to be running is the framework's business, not the user's.
-  const currentOwnership = useMemo(() => currentTurnOwnership(messages), [messages]);
-  const currentTurnWasReleased = currentOwnership.released;
-  const steerActive = activeDraft
-    ? false
-    : !currentTurnWasReleased && (streaming || persistedRunActive);
-  // A turn the system still owns is exactly the state a user could not escape:
-  // once streaming stopped the composer went back to "发送", so system-owned
-  // recovery kept the turn alive with no way to end it — across restarts too.
-  // Same predicate the progress banner uses to decide it is still working.
-  const systemHoldsTurn = currentOwnership.systemHeld;
-  const turnInFlight = activeDraft
-    ? false
-    : !currentTurnWasReleased && (streaming || durableTurnActive || systemHoldsTurn);
-  const turnExecutionActive = activeDraft
-    ? false
-    : !currentTurnWasReleased && (streaming || durableTurnActive);
-  // M2-R3/R5：Enter 的去向由"此刻真的有活跃执行"决定，不由"这一轮还没被释放"决定。
-  // 回合已停摆（无活跃 run、旧的 streaming 残留）时，Enter 直接开新一轮；此时提示
-  // 与回执都不能再说"引导当前执行"。
-  const liveSteerPending = messages.some((message) => message.steerPending);
-  const guidanceActive = activeDraft
-    ? false
-    : steerActive || liveSteerPending || durableTurnActive || persistedRunActive || systemHoldsTurn;
+  const steerActive = turnView?.status === "running";
+  const turnInFlight = turnView != null && turnView.status !== "ended";
+  const guidanceActive = turnInFlight;
+  const liveSteerPending = turnInFlight && messages.some((message) => message.steerPending);
   const guideNextStep = async (message: string) => {
     const trimmed = message.trim();
     if (!trimmed || activeDraft || !activeSession) return;
@@ -367,7 +325,7 @@ export function WorkspacePage({
         await composerRef.current?.sendText(text);
       },
       stopRun: async () => {
-        if (await cancelStream(sessionId)) setDurableTurnActive(false);
+        await cancelStream(sessionId);
       },
       // CF-BLD-R4 的后台入口:菜单栏「清理编译缓存」走的就是面板按钮调用
       // 的同一条命令,所以界面不可用时也能清理。
@@ -944,9 +902,7 @@ export function WorkspacePage({
           <MessageList
             messages={messages}
             streaming={streaming}
-            turnActive={turnInFlight}
-            turnExecutionActive={turnExecutionActive}
-            sessionIsRunning={activeSession?.is_running === true}
+            turnView={turnView}
             cwd={activeCwd}
             conversationKey={activeSession?.id ?? activeDraft?.id ?? sessionId}
             hasOlderHistory={hasOlderHistory}
@@ -988,6 +944,24 @@ export function WorkspacePage({
               {queue.length > 0 && (
                 <QueueBadge queue={queue} onRemove={removeFromQueue} />
               )}
+              {activeDraft ? (
+                <div className="mb-1">
+                  <DraftScopeBar
+                    cwd={activeDraft.cwd}
+                    anonymous={activeDraft.anonymous}
+                    projects={draftProjects}
+                    onPickProject={setDraftProject}
+                    onToggleAnonymous={setDraftAnonymous}
+                  />
+                </div>
+              ) : activeSession && (
+                <div className="mb-1 flex justify-end">
+                  <ContextUsageBar
+                    sessionId={activeSession.id}
+                    onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
+                  />
+                </div>
+              )}
               <MessageInput
                 ref={composerRef}
                 key={activeSession?.id ?? activeDraft?.id ?? sessionId}
@@ -999,9 +973,7 @@ export function WorkspacePage({
                 }}
                 onGuide={guideNextStep}
                 onCancel={async () => {
-                  if (await cancelStream(sessionId)) {
-                    setDurableTurnActive(false);
-                  }
+                  await cancelStream(sessionId);
                 }}
                 streaming={turnInFlight}
                 guidanceActive={guidanceActive}
@@ -1012,25 +984,10 @@ export function WorkspacePage({
                 onInsertConsumed={() => setPendingInsert(undefined)}
                 cwd={activeCwd}
                 sessionId={activeSession?.id ?? activeDraft?.id ?? sessionId}
-                toolbar={activeDraft ? (
-                  <DraftScopeBar
-                    cwd={activeDraft.cwd}
-                    anonymous={activeDraft.anonymous}
-                    projects={draftProjects}
-                    modelPicker={<ModelPicker portal />}
-                    onPickProject={setDraftProject}
-                    onToggleAnonymous={setDraftAnonymous}
-                  />
-                ) : (
+                toolbar={(
                   <>
                     <ModelPicker portal />
-                    {!isAnonymous && <PermissionModePicker />}
-                    <div className="ml-auto shrink-0">
-                      <ContextUsageBar
-                        sessionId={activeSession?.id}
-                        onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
-                      />
-                    </div>
+                    {!activeDraft && !isAnonymous && <PermissionModePicker />}
                   </>
                 )}
               />

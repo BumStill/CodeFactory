@@ -1267,7 +1267,7 @@ pub enum DeliveryMode {
 }
 
 impl ReleaseUrgency {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::Immediate => "immediate",
             Self::Hold => "hold",
@@ -1856,7 +1856,7 @@ fn retry_delivery_network<T>(step: &str, mut operation: impl FnMut() -> Result<T
 /// M114/R6: is this failure the shared GitHub quota rather than a transient
 /// network error? Kept separate from [`remote_error_is_retryable`] (which still
 /// classifies it as retryable) because the retry must be delayed, not immediate.
-fn remote_error_is_rate_limited(detail: &str) -> bool {
+pub(crate) fn remote_error_is_rate_limited(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     lower.contains("rate limit") || lower.contains("429")
 }
@@ -8732,7 +8732,7 @@ fn gh_auth_status_for_host(bin: &str, hostname: &str) -> bool {
     github_api_budget::record_gh_call(
         github_api_budget::CALLER_AUTH_PROBE,
     );
-    dev_command(bin)
+    crate::util::github_cli::admit("delivery_auth_probe", true).is_ok() && dev_command(bin)
         .args(["auth", "status", "--hostname", hostname])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -9309,10 +9309,26 @@ impl GhCliRemote {
         Ok(crate::git_remote::github::ci_check_states(&value, &required))
     }
 
-    /// M114/R4: one batched listing for every due candidate in this repository.
-    /// Replaces one `gh pr view` (state) + one `gh pr view` (labels) per record
-    /// with a single `gh pr list --state all`, which also carries the queue-arm
-    /// label so the second lookup disappears entirely.
+    /// Read one registered PR, including old PRs outside the batched listing.
+    pub(crate) fn observed_merged_pr_head(&self, number: i64) -> Result<Option<String>, String> {
+        if number <= 0 || !github_api_budget::current_rate_limit_policy().allows_observation() {
+            return Ok(None);
+        }
+        github_api_budget::record_gh_call(github_api_budget::CALLER_OBSERVE);
+        let raw = self.gh(&[
+            "pr".into(), "view".into(), number.to_string(), "-R".into(), self.repo.clone(),
+            "--json".into(), "state,headRefOid".into(),
+        ])?;
+        let value: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|error| format!("gh pr view returned non-JSON: {error}"))?;
+        if value.get("state").and_then(serde_json::Value::as_str) != Some("MERGED") {
+            return Ok(None);
+        }
+        Ok(value.get("headRefOid").and_then(serde_json::Value::as_str).map(str::to_owned))
+    }
+
+    /// Observe only the recorded PR identities, in one request per repository.
+    /// Repository-wide listings can miss older PRs and fetch unrelated rows.
     pub(crate) fn observed_pr_states(
         &self,
         numbers: &[i64],
@@ -9321,24 +9337,20 @@ impl GhCliRemote {
         if numbers.is_empty() {
             return Ok(out);
         }
-        let raw = self.gh(&[
-            "pr".into(),
-            "list".into(),
-            "-R".into(),
-            self.repo.clone(),
-            "--state".into(),
-            "all".into(),
-            "--limit".into(),
-            "200".into(),
-            "--json".into(),
-            "number,state,isDraft,headRefOid,mergeCommit,autoMergeRequest,labels".into(),
-        ])?;
+        let (host, repo) = self.repo.split_once('/').filter(|(_, rest)| rest.contains('/'))
+            .unwrap_or(("github.com", self.repo.as_str()));
+        let (owner, name) = repo.split_once('/').ok_or("invalid repository identity")?;
+        let query = batch_pr_query(numbers);
+        let raw = self.gh_with_budget(&[
+            "api".into(), "graphql".into(), "--hostname".into(), host.into(),
+            "-f".into(), format!("query={query}"), "-f".into(), format!("owner={owner}"),
+            "-f".into(), format!("name={name}"),
+        ], "workspace_pr_batch", false)?;
         let value: serde_json::Value = serde_json::from_str(&raw)
-            .map_err(|error| format!("gh pr list returned non-JSON: {error}"))?;
-        let rows = value
-            .as_array()
-            .ok_or_else(|| "gh pr list returned JSON that is not an array".to_string())?;
-        for row in rows {
+            .map_err(|error| format!("GitHub PR identity query returned non-JSON: {error}"))?;
+        let rows = value.pointer("/data/repository").and_then(serde_json::Value::as_object)
+            .ok_or("GitHub PR identity query did not return repository data")?;
+        for row in rows.values() {
             let Some(number) = row.get("number").and_then(serde_json::Value::as_i64) else {
                 continue;
             };
@@ -9346,7 +9358,7 @@ impl GhCliRemote {
                 continue;
             }
             let labels = row
-                .get("labels")
+                .pointer("/labels/nodes")
                 .and_then(serde_json::Value::as_array)
                 .cloned()
                 .unwrap_or_default();
@@ -9449,12 +9461,20 @@ impl GhCliRemote {
     pub(crate) fn observed_rate_limit(
         &self,
     ) -> Option<github_api_budget::RateLimitSnapshot> {
-        let raw = self.gh(&["api".into(), "rate_limit".into()]).ok()?;
+        let raw = self.gh_with_budget(&["api".into(), "rate_limit".into()], "quota_refresh", true).ok()?;
         github_api_budget::parse_rate_limit(&raw)
     }
 }
 
-/// M114/R4: one row of the batched `gh pr list --state all` lookup.
+fn batch_pr_query(numbers: &[i64]) -> String {
+    let fields = numbers.iter().copied().filter(|n| *n > 0)
+        .collect::<std::collections::BTreeSet<_>>().into_iter()
+        .map(|n| format!("pr{n}:pullRequest(number:{n}){{number state isDraft headRefOid mergeCommit{{oid}} labels(first:100){{nodes{{name}}}}}}"))
+        .collect::<Vec<_>>().join(" ");
+    format!("query($owner:String!,$name:String!){{repository(owner:$owner,name:$name){{id {fields}}}}}")
+}
+
+/// One row of the batched PR identity lookup.
 #[derive(Debug, Clone)]
 pub(crate) struct BatchPrState {
     pub state: String,
@@ -9505,8 +9525,15 @@ pub fn gh_remote_for(cwd: &Path) -> Option<GhCliRemote> {
 
 impl GhCliRemote {
     fn gh(&self, args: &[String]) -> Result<String, String> {
+        self.gh_with_budget(args, "delivery", true)
+    }
+
+    fn gh_with_budget(&self, args: &[String], caller: &'static str, critical: bool) -> Result<String, String> {
         let step = args.iter().take(2).cloned().collect::<Vec<_>>().join(" ");
-        let operation = || bounded_delivery_output(dev_command("gh").current_dir(&self.cwd).args(args));
+        let operation = || {
+            crate::util::github_cli::admit(caller, critical)?;
+            bounded_delivery_output(dev_command("gh").current_dir(&self.cwd).args(args))
+        };
         // Creation is reconciled by open_or_get_pr before redispatch. Never
         // blindly replay an ambiguous external mutation here.
         if args.get(1).is_some_and(|arg| matches!(arg.as_str(), "view" | "list" | "status")) || args.first().is_some_and(|arg| arg == "api") && !args.iter().any(|arg| arg == "--method" || arg == "-X" || arg == "-f" || arg == "-F") {
@@ -10819,7 +10846,7 @@ pub struct GithubRemote {
 }
 
 /// Extract `owner/name` from a GitHub remote URL (https or ssh).
-fn parse_owner_repo(url: &str) -> Option<String> {
+pub(crate) fn parse_owner_repo(url: &str) -> Option<String> {
     let host = remote_host(url)?;
     if classify_forge(url) != ForgeFamily::Github {
         return None;
@@ -12475,6 +12502,7 @@ pub(crate) mod github_api_budget {
     pub(crate) struct RateLimitSnapshot {
         pub remaining: i64,
         pub limit: i64,
+        pub reset_at: Option<i64>,
     }
 
     impl RateLimitSnapshot {
@@ -12501,7 +12529,12 @@ pub(crate) mod github_api_budget {
         let core = value.get("resources").and_then(|v| v.get("core"))?;
         let remaining = core.get("remaining").and_then(|v| v.as_i64())?;
         let limit = core.get("limit").and_then(|v| v.as_i64())?;
-        Some(RateLimitSnapshot { remaining, limit })
+        let graphql = value.pointer("/resources/graphql");
+        let graphql_remaining = graphql.and_then(|v| v.get("remaining")).and_then(|v| v.as_i64());
+        if let (Some(resource), Some(left)) = (graphql, graphql_remaining.filter(|left| *left < remaining)) {
+            return Some(RateLimitSnapshot { remaining: left, limit: resource.get("limit")?.as_i64()?, reset_at: resource.get("reset").and_then(|v| v.as_i64()) });
+        }
+        Some(RateLimitSnapshot { remaining, limit, reset_at: core.get("reset").and_then(|v| v.as_i64()) })
     }
 
     fn rate_limit_state() -> &'static Mutex<Option<(RateLimitSnapshot, Instant)>> {
@@ -12536,16 +12569,30 @@ pub(crate) mod github_api_budget {
             .and_then(|state| state.as_ref().map(|(snapshot, _)| *snapshot))
     }
 
-    /// Is a fresh `gh api rate_limit` reading due? At most one per
-    /// `RATE_LIMIT_TTL`, so quota observation cannot itself become a cost.
-    pub(crate) fn rate_limit_refresh_due() -> bool {
-        match rate_limit_state().lock() {
-            Ok(state) => match state.as_ref() {
-                Some((_, at)) => at.elapsed() >= RATE_LIMIT_TTL,
-                None => true,
-            },
-            Err(_) => false,
+    /// Reserve a probe slot before invoking the observer. A failed probe must
+    /// not cause every supervisor tick (or a concurrent tick) to invoke gh.
+    pub(crate) fn claim_rate_limit_refresh() -> bool {
+        static LAST_ATTEMPT: Mutex<Option<Instant>> = Mutex::new(None);
+        LAST_ATTEMPT.lock().is_ok_and(|mut last| claim_refresh(&mut last, Instant::now()))
+    }
+
+    fn claim_refresh(last: &mut Option<Instant>, now: Instant) -> bool {
+        if last.is_some_and(|at| now.saturating_duration_since(at) < RATE_LIMIT_TTL) {
+            return false;
         }
+        *last = Some(now);
+        true
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn m315_quota_refresh_reserves_attempt_even_when_probe_fails() {
+        let now = Instant::now();
+        let mut last_attempt = None;
+        assert!(claim_refresh(&mut last_attempt, now));
+        assert!(!claim_refresh(&mut last_attempt, now));
+        assert!(!claim_refresh(&mut last_attempt, now + RATE_LIMIT_TTL - Duration::from_secs(1)));
+        assert!(claim_refresh(&mut last_attempt, now + RATE_LIMIT_TTL));
     }
 
     /// Human-visible status line (R6). Logged when the policy changes and
@@ -13046,6 +13093,7 @@ mod tests {
                 RateLimitSnapshot {
                     remaining,
                     limit: 5000,
+                    reset_at: None,
                 }
                 .policy()
             };
@@ -13064,7 +13112,8 @@ mod tests {
                 parse_rate_limit(raw),
                 Some(RateLimitSnapshot {
                     remaining: 1200,
-                    limit: 5000
+                    limit: 5000,
+                    reset_at: Some(1),
                 })
             );
             assert_eq!(parse_rate_limit("not json"), None);
@@ -14816,10 +14865,20 @@ Release-Urgency: hold"
         assert_eq!(descriptor.repo, "platform/app");
     }
 
+    // HookRemote runs the test command through the platform shell, so paths
+    // must remain individual arguments even inside a checkout with spaces.
+    fn hook_arg(path: &Path) -> String {
+        let path = path.to_str().expect("UTF-8 hook fixture path");
+        #[cfg(unix)]
+        return format!("'{}'", path.replace('\'', "'\\''"));
+        #[cfg(windows)]
+        return format!("\"{}\"", path.replace('`', "``").replace('$', "`$"));
+    }
+
     #[tokio::test]
     async fn delivery_provider_hook_remote_executes_json_protocol() {
-        let root = make_repo("hook-remote");
-        let hook = root.join("provider.py");
+        let root = make_repo("hook remote");
+        let hook = root.join("provider script.py");
         std::fs::write(
             &hook,
             r#"#!/usr/bin/env python3
@@ -14869,7 +14928,7 @@ else:
         .unwrap();
         let remote = HookRemote::new(
             "corp-mr".into(),
-            format!("python3 {}", hook.display()),
+            format!("python3 {}", hook_arg(&hook)),
             root.clone(),
         );
 
@@ -14962,8 +15021,8 @@ else:
             "test-hook".into(),
             format!(
                 "python3 {} {} {}",
-                hook.display(),
-                mutation_log.display(),
+                hook_arg(&hook),
+                hook_arg(&mutation_log),
                 head
             ),
             root.clone(),
@@ -15045,8 +15104,8 @@ else:
             "test-hook".into(),
             format!(
                 "python3 {} {} {}",
-                hook.display(),
-                mutation_log.display(),
+                hook_arg(&hook),
+                hook_arg(&mutation_log),
                 head
             ),
             root.clone(),
@@ -15153,7 +15212,7 @@ else:
         .unwrap();
         let remote = HookRemote::new(
             "corp-mr".into(),
-            format!("python3 {}", hook.display()),
+            format!("python3 {}", hook_arg(&hook)),
             root.clone(),
         );
 
@@ -16181,7 +16240,7 @@ else:
         let expected_head = git(&root, &["rev-parse", "HEAD"]).unwrap();
         let remote = HookRemote::new(
             "post-observe".into(),
-            format!("python3 {}", hook.display()),
+            format!("python3 {}", hook_arg(&hook)),
             root.clone(),
         );
         let recorder = Arc::new(RecordingMutationPermit::default());
@@ -16249,8 +16308,8 @@ else:
             "post-observe".into(),
             format!(
                 "python3 {} {} {}",
-                hook.display(),
-                counter.display(),
+                hook_arg(&hook),
+                hook_arg(&counter),
                 expected_head
             ),
             root.clone(),
@@ -16312,7 +16371,7 @@ else:
         let expected_head = git(&root, &["rev-parse", "HEAD"]).unwrap();
         let remote = HookRemote::new(
             "post-observe".into(),
-            format!("python3 {}", hook.display()),
+            format!("python3 {}", hook_arg(&hook)),
             root.clone(),
         );
         let recorder = Arc::new(RecordingMutationPermit::default());
@@ -17387,7 +17446,7 @@ Release-Urgency: hold"
             std::fs::write(&hook, format!(
                 "import json,sys\nr=json.load(sys.stdin)\nprint(json.dumps({{'status':'open','number':7,'url':'https://example/pr/7','title':'fix: synthetic','body':'body','head_sha':'{actual}'}}))\n"
             )).unwrap();
-            let adapter = HookRemote::new("synthetic".into(), format!("python3 {}", hook.display()), root.clone());
+            let adapter = HookRemote::new("synthetic".into(), format!("python3 {}", hook_arg(&hook)), root.clone());
             let expected = kind != "foreign";
             assert_eq!(adapter.head_is_explained(&persisted.head_sha, &actual), expected, "policy {kind}");
             let metadata = adapter.observe_explained_open_pr("feat/x", "main", &persisted.head_sha).await.unwrap();

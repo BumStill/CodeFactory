@@ -134,6 +134,10 @@ pub enum Request {
         #[serde(default)]
         session_id: Option<String>,
     },
+    /// PM1-R5: persistent project-PM background entry points.
+    PmSend { project: Option<String>, request_id: String, message: String },
+    PmStatus { project: Option<String> },
+    PmListDecisions { project: Option<String> },
     /// CF-HDE-R6: approve/deny one pending request. Approving still goes
     /// through the same permission rules — this is not a blanket grant.
     ///
@@ -370,6 +374,11 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
                 require_non_empty("session_id", session_id)?;
             }
         }
+        Request::PmSend { request_id, message, .. } => {
+            require_non_empty("request_id", request_id)?;
+            require_non_empty("message", message)?;
+        }
+        Request::PmStatus { .. } | Request::PmListDecisions { .. } => {},
         Request::ResolveApproval { approval_id, note, .. } => {
             require_non_empty("approval_id", approval_id)?;
             crate::agent::permission_intent::normalize_permission_note(note.clone())
@@ -527,6 +536,8 @@ impl AuditEntry {
                 entry.message = Some(format!("endpoint={endpoint}; five_hour_percent={five_hour_percent:?}; weekly_percent={weekly_percent:?}"));
             }
             Request::ListApprovals {} | Request::FocusMainDisplay {} | Request::CleanBuildCache {} => {}
+            Request::PmSend { project, message, .. } => { entry.project = project.clone(); entry.message = Some(message.clone()); }
+            Request::PmStatus { project } | Request::PmListDecisions { project } => entry.project = project.clone(),
             Request::ResolveApproval { approval_id, note, .. } => {
                 // The note's text is the user's words, not audit metadata: the
                 // audit line records only that an explanation came with the
@@ -554,6 +565,9 @@ pub fn operation_of(request: &Request) -> &'static str {
         Request::Stop { .. } => "stop",
         Request::ListApprovals {} => "list_approvals",
         Request::ListQueuedMessages { .. } => "list_queued_messages",
+        Request::PmSend { .. } => "pm_send",
+        Request::PmStatus { .. } => "pm_status",
+        Request::PmListDecisions { .. } => "pm_list_decisions",
         Request::ResolveApproval { .. } => "resolve_approval",
         Request::FocusMainDisplay {} => "focus_main_display",
         Request::CleanBuildCache {} => "clean_build_cache",
@@ -1624,13 +1638,17 @@ mod tests {
 }
 
 #[cfg(all(test, unix))]
+#[path = "../tests/support/short_socket.rs"]
+mod short_socket;
+
+#[cfg(all(test, unix))]
 mod unix_tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
 
     fn private_dir() -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = short_socket::short_socket_dir();
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }

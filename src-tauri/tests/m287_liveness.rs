@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-#[path = "../src/agent/liveness.rs"]
-mod liveness;
-#[path = "../src/agent/liveness_store.rs"]
-mod liveness_store;
-
-use liveness::{
-    evaluate_session_liveness, normalize_wake_at, LivenessEvaluation, LivenessOwner,
-    LivenessOwnerKind, LivenessViolation, SessionLivenessSnapshot,
+use codefactory_lib::liveness_test_support::{
+    claim_owner, evaluate_session_liveness, metrics, normalize_wake_at, record_event,
+    LivenessEvaluation, LivenessEventInput, LivenessOwner, LivenessOwnerKind, LivenessViolation,
+    SessionLivenessSnapshot,
 };
-use liveness_store::{claim_owner, metrics, record_event, LivenessEventInput};
 use sqlx::SqlitePool;
 
 fn owner(kind: LivenessOwnerKind, deadline_at: i64) -> LivenessOwner {

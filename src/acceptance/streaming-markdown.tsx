@@ -220,7 +220,11 @@ function AcceptanceApp() {
         <MessageList
           messages={messages}
           streaming={semanticPhase ? semanticActive : true}
-          turnActive={semanticPhase ? semanticActive : true}
+          turnView={semanticPhase === "waiting"
+            ? { status: "waiting", on: "等待恢复服务", actor: "system", until: Date.now() + 60_000, started_at: message.createdAt }
+            : semanticPhase && !semanticActive
+              ? { status: "ended", reason: "" }
+              : { status: "running", detail: "正在调用模型", started_at: message.createdAt }}
           cwd={null}
           conversationKey="streaming-markdown-acceptance"
         />

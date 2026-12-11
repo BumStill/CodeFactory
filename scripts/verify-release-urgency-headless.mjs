@@ -4,7 +4,7 @@ import { mkdir, access, writeFile } from "node:fs/promises";
 import { chromium } from "playwright-core";
 import { allocateLoopbackPort, waitForAcceptanceDocument } from "./headless-acceptance-support.mjs";
 const assert = (value, message) => { if (!value) throw new Error(message); };
-const artifacts = "artifacts/m137/headless";
+const artifacts = "artifacts/m297/headless";
 await mkdir(artifacts, { recursive: true });
 const port = await allocateLoopbackPort(1453);
 const server = spawn(process.execPath, ["node_modules/vite/bin/vite.js", "--port", String(port), "--strictPort"], { stdio: ["ignore", "pipe", "pipe"] });
@@ -24,19 +24,18 @@ try {
   for (const theme of ["light", "dark"]) for (const width of [1366, 390]) {
     const page = await browser.newPage({ viewport: { width, height: 768 } });
     await page.goto(`${url}?theme=${theme}`);
-    const picker = page.getByRole("combobox", { name: "发版紧急度" });
-    await page.waitForFunction(() => document.querySelector("select")?.value === "immediate" && !document.querySelector("select")?.disabled);
-    await picker.selectOption("hold");
-    await page.waitForFunction(() => document.querySelector("select")?.value === "hold" && !document.querySelector("select")?.disabled);
-    const box = await picker.boundingBox();
-    assert(box && box.height >= 44 && box.x >= 0 && box.x + box.width <= width, "picker clipped or undersized");
+    await page.getByRole("button", { name: /synthetic-model/ }).click();
+    await page.getByRole("textbox", { name: "搜索模型" }).waitFor({ state: "visible" });
+    assert(await page.evaluate(() => Reflect.get(window, "releaseUrgencyIPCUsed") === false), "model menu called release urgency IPC");
+    assert(await page.getByText("发版紧急度", { exact: true }).count() === 0, "release urgency leaked into the model menu");
+    assert(await page.getByRole("combobox", { name: "发版紧急度" }).count() === 0, "release urgency still selectable");
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), "horizontal overflow");
     await page.screenshot({ path: `${artifacts}/${theme}-${width}.png`, fullPage: true });
-    results.push({ theme, width, selected: await picker.inputValue(), box });
+    results.push({ theme, width, releaseUrgencyVisible: false });
     await page.close();
   }
   await writeFile(`${artifacts}/receipt.json`, JSON.stringify({ status: "pass", environment: "real Chromium, production picker and synthetic IPC; installed app acceptance deferred to orchestrator", results }, null, 2));
-  console.log("M137 real-browser acceptance PASS: light/dark, desktop/narrow, persisted selection and bounds");
+  console.log("M297 real-browser acceptance PASS: no release urgency in the model menu (light/dark, desktop/narrow)");
 } finally {
   await browser?.close(); server.kill("SIGTERM");
   await new Promise((resolve) => server.exitCode !== null ? resolve() : server.once("exit", resolve));

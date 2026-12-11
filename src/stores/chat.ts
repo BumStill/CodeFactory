@@ -7,6 +7,7 @@ import type {
   Session,
   StreamEvent,
   ModelInfo,
+  ModelCatalog,
   ReasoningEffort,
   PermissionMode,
   TurnPlanSnapshot,
@@ -178,6 +179,8 @@ interface ChatStore {
    *  can be present and streaming at the same time. */
   runtime: Record<string, SessionRuntime>;
   models: ModelInfo[];
+  modelsEndpoint: string | null;
+  modelCatalogWarning: string | null;
   activeModel: string;
 
   loadSessions: () => Promise<Session[]>;
@@ -249,10 +252,15 @@ export function activeRuntime(s: ChatStore): SessionRuntime {
   return (id ? s.runtime[id] : undefined) ?? EMPTY_RUNTIME;
 }
 
+/** Backend-created PM workers are intentionally absent from the user sidebar.
+ * Keep an exact session only for the duration of its queued-delivery cycle so
+ * sendMessage can address it without making the child visible in `sessions`. */
+const queuedDeliverySessions = new Map<string, Session>();
+
 /** Resolve a session object by id across the active session and the list. */
 function findSession(s: ChatStore, id: string): Session | undefined {
   if (s.activeSession?.id === id) return s.activeSession;
-  return s.sessions.find((x) => x.id === id);
+  return s.sessions.find((x) => x.id === id) ?? queuedDeliverySessions.get(id);
 }
 
 function isChatRunBusyError(error: unknown): boolean {
@@ -294,6 +302,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   draftSession: null,
   runtime: {},
   models: [],
+  modelsEndpoint: null,
+  modelCatalogWarning: null,
   activeModel: "anthropic/claude-opus-4-7",
   _unlisten: {},
   _unlistenSessionUpdated: {},
@@ -974,14 +984,30 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
   loadModels: async (endpoint) => {
     const requestId = get()._modelsRequestId + 1;
-    set({ _modelsRequestId: requestId, models: [] });
+    if (get().modelsEndpoint === endpoint) {
+      set({ _modelsRequestId: requestId });
+    } else {
+      set({ _modelsRequestId: requestId, modelsEndpoint: endpoint, models: [], modelCatalogWarning: null });
+    }
+    const current = () => get()._modelsRequestId === requestId;
+    const apply = (catalog: ModelCatalog | ModelInfo[]) => {
+      if (!current()) return;
+      if (Array.isArray(catalog)) set({ models: catalog, modelCatalogWarning: null });
+      else if (catalog) set({ models: catalog.models, modelCatalogWarning: catalog.warning ?? null });
+    };
     try {
-      const models = await invoke<ModelInfo[]>("list_models", { endpointName: endpoint });
-      if (get()._modelsRequestId !== requestId) return;
-      set({ models });
+      // Show the last successful catalog before waiting on credentials or the network.
+      const snapshot = await invoke<ModelCatalog | ModelInfo[]>("list_models", { endpointName: endpoint, cachedOnly: true });
+      if (!current()) return;
+      if (snapshot && !Array.isArray(snapshot)) {
+        set({ models: snapshot.models });
+      } else {
+        apply(snapshot);
+      }
+      if (Array.isArray(snapshot)) return;
+      apply(await invoke<ModelCatalog | ModelInfo[]>("list_models", { endpointName: endpoint, cachedOnly: false }));
     } catch {
-      if (get()._modelsRequestId !== requestId) return;
-      // silently ignore — user hasn't set key yet
+      if (current()) set({ modelCatalogWarning: "无法读取模型目录，请检查端点配置后重试" });
     }
   },
 
@@ -1609,7 +1635,30 @@ export async function superviseQueuedDeliveryCycle(): Promise<void> {
   const sessionIds = await sessionsOwingDelivery(tauriQueuedSendPort);
   if (!Array.isArray(sessionIds)) return;
   for (const sessionId of sessionIds) {
-    const session = findSession(useChatStore.getState(), sessionId);
+    let session = findSession(useChatStore.getState(), sessionId);
+    if (!session) {
+      try {
+        await useChatStore.getState().loadSessions();
+      } catch (error) {
+        // A failed refresh does not prove the durable backend session is gone.
+        // Keep the queued row for the next supervision cycle instead of
+        // converting a transient bridge failure into permanent message loss.
+        reportQueuedRecoveryFailure(sessionId, error);
+        continue;
+      }
+      session = findSession(useChatStore.getState(), sessionId);
+    }
+    if (!session) {
+      try {
+        session = (await invoke<Session | null>("find_session", { sessionId })) ?? undefined;
+      } catch (error) {
+        // `list_sessions` intentionally excludes PM worker children. The
+        // optional backend lookup returns null only for a truly absent row;
+        // bridge/database errors keep the durable message queued for retry.
+        reportQueuedRecoveryFailure(sessionId, error);
+        continue;
+      }
+    }
     if (!session) {
       await tauriQueuedSendPort.failPending(
         sessionId,
@@ -1617,10 +1666,15 @@ export async function superviseQueuedDeliveryCycle(): Promise<void> {
       );
       continue;
     }
-    await resumeQueuedDelivery(sessionId);
-    const runtime = useChatStore.getState().runtime[sessionId];
-    if (!turnInFlight(session, runtime)) {
-      await drainNextQueuedMessage(sessionId);
+    queuedDeliverySessions.set(sessionId, session);
+    try {
+      await resumeQueuedDelivery(sessionId);
+      const runtime = useChatStore.getState().runtime[sessionId];
+      if (!turnInFlight(session, runtime)) {
+        await drainNextQueuedMessage(sessionId);
+      }
+    } finally {
+      queuedDeliverySessions.delete(sessionId);
     }
   }
 }

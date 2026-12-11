@@ -130,7 +130,7 @@ describe("MessageList turn timeline", () => {
     const active = msg({ content: "已经定位到固定位置截断。", segments, toolCalls });
 
     const { rerender } = render(
-      <MessageList messages={[active]} streaming turnActive cwd={null} />,
+      <MessageList messages={[active]} streaming turnView={{ status: "running", detail: "正在执行工具", started_at: active.createdAt }} cwd={null} />,
     );
 
     expect(screen.getByText("先确认信息为什么突然消失。")).toBeInTheDocument();
@@ -320,7 +320,7 @@ describe("MessageList turn timeline", () => {
     });
 
     render(
-      <MessageList messages={[waiting]} streaming={false} turnActive={false} cwd={null} />,
+      <MessageList messages={[waiting]} streaming={false} turnView={{ status: "waiting", on: "等 CI：PR #12", actor: "system", until: Date.now() + 60_000, started_at: Date.now() }} cwd={null} />,
     );
 
     expect(screen.queryByRole("button", { name: /例行操作/ })).not.toBeInTheDocument();

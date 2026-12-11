@@ -11,6 +11,11 @@ export function onStream(
   return listen<StreamEvent>(`stream:${sessionId}`, (e) => handler(e.payload));
 }
 
+export function onTurnViewChanged(sessionId: string, handler: () => void): Promise<UnlistenFn> {
+  if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return Promise.resolve(() => {});
+  return listen(`turn-view:${sessionId}`, handler);
+}
+
 export function onSessionUpdated(
   sessionId: string,
   handler: (session: Session) => void
@@ -288,6 +293,11 @@ export interface ModelInfo {
   pricing?: { prompt: string; completion: string };
   /** True when this entry came from Endpoint.custom_models. */
   is_custom?: boolean;
+}
+
+export interface ModelCatalog {
+  models: ModelInfo[];
+  warning?: string | null;
 }
 
 export type ApiStyle = "openai" | "anthropic" | "chatgpt";

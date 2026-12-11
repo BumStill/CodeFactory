@@ -47,6 +47,14 @@ mod browser;
 mod build_cache;
 mod codex_auth;
 mod commands;
+#[doc(hidden)]
+pub mod liveness_test_support {
+    pub use crate::commands::liveness::{
+        evaluate_session_liveness, normalize_wake_at, LivenessEvaluation, LivenessOwner,
+        LivenessOwnerKind, LivenessViolation, SessionLivenessSnapshot,
+    };
+    pub use crate::commands::liveness_store::{claim_owner, metrics, record_event, LivenessEventInput};
+}
 mod config;
 mod credential_broker;
 mod desktop_context;
@@ -357,31 +365,40 @@ pub fn request_chat_run_stop(run_instance_id: &str) -> bool {
     raise_chat_run_stop_flag(run_instance_id)
 }
 
+type SessionExecutor = (String, std::sync::Weak<AtomicBool>, std::sync::Weak<std::sync::Mutex<agent::turn_view::TurnView>>);
 static CHAT_SESSION_EXECUTORS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, (String, std::sync::Weak<AtomicBool>)>>,
+    std::sync::Mutex<HashMap<String, SessionExecutor>>,
 > = std::sync::OnceLock::new();
 
-fn session_executors() -> &'static std::sync::Mutex<HashMap<String, (String, std::sync::Weak<AtomicBool>)>> {
+fn session_executors() -> &'static std::sync::Mutex<HashMap<String, SessionExecutor>> {
     CHAT_SESSION_EXECUTORS.get_or_init(Default::default)
 }
 
 pub(crate) fn register_session_executor(session: &str, control: &ChatRunControl) {
     let mut live = session_executors().lock().unwrap_or_else(|error| error.into_inner());
-    live.retain(|_, (_, flag)| flag.strong_count() > 0);
-    live.insert(session.into(), (control.run_instance_id.clone(), Arc::downgrade(&control.cancel)));
+    live.retain(|_, (_, flag, _)| flag.strong_count() > 0);
+    live.insert(session.into(), (control.run_instance_id.clone(), Arc::downgrade(&control.cancel), Arc::downgrade(&control.view)));
+    drop(live);
+    agent::turn_view::changed(session);
+}
+
+pub(crate) fn session_executor_view(session: &str) -> Option<Arc<std::sync::Mutex<agent::turn_view::TurnView>>> {
+    session_executors().lock().ok()?.get(session)?.2.upgrade()
 }
 
 pub(crate) fn unregister_session_executor(session: &str, control: &ChatRunControl) {
     let mut live = session_executors().lock().unwrap_or_else(|error| error.into_inner());
-    if live.get(session).is_some_and(|(id, _)| id == &control.run_instance_id) {
+    if live.get(session).is_some_and(|(id, _, _)| id == &control.run_instance_id) {
         live.remove(session);
+        drop(live);
+        agent::turn_view::changed(session);
     }
 }
 
 /// None means the registry cannot be observed reliably: recovery must not act.
 pub(crate) fn session_executor_alive(session: &str) -> Option<bool> {
     let live = session_executors().lock().ok()?;
-    Some(live.get(session).is_some_and(|(_, flag)| flag.upgrade().is_some()))
+    Some(live.get(session).is_some_and(|(_, flag, _)| flag.strong_count() > 0))
 }
 
 pub(crate) fn chat_run_executor_alive(run_instance_id: &str) -> bool {
@@ -445,6 +462,7 @@ pub struct ChatRunControl {
     pub run_instance_id: String,
     pub cancel: Arc<AtomicBool>,
     pub durable: bool,
+    pub(crate) view: Arc<std::sync::Mutex<agent::turn_view::TurnView>>,
 }
 
 impl ChatRunControl {
@@ -467,6 +485,7 @@ impl ChatRunControl {
             run_instance_id,
             cancel,
             durable,
+            view: Arc::new(std::sync::Mutex::new(agent::turn_view::TurnView::running("正在准备模型请求"))),
         }
     }
 }
@@ -722,48 +741,619 @@ pub fn run_managed_workspace_cleanup_smoke_cli() -> bool {
     false
 }
 
-/// Make a once-per-day copy of the SQLite DB so a botched schema migration
-/// or accidental delete isn't unrecoverable. Files named
-/// `codefactory.db.backup-YYYYMMDD`; older than 7 days are pruned.
-///
-/// Best-effort: if any step fails (no DB yet, permission error, etc.) we
-/// just log and continue — backups are an extra safety net, not a hard dep.
-fn backup_db_daily(data_dir: &std::path::Path, db_path: &std::path::Path) -> std::io::Result<()> {
-    // No DB yet → nothing to back up (fresh install).
-    if !db_path.exists() {
-        return Ok(());
-    }
+const MIN_BACKUP_FREE_SPACE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+const MAX_DAILY_BACKUPS: usize = 2;
+const DELETE_RETRY_ATTEMPTS: usize = 4;
 
-    // Local date as YYYYMMDD — chrono is already a dependency.
-    let today = chrono::Local::now().format("%Y%m%d").to_string();
-    let backup_path = data_dir.join(format!("codefactory.db.backup-{today}"));
+fn is_daily_backup(name: &str) -> bool {
+    name.strip_prefix("codefactory.db.backup-")
+        .is_some_and(|date| {
+            date.len() == 8
+                && chrono::NaiveDate::parse_from_str(date, "%Y%m%d").is_ok()
+        })
+}
 
-    // Skip if we already snapshotted today.
-    if !backup_path.exists() {
-        std::fs::copy(db_path, &backup_path)?;
-        tracing::info!("db backup written: {}", backup_path.display());
-    }
+fn is_migration_backup(name: &str) -> bool {
+    name.strip_prefix("codefactory.db.pre-migration-")
+        .is_some_and(|date| {
+            date.len() == 8
+                && chrono::NaiveDate::parse_from_str(date, "%Y%m%d").is_ok()
+        })
+}
 
-    // Prune backups older than 7 days. Tolerate per-entry errors so one
-    // stuck file doesn't block the rest.
-    let cutoff = chrono::Local::now() - chrono::Duration::days(7);
-    if let Ok(entries) = std::fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(date_str) = name.strip_prefix("codefactory.db.backup-") else {
-                continue;
-            };
-            // Parse YYYYMMDD; ignore malformed.
-            let Ok(date) = chrono::NaiveDate::parse_from_str(date_str, "%Y%m%d") else {
-                continue;
-            };
-            let backup_local = date.and_hms_opt(0, 0, 0).unwrap();
-            if backup_local < cutoff.naive_local() {
-                let _ = std::fs::remove_file(entry.path());
+fn remove_backup_file(path: &std::path::Path) -> std::io::Result<()> {
+    let mut last_error = None;
+    for attempt in 0..DELETE_RETRY_ATTEMPTS {
+        match std::fs::remove_file(path) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => {
+                let retryable = cfg!(windows) && error.raw_os_error() == Some(32);
+                tracing::warn!(
+                    "db backup prune failed for {} (attempt {}/{}): {}",
+                    path.display(),
+                    attempt + 1,
+                    DELETE_RETRY_ATTEMPTS,
+                    error
+                );
+                last_error = Some(error);
+                if !retryable || attempt + 1 == DELETE_RETRY_ATTEMPTS {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25 * (attempt as u64 + 1)));
             }
         }
     }
+    Err(last_error.unwrap_or_else(|| std::io::Error::other("backup prune failed")))
+}
+
+fn collect_backup_files(data_dir: &std::path::Path) -> std::io::Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(data_dir)? {
+        match entry {
+            Ok(entry) => {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_daily_backup(&name) || is_migration_backup(&name) {
+                    paths.push(entry.path());
+                } else if let Some(base_name) = name
+                    .strip_suffix("-wal")
+                    .or_else(|| name.strip_suffix("-shm"))
+                    .filter(|base| base.starts_with("codefactory.db.backup-"))
+                {
+                    if data_dir.join(base_name).exists() {
+                        continue;
+                    }
+                    if let Err(error) = remove_backup_file(&entry.path()) {
+                        tracing::warn!(
+                            "db backup sidecar cleanup will retry next startup for {}: {}",
+                            entry.path().display(),
+                            error
+                        );
+                    }
+                }
+            }
+            Err(error) => tracing::warn!("db backup directory entry unreadable: {error}"),
+        }
+    }
+    Ok(paths)
+}
+
+fn prune_backup_files(
+    data_dir: &std::path::Path,
+    db_size: u64,
+    today: chrono::NaiveDate,
+) -> std::io::Result<()> {
+    let mut paths = collect_backup_files(data_dir)?;
+    paths.sort_by_key(|path| path.file_name().map(|name| name.to_os_string()));
+
+    let mut daily = paths
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_daily_backup)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    daily.sort();
+    while daily.len() > MAX_DAILY_BACKUPS {
+        let oldest = daily.remove(0);
+        if let Err(error) = remove_backup_file(&oldest) {
+            tracing::warn!(
+                "db backup prune will retry next startup for {}: {}",
+                oldest.display(),
+                error
+            );
+        }
+    }
+
+    let mut migrations = paths
+        .iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(is_migration_backup)
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    migrations.sort();
+    while migrations.len() > 1 {
+        let oldest = migrations.remove(0);
+        if let Err(error) = remove_backup_file(&oldest) {
+            tracing::warn!(
+                "old migration backup cleanup will retry next startup for {}: {}",
+                oldest.display(),
+                error
+            );
+        }
+    }
+    if let Some(path) = migrations.first() {
+        let old_enough = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("codefactory.db.pre-migration-"))
+            .and_then(|date| chrono::NaiveDate::parse_from_str(date, "%Y%m%d").ok())
+            .is_some_and(|date| date < today);
+        if old_enough {
+            if let Err(error) = remove_backup_file(path) {
+                tracing::warn!(
+                    "expired migration backup cleanup will retry next startup for {}: {}",
+                    path.display(),
+                    error
+                );
+            }
+        }
+    }
+
+    let mut remaining = collect_backup_files(data_dir)?;
+    remaining.sort();
+    let limit = db_size.saturating_mul(3);
+    let mut total = remaining.iter().fold(0_u64, |sum, path| {
+        sum.saturating_add(path.metadata().map(|metadata| metadata.len()).unwrap_or(0))
+    });
+    for path in remaining {
+        if total <= limit {
+            break;
+        }
+        let size = path.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        match remove_backup_file(&path) {
+            Ok(()) => total = total.saturating_sub(size),
+            Err(error) => tracing::warn!(
+                "db backup size-cap cleanup will retry next startup for {}: {}",
+                path.display(),
+                error
+            ),
+        }
+    }
     Ok(())
+}
+
+async fn write_online_backup(
+    db_path: &std::path::Path,
+    backup_path: &std::path::Path,
+) -> std::io::Result<()> {
+    let temp_path = backup_path.with_extension("partial");
+    let _ = std::fs::remove_file(&temp_path);
+    let source_url = format!("sqlite:{}?mode=ro", db_path.display());
+    let mut source = <sqlx::sqlite::SqliteConnection as sqlx::Connection>::connect(&source_url)
+        .await
+        .map_err(std::io::Error::other)?;
+    let escaped = temp_path.to_string_lossy().replace('\'', "''");
+    sqlx::query(&format!("VACUUM INTO '{escaped}'"))
+        .execute(&mut source)
+        .await
+        .map_err(std::io::Error::other)?;
+    std::fs::rename(&temp_path, backup_path)?;
+    Ok(())
+}
+
+const BACKUP_VERSION_MARKER: &str = "codefactory.db.backup-version";
+
+fn backup_version_marker(data_dir: &std::path::Path) -> std::io::Result<Option<String>> {
+    let path = data_dir.join(BACKUP_VERSION_MARKER);
+    match std::fs::read_to_string(path) {
+        Ok(version) => Ok(Some(version.trim().to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn record_successful_backup_version(
+    data_dir: &std::path::Path,
+    app_version: &str,
+) -> std::io::Result<()> {
+    let marker = data_dir.join(BACKUP_VERSION_MARKER);
+    let temporary = data_dir.join(format!("{BACKUP_VERSION_MARKER}.partial"));
+    std::fs::write(&temporary, app_version.as_bytes())?;
+    std::fs::rename(temporary, marker)
+}
+
+async fn backup_before_migrations_at_version(
+    data_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    today: chrono::NaiveDate,
+    free_space: u64,
+    app_version: &str,
+) -> std::io::Result<()> {
+    if !db_path.exists() || free_space < MIN_BACKUP_FREE_SPACE_BYTES {
+        return Ok(());
+    }
+    let Some(previous_version) = backup_version_marker(data_dir)? else {
+        return Ok(());
+    };
+    if previous_version == app_version {
+        return Ok(());
+    }
+    let migration_path = data_dir.join(format!(
+        "codefactory.db.pre-migration-{}",
+        today.format("%Y%m%d")
+    ));
+    if !migration_path.exists() {
+        write_online_backup(db_path, &migration_path).await?;
+        tracing::info!("db pre-migration backup written: {}", migration_path.display());
+    }
+    Ok(())
+}
+
+// M313c: the pre-upgrade snapshot is evidence of the original terminal reason.
+// Never reconstruct it from an assistant reply or overwrite subsequent work.
+async fn restore_m313c_ended_sessions(
+    pool: &sqlx::SqlitePool,
+    data_dir: &std::path::Path,
+) -> anyhow::Result<u64> {
+    let backup = data_dir.join("codefactory.db.bak-1.163.0");
+    if !backup.try_exists()? {
+        return Ok(0);
+    }
+    let mut uri = url::Url::from_file_path(&backup)
+        .map_err(|()| anyhow::anyhow!("invalid pre-1.163 backup path"))?;
+    uri.set_query(Some("mode=ro&immutable=1"));
+    let mut conn = pool.acquire().await?;
+    // Do not return a connection with an attached snapshot to the pool, even
+    // if the repair fails or is interrupted.
+    conn.close_on_drop();
+    sqlx::query("ATTACH DATABASE ? AS m313c_before")
+        .bind(uri.as_str())
+        .execute(&mut *conn)
+        .await?;
+    Ok(sqlx::query("UPDATE main.thin_session_state AS current
+        SET (state, waiting_for, wake_source, question, reason, outcome_location,
+             failure_signature, consecutive_failures, updated_at) =
+            (prior.state, prior.waiting_for, prior.wake_source, prior.question, prior.reason,
+             prior.outcome_location, prior.failure_signature, prior.consecutive_failures, prior.updated_at)
+        FROM m313c_before.thin_session_state AS prior
+        WHERE current.session_id = prior.session_id
+          AND prior.state = 'ended' AND current.state = 'waiting_user'
+          AND current.updated_at >= prior.updated_at
+          AND current.waiting_for IN ('上一条回复还有工作没有做完', '工作区还有未提交的改动，或暂时无法核验改动')
+          AND current.question = '任务还不能结束：' || current.waiting_for || '。需要你决定下一步。'
+          AND current.reason = current.question
+          AND NOT EXISTS (SELECT 1 FROM main.messages m WHERE m.session_id = current.session_id AND m.created_at > prior.updated_at AND m.role = 'user')
+          AND NOT EXISTS (SELECT 1 FROM main.chat_run_controls r WHERE r.session_id = current.session_id AND r.status IN ('active', 'cancel_requested'))
+          AND NOT EXISTS (SELECT 1 FROM main.queued_dispatch_messages q WHERE q.session_id = current.session_id AND q.status = 'pending')
+          AND NOT EXISTS (SELECT 1 FROM main.pending_steer_messages p WHERE p.session_id = current.session_id AND p.status = 'pending')
+          AND NOT EXISTS (SELECT 1 FROM main.background_tasks b WHERE b.session_id = current.session_id AND (b.status = 'running' OR (b.wake_state = 'pending' AND NOT EXISTS (SELECT 1 FROM m313c_before.background_tasks old_task WHERE old_task.id = b.id AND old_task.wake_state = 'pending'))))")
+        .execute(&mut *conn)
+        .await?
+        .rows_affected())
+}
+
+async fn backup_db_daily_at_version(
+    data_dir: &std::path::Path,
+    db_path: &std::path::Path,
+    today: chrono::NaiveDate,
+    free_space: u64,
+    _app_version: &str,
+) -> std::io::Result<()> {
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let db_size = [
+        db_path.to_path_buf(),
+        std::path::PathBuf::from(format!("{}-wal", db_path.display())),
+        std::path::PathBuf::from(format!("{}-shm", db_path.display())),
+    ]
+    .iter()
+    .fold(0_u64, |sum, path| {
+        sum.saturating_add(path.metadata().map(|metadata| metadata.len()).unwrap_or(0))
+    });
+    if free_space < MIN_BACKUP_FREE_SPACE_BYTES {
+        tracing::warn!(
+            "db backup skipped: available space {} bytes is below {} bytes",
+            free_space,
+            MIN_BACKUP_FREE_SPACE_BYTES
+        );
+        return prune_backup_files(data_dir, db_size, today);
+    }
+
+    let backup_path = data_dir.join(format!(
+        "codefactory.db.backup-{}",
+        today.format("%Y%m%d")
+    ));
+    if !backup_path.exists() {
+        write_online_backup(db_path, &backup_path).await?;
+        tracing::info!("db online backup written: {}", backup_path.display());
+    }
+    prune_backup_files(data_dir, db_size, today)
+}
+
+/// Make a compact, consistent once-per-day SQLite snapshot. Startup remains
+/// best-effort, but every skipped backup and failed prune is logged.
+async fn backup_db_daily(
+    data_dir: &std::path::Path,
+    db_path: &std::path::Path,
+) -> std::io::Result<()> {
+    let free_space = available_space(data_dir)?;
+    backup_db_daily_at_version(
+        data_dir,
+        db_path,
+        chrono::Local::now().date_naive(),
+        free_space,
+        env!("CARGO_PKG_VERSION"),
+    )
+    .await
+}
+
+#[cfg(unix)]
+fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL"))?;
+    let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    let result = unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stats = unsafe { stats.assume_init() };
+    Ok((stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64))
+}
+
+#[cfg(windows)]
+fn available_space(path: &std::path::Path) -> std::io::Result<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut wide = path.as_os_str().encode_wide().collect::<Vec<_>>();
+    wide.push(0);
+    let mut available = 0_u64;
+    let result = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut available,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if result == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(available)
+}
+
+#[cfg(test)]
+mod db_backup_tests {
+    use super::{
+        backup_before_migrations_at_version, backup_db_daily_at_version,
+        record_successful_backup_version,
+    };
+    use chrono::NaiveDate;
+    use sqlx::Row;
+
+    async fn wal_database(dir: &std::path::Path) -> (std::path::PathBuf, sqlx::SqlitePool) {
+        let path = dir.join("codefactory.db");
+        let url = format!("sqlite:{}?mode=rwc", path.display());
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect(&url)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA journal_mode=WAL")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("PRAGMA wal_autocheckpoint=0")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TABLE messages (body TEXT NOT NULL)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE _sqlx_migrations (version BIGINT PRIMARY KEY, success BOOLEAN NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let target = sqlx::migrate!("./migrations")
+            .iter()
+            .map(|migration| migration.version)
+            .max()
+            .unwrap_or(0);
+        sqlx::query("INSERT INTO _sqlx_migrations(version, success) VALUES (?, 1)")
+            .bind(target)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO messages(body) VALUES ('latest-uncheckpointed-write')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        (path, pool)
+    }
+
+    #[tokio::test]
+    async fn online_backup_contains_uncheckpointed_wal_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, source) = wal_database(dir.path()).await;
+
+        backup_db_daily_at_version(
+            dir.path(),
+            &db_path,
+            NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+            20 * 1024 * 1024 * 1024,
+            "1.152.0",
+        )
+        .await
+        .unwrap();
+
+        let backup_url = format!(
+            "sqlite:{}?mode=ro",
+            dir.path().join("codefactory.db.backup-20261202").display()
+        );
+        let backup = sqlx::SqlitePool::connect(&backup_url).await.unwrap();
+        let body: String = sqlx::query("SELECT body FROM messages")
+            .fetch_one(&backup)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(body, "latest-uncheckpointed-write");
+        assert!(sqlx::query("SELECT 1").fetch_optional(&source).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn ten_daily_starts_keep_only_two_daily_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, _source) = wal_database(dir.path()).await;
+        for day in 1..=10 {
+            sqlx::query("INSERT INTO messages(body) VALUES (?)")
+                .bind(format!("day-{day}-padding-{}", "x".repeat(4096)))
+                .execute(&_source)
+                .await
+                .unwrap();
+            backup_db_daily_at_version(
+                dir.path(),
+                &db_path,
+                NaiveDate::from_ymd_opt(2026, 11, day).unwrap(),
+                20 * 1024 * 1024 * 1024,
+                "1.152.0",
+            )
+            .await
+            .unwrap();
+        }
+
+        let mut names = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("codefactory.db.backup-"))
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            vec![
+                "codefactory.db.backup-20261109".to_string(),
+                "codefactory.db.backup-20261110".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_migration_ledger_uses_successful_version_marker_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, source) = wal_database(dir.path()).await;
+        sqlx::query("DELETE FROM _sqlx_migrations")
+            .execute(&source)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO _sqlx_migrations(version, success) VALUES (5, 1)")
+            .execute(&source)
+            .await
+            .unwrap();
+        std::fs::write(dir.path().join("codefactory.db.backup-version"), "1.152.0").unwrap();
+
+        for day in 1..=5 {
+            backup_before_migrations_at_version(
+                dir.path(),
+                &db_path,
+                NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
+                20 * 1024 * 1024 * 1024,
+                "1.152.0",
+            )
+            .await
+            .unwrap();
+            backup_db_daily_at_version(
+                dir.path(),
+                &db_path,
+                NaiveDate::from_ymd_opt(2026, 12, day).unwrap(),
+                20 * 1024 * 1024 * 1024,
+                "1.152.0",
+            )
+            .await
+            .unwrap();
+            record_successful_backup_version(dir.path(), "1.152.0").unwrap();
+        }
+        assert_eq!(migration_backups(dir.path()), 0);
+
+        backup_before_migrations_at_version(
+            dir.path(),
+            &db_path,
+            NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+            20 * 1024 * 1024 * 1024,
+            "1.153.0",
+        )
+        .await
+        .unwrap();
+        backup_db_daily_at_version(
+            dir.path(),
+            &db_path,
+            NaiveDate::from_ymd_opt(2026, 12, 6).unwrap(),
+            20 * 1024 * 1024 * 1024,
+            "1.153.0",
+        )
+        .await
+        .unwrap();
+        record_successful_backup_version(dir.path(), "1.153.0").unwrap();
+        assert_eq!(migration_backups(dir.path()), 1);
+    }
+
+    fn migration_backups(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("codefactory.db.pre-migration-")
+            })
+            .count()
+    }
+
+    #[tokio::test]
+    async fn orphan_sidecars_are_removed_regardless_of_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, _source) = wal_database(dir.path()).await;
+        let wal = dir.path().join("codefactory.db.backup-20260810-wal");
+        let shm = dir.path().join("codefactory.db.backup-20260810-shm");
+        std::fs::write(&wal, vec![1_u8; 4096]).unwrap();
+        std::fs::write(&shm, vec![2_u8; 32 * 1024]).unwrap();
+
+        backup_db_daily_at_version(
+            dir.path(),
+            &db_path,
+            NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+            9 * 1024 * 1024 * 1024,
+            "1.152.0",
+        )
+        .await
+        .unwrap();
+
+        assert!(!wal.exists());
+        assert!(!shm.exists());
+    }
+
+    #[tokio::test]
+    async fn low_free_space_skips_new_backup_but_still_prunes_legacy_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (db_path, _source) = wal_database(dir.path()).await;
+        std::fs::write(dir.path().join("codefactory.db.backup-20260101"), b"legacy").unwrap();
+        std::fs::write(dir.path().join("codefactory.db.backup-20260102"), b"legacy").unwrap();
+        std::fs::write(dir.path().join("codefactory.db.backup-20260103"), b"legacy").unwrap();
+        std::fs::write(
+            dir.path().join("codefactory.db.backup-20260101-wal"),
+            b"",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("codefactory.db.backup-20260101-shm"),
+            b"",
+        )
+        .unwrap();
+
+        backup_db_daily_at_version(
+            dir.path(),
+            &db_path,
+            NaiveDate::from_ymd_opt(2026, 12, 2).unwrap(),
+            9 * 1024 * 1024 * 1024,
+            "1.152.0",
+        )
+        .await
+        .unwrap();
+
+        assert!(!dir.path().join("codefactory.db.backup-20261202").exists());
+        assert!(!dir.path().join("codefactory.db.backup-20260101").exists());
+        assert!(!dir.path().join("codefactory.db.backup-20260101-wal").exists());
+        assert!(!dir.path().join("codefactory.db.backup-20260101-shm").exists());
+    }
 }
 
 pub struct AppState {
@@ -1788,6 +2378,28 @@ pub fn run_headless_smoke_cli() -> bool {
     }
 }
 
+const DATABASE_UPGRADE_FAILED: &str = "Database upgrade failed. CodeFactory did not start. You can still use your previous version of CodeFactory.";
+
+// The release gate enters the real desktop setup but must never read or write
+// the user's app data. Require a pre-seeded database below the OS temp root.
+fn startup_migration_smoke_dir() -> std::io::Result<Option<std::path::PathBuf>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--startup-migration-smoke")) {
+        return Ok(None);
+    }
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected an isolated temporary database fixture");
+    let requested = std::path::PathBuf::from(args.next().ok_or_else(invalid)?);
+    let dir = std::fs::canonicalize(&requested)?;
+    let temp = std::fs::canonicalize(std::env::temp_dir())?;
+    let db = dir.join("codefactory.db");
+    if args.next().is_some() || dir == temp || !dir.starts_with(&temp)
+        || !std::fs::symlink_metadata(db)?.file_type().is_file()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(requested))
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     // A dead stdout/stderr pipe must not take the whole process with it; repair
@@ -1819,6 +2431,16 @@ pub fn run() {
             std::process::exit(1);
         }
     }
+    let mut context = context;
+    let smoke_dir = startup_migration_smoke_dir().unwrap_or_else(|error| {
+        eprintln!("Startup migration smoke rejected: {error}");
+        std::process::exit(2);
+    });
+    if smoke_dir.is_some() {
+        // Do not create a WebView or enter normal runtime initialization with a fixture.
+        context.config_mut().app.windows.clear();
+    }
+    let exit_dir = smoke_dir.clone();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -1829,7 +2451,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("exit-observer")
-                .on_event(|app, event| match event {
+                .on_event(move |app, event| {
+                    if exit_dir.is_some() {
+                        return;
+                    }
+                    match event {
                     tauri::RunEvent::ExitRequested { code, .. } => {
                         if let Ok(dir) = app.path().app_data_dir() {
                             startup_recovery::record_exit(
@@ -1844,6 +2470,7 @@ pub fn run() {
                         }
                     }
                     _ => {}
+                    }
                 })
                 .build(),
         )
@@ -1856,65 +2483,94 @@ pub fn run() {
         .on_menu_event(|app, event| {
             crate::menu::handle_menu_event(app, event.id().as_ref());
         })
-        .setup(|app| {
+        .setup(move |app| {
             let setup_started = std::time::Instant::now();
-            let data_dir = app.path().app_data_dir().expect("app data dir unavailable");
+            let data_dir = match &smoke_dir {
+                Some(dir) => dir.clone(),
+                None => app.path().app_data_dir()?,
+            };
             std::fs::create_dir_all(&data_dir)?;
             // M267/R3：额度判定逐行落到应用数据目录，事后能直接查“当时按什么
             // 数据判成了什么”，不必再靠复现那一小时的调用。
             crate::agent::quota_cap::shared_quota_ledger()
                 .install_audit_log(data_dir.join("quota-decisions.jsonl"));
             startup_recovery::record(&data_dir, "setup", "started", std::time::Duration::ZERO);
-            crate::window_state::restore_and_track_main_window(app)?;
-
             // Before anything else can panic: a stripped release binary with
             // `panic = "abort"` leaves a crash report that names no symbols and
             // a message on a stderr nobody reads (v1.78.6, 2026-08-10).
             crate::panic_log::install(&data_dir);
 
-            // 原生菜单栏:「会话」菜单。菜单栏是唯一在窗口不活动时依然可靠的
-            // 原生命令通道,也是后台无障碍操作的入口。
+            // A version change snapshot must finish before connect_startup can
+            // begin migrations. The marker is advanced only after startup
+            // schema repair succeeds, so a failed startup retries safely.
+            let db_path = data_dir.join("codefactory.db");
+            let app_version = app.package_info().version.to_string();
+            if db_path.exists() {
+                let free_space = available_space(&data_dir)?;
+                tauri::async_runtime::block_on(backup_before_migrations_at_version(
+                    &data_dir,
+                    &db_path,
+                    chrono::Local::now().date_naive(),
+                    free_space,
+                    &app_version,
+                ))?;
+            }
+
+            let db_url = format!("sqlite:{}", db_path.display());
+            let db_started = std::time::Instant::now();
+            startup_recovery::record(&data_dir, "database", "started", std::time::Duration::ZERO);
+            let pool = match tauri::async_runtime::block_on(storage::db::connect_startup(&db_url)) {
+                Ok(pool) => pool,
+                Err(error) => {
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    tracing::error!(%error, "{DATABASE_UPGRADE_FAILED}");
+                    startup_recovery::record(&data_dir, "database", "failed", db_started.elapsed());
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                    app.dialog().message(DATABASE_UPGRADE_FAILED)
+                        .title("CodeFactory — Database upgrade failed")
+                        .kind(MessageDialogKind::Error)
+                        .show(|_| std::process::exit(1));
+                    return Ok(());
+                }
+            };
+            match tauri::async_runtime::block_on(restore_m313c_ended_sessions(&pool, &data_dir)) {
+                Ok(restored) if restored > 0 => tracing::info!(restored, "M313c: restored ended session projections"),
+                Err(error) => tracing::warn!(%error, "M313c: session restore deferred to next startup"),
+                _ => {}
+            }
+            tauri::async_runtime::block_on(storage::db::retire_legacy_framework_questions(&pool))?;
+            record_successful_backup_version(&data_dir, &app_version)?;
+            startup_recovery::record(&data_dir, "database", "completed", db_started.elapsed());
+            if smoke_dir.is_some() {
+                tauri::async_runtime::block_on(pool.close());
+                std::process::exit(0);
+            }
+
+            crate::window_state::restore_and_track_main_window(app)?;
             if let Err(error) = crate::menu::install(app.handle()) {
                 tracing::warn!("session menu unavailable: {error}");
             }
-
-            // U34: the local-only headless task entry. The menu bar above is the
-            // reliable channel for an unlocked screen; this socket is the one that
-            // still works with the screen locked or the window on another display.
-            // It never re-implements behaviour: every request is forwarded to the
-            // same code path the GUI uses (`src/lib/desktopDispatch.ts`).
+            // U34: publish the local dispatch bridge only after startup migration.
             #[cfg(unix)]
             match crate::headless_dispatch::bridge::start(app.handle()) {
-                Ok(bridge) => {
-                    app.manage(bridge);
-                }
-                Err(error) => {
-                    tracing::warn!("local task entry unavailable: {}", error.message);
-                }
+                Ok(bridge) => { app.manage(bridge); }
+                Err(error) => tracing::warn!("local task entry unavailable: {}", error.message),
             }
-
-            // Rolling daily DB backup — one snapshot per day, 7-day retention.
-            // Best-effort: failures are logged and never block startup.
-            let db_path = data_dir.join("codefactory.db");
-            // Copying a large database (or an unavailable roaming profile) is
-            // blocking I/O, despite being best-effort. Keep it off setup.
-            let backup_dir = data_dir.clone();
-            let backup_path = db_path.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let started = std::time::Instant::now();
-                let status = if backup_db_daily(&backup_dir, &backup_path).is_ok() { "completed" } else { "failed" };
-                startup_recovery::record(&backup_dir, "daily-backup", status, started.elapsed());
-            });
-
-            let db_url = format!("sqlite:{}", db_path.display());
             let settings = config::settings::load();
             // CF-WINDOW-R6：把持久化的会话豁免读回内存，重启后依然有效。
             agent::usage_windows::hydrate_session_overrides();
 
-            let db_started = std::time::Instant::now();
-            startup_recovery::record(&data_dir, "database", "started", std::time::Duration::ZERO);
-            let pool = tauri::async_runtime::block_on(storage::db::connect_startup(&db_url))?;
-            startup_recovery::record(&data_dir, "database", "completed", db_started.elapsed());
+            // The ordinary daily snapshot runs only after migrations and schema
+            // repair completed. Pruning occurs after any new snapshot is written.
+            let backup_dir = data_dir.clone();
+            let backup_path = db_path.clone();
+            tauri::async_runtime::spawn(async move {
+                let started = std::time::Instant::now();
+                let status = if backup_db_daily(&backup_dir, &backup_path).await.is_ok() { "completed" } else { "failed" };
+                startup_recovery::record(&backup_dir, "daily-backup", status, started.elapsed());
+            });
             agent::daily_spend_live::install_database(pool.clone());
 
             // Continuously claim expired identity-complete delivery runs, then
@@ -1926,7 +2582,6 @@ pub fn run() {
                 storage::db::current_process_start_token()
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string())
             );
-            let app_version = app.package_info().version.to_string();
             let delivery_settings = settings.clone();
             let process_identity = agent::delivery_run::ProcessIdentity::new(
                 process_instance.clone(),
@@ -1979,6 +2634,7 @@ pub fn run() {
             app.manage(scheduler_handles);
             app.manage(commands::terminal::TerminalState::new());
             let app = app.handle().clone();
+            agent::turn_view::install(app.clone());
             let recovery_log_dir = data_dir.clone();
             startup_recovery::spawn(data_dir.clone(), move || {
             let stage_started = std::time::Instant::now();
@@ -1990,8 +2646,6 @@ pub fn run() {
             startup_recovery::record(&data_dir, "spend-rebuild", "completed", stage_started.elapsed());
             let spend_settings = delivery_settings.clone();
             tauri::async_runtime::spawn(async move { agent::daily_spend_live::refresh(&spend_settings, true).await; });
-            // Recovery may run long after window readiness. Only publish the
-            // background wake runtime once settlement has closed admission.
             // M191: 启动知识库自动更新（崩溃修复 + 全库对账 + 文件监听 + 定时兜底）。
             // M192 FTS upgrade may scan every chunk. Never run it on the
             // native setup thread; failed transactions remain retryable.
@@ -2027,6 +2681,15 @@ pub fn run() {
             tauri::async_runtime::block_on(
                 agent::thin_restart::capture_restart_interruptions(&objective_pool),
             )?;
+            let interrupted_tools = tauri::async_runtime::block_on(
+                agent::thin_restart::reconcile_interrupted_tool_calls_on_startup(&objective_pool),
+            )?;
+            if interrupted_tools > 0 {
+                tracing::info!(
+                    count = interrupted_tools,
+                    "startup: interrupted tool calls settled before recovery admission"
+                );
+            }
             let stale_chat_runs = tauri::async_runtime::block_on(
                 objective_store.reconcile_stale_chat_run_controls(&process_instance),
             )?;
@@ -2043,12 +2706,15 @@ pub fn run() {
             startup_recovery::record(&data_dir, "merged-settlement", "started", std::time::Duration::ZERO);
             tauri::async_runtime::block_on(agent::thin_derive::settle_merged_sessions(&objective_pool))?;
             startup_recovery::record(&data_dir, "merged-settlement", "completed", stage_started.elapsed());
+            let reconciled_pm_workers = tauri::async_runtime::block_on(
+                commands::pm_runtime::reconcile_runtime(&objective_pool),
+            )?;
+            if reconciled_pm_workers > 0 {
+                tracing::info!(count = reconciled_pm_workers, "startup: terminal PM workers settled and their PM sessions were woken");
+            }
             crate::agent::background_tasks::start_runtime(app.clone());
-            // 阶段 2 P0/R2: thin sessions are heartbeat-only, so a row left
-            // `running` by a prior process (install restart) has no executor
-            // and no other owner. Resume it now instead of leaving it running
-            // forever; each resume continues the persisted root turn with the
-            // phase-1 R3 "you were interrupted" prompt.
+            // Resume only roots captured from an exited process. A cached
+            // session status or missing in-memory executor is not evidence.
             let resumed_thin_sessions = tauri::async_runtime::block_on(
                 agent::thin_restart::resume_running_without_executor(
                     app.clone(),
@@ -2056,6 +2722,9 @@ pub fn run() {
                     agent::thin_restart::ResumeOrigin::Startup,
                 ),
             );
+            tauri::async_runtime::block_on(agent::thin_restart::resume_running_without_executor(
+                app.clone(), &objective_pool, agent::thin_restart::ResumeOrigin::ModelAvailability,
+            ));
             if resumed_thin_sessions > 0 {
                 tracing::info!(
                     count = resumed_thin_sessions,
@@ -2149,6 +2818,10 @@ pub fn run() {
                     "startup: superseded chat turns converged to their exact terminal state"
                 );
             }
+            let (before, after) = tauri::async_runtime::block_on(
+                agent::turn_view::reconcile_legacy_projections(&objective_pool),
+            )?;
+            tracing::info!(before, after, "startup: M325 retired stale turn projections");
             match tauri::async_runtime::block_on(codex_auth::observe_chatgpt_auth_on_startup(
                 &objective_pool,
             )) {
@@ -2342,6 +3015,10 @@ pub fn run() {
             commands::preferences::list_user_preferences,
             commands::preferences::get_effective_user_preference,
             commands::preferences::upsert_user_preference,
+            commands::pm_runtime::pm_ensure,
+            commands::pm_runtime::pm_send,
+            commands::pm_runtime::pm_status,
+            commands::pm_runtime::pm_list_decisions,
             commands::interjections::queue_interjection,
             commands::queued_delivery::enqueue_queued_dispatch_message,
             commands::queued_delivery::list_queued_dispatch_messages,
@@ -2362,7 +3039,6 @@ pub fn run() {
             commands::session::list_sessions,
             commands::background::list_session_background_activity,
             commands::background::stop_session_background_task,
-            commands::background::cancel_session_wakeup,
             agent::dispatch::dispatch_delivery_receipt,
             commands::session::create_session,
             commands::session::materialize_draft_session,
@@ -2373,6 +3049,7 @@ pub fn run() {
             commands::session::update_session_delivery_authorized,
             commands::session::update_session_reasoning_effort,
             commands::session::get_session,
+            commands::session::find_session,
             commands::session::delete_session,
             commands::session::update_session_model,
             commands::session::update_session_model_config,
@@ -2388,6 +3065,7 @@ pub fn run() {
             commands::chat::cancel_chat,
             commands::chat::close_objective,
             commands::chat::is_chat_running,
+            commands::chat::turn_view,
             commands::chat::delivery_channel_status,
             commands::chat::get_session_execution_workspace,
             commands::files::list_dir,

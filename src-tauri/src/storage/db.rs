@@ -299,15 +299,67 @@ async fn connect_inner(db_path: &str, startup: bool) -> crate::errors::Result<Sq
     Ok(pool)
 }
 
+// Known legacy framework prompts only. Do not classify arbitrary model prose.
+const M327_LEGACY_QUESTIONS: &str = r#"
+UPDATE thin_session_state AS thin
+SET state = 'ended',
+    reason = CASE
+        WHEN question = '任务还不能结束：上一条回复还有工作没有做完。需要你决定下一步。' THEN '上一回合已结束，执行记录保留在本会话'
+        WHEN question = '任务还不能结束：' || waiting_for || '。需要你决定下一步。' THEN waiting_for
+        WHEN failure_signature = 'workspace_busy' THEN '工作区分配锁由另一个进程持有，本轮未启动'
+        WHEN failure_signature = 'local_store_contended' THEN '本地数据库繁忙，当前步骤未完成'
+        WHEN question LIKE '当前没有可用模型，也没有已知恢复时间。%' THEN '当前没有可用模型，也没有已知恢复时间'
+        ELSE COALESCE(NULLIF(CASE WHEN reason IS NOT question THEN reason END, ''),
+                      '此前的自动接续已经停止' || COALESCE('：' || waiting_for, '') || '，原始执行记录仍保留')
+    END,
+    question = NULL, waiting_for = NULL, wake_source = NULL,
+    outcome_location = '本会话记录与工作区改动'
+WHERE state = 'waiting_user'
+  AND NOT EXISTS (SELECT 1 FROM permission_intents p WHERE p.session_id = thin.session_id AND p.status = 'pending')
+  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id = thin.session_id AND m.role = 'assistant' AND instr(m.content, thin.question) > 0)
+  AND (trim(question) IN (
+        '任务还没有完成。请告诉我接下来要怎么做。',
+        '任务还不能结束：上一条回复还有工作没有做完。需要你决定下一步。',
+        '没有活着的唤醒源，请选择继续监视或结束任务',
+        '外部事项尚无法确认完成，且没有活着的唤醒源。请选择继续监视或结束任务。',
+        '这一步没有可用的自动恢复来源。请告诉我是否继续，或换一种做法。',
+        '当前没有可用模型，也没有已知恢复时间。请选择其他模型或确认稍后再试。',
+        '应用重启后发现这个会话停在运行中，但找不到可续跑的回合。要我继续吗？',
+        '本次权限请求已失效，操作没有执行。请告诉我是否重新发起权限请求。',
+        '本地数据库暂时无法完成这一步，已保留执行记录。请告诉我是否稍后继续。',
+        '旧版自动唤醒已取消。请告诉我接下来要怎么做。',
+        '自动继续连续 3 次没有产生进展，已停止自动唤醒；任务停在这里，需要你回复后才能继续。'
+      )
+      OR question = '任务还不能结束：' || waiting_for || '。需要你决定下一步。'
+      OR question LIKE '目前无法自动继续处理「%」。请告诉我接下来要怎么做。'
+      OR question LIKE '目前无法自动确认「%」的结果。请告诉我该换个做法继续，还是先结束？'
+      OR question LIKE '还在等「%」。要我继续等，还是先结束这个任务？'
+      OR question LIKE '我在等「%」，但这不是我能自己确认的对象。请你决定是否继续，或告诉我下一步。'
+      OR question LIKE '你等的 % 已失效（唤醒源不存在或已过期）。需要你决定是否继续等待或结束。'
+      OR question LIKE '「%」的提醒已取消。请告诉我是否继续处理。'
+      OR question LIKE '项目工作区无法恢复：%。请确认项目目录或远端登记分支仍可访问。'
+      OR question LIKE '任务未能启动：%。用户消息已保留在本会话。'
+      OR (failure_signature = 'workspace_busy' AND question = '另一个进程还占用着工作区。请求和已有改动已保留；请告诉我是否改用其他工作区。')
+      OR (failure_signature = 'local_store_contended' AND question = '本地数据库仍繁忙，当前步骤没有完成。请告诉我是否稍后继续。'));
+"#;
+
+pub(crate) async fn retire_legacy_framework_questions(pool: &SqlitePool) -> sqlx::Result<u64> {
+    Ok(sqlx::query(M327_LEGACY_QUESTIONS).execute(pool).await?.rows_affected())
+}
+
 async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<()> {
     // sqlx file-based migrations first — they handle the cases where a
     // version slot is unclaimed in the user's `_sqlx_migrations` table.
     // We ignore the result on a checksum/version mismatch so that the
     // ensure_schema pass below can still run; the row-level damage from
     // a half-applied migration is what we're working around here.
-    if let Err(e) = sqlx::migrate!("./migrations").run(pool).await {
-        tracing::warn!("sqlx::migrate reported {e}; falling back to idempotent ensure_schema");
-    }
+    let migrated = match sqlx::migrate!("./migrations").run(pool).await {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!("sqlx::migrate reported {e}; falling back to idempotent ensure_schema");
+            false
+        }
+    };
 
     // Idempotent schema sync — see ensure_schema doc-comment for the why.
     ensure_schema_inner(pool, startup).await.map_err(|error| crate::errors::AppError::Other(
@@ -329,6 +381,30 @@ async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<(
     // `pool_connect_options` turns them on for every connection in the pool,
     // including the four the previous single-shot `PRAGMA foreign_keys = ON`
     // could never reach.
+    if startup {
+        crate::agent::thin_state::ensure(pool).await?;
+        crate::commands::pm_runtime::migrate_local_router(pool).await?;
+        if !migrated {
+            // Old stores can fail SQLx checksum validation. Apply the retirement
+            // once even on that compatibility path; never start the runtime if
+            // outstanding schedules could not be retired.
+            let mut tx = begin_write(pool).await?;
+            sqlx::query("CREATE TABLE IF NOT EXISTS wake_migration_receipts(version INTEGER PRIMARY KEY)")
+                .execute(&mut *tx).await?;
+            if sqlx::query("INSERT OR IGNORE INTO wake_migration_receipts VALUES (326)")
+                .execute(&mut *tx).await?.rows_affected() == 1
+            {
+                for migration in [
+                    include_str!("../../migrations/0029_objective_continuation_wake_schema.sql"),
+                    include_str!("../../migrations/0030_retire_scheduled_wakeups.sql"),
+                ] {
+                    // Let SQLite parse comments, strings and trigger bodies.
+                    sqlx::Executor::execute(&mut *tx, sqlx::raw_sql(migration)).await?;
+                }
+            }
+            tx.commit().await?;
+        }
+    }
     Ok(())
 }
 
@@ -372,6 +448,7 @@ async fn ensure_schema_inner(pool: &SqlitePool, startup: bool) -> crate::errors:
         .execute(pool)
         .await?;
     ensure_column(pool, "sessions", "delivery_mode", "TEXT NOT NULL DEFAULT 'legacy' CHECK (delivery_mode IN ('thin', 'legacy'))").await?;
+    ensure_column(pool, "sessions", "parent_session_id", "TEXT").await?;
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_refs (session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, ceiling TEXT NOT NULL)")
         .execute(pool).await?;
     // Session → PR is durable product intent: the workspace may return to main
@@ -1921,6 +1998,82 @@ fn sidecar_path(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn m330_startup_retires_schedules_after_checksum_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("sessions.db").display());
+        let pool = super::pool_builder()
+            .connect_with(super::pool_connect_options(&url).unwrap())
+            .await.unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        let released = sqlx::migrate::Migrator {
+            migrations: std::borrow::Cow::Owned(migrations.iter()
+                .filter(|migration| migration.version <= 29).cloned().collect()),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        released.run(&pool).await.unwrap();
+        sqlx::query("UPDATE _sqlx_migrations SET checksum = zeroblob(length(checksum)) WHERE version = 2")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('pending','fixture','reminder','user_requested',5,'pending',1)")
+            .execute(&pool).await.unwrap();
+        assert!(matches!(migrations.run(&pool).await,
+            Err(sqlx::migrate::MigrateError::VersionMismatch(2))));
+
+        super::initialize(&pool, true).await.expect("checksum-mismatch startup must succeed");
+        let status: String = sqlx::query_scalar("SELECT status FROM wakeup_schedules WHERE id = 'pending'")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(status, "cancelled");
+        let receipts = || sqlx::query_scalar::<_, i64>("SELECT version FROM wake_migration_receipts").fetch_all(&pool);
+        assert_eq!(receipts().await.unwrap(), vec![326]);
+
+        // A tripwire distinguishes skipping the migration from merely re-running
+        // an UPDATE that happens to have nothing to do on this fixture.
+        sqlx::raw_sql("UPDATE wakeup_schedules SET status = 'pending' WHERE id = 'pending';
+            CREATE TRIGGER no_second_retirement BEFORE UPDATE ON wakeup_schedules
+            BEGIN SELECT RAISE(ABORT, 'retirement ran again'); END;")
+            .execute(&pool).await.unwrap();
+        super::initialize(&pool, true).await.expect("second startup must skip retirement");
+        assert_eq!(receipts().await.unwrap(), vec![326]);
+    }
+
+    #[tokio::test]
+    async fn m326_upgrade_retires_pending_schedules_without_erasing_history() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0029_objective_continuation_wake_schema.sql"))
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('pending','fixture','reminder','user_requested',5,'pending',1),('done','fixture','old','agent_decided',5,'done',1)")
+            .execute(&pool).await.unwrap();
+        let retirement = include_str!("../../migrations/0030_retire_scheduled_wakeups.sql");
+        for _ in 0..2 {
+            sqlx::raw_sql(retirement).execute(&pool).await.unwrap();
+            let rows: Vec<(String, String)> = sqlx::query_as("SELECT id,status FROM wakeup_schedules ORDER BY id")
+                .fetch_all(&pool).await.unwrap();
+            assert_eq!(rows, vec![("done".into(), "done".into()), ("pending".into(), "cancelled".into())]);
+        }
+    }
+
+    #[tokio::test]
+    async fn m306b_reopens_released_0028_and_applies_continuation_schema() {
+        use std::borrow::Cow;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("released-0028.sqlite").display());
+        let old_pool = super::pool_builder().connect_with(super::pool_connect_options(&url).unwrap()).await.unwrap();
+        let migrations = sqlx::migrate!("./migrations");
+        let released = sqlx::migrate::Migrator {
+            migrations: Cow::Owned(migrations.iter().filter(|migration| migration.version <= 28).cloned().collect()),
+            ..sqlx::migrate::Migrator::DEFAULT
+        };
+        released.run(&old_pool).await.unwrap();
+        let checksum: String = sqlx::query_scalar("SELECT lower(hex(checksum)) FROM _sqlx_migrations WHERE version=28 AND success=1").fetch_one(&old_pool).await.unwrap();
+        assert_eq!(checksum, "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b");
+        old_pool.close().await;
+        let pool = super::connect_startup(&url).await.unwrap();
+        let applied: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations WHERE version=29 AND success=1").fetch_one(&pool).await.unwrap();
+        assert_eq!(applied, 1, "startup must not silently fall back from migration validation");
+        migrations.run(&pool).await.unwrap();
+        sqlx::query("SELECT id, root_turn_id, next_at, status FROM wakeup_schedules LIMIT 0").execute(&pool).await.unwrap();
+    }
+
     #[tokio::test]
     async fn m137_dispatch_policy_survives_database_reopen_and_omitted_followup() {
         use crate::headless_dispatch::parse_request;
@@ -3848,6 +4001,28 @@ CREATE TABLE messages (
 );
 CREATE INDEX idx_messages_session ON messages(session_id,created_at);
 "#;
+
+    #[tokio::test]
+    async fn m310_dispatch_authorization_survives_startup_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", root.path().join("m310.db").display());
+        let pool = super::connect_startup(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_authorized) VALUES ('m310','Synthetic','.','synthetic',0,0,0)")
+            .execute(&pool).await.unwrap();
+        crate::agent::set_session_delivery_authorized(&pool, "m310", true).await;
+        assert!(crate::agent::fetch_session_delivery_authorized(&pool, "m310").await);
+        pool.close().await;
+
+        let reopened = super::connect_startup(&url).await.unwrap();
+        assert!(crate::agent::fetch_session_delivery_authorized(&reopened, "m310").await,
+            "create_and_send 的结构化授权必须跨重启、恢复和续接保留");
+        let contract = crate::agent::with_persisted_delivery_authorization(
+            crate::agent::decide_chat_contract(None, "继续原任务"),
+            crate::agent::fetch_session_delivery_authorized(&reopened, "m310").await,
+        );
+        assert_eq!(contract.capability, crate::agent::TurnCapability::Deliver);
+        reopened.close().await;
+    }
 
     #[tokio::test]
     async fn m185_empty_database_can_admit_and_replay_new_turn() {

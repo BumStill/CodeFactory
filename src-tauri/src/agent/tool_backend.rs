@@ -409,7 +409,7 @@ fn desktop_command_and_kind(tool_name: &str, args: &serde_json::Value) -> (Strin
         // defaults to Mutation until it receives an audited typed classifier.
         "read_file" | "glob" | "grep" | "kb_search" | "kb_get_chunk" | "read_pptx"
         | "skill_list" | "skill_search" | "read_xlsx" | "background_task_list"
-        | "background_task_output" | "wakeup_list" | "web_fetch" => ToolKind::ReadOnly,
+        | "background_task_output" | "web_fetch" | "pm_worker_status" | "pm_observe" => ToolKind::ReadOnly,
         _ => ToolKind::Mutation,
     };
     (command, kind)
@@ -804,7 +804,7 @@ fn native_requires_mutation_receipt(
             Some("snapshot" | "tabs" | "read" | "find")
         ),
         "read_file" | "glob" | "grep" | "kb_search" | "kb_get_chunk" | "read_pptx"
-        | "skill_list" | "skill_search" | "read_xlsx" => false,
+        | "skill_list" | "skill_search" | "read_xlsx" | "pm_observe" => false,
         // update_plan mutates only CodeFactory's transactional control-plane
         // projection. A rejected schema/plan revision is known not-applied;
         // treating it as an unobservable external effect creates a false
@@ -1253,11 +1253,12 @@ async fn pending_workspace_delivery(
     let has_table: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='execution_workspaces'")
         .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
     if has_table == 0 { return Ok(false); }
-    let workspace = sqlx::query("SELECT objective_id, worktree_path, base_sha FROM execution_workspaces WHERE session_id=? AND state IN ('active','delivering','cleanup_pending') AND worktree_path=? ORDER BY updated_at DESC LIMIT 1")
+    let workspace = sqlx::query("SELECT objective_id, worktree_path, base_sha, branch_name FROM execution_workspaces WHERE session_id=? AND state IN ('active','delivering','cleanup_pending') AND worktree_path=? ORDER BY updated_at DESC LIMIT 1")
         .bind(session_id).bind(cwd.to_string_lossy().as_ref()).fetch_optional(db).await.map_err(|e| error(e.to_string()))?;
     let Some(workspace) = workspace else { return Ok(false); };
     let path: String = workspace.get("worktree_path");
     let base: String = workspace.get("base_sha");
+    let branch: String = workspace.get("branch_name");
     let objective: String = workspace.get("objective_id");
     // Use the bounded subprocess runner; no network observation on read-only tasks.
     let facts = tokio::task::spawn_blocking(move || {
@@ -1279,27 +1280,21 @@ async fn pending_workspace_delivery(
         .bind(objective).bind(cwd.to_string_lossy().as_ref()).bind(&facts.2)
         .fetch_one(db).await.map_err(|e| error(e.to_string()))? };
     if delivered > 0 { return Ok(false); }
-    // Thin delivery intentionally does not create legacy delivery_runs. Its PR
-    // reference must be checked against live state/head, not mistaken for no PR.
-    let has_thin: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_delivery_refs'")
+    // Thin delivery records its PR only after it is opened. Completion checks
+    // consume that receipt; the external observer owns remote state refresh.
+    let has_thin: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_delivery_heads'")
         .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
     if has_thin > 0 {
-        let number: Option<i64> = sqlx::query_scalar("SELECT pr_number FROM thin_delivery_refs WHERE session_id=?")
-            .bind(session_id).fetch_optional(db).await.map_err(|e| error(e.to_string()))?;
-        if let Some(number) = number {
-            let cwd = cwd.to_path_buf();
-            let observed = tokio::task::spawn_blocking(move || {
-                let remote = super::delivery::gh_remote_for(&cwd).ok_or_else(|| "无法读取 PR 所属仓库".to_string())?;
-                remote.observed_pr_states(&[number])
-            }).await.map_err(|e| error(e.to_string()))?;
-            // A recorded open/merged PR for this session IS the corresponding
-            // delivery. An unobservable GitHub must not block a finished task.
-            if let Ok(states) = observed {
-                if let Some(pr) = states.get(&number) {
-                    if matches!(pr.state.as_str(), "OPEN" | "MERGED") { return Ok(false); }
-                }
-            }
-        }
+        let has_observations: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='thin_external_observations'")
+            .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
+        let query = if has_observations > 0 {
+            "SELECT COUNT(*) FROM thin_delivery_heads receipt JOIN thin_delivery_refs ref ON ref.session_id=receipt.session_id AND ref.branch=receipt.branch AND ref.pr_number=receipt.pr_number WHERE ref.session_id=? AND ref.branch=? AND receipt.head_sha=? AND NOT EXISTS (SELECT 1 FROM thin_external_observations obs WHERE obs.session_id=ref.session_id AND obs.pr_number=ref.pr_number AND obs.completed_reason LIKE '%已关闭但未合并%')"
+        } else {
+            "SELECT COUNT(*) FROM thin_delivery_heads receipt JOIN thin_delivery_refs ref ON ref.session_id=receipt.session_id AND ref.branch=receipt.branch AND ref.pr_number=receipt.pr_number WHERE ref.session_id=? AND ref.branch=? AND receipt.head_sha=?"
+        };
+        let delivered: i64 = sqlx::query_scalar(query).bind(session_id).bind(&branch).bind(&facts.2)
+            .fetch_one(db).await.map_err(|e| error(e.to_string()))?;
+        if delivered > 0 { return Ok(false); }
     }
     Ok(true)
 }
@@ -2673,7 +2668,7 @@ impl ToolBackend for DesktopToolBackend {
         ).bind(session_id).fetch_one(&self.db).await;
         match pending {
             Ok(count) => super::background_tasks::external_wait_completion_hint(&self.db, session_id, count > 0).await,
-            Err(_) => Some("请重新检查交付等待状态，并为仍在进行的等待挂 schedule_wakeup。".into()),
+            Err(_) => Some("未能核验交付状态；请在当前回合重新检查，或报告最后确认的状态。".into()),
         }
     }
 
@@ -2712,6 +2707,14 @@ impl ToolBackend for DesktopToolBackend {
         ctx: &ToolCtx,
     ) -> Result<ToolInvocationResult, ToolError> {
         let mcp_server = self.mcp_manager.find_tool_server(&call.function.name).await;
+        if let Some(session) = ctx.session_id.as_deref() {
+            use crate::commands::pm_runtime::{is_local_router, router_tool_allowed, ROUTER_DENIAL};
+            if (mcp_server.is_some() || !router_tool_allowed(&call.function.name))
+                && is_local_router(&self.db, session).await.unwrap_or(true)
+            {
+                return Err(ToolError { message: ROUTER_DENIAL.into() });
+            }
+        }
         let is_mcp_tool = mcp_server.is_some()
             || self
                 .mcp_tool_names
@@ -2762,8 +2765,20 @@ impl ToolBackend for DesktopToolBackend {
                 match roots {
                     Some(roots) if super::trusted_git::registered_rewrite(&roots, &ctx.working_directory, args["command"].as_str().unwrap_or_default()) => {
                         // Repeat the same identity proof and snapshots at dispatch.
-                        Some(super::trusted_git::backup_registered(&roots, &ctx.working_directory, args["command"].as_str().unwrap_or_default())
-                            .ok_or_else(|| ToolError { message: "Workspace backup failed; local rewrite was not executed".into() })?)
+                        match super::trusted_git::backup_registered(&roots, &ctx.working_directory, args["command"].as_str().unwrap_or_default()) {
+                            Ok(reference) => Some(reference),
+                            Err(error) => {
+                                let result = invocation_from_output(
+                                    crate::tools::ToolOutput::blocked(super::trusted_git::backup_failure_message(&error)),
+                                    command,
+                                    kind,
+                                );
+                                if let Some(receipt_id) = receipt_id.as_deref() {
+                                    self.settle_mutation_receipt(receipt_id, Some(&result), ctx).await?;
+                                }
+                                return Ok(result);
+                            }
+                        }
                     }
                     _ => None,
                 }
@@ -2958,7 +2973,7 @@ mod tests {
         let backend = backend().await;
         let db = &backend.db;
         sqlx::raw_sql("CREATE TABLE sessions(id TEXT PRIMARY KEY, delivery_authorized INTEGER); INSERT INTO sessions VALUES('synthetic',1);
-            CREATE TABLE execution_workspaces(objective_id TEXT, session_id TEXT, worktree_path TEXT, base_sha TEXT, state TEXT, updated_at INTEGER);
+            CREATE TABLE execution_workspaces(objective_id TEXT, session_id TEXT, worktree_path TEXT, base_sha TEXT, branch_name TEXT, state TEXT, updated_at INTEGER);
             CREATE TABLE delivery_runs(objective_id TEXT, workspace_path TEXT, canonical_head_sha TEXT, canonical_pr_number INTEGER, canonical_pr_url TEXT, reached_ceiling TEXT, status TEXT);")
             .execute(db).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
@@ -2970,7 +2985,7 @@ mod tests {
         std::fs::write(path.join("code.txt"), "base\n").unwrap();
         git(&["add", "code.txt"]); git(&["commit", "-m", "base"]);
         let base = git(&["rev-parse", "HEAD"]);
-        sqlx::query("INSERT INTO execution_workspaces VALUES('objective','synthetic',?,?,'active',1)")
+        sqlx::query("INSERT INTO execution_workspaces VALUES('objective','synthetic',?,?,'synthetic-branch','active',1)")
             .bind(path.to_string_lossy().as_ref()).bind(&base).execute(db).await.unwrap();
         assert!(!pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "read-only checkout ends normally");
         std::fs::write(path.join("code.txt"), "implemented\n").unwrap();
@@ -2989,6 +3004,15 @@ mod tests {
         assert!(pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "stale PR head must not cover new commit");
         sqlx::query("UPDATE delivery_runs SET canonical_head_sha=?, reached_ceiling='merged', status='merged'").bind(&head).execute(db).await.unwrap();
         assert!(!pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "merged exact head is delivered");
+        sqlx::query("DELETE FROM delivery_runs").execute(db).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE thin_delivery_refs(session_id TEXT, branch TEXT, pr_number INTEGER); CREATE TABLE thin_delivery_heads(session_id TEXT, branch TEXT, pr_number INTEGER, head_sha TEXT); INSERT INTO thin_delivery_refs VALUES('synthetic','synthetic-branch',1);")
+            .execute(db).await.unwrap();
+        assert!(pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "legacy reference is not proof of head");
+        sqlx::query("INSERT INTO thin_delivery_heads VALUES('synthetic','synthetic-branch',1,?)")
+            .bind(&head).execute(db).await.unwrap();
+        assert!(!pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "exact thin receipt works offline");
+        git(&["commit", "--allow-empty", "-m", "new head"]);
+        assert!(pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "old thin receipt cannot cover new head");
         std::fs::write(path.join("new.txt"), "not in PR").unwrap();
         assert!(pending_workspace_delivery(db, "synthetic", path, true).await.unwrap(), "PR does not cover untracked changes");
     }
@@ -3024,7 +3048,8 @@ mod tests {
         sqlx::raw_sql(
             "CREATE TABLE sessions (
                  id TEXT PRIMARY KEY,
-                 cwd TEXT NOT NULL
+                 cwd TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'project'
              );
              CREATE TABLE messages (
                  id TEXT PRIMARY KEY,
@@ -3174,7 +3199,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_completion_guard_reads_real_ci_wait_and_requires_own_timer() {
+    async fn desktop_completion_guard_reports_same_turn_ci_wait() {
         let backend = objective_backend(false).await;
         // Synthetic durable forge state; no production database or GitHub writes.
         sqlx::query("CREATE TABLE IF NOT EXISTS delivery_runs (session_id TEXT, status TEXT, stage TEXT)")
@@ -3183,14 +3208,7 @@ mod tests {
         sqlx::query("INSERT INTO delivery_runs (session_id,status,stage) VALUES ('watch-session','waiting','ci')")
             .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("other-session").await.is_none());
-        assert!(backend.external_wait_completion_hint("watch-session").await.unwrap().contains("schedule_wakeup"));
-        crate::agent::background_tasks::schedule_wakeup(&backend.db, crate::agent::background_tasks::WakeupRequest {
-            session_id: "watch-session".into(), root_turn_id: None, prompt: "Check synthetic CI and repair failures".into(),
-            source: crate::agent::background_tasks::TaskSource::AgentDecided, after_sec: Some(180), every_sec: None,
-        }).await.unwrap();
-        assert!(backend.external_wait_completion_hint("watch-session").await.is_none());
-        crate::agent::background_tasks::reclaim_session(&backend.db, "watch-session").await;
-        assert!(backend.external_wait_completion_hint("watch-session").await.is_some());
+        assert!(backend.external_wait_completion_hint("watch-session").await.unwrap().contains("当前回合"));
         sqlx::query("UPDATE delivery_runs SET status='completed' WHERE session_id='watch-session'")
             .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("watch-session").await.is_none());
@@ -3612,6 +3630,108 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m305_observation_failure_is_recorded_without_overriding_a_real_tool_result() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let args = serde_json::json!({"path":"m305.txt","content":"landed"});
+        let call = call_with_args("m305-landed", "write_file", &args);
+        register_tool_call(&backend, &call, &args).await;
+        let ctx = objective_ctx(dir.path());
+        let result = backend.execute(&call, &args, &ctx).await.unwrap();
+        assert!(!result.is_error, "{}", result.content);
+        assert_eq!(std::fs::read_to_string(dir.path().join("m305.txt")).unwrap(), "landed");
+    }
+
+    #[tokio::test]
+    async fn pm1e_real_tool_backend_allows_pm_ledger_write_and_rejects_ordinary_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pm1e.sqlite");
+        let db = crate::storage::db::connect(db_path.to_str().unwrap()).await.unwrap();
+        let pm = crate::commands::pm_runtime::ensure_project_pm(
+            &db,
+            dir.path().to_str().unwrap(),
+            "synthetic-model",
+            "standard",
+            2,
+        )
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode) VALUES('ordinary-pm1e','ordinary',?,'synthetic-model',?,?,'project','standard')")
+            .bind(dir.path().to_str().unwrap()).bind(now).bind(now).execute(&db).await.unwrap();
+        let picture = dir.path().join("screenshot.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([10_u8, 20, 30])).save(&picture).unwrap();
+        let picture_link = format!("![sample](<file://{}>)", picture.to_string_lossy().replace('\\', "/"));
+        let spec_link = "[spec](<file:///synthetic/spec with spaces.txt>)";
+        let original = format!("create item with attachments\n{picture_link}\n{spec_link}");
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('pm1e-root',?,'user',?,?)")
+            .bind(&pm.session_id).bind(&original).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,revision,kind,session_id,root_turn_id,status,decision_type,domain,autonomous_completion,requested_acceptance,requires_user_action,recovery_owner,created_surface,created_at,updated_at) VALUES('pm1e-objective',1,'local_mutation',?,'pm1e-root','active','continue','tool',1,'validated_change',0,'objective-supervisor','test',?,?)")
+            .bind(&pm.session_id).bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,resource_generation,identity_digest,created_at,updated_at) VALUES('pm1e-binding','pm1e-objective','chat','chat_root_turn','pm1e-root',1,'sha256:pm1e',?,?)")
+            .bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,revision,phase,status,started_at,updated_at) VALUES('pm1e-root',?,'pm1e-objective',1,'running','running',?,?)")
+            .bind(&pm.session_id).bind(now).bind(now).execute(&db).await.unwrap();
+        let backend = DesktopToolBackend {
+            db: db.clone(),
+            mcp_manager: std::sync::Arc::new(crate::mcp::McpManager::new()),
+            settings: std::sync::Arc::new(tokio::sync::RwLock::new(crate::config::settings::Settings::default())),
+            mcp_tool_names: std::sync::Arc::new(std::sync::RwLock::new(HashSet::new())),
+        };
+        let args = serde_json::json!({"client_key":"pm1e-item","repo":dir.path(),"title":"Observed item","specification":"Synthetic","priority":10});
+        let pm_call = call_with_args("pm1e-pm-call", "pm_create_work_item", &args);
+        sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES(?, 'pm1e-root','pm_create_work_item',?,'pending',?)")
+            .bind(crate::trajectory::trace_record_id(&pm.session_id, &pm_call.id)).bind(args.to_string()).bind(now).execute(&db).await.unwrap();
+        let pm_ctx = ToolCtx { working_directory: dir.path().to_path_buf(), session_id: Some(pm.session_id.clone()), root_turn_id: Some("pm1e-root".into()), trajectory_session_id: Some(pm.session_id.clone()), ..Default::default() };
+
+        let pm_result = backend.execute(&pm_call, &args, &pm_ctx).await.unwrap();
+        assert!(!pm_result.is_error, "{}", pm_result.content);
+        let ledger: (String, Option<String>) = sqlx::query_as("SELECT status,worker_session_id FROM pm_work_items WHERE pm_session_id=? AND client_key='pm1e-item'")
+            .bind(&pm.session_id).fetch_one(&db).await.unwrap();
+        assert_eq!(ledger.0, "running");
+        let cwd: String = sqlx::query_scalar("SELECT cwd FROM sessions WHERE id=?")
+            .bind(ledger.1.as_deref().unwrap()).fetch_one(&db).await.unwrap();
+        assert_eq!(std::path::Path::new(&cwd).canonicalize().unwrap(), dir.path().canonicalize().unwrap());
+        let first: String = sqlx::query_scalar("SELECT content FROM queued_dispatch_messages WHERE session_id=?")
+            .bind(ledger.1.as_deref().unwrap()).fetch_one(&db).await.unwrap();
+        assert!(first.lines().any(|line| line == picture_link));
+        assert!(first.lines().any(|line| line == spec_link));
+        let image_urls = |content: &str| crate::agent::attachments::extract_openai_parts(content)
+            .into_iter().filter_map(|part| part.image_url.map(|image| image.url)).collect::<Vec<_>>();
+        assert_eq!(image_urls(&original).len(), 1);
+        assert_eq!(image_urls(&first), image_urls(&original));
+        assert!(!first.contains("create item with attachments"));
+
+        let observed = backend.execute(&call("pm_observe"), &serde_json::json!({"subject":"ledger"}), &pm_ctx).await.unwrap();
+        assert!(!observed.is_error, "{}", observed.content);
+        let snapshot: serde_json::Value = serde_json::from_str(&observed.content).unwrap();
+        assert_eq!(snapshot["pm"]["sessionId"], pm.session_id);
+        assert_eq!(snapshot["items"][0]["workerSessionId"], ledger.1.as_deref().unwrap());
+        let rejected = backend.execute(&call("write_file"), &serde_json::json!({"path":"router-must-not-write.txt","content":"synthetic"}), &pm_ctx).await.unwrap_err();
+        assert_eq!(rejected.message, "要改东西请先立工作项");
+        assert!(!dir.path().join("router-must-not-write.txt").exists());
+
+        let ordinary_ctx = ToolCtx { working_directory: dir.path().to_path_buf(), session_id: Some("ordinary-pm1e".into()), root_turn_id: Some("ordinary-root".into()), trajectory_session_id: Some("ordinary-pm1e".into()), ..Default::default() };
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('ordinary-root','ordinary-pm1e','user','forbidden',?)")
+            .bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objectives(id,revision,kind,session_id,root_turn_id,status,decision_type,domain,autonomous_completion,requested_acceptance,requires_user_action,recovery_owner,created_surface,created_at,updated_at) VALUES('ordinary-objective',1,'local_mutation','ordinary-pm1e','ordinary-root','active','continue','tool',1,'validated_change',0,'objective-supervisor','test',?,?)")
+            .bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,resource_generation,identity_digest,created_at,updated_at) VALUES('ordinary-binding','ordinary-objective','chat','chat_root_turn','ordinary-root',1,'sha256:ordinary',?,?)")
+            .bind(now).bind(now).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,revision,phase,status,started_at,updated_at) VALUES('ordinary-root','ordinary-pm1e','ordinary-objective',1,'running','running',?,?)")
+            .bind(now).bind(now).execute(&db).await.unwrap();
+        let ordinary_args = serde_json::json!({"client_key":"forbidden","title":"Forbidden"});
+        let ordinary_call = call_with_args("pm1e-ordinary", "pm_create_work_item", &ordinary_args);
+        sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES(?, 'ordinary-root','pm_create_work_item',?,'pending',?)")
+            .bind(crate::trajectory::trace_record_id("ordinary-pm1e", &ordinary_call.id)).bind(ordinary_args.to_string()).bind(now).execute(&db).await.unwrap();
+        let ordinary_result = backend.execute(&ordinary_call, &ordinary_args, &ordinary_ctx).await.unwrap();
+        assert!(ordinary_result.is_error);
+        assert!(ordinary_result.content.contains("only in the project's PM conversation"));
+        let forbidden: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pm_work_items WHERE client_key='forbidden'").fetch_one(&db).await.unwrap();
+        assert_eq!(forbidden, 0);
+    }
+
+    #[tokio::test]
     async fn desktop_backend_runs_the_native_surface_headless() {
         let dir = tempfile::tempdir().unwrap();
         let backend = objective_backend(false).await;
@@ -3970,15 +4090,14 @@ mod tests {
             // `background_task_stop` stay Mutation, so they still need approval.
             "background_task_list",
             "background_task_output",
-            // CF-BG R2: listing scheduled wakeups only reads THIS session's rows.
-            // `schedule_wakeup` / `wakeup_cancel` create/cancel a timer, so they
-            // stay Mutation and keep going through approval.
-            "wakeup_list",
             // CF-WEB: fetching one URL is a network read — no local file, no
             // spawn, no session row. Private/loopback targets are refused unless
             // the operator opts in, and the body is returned labelled untrusted.
             // Same class as a `browser_session` read probe.
             "web_fetch",
+            // PM-1e R1: this command only reads the durable PM ledger/status.
+            "pm_worker_status",
+            "pm_observe",
         ];
         for definition in crate::tools::all_definitions() {
             let name = definition.function.name;

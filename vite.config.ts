@@ -1,6 +1,9 @@
 /// <reference types="vitest" />
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import { resolve } from "node:path";
+
+const m296Acceptance = process.env.CODEFACTORY_M296_ACCEPTANCE === "1";
 
 export default defineConfig({
   plugins: [react()],
@@ -18,6 +21,12 @@ export default defineConfig({
     target: process.env.TAURI_ENV_PLATFORM === "windows" ? "chrome105" : "safari13",
     minify: !process.env.TAURI_ENV_DEBUG ? "esbuild" : false,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
+    rollupOptions: m296Acceptance ? {
+      input: {
+        index: resolve(__dirname, "index.html"),
+        "windows-real-app-gui-acceptance": resolve(__dirname, "windows-real-app-gui-acceptance.html"),
+      },
+    } : undefined,
   },
   test: {
     environment: "jsdom",

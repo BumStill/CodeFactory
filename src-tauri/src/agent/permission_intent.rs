@@ -243,6 +243,65 @@ pub(crate) fn normalize_permission_note(note: Option<String>) -> Result<Option<S
     Ok(Some(trimmed.to_string()))
 }
 
+async fn claim_permission_liveness_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    intent: &PermissionIntentSnapshot,
+    now: i64,
+) -> anyhow::Result<()> {
+    let has_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type='table' AND name='session_liveness_leases'",
+    ).fetch_one(&mut **tx).await?;
+    if has_table == 0 {
+        return Ok(());
+    }
+    let root_turn_id: Option<String> = sqlx::query_scalar(
+        "SELECT root_turn_id FROM objectives WHERE id=?",
+    ).bind(&intent.scope.objective_id).fetch_optional(&mut **tx).await?.flatten();
+    sqlx::query(
+        "INSERT INTO session_liveness_leases(
+             session_id,objective_id,root_turn_id,owner_kind,owner_id,
+             process_instance,lease_generation,started_at,heartbeat_at,
+             deadline_at,channel_alive,display_kind,display_summary,status,updated_at)
+         VALUES(?,?,?,'permission',?,?,1,?,?,?,1,'permission_waiting',
+                '等待你批准','active',?)
+         ON CONFLICT(session_id) DO UPDATE SET
+             objective_id=excluded.objective_id,root_turn_id=excluded.root_turn_id,
+             owner_kind='permission',owner_id=excluded.owner_id,
+             process_instance=excluded.process_instance,
+             lease_generation=session_liveness_leases.lease_generation+1,
+             started_at=excluded.started_at,heartbeat_at=excluded.heartbeat_at,
+             deadline_at=excluded.deadline_at,channel_alive=1,
+             display_kind='permission_waiting',display_summary='等待你批准',
+             status='active',updated_at=excluded.updated_at",
+    ).bind(&intent.session_id).bind(&intent.scope.objective_id).bind(root_turn_id)
+     .bind(&intent.intent_id).bind(super::objective::current_process_instance())
+     .bind(now).bind(now)
+     .bind(intent.expires_at.saturating_add(crate::commands::liveness::LIVENESS_SUPERVISOR_INTERVAL_MS))
+     .bind(now).execute(&mut **tx).await?;
+    Ok(())
+}
+
+async fn release_permission_liveness_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    intent: &PermissionIntentSnapshot,
+    now: i64,
+) -> anyhow::Result<()> {
+    let has_table: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master
+         WHERE type='table' AND name='session_liveness_leases'",
+    ).fetch_one(&mut **tx).await?;
+    if has_table > 0 {
+        sqlx::query(
+            "UPDATE session_liveness_leases SET status='settled',channel_alive=0,updated_at=?
+             WHERE session_id=? AND objective_id=? AND owner_kind='permission'
+               AND owner_id=? AND status='active'",
+        ).bind(now).bind(&intent.session_id).bind(&intent.scope.objective_id)
+         .bind(&intent.intent_id).execute(&mut **tx).await?;
+    }
+    Ok(())
+}
+
 async fn grant_remote_delivery_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, intent: &PermissionIntentSnapshot,
 ) -> anyhow::Result<()> {
@@ -353,6 +412,7 @@ impl PermissionIntentStore {
                     latest_action_in_tx(&mut tx, &request.scope, &action_signature)
                         .await?
                         .context("the re-issued pending intent disappeared")?;
+                claim_permission_liveness_in_tx(&mut tx, &refreshed, now).await?;
                 tx.commit().await?;
                 return Ok(refreshed);
             }
@@ -412,6 +472,7 @@ impl PermissionIntentStore {
         .await
         .context("create exact permission intent")?;
         let snapshot = PermissionIntentSnapshot::from_row(&row)?;
+        claim_permission_liveness_in_tx(&mut tx, &snapshot, now).await?;
         tx.commit().await?;
         Ok(snapshot)
     }
@@ -1035,7 +1096,7 @@ impl PermissionIntentStore {
                 )
             );
             if !same_terminal {
-                bail!("late or conflicting permission response was rejected");
+                bail!("approval_no_longer_pending: late or conflicting permission response was rejected");
             }
             let receipt: Option<(i64, String)> = sqlx::query_as(
                 "SELECT objective_revision, remediation_id
@@ -1057,7 +1118,7 @@ impl PermissionIntentStore {
         if intent.expires_at <= now {
             expire_exact_if_due(&mut tx, &intent.prompt_key(), now).await?;
             tx.commit().await?;
-            bail!("late permission response arrived after prompt expiry");
+            bail!("approval_no_longer_pending: late permission response arrived after prompt expiry");
         }
         validate_scope(&mut tx, &intent.scope).await?;
         // CF-TRUTH-R3/R4: a live same-process prompt retains its current runner.
@@ -1079,6 +1140,7 @@ impl PermissionIntentStore {
             if response == PermissionPromptResponse::Allow {
                 grant_remote_delivery_in_tx(&mut tx, &intent).await?;
             }
+            release_permission_liveness_in_tx(&mut tx, &intent, now).await?;
             tx.commit().await?;
             return Ok(ProjectedPermissionSettlement {
                 objective_id: intent.scope.objective_id,
@@ -1119,8 +1181,10 @@ impl PermissionIntentStore {
                 if denied != 1 {
                     bail!("permission response lost its prompt CAS");
                 }
-                let updated = sqlx::query(
-                    "UPDATE objectives SET revision=?, status='cancelled',
+                let updated = super::objective::transition_objective_in_tx(
+                    &mut tx, &intent.scope.objective_id, "user", "permission_denied_by_user", now,
+                    sqlx::query(
+                    "UPDATE objectives SET revision=?, status=?,
                        decision_type='cancelled', domain='permission',
                        requires_user_action=0, request_key=NULL, decision_key=NULL,
                        action_signature=NULL, failure_code=NULL, failure_signature=NULL,
@@ -1132,15 +1196,15 @@ impl PermissionIntentStore {
                        AND request_key=?",
                 )
                 .bind(target_revision)
+                .bind(super::objective::ObjectiveStatus::Cancelled.as_str())
                 .bind(now)
                 .bind(now)
                 .bind(now)
                 .bind(&intent.scope.objective_id)
                 .bind(intent.scope.objective_revision)
-                .bind(&request_key)
-                .execute(&mut *tx)
-                .await?;
-                if updated.rows_affected() != 1 {
+                .bind(&request_key),
+                ).await?;
+                if updated != 1 {
                     bail!("permission denial lost its Objective CAS");
                 }
                 insert_permission_objective_audit(
