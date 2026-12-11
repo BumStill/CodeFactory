@@ -41,6 +41,30 @@ vi.mock("../stores/updater", () => ({
 import { UpdaterBanner } from "./UpdaterBanner";
 
 describe("UpdaterBanner", () => {
+  it("keeps an available update in a compact disclosure with Markdown and explicit actions", () => {
+    const previous = mocks.state.phase;
+    mocks.state.phase = {
+      kind: "available", update: { version: "99.5.0", body: "### 修复启动崩溃\n\n- **更稳定**" },
+    } as unknown as typeof previous;
+    try {
+      const { rerender } = render(<UpdaterBanner />);
+      expect(screen.queryByText(/99\.5\.0/)).not.toBeInTheDocument();
+      rerender(<UpdaterBanner availableOnly />);
+      const toggle = screen.getByText(/99\.5\.0/);
+      expect(toggle.tagName).toBe("SUMMARY");
+      expect(toggle.closest("details")).not.toHaveAttribute("open");
+      toggle.closest("details")!.open = true;
+      expect(screen.getByRole("heading", { name: "修复启动崩溃" })).toBeVisible();
+      expect(screen.getByText("更稳定").tagName).toBe("STRONG");
+      expect(mocks.state.install).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: "立即安装" }));
+      expect(mocks.state.install).toHaveBeenCalledTimes(1);
+      fireEvent.click(screen.getByRole("button", { name: "稍后" }));
+      expect(mocks.state.dismiss).toHaveBeenCalledTimes(1);
+    } finally {
+      mocks.state.phase = previous;
+    }
+  });
   it("describes a queued update truthfully before backend download begins", () => {
     render(<UpdaterBanner />);
 
