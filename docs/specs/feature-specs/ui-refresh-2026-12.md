@@ -31,3 +31,4 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 ## Implementation Notes
 
 - UI-4（UI-R5、UI-R6、UI-R8）：覆盖工具输出默认折叠、完整日志可展开且高度受限、流式跟随底部与用户上滚后保持位置。运行状态使用简短文案；等待模型时保留原因与恢复信息。浅色、深色与 Windows 分别验证。
+- UI 验收追加（用户确认）：浅色与深色截图中改动文字与背景的对比度至少 4.5:1，由浏览器脚本断言；选中、悬停、输入使用 `ds.css` 表面令牌。合并入队前对照 `A-light.png` 与 `B-dark-changes-panel.png`。

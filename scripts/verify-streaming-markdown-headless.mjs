@@ -102,6 +102,100 @@ async function verifyViewport(page, viewport) {
   });
 }
 
+async function assertProcessContrast(page) {
+  const failures = await page.locator('[data-tool-status], [data-testid="inline-turn-status"], [data-testid="usage-window-wait-notice"]').evaluateAll((roots) => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 1;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    const pixels = (colors) => {
+      ctx.clearRect(0, 0, 1, 1);
+      for (const color of colors) {
+        ctx.fillStyle = color;
+        ctx.fillRect(0, 0, 1, 1);
+      }
+      return [...ctx.getImageData(0, 0, 1, 1).data].slice(0, 3);
+    };
+    const luminance = (rgb) => rgb.reduce((sum, channel, index) => {
+      const v = channel / 255;
+      return sum + [0.2126, 0.7152, 0.0722][index] * (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
+    }, 0);
+    return roots.flatMap((root) => [root, ...root.querySelectorAll("*")].flatMap((node) => {
+      if (!(node instanceof HTMLElement) || !node.getClientRects().length || ![...node.childNodes].some((child) => child.nodeType === Node.TEXT_NODE && child.textContent.trim())) return [];
+      const backgrounds = ["white"];
+      const layers = [];
+      for (let el = node; el; el = el.parentElement) layers.unshift(getComputedStyle(el).backgroundColor);
+      backgrounds.push(...layers);
+      const bg = luminance(pixels(backgrounds));
+      const fg = luminance(pixels([...backgrounds, getComputedStyle(node).color]));
+      const ratio = (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+      return ratio < 4.5 ? [`${node.textContent.trim().slice(0, 60)}: ${ratio.toFixed(2)}:1`] : [];
+    }));
+  });
+  assert(failures.length === 0, `Process text must meet 4.5:1: ${failures.join("; ")}`);
+}
+
+async function verifyProcess(page, theme) {
+  await page.setViewportSize({ width: 1366, height: 900 });
+  await gotoScenario(page, baseUrl, {
+    landmark: page.getByRole("main", { name: "Streaming Markdown acceptance" }),
+    label: "process output acceptance",
+  });
+  if (theme === "light") await page.getByRole("button", { name: "切换浅色主题" }).click();
+  await page.getByRole("button", { name: "模拟工具与后续文本" }).click();
+  const column = page.getByTestId("conversation-reading-column");
+  const step = page.getByRole("button", { name: /跑测试.*67 通过/ });
+  const log = page.getByRole("region", { name: "操作详情" });
+  const conclusion = page.getByText("继续执行下一项。", { exact: true });
+  const status = page.getByTestId("inline-turn-status");
+  assert((await column.boundingBox()).width <= 721, "reading column must be at most 720px wide");
+  assert(await step.getAttribute("aria-expanded") === "false" && await log.count() === 0, "process must start collapsed");
+  assert(await status.innerText() === "正在想下一步…", "running status must be plain language");
+  await step.hover();
+  assert(await step.evaluate((node) => {
+    const sample = document.createElement("span");
+    sample.style.backgroundColor = "var(--hover)";
+    node.append(sample);
+    const matches = getComputedStyle(node).backgroundColor === getComputedStyle(sample).backgroundColor;
+    sample.remove();
+    return matches;
+  }), "step hover must use --hover");
+  await assertProcessContrast(page);
+  await page.mouse.move(0, 0);
+  await assertProcessContrast(page);
+  await page.screenshot({ path: path.join(artifactDir, `ui4-${theme}-collapsed-running.png`) });
+  await step.click();
+  assert(await log.evaluate((node) => node.clientHeight <= 192 && node.scrollHeight > node.clientHeight && node.textContent.includes("日志结束")), "long output must be intact inside a bounded scroller");
+  const sectionBottom = await column.evaluate((node) => node.parentElement.getBoundingClientRect().bottom);
+  const conclusionBox = await conclusion.boundingBox();
+  assert(conclusionBox.y + conclusionBox.height <= sectionBottom, "expanded log must not push the conclusion out of view");
+  await assertProcessContrast(page);
+  await page.screenshot({ path: path.join(artifactDir, `ui4-${theme}-expanded.png`) });
+  await step.click();
+  await page.getByRole("button", { name: "模拟模型不可用" }).click();
+  assert((await status.innerText()).includes("暂停：现在没有可用的模型") && (await status.innerText()).includes("充值后自动继续"), "unavailable state must explain the pause and next action");
+  await assertProcessContrast(page);
+  await page.screenshot({ path: path.join(artifactDir, `ui4-${theme}-waiting.png`) });
+
+  await page.getByRole("button", { name: "加载长时间线边界" }).click();
+  const append = page.getByRole("button", { name: "追加流式内容" });
+  await append.click();
+  const bottomGap = () => column.evaluate((node) => {
+    const scroller = node.parentElement;
+    return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop;
+  });
+  await page.waitForFunction(() => {
+    const scroller = document.querySelector('[data-testid="conversation-reading-column"]').parentElement;
+    return scroller.scrollHeight > scroller.clientHeight && scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop < 3;
+  });
+  await column.evaluate((node) => { node.parentElement.scrollTop = 100; });
+  await page.getByRole("button", { name: "回到最新" }).waitFor();
+  await append.click();
+  await page.getByRole("button", { name: "有新内容" }).waitFor();
+  assert(Math.abs(await column.evaluate((node) => node.parentElement.scrollTop) - 100) < 3, "new content must not yank a reader back to the tail");
+  await page.getByRole("button", { name: "有新内容" }).click();
+  assert(await bottomGap() < 3, "jump to latest must restore tail following");
+}
+
 async function main() {
   await rm(artifactDir, { recursive: true, force: true });
   await mkdir(artifactDir, { recursive: true });
@@ -122,6 +216,8 @@ async function main() {
     const page = await browser.newPage();
     await verifyViewport(page, { width: 1366, height: 768 });
     await verifyViewport(page, { width: 800, height: 700 });
+    await verifyProcess(page, "dark");
+    await verifyProcess(page, "light");
     console.log(JSON.stringify({
       status: "pass",
       artifactDir,
