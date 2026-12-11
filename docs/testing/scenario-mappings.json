@@ -128,6 +128,8 @@
     { "pattern": "scripts/verify-settled-turn-status-headless.mjs", "scenario_id": "UI-014" },
     { "pattern": "src/components/ComposerControlBar.tsx", "scenario_id": "UI-007" },
     { "pattern": "src/styles/design-tokens.css", "scenario_id": "UI-007" },
-    { "pattern": "src/styles/globals.css", "scenario_id": "UI-007" }
+    { "pattern": "src/styles/globals.css", "scenario_id": "UI-007" },
+    { "pattern": "src/components/GitStatusBar.tsx", "scenario_id": "UI-002" },
+    { "pattern": "src/components/GitChangesPanel.tsx", "scenario_id": "UI-002" }
   ]
 }

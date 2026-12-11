@@ -204,10 +204,10 @@ async function run() {
     await page.getByRole("banner", { name: "会话工具栏" }).getByRole("button", { name: "变更 · 1 个文件" }).click();
     const localGitDrawer = page.getByText("本地 Git", { exact: true });
     await localGitDrawer.waitFor();
-    await page.getByTestId("git-changes-file-list").getByText("example.ts", { exact: true }).click();
+    await page.getByTestId("git-changes-file-list").getByRole("button", { name: "查看 src/example.ts 差异" }).click();
     await page.getByText("export const sample = 2;", { exact: true }).waitFor();
     for (const theme of ["light", "dark"]) {
-      await page.evaluate((theme) => document.documentElement.classList.toggle("dark", theme === "dark"), theme);
+      await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
       await page.screenshot({ path: path.join(artifactDir, `ui3-${theme}-changes.png`), fullPage: true });
     }
     await page.getByRole("button", { name: "检查", exact: true }).click();
