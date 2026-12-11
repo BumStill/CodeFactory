@@ -190,7 +190,7 @@ pub fn wait_notice(label: &str, next_available_ms: Option<i64>) -> String {
 /// 等待只有在"时间会让它变好"时才成立——时段会到点、额度会重置；缺凭据不会
 /// 自己好，它需要用户动作，所以它是一条**原因**，不是一条等待理由。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WaitCauseKind { UsageWindow, QuotaCap, DailySpendCap, MissingCredential, Transient }
+pub enum WaitCauseKind { UsageWindow, QuotaCap, DailySpendCap, MonthlySpendCap, MissingCredential, Transient }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WaitCause {
@@ -217,6 +217,8 @@ impl WaitCause {
             (WaitCauseKind::QuotaCap, None) => format!("{} 已达订阅用量上限", self.label),
             (WaitCauseKind::DailySpendCap, Some(clock)) => format!("{} 今日预算已用完，{clock} 后继续", self.label),
             (WaitCauseKind::DailySpendCap, None) => format!("{} 今日预算已用完", self.label),
+            (WaitCauseKind::MonthlySpendCap, Some(clock)) => format!("{} 本月预算已用完，{clock} 后继续", self.label),
+            (WaitCauseKind::MonthlySpendCap, None) => format!("{} 本月预算已用完", self.label),
             (WaitCauseKind::MissingCredential, _) => format!("{} 尚未配置凭据", self.label),
             // M234/R4：重试时间不是一个固定说法，而是这条原因真正的终点
             // （冷却结束、或 M220 退避的下一档）。说 1 分钟却等 5 分钟就是撒谎。

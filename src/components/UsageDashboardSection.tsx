@@ -40,6 +40,7 @@ export interface TopUsageSession {
   task_id?: string | null;
   total_tokens: number;
   requests: number;
+  cache_hit_rate?: number | null;
   share: number;
 }
 
@@ -434,7 +435,7 @@ export function UsageDashboardSection({ onOpenSession, onOpenJobLog }: Props) {
                   {detail.top_sessions.map((session) => (
                     <div key={session.session_id} className="flex flex-wrap items-center gap-2 rounded bg-surface-2 px-2.5 py-2 text-label">
                       <span className="min-w-0 flex-1 truncate text-gray-300" title={session.title}>{session.title}</span>
-                      <span className="font-mono text-caption text-gray-500">{formatUsageTokens(session.total_tokens)} · {(session.share * 100).toFixed(0)}%</span>
+                      <span className="font-mono text-caption text-gray-500">{formatUsageTokens(session.total_tokens)} · {(session.share * 100).toFixed(0)}%{session.cache_hit_rate != null && ` · 缓存命中 ${(session.cache_hit_rate * 100).toFixed(1)}%`}</span>
                       {onOpenSession && (
                         <button type="button" onClick={() => onOpenSession(session.session_id)} className="text-caption text-accent hover:underline">
                           查看会话
