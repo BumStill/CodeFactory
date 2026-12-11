@@ -28,6 +28,12 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 - Don't change backend behaviour. No new user settings.
 - Real-app acceptance is required (AGENTS.md "UX 行为变更必须实地验证"): list the concrete scenarios walked in the PR.
 
+## 共用视觉验收门禁
+
+- 每项 UI 任务都必须在浅色和深色的真实渲染验收中，自动断言所改文字在实际背景上的对比度至少为 4.5:1，覆盖相关交互状态及输入占位文字（如适用）。
+- 侧栏、选中、悬停和输入面板分别使用 `ds.css` 的 `--side`、`--sel`、`--hover`、`--panel`，浅色模式不得出现深灰色交互块。
+- 在授权进入合并队列前，必须将候选版本的浅色、深色截图分别与 `A-light.png`、`B-dark-changes-panel.png` 对照，并在 PR 中记录截图、自动检查结果和视觉复核结论。
+
 ## Implementation Notes
 
 - UI-5（UI-R7 / UI-R8）：更新可用时，在工作区侧栏底部显示一行；展开可阅读 Markdown 发版说明、稍后处理或立即安装。下载、等待安全重启、失败恢复和安装仍沿用现有流程。

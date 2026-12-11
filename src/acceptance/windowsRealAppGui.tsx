@@ -22,7 +22,7 @@ function showUpdateNoticeFixture() {
     phase: {
       kind: "available",
       checkedAt: Date.now(),
-      update: { version: "99.5.0", body: "### 修复启动崩溃\n\n- **更稳定**\n- 恢复上一次会话" } as Update,
+      update: { version: "99.5.0", body: "### 修复启动崩溃\n\n- **更稳定**\n- 恢复上一次会话\n\n> 保留本地记录\n\n```text\nupdate-ready\n```" } as Update,
     },
     dismissedVersion: null,
     dismiss: () => useUpdaterStore.setState({ dismissedVersion: "99.5.0" }),
