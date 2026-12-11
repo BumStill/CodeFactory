@@ -14,7 +14,7 @@ interface MonthlyStatus {
 
 const usd = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 
-export function OpenAiBudgetSection() {
+export function OpenAiBudgetUsageSection() {
   const { settings, save } = useSettingsStore();
   const [status, setStatus] = useState<MonthlyStatus | null>(null);
   const [error, setError] = useState("");

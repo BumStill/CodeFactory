@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { OpenAiBudgetSection } from "./OpenAiBudgetSection";
+import { OpenAiBudgetUsageSection } from "./OpenAiBudgetUsageSection";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -32,7 +32,7 @@ function submit() {
   fireEvent.submit(button.closest("form") as HTMLFormElement);
 }
 
-describe("OpenAiBudgetSection (M328)", () => {
+describe("OpenAiBudgetUsageSection (M328)", () => {
   beforeEach(() => {
     mocks.invoke.mockReset();
     mocks.save.mockReset();
@@ -41,7 +41,7 @@ describe("OpenAiBudgetSection (M328)", () => {
 
   it("defaults to a $100 monthly cap with the daily cap off when settings have none", async () => {
     mocks.invoke.mockResolvedValue({});
-    render(<OpenAiBudgetSection />);
+    render(<OpenAiBudgetUsageSection />);
 
     expect(await screen.findByText("暂无月度用量数据。")).toBeTruthy();
     expect(mocks.invoke).toHaveBeenCalledWith("get_endpoint_spend_status");
@@ -52,7 +52,7 @@ describe("OpenAiBudgetSection (M328)", () => {
 
   it("shows this month's spend, remaining budget, reset time and advisory pace", async () => {
     mocks.invoke.mockResolvedValue({ usd_statuses: [monthlyStatus] });
-    const { container } = render(<OpenAiBudgetSection />);
+    const { container } = render(<OpenAiBudgetUsageSection />);
 
     await screen.findByText(/本月已用/);
     const text = container.textContent ?? "";
@@ -64,7 +64,7 @@ describe("OpenAiBudgetSection (M328)", () => {
 
   it("falls back to the empty state when the spend status cannot be read", async () => {
     mocks.invoke.mockRejectedValue(new Error("backend unavailable"));
-    render(<OpenAiBudgetSection />);
+    render(<OpenAiBudgetUsageSection />);
 
     expect(await screen.findByText("暂无月度用量数据。")).toBeTruthy();
   });
@@ -77,7 +77,7 @@ describe("OpenAiBudgetSection (M328)", () => {
       openai_api_monthly_cap_usd: 80,
       openai_api_daily_cap: { enabled: false, daily_cap_usd: 2 },
     };
-    render(<OpenAiBudgetSection />);
+    render(<OpenAiBudgetUsageSection />);
 
     const monthly = (await screen.findByLabelText("每月上限（USD）")) as HTMLInputElement;
     expect(monthly.value).toBe("80");
@@ -98,7 +98,7 @@ describe("OpenAiBudgetSection (M328)", () => {
   it("tells the user when saving the budget fails and re-enables the button", async () => {
     mocks.invoke.mockResolvedValue({});
     mocks.save.mockRejectedValue(new Error("disk full"));
-    render(<OpenAiBudgetSection />);
+    render(<OpenAiBudgetUsageSection />);
 
     await screen.findByText("暂无月度用量数据。");
     submit();
