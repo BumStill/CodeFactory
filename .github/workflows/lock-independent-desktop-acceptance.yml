@@ -5,6 +5,8 @@ env:
   PYTHONIOENCODING: utf-8
 
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -13,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: lock-independent-desktop-${{ github.event.pull_request.number || github.ref }}
+  group: lock-independent-desktop-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 jobs:
