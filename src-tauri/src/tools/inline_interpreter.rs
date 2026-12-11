@@ -368,4 +368,3 @@ fn literal<'a>(s: &'a str, kind: &str) -> Option<&'a str> {
     }
     (end > start).then(|| &s[end..])
 }
-
