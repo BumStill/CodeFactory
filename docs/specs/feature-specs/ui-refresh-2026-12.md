@@ -38,6 +38,7 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 
 - UI-5（UI-R7 / UI-R8）：更新可用时，在工作区侧栏底部显示一行；展开可阅读 Markdown 发版说明、稍后处理或立即安装。下载、等待安全重启、失败恢复和安装仍沿用现有流程。
 - 验收覆盖浅色／深色、窄视口、键盘展开、关闭提示，以及 Windows WebView2 对等行为；使用合成版本信息，不运行真实安装。
+- UI-4（UI-R5、UI-R6、UI-R8）：覆盖工具输出默认折叠、完整日志可展开且高度受限、流式跟随底部与用户上滚后保持位置。运行状态使用简短文案；等待模型时保留原因与恢复信息。浅色、深色与 Windows 分别验证。
 
 ## Implementation Notes — UI-3
 

@@ -30,7 +30,7 @@ function buildMessage(continued: boolean, longTimeline: boolean): UIMessage {
         name: "bash",
         args: JSON.stringify({ command: `pnpm test --filter ${toolCallId}` }),
         status: "done",
-        result: "passed",
+        result: `${"synthetic output\n".repeat(250)}Tests  67 passed\n日志结束`,
       });
     }
   }
@@ -134,9 +134,16 @@ function AcceptanceApp() {
   const [longTimeline, setLongTimeline] = useState(false);
   const [semanticPhase, setSemanticPhase] = useState<SemanticPhase | null>(null);
   const [lightTheme, setLightTheme] = useState(false);
+  const [chunks, setChunks] = useState(0);
+  const [modelUnavailable, setModelUnavailable] = useState(false);
   const message = semanticPhase
     ? buildSemanticMessage(semanticPhase)
     : buildMessage(continued, longTimeline);
+  if (!semanticPhase && chunks && message.segments) {
+    const text = message.content + Array.from({ length: chunks * 18 }, (_, index) => `\n\n流式追加 ${index + 1}`).join("");
+    message.segments[message.segments.length - 1] = { kind: "text", text: text.slice(message.content.length) };
+    message.content = text;
+  }
   const messages: UIMessage[] = semanticPhase === "history"
     ? [
         message,
@@ -215,12 +222,16 @@ function AcceptanceApp() {
         >
           {lightTheme ? "切换深色主题" : "切换浅色主题"}
         </button>
+        <button type="button" onClick={() => setChunks((count) => count + 1)}>追加流式内容</button>
+        <button type="button" onClick={() => setModelUnavailable(true)}>模拟模型不可用</button>
       </header>
       <section className="mx-auto flex h-[calc(100vh-8rem)] min-h-[360px] max-w-4xl flex-col rounded-lg border border-border bg-surface-1">
         <MessageList
           messages={messages}
           streaming={semanticPhase ? semanticActive : true}
-          turnView={semanticPhase === "waiting"
+          turnView={modelUnavailable
+            ? { status: "waiting", kind: "model", actor: "system", on: "DeepSeek 余额不足，充值后自动继续", until: null, started_at: message.createdAt }
+            : semanticPhase === "waiting"
             ? { status: "waiting", on: "等待恢复服务", actor: "system", until: Date.now() + 60_000, started_at: message.createdAt }
             : semanticPhase && !semanticActive
               ? { status: "ended", reason: "" }
