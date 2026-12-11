@@ -86,6 +86,7 @@ pub struct TopUsageSession {
     pub task_id: Option<String>,
     pub total_tokens: i64,
     pub requests: i64,
+    pub cache_hit_rate: Option<f64>,
     pub share: f64,
 }
 
@@ -278,13 +279,13 @@ pub async fn record_usage_event(
         // priced conservatively — it is never recorded as free.
         if crate::agent::openai_api::is_usd_endpoint(&event.endpoint) {
             let now = Utc::now().timestamp_millis();
+            let cost_usd = event.estimated_cost_usd.unwrap_or_else(|| crate::agent::openai_api::estimate_cost_usd(
+                &event.model, event.input_tokens, event.cached_tokens, event.output_tokens,
+            ));
+            if crate::agent::openai_api::month_start_ms(recorded_at_ms) == crate::agent::openai_api::month_start_ms(now) {
+                crate::agent::openai_api::monthly_ledger().record_estimated(&event.endpoint, cost_usd, now);
+            }
             if crate::agent::quota_cap::daily_spend::day_start_ms(recorded_at_ms) == crate::agent::quota_cap::daily_spend::day_start_ms(now) {
-                let cost_usd = crate::agent::openai_api::estimate_cost_usd(
-                    &event.model,
-                    event.input_tokens,
-                    event.cached_tokens,
-                    event.output_tokens,
-                );
                 crate::agent::openai_api::ledger().record_estimated(&event.endpoint, cost_usd, now);
             }
         }
@@ -455,11 +456,14 @@ async fn top_usage_sessions(
             Option<String>,
             i64,
             i64,
+            i64,
+            i64,
         ),
     >(
         "SELECT u.session_id, MAX(t.session_id), COALESCE(MAX(s.title), '历史会话'),
                 MAX(u.surface), MAX(u.task_id),
-                COALESCE(SUM(u.input_tokens + u.output_tokens),0), COUNT(*)
+                COALESCE(SUM(u.input_tokens + u.output_tokens),0), COUNT(*),
+                SUM(MAX(u.input_tokens,0)), SUM(MAX(0,MIN(u.cached_tokens,u.input_tokens)))
          FROM model_usage_events u LEFT JOIN sessions s ON s.id = u.session_id
          LEFT JOIN task_runs t ON t.id = u.task_id
          WHERE u.created_at >= ? AND u.created_at < ?
@@ -472,7 +476,7 @@ async fn top_usage_sessions(
     Ok(rows
         .into_iter()
         .map(
-            |(session_id, job_session_id, title, surface, task_id, session_tokens, requests)| {
+            |(session_id, job_session_id, title, surface, task_id, session_tokens, requests, input, cached)| {
                 TopUsageSession {
                     session_id,
                     job_session_id,
@@ -481,6 +485,7 @@ async fn top_usage_sessions(
                     task_id,
                     total_tokens: session_tokens,
                     requests,
+                    cache_hit_rate: (input > 0).then(|| cached as f64 / input as f64),
                     share: if total_tokens > 0 {
                         session_tokens as f64 / total_tokens as f64
                     } else {
