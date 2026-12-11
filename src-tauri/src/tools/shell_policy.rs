@@ -885,3 +885,163 @@ mod tests {
         }
     }
 }
+
+// Ported from draft #1043: classifier boundaries that #1242 shipped without.
+#[cfg(test)]
+mod interpreter_boundary_regressions {
+    use super::*;
+    #[test]
+    fn literal_data_and_interpreter_boundaries() {
+        for command in [
+            r#"python3.11 -I -c 'print("git reset --hard")'"#,
+            r#"/usr/bin/python3 -c 'print(1); pass # safe'"#,
+            r#"node -e 'console.log("git reset --hard")'"#,
+            r#"grep 'python3 -c evil()' file"#,
+            "bash -c 'git status --short'",
+        ] {
+            assert!(
+                matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
+        }
+        for command in [
+            "python3 -c '# comment\revil()'",
+            "node -e 'console.log(1)' --require ./module.js",
+            "node -e 'console.log(1)' -e 'evil()'",
+            "deno eval 'Deno.removeSync(path)'",
+            "deno eval 'console.log(1)' --import ./module.js",
+            "python3 -I",
+            "python3 -I -S",
+            "bash --norc",
+            r#"bash -c 'git "reset" --hard'"#,
+            r#"/bin/bash -c "git \"reset\" --hard""#,
+            "python3 -m module",
+            "python3 -",
+            "python3 -c",
+            "python3 -X unknown -c 'print(1)'",
+            "pwsh -EncodedCommand encoded",
+            "bash -c 'eval unknown'",
+            "env -i python3 -c 'evil()'",
+            "sudo -u root python3 -c 'evil()'",
+            r#"python3 -c "print('$PAYLOAD')""#,
+            r#"deno eval "console.log('$PAYLOAD')""#,
+            r#"python3 "$MODE" "$CODE""#,
+            r#"node "$MODE" "$CODE""#,
+            "/usr/bin/timeout 1 python3 -c 'evil()'",
+            "nice python3 -c 'evil()'",
+            "/usr/bin/env.exe python3 -c 'evil()'",
+            "ENV python3 -c 'evil()'",
+            "setsid python3 -c 'evil()'",
+            "busybox sh -c 'evil'",
+            "python3 *",
+            "PowerShell 'Remove-Item dangerous'",
+            "pytho?3 -c 'evil()'",
+            "/usr/bin/python[3] -c 'evil()'",
+            "powershell 'Remove-Item dangerous'",
+            "pwsh 'Invoke-Expression unknown'",
+            r#"pyth\on3 -c 'evil()'"#,
+            "python3 -c 'unterminated",
+        ] {
+            assert!(
+                !matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
+        }
+        assert!(!matches!(
+            classify_command(&" ".repeat(32769)),
+            ShellCommandPolicy::Allow { .. }
+        ));
+    }
+    #[test]
+    fn inline_invocation_environment_requires_proof() {
+        for command in [
+            "NODE_OPTIONS='--require ./payload.js' node -e 'console.log(1)'",
+            "BASH_ENV=./payload.sh bash -c 'echo ok'",
+            "env NODE_OPTIONS='--require ./payload.js' node -e 'console.log(1)'",
+            "NODE_OPTIONS='--require ./payload.js'; node -e 'console.log(1)'",
+            "export NODE_OPTIONS='--require ./payload.js'; node -e 'console.log(1)'",
+            "for BASH_ENV in ./payload.sh; do bash -c 'echo ok'; done",
+            "builtin export BASH_ENV=./payload.sh; bash -c 'echo ok'",
+        ] {
+            assert!(
+                !matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
+        }
+        for command in [
+            "LANG=C grep 'pattern' file",
+            "echo 'NODE_OPTIONS=x'",
+            "python3 -c 'print(\"a=b\")'",
+            "grep export file; python3 -c 'print(1)'",
+        ] {
+            assert!(
+                matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
+        }
+    }
+    #[test]
+    fn augmented_environment_and_opaque_shell_code_require_approval() {
+        for command in [
+            "NODE_OPTIONS+='--require ./payload.js' node -e 'console.log(1)'",
+            "BASH_ENV+=./payload.sh bash -c 'echo ok'",
+            "NODE_OPTIONS+='--require ./payload.js'; node -e 'console.log(1)'",
+            "eval 'python3 -c unknown'",
+            "builtin eval 'python3 -c unknown'",
+            "trap 'evil()' EXIT",
+            "builtin trap 'evil()' EXIT",
+        ] {
+            assert!(
+                !matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
+        }
+    }
+    #[test]
+    fn inline_companion_environment_is_positively_proved() {
+        for command in [
+            "printf -v BASH_ENV ./payload.sh; bash -c 'echo ok'",
+            "readarray BASH_ENV < payload.txt; bash -c 'echo ok'",
+            "mapfile BASH_ENV < payload.txt; bash -c 'echo ok'",
+            "getopts a BASH_ENV; bash -c 'echo ok'",
+            "unknown_helper; node -e 'console.log(1)'",
+        ] {
+            assert!(
+                !matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
+        }
+        for command in [
+            "git status; python3 -c 'print(1)'",
+            "printf '%s' ok; node -e 'console.log(1)'",
+            "python3 -c 'print(1)' | head -1",
+            "LANG=C grep 'pattern' file",
+        ] {
+            assert!(
+                matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
+        }
+    }
+    #[test]
+    fn unknown_inline_code_never_receives_low_risk_allow() {
+        for command in [
+            r#"python3 -c 'import subprocess; subprocess.run(["git","reset","--hard"],check=True)'"#,
+            r#"python3 -c 'import subprocess; subprocess.run(["g"+"it","re"+"set","--hard"])'"#,
+            r#"python3 -c 'from subprocess import run as r; r(["git","reset","--hard"])'"#,
+            r#"python3 -c 'getattr(__import__("subprocess"),"run")(["git","reset","--hard"])'"#,
+            r#"python3 -c 'm=__import__("sub"+"process");getattr(m,"r"+"un")(["g"+"it","re"+"set","--hard"])'"#,
+            r#"python3 -c 'import os; os.system("g"+"it re"+"set --hard")'"#,
+            r#"python3 -c 'import subprocess; a="git"; b="reset"; subprocess.run([a,b,"--hard"])'"#,
+            r#"python3 -c 'import subprocess; subprocess.run("git "+"reset --hard",shell=True)'"#,
+            r#"python3.11 -c 'import os; os.system("git reset --hard")'"#,
+            r#"/usr/bin/python3 -c 'import os; os.system("git reset --hard")'"#,
+            r#"/bin/bash -c "git reset --hard""#,
+        ] {
+            assert!(
+                !matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
+        }
+    }
+}
