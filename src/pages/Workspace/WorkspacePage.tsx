@@ -695,7 +695,10 @@ export function WorkspacePage({
                 onChange={(e) => setTitleDraft(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") commitTitle();
-                  if (e.key === "Escape") setTitleEditing(false);
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    setTitleEditing(false);
+                  }
                 }}
                 onBlur={commitTitle}
                 className="min-w-0 flex-1 rounded-lg border border-accent/50 bg-surface-2 px-1.5 py-0.5 text-note text-gray-100 outline-none"
