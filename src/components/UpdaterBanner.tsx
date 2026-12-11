@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect } from "react";
-import { Download, Minus, X, RefreshCw, CheckCircle, AlertCircle } from "lucide-react";
+import { Minus, RefreshCw, CheckCircle, AlertCircle } from "lucide-react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
 import { UpdateBlockerChoice } from "./UpdateBlockerChoice";
 import { UpdateStalledChoice } from "./UpdateStalledChoice";
 import {
@@ -12,12 +14,18 @@ import {
 } from "../stores/updater";
 
 /**
- * Floating update banner — appears top-right when a new version is
- * available. Mounts the global updater poll on first render. Re-checks
- * automatically every 30 min in addition to the manual button in
- * Settings → About.
+ * Mounts the global updater poll on first render and presents install progress.
+ * The available-only instance lives in the session rail and does not poll.
  */
-export function UpdaterBanner() {
+export function UpdateReleaseNotes({ body }: { body: string }) {
+  return (
+    <div tabIndex={0} role="region" aria-label="发版说明" className="prose prose-sm max-h-[min(32vh,14rem)] max-w-none overflow-auto rounded-[var(--r-s)] bg-[var(--panel)] p-2 [overflow-wrap:anywhere] [--tw-prose-body:var(--ink2)] [--tw-prose-headings:var(--ink)] [--tw-prose-bold:var(--ink)] [--tw-prose-bullets:var(--muted)] [--tw-prose-links:var(--acc)] [--tw-prose-code:var(--ink)]">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img", "a"]} unwrapDisallowed>{body}</ReactMarkdown>
+    </div>
+  );
+}
+
+export function UpdaterBanner({ availableOnly = false }: { availableOnly?: boolean }) {
   const phase = useUpdaterStore((s) => s.phase);
   const dismissedVersion = useUpdaterStore((s) => s.dismissedVersion);
   const initialize = useUpdaterStore((s) => s.initialize);
@@ -28,13 +36,31 @@ export function UpdaterBanner() {
   const waitingSince = useUpdaterStore((s) => s.waitingSince);
   const forceRequested = useUpdaterStore((s) => s.forceRequested);
 
-  useEffect(() => { void initialize(); }, [initialize]);
+  useEffect(() => { if (!availableOnly) void initialize(); }, [availableOnly, initialize]);
+
+  if (availableOnly) {
+    if (phase.kind !== "available" || phase.update.version === dismissedVersion) return null;
+    return (
+      <details key={phase.update.version} className="mx-1.5 my-1.5 min-w-0 shrink-0 rounded-[var(--r-s)] border border-[var(--line)] bg-[var(--side)] text-[var(--ink)]">
+        <summary className="cursor-pointer truncate rounded-[var(--r-s)] px-2 py-1.5 text-caption font-medium hover:bg-[var(--hover)] focus-visible:outline focus-visible:outline-[var(--acc)]">
+          {`有可用更新：v${phase.update.version}`}
+        </summary>
+        <div className="border-t border-[var(--line)] p-2">
+          {phase.update.body && <UpdateReleaseNotes body={phase.update.body} />}
+          <div className="flex flex-wrap items-center justify-end gap-1 text-caption">
+            <button type="button" onClick={dismiss} className="rounded-[var(--r-s)] px-2 py-1 hover:bg-[var(--hover)]">稍后</button>
+            <button type="button" onClick={() => void install()} className="rounded-[var(--r-s)] px-2 py-1 font-medium text-[var(--acc)] hover:bg-[var(--acc-50)]">立即安装</button>
+          </div>
+        </div>
+      </details>
+    );
+  }
+
 
   // Banner is visible only during user-actionable phases. "checking" /
   // "up_to_date" / "idle" / "error" stay in the header pill instead so the
   // banner doesn't flicker every poll cycle.
   const visible =
-    (phase.kind === "available" && phase.update.version !== dismissedVersion) ||
     phase.kind === "downloading" ||
     phase.kind === "waiting_for_safe_restart" ||
     phase.kind === "installing" ||
@@ -68,45 +94,6 @@ export function UpdaterBanner() {
 
   return (
     <div className="fixed top-3 right-3 z-50 w-80 rounded-lg border border-accent/40 bg-surface-2 shadow-2xl overflow-hidden">
-      {phase.kind === "available" && (
-        <>
-          <div className="flex items-start gap-2 p-3">
-            <Download size={14} className="text-accent shrink-0 mt-0.5" />
-            <div className="flex-1 min-w-0">
-              <div className="text-label font-medium text-gray-200">
-                有可用更新：v{phase.update.version}
-              </div>
-              {phase.update.body && (
-                <div className="mt-1 text-caption text-gray-500 line-clamp-3 whitespace-pre-wrap">
-                  {phase.update.body}
-                </div>
-              )}
-            </div>
-            <button
-              onClick={dismiss}
-              className="p-0.5 text-gray-600 hover:text-gray-300 transition-colors"
-              title="忽略此版本"
-            >
-              <X size={14} />
-            </button>
-          </div>
-          <div className="flex border-t border-border">
-            <button
-              onClick={dismiss}
-              className="flex-1 py-1.5 text-caption text-gray-500 hover:bg-surface-3 transition-colors"
-            >
-              稍后
-            </button>
-            <button
-              onClick={() => void install()}
-              className="flex-1 py-1.5 text-caption text-accent font-medium hover:bg-accent/10 transition-colors border-l border-border"
-            >
-              立即安装
-            </button>
-          </div>
-        </>
-      )}
-
       {phase.kind === "downloading" && (
         <div className="p-3 space-y-2">
           <div className="flex items-center gap-2 text-label text-gray-300">

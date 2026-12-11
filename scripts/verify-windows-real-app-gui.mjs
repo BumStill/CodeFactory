@@ -184,6 +184,28 @@ async function runAcceptance() {
       await waitFor(session, `return !!document.querySelector('button[aria-label="发送"]:disabled')`, "composer stopped and cleared");
     }
     results.push({ case: "ui-r1-r2-composer-light-dark-idle-running", status: "pass" });
+    const url = await execute(session, "return location.href");
+    for (const theme of ["light", "dark"]) {
+      await command("POST", `/session/${session}/url`, { url: `${url.split("?")[0]}?ui5&theme=${theme}` });
+      await waitFor(session, `return !!document.querySelector('#workspace-session-sidebar > details > summary')`, "UI-5 sidebar update row");
+      const layout = await execute(session, `
+        const sidebar = document.querySelector('#workspace-session-sidebar');
+        const notice = sidebar.lastElementChild;
+        const bounds = notice.getBoundingClientRect();
+        const header = document.querySelector('header[aria-label="会话工具栏"]').getBoundingClientRect();
+        return { collapsed: !notice.open, oneRow: bounds.height <= 36,
+          belowHeader: bounds.top >= header.bottom,
+          atBottom: sidebar.getBoundingClientRect().bottom - bounds.bottom < 12 };
+      `);
+      assert.deepEqual(layout, { collapsed: true, oneRow: true, belowHeader: true, atBottom: true });
+      await screenshot(session, `ui-r7-r8-${theme}-row`);
+      await execute(session, `document.querySelector('#workspace-session-sidebar > details > summary').click()`);
+      await waitFor(session, `return document.querySelector('#workspace-session-sidebar details[open] h3')?.textContent === '修复启动崩溃' && document.querySelector('#workspace-session-sidebar details[open] li strong')?.textContent === '更稳定'`, "UI-5 formatted release notes");
+      await screenshot(session, `ui-r7-r8-${theme}-notes`);
+      await execute(session, `Array.from(document.querySelectorAll('#workspace-session-sidebar details[open] button')).find(b => b.textContent === '稍后').click()`);
+      await waitFor(session, `return !document.querySelector('#workspace-session-sidebar > details')`, "UI-5 dismissed notice");
+    }
+    results.push({ case: "ui-r7-r8-sidebar-update-light-dark", status: "pass" });
     return results;
   } catch (error) {
     await screenshot(session, `failure-${error instanceof DriverFailure ? "driver" : "assertion"}`).catch(() => {});
