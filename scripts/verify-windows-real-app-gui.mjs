@@ -61,6 +61,69 @@ async function screenshot(session, name) {
   return file;
 }
 
+// Runs in the rendered browser, not against declared CSS or screenshot pixels.
+function inspectUpdateContrast(surface) {
+  const root = document.querySelector('#workspace-session-sidebar > details');
+  const notes = root.querySelector('[aria-label="发版说明"]');
+  const token = name => {
+    const probe = document.createElement('span');
+    probe.style.backgroundColor = `var(--${name})`;
+    root.append(probe);
+    const color = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    return color;
+  };
+  const rgb = css => {
+    const m = css.match(/^rgba?\((\d+), (\d+), (\d+)(?:, ([\d.]+))?\)$/);
+    if (!m) throw new Error(`Unsupported computed color: ${css}`);
+    return [...m.slice(1, 4).map(Number), Number(m[4] ?? 1)];
+  };
+  const over = (f, b) => {
+    const a = f[3] + b[3] * (1 - f[3]);
+    return a ? [...f.slice(0, 3).map((v, i) => (v * f[3] + b[i] * b[3] * (1 - f[3])) / a), a] : [0, 0, 0, 0];
+  };
+  const luminance = color => color.slice(0, 3).map(v => v / 255)
+    .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
+    .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const expected = surface === 'row' ? [[root, 'side']] : [[root, 'side'], [notes, 'panel']];
+  if (surface === 'open') expected.push([root.querySelector('summary'), 'sel']);
+  if (surface === 'hover') expected.push([root.querySelector('summary'), 'hover']);
+  if (surface.startsWith('hover-action-')) expected.push([root.querySelectorAll('button')[Number(surface.at(-1))], 'hover']);
+  const surfaces = expected.map(([el, name]) => ({ token: name, expected: token(name), actual: getComputedStyle(el).backgroundColor }));
+  const text = [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    if (!node.textContent.trim()) continue;
+    const el = node.parentElement;
+    if (!root.open && !el.closest('summary')) continue;
+    const chain = [];
+    for (let p = el; p; p = p.parentElement) chain.unshift(getComputedStyle(p));
+    const background = chain.reduce((base, style) => {
+      if (style.opacity !== '1' || style.backgroundImage !== 'none') throw new Error('Cannot measure layered update text');
+      return over(rgb(style.backgroundColor), base);
+    }, [0, 0, 0, 0]);
+    if (background[3] !== 1) throw new Error('Update text has no opaque background');
+    const fg = luminance(over(rgb(getComputedStyle(el).color), background));
+    const bg = luminance(background);
+    text.push({ text: node.textContent.trim(), ratio: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) });
+  }
+  return { surfaces, text };
+}
+
+async function checkUpdateContrast(session, theme, state) {
+  const { surfaces, text } = await execute(session, `return (${inspectUpdateContrast})(arguments[0])`, [state]);
+  assert(text.length >= (state === 'row' ? 1 : 5), `${theme}/${state}: missing text`);
+  for (const { token, expected, actual } of surfaces) assert.equal(actual, expected, `${theme}/${state}: expected --${token}`);
+  for (const sample of text) assert(sample.ratio >= 4.5, `${theme}/${state}: ${sample.text} has ${sample.ratio.toFixed(2)}:1 contrast`);
+  return { theme, state, minimum: Math.min(...text.map(sample => sample.ratio)), text };
+}
+
+async function hoverElement(session, selector) {
+  const origin = await command('POST', `/session/${session}/element`, { using: 'css selector', value: selector });
+  await command('POST', `/session/${session}/actions`, { actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', duration: 0, origin, x: 0, y: 0 }] }] });
+}
+
 async function runAcceptance() {
   const created = await command("POST", "/session", {
     capabilities: { alwaysMatch: { browserName: "wry", "tauri:options": { application, webviewOptions: { userDataFolder: webviewUserDataFolder } } } },
@@ -202,6 +265,37 @@ async function runAcceptance() {
       await execute(session, `document.querySelector('[data-testid="ui4-wait"]').click();`);
     }
     results.push({ case: "ui-r5-r6-r8-process-and-status-light-dark", status: "pass" });
+    const contrast = [];
+    const url = await execute(session, "return location.href");
+    for (const theme of ["light", "dark"]) {
+      await command("POST", `/session/${session}/url`, { url: `${url.split("?")[0]}?ui5&theme=${theme}` });
+      await waitFor(session, `return !!document.querySelector('#workspace-session-sidebar > details > summary')`, "UI-5 sidebar update row");
+      const layout = await execute(session, `
+        const sidebar = document.querySelector('#workspace-session-sidebar');
+        const notice = sidebar.lastElementChild;
+        const bounds = notice.getBoundingClientRect();
+        const header = document.querySelector('header[aria-label="会话工具栏"]').getBoundingClientRect();
+        return { collapsed: !notice.open, oneRow: bounds.height <= 36,
+          belowHeader: bounds.top >= header.bottom,
+          atBottom: sidebar.getBoundingClientRect().bottom - bounds.bottom < 12 };
+      `);
+      assert.deepEqual(layout, { collapsed: true, oneRow: true, belowHeader: true, atBottom: true });
+      await hoverElement(session, 'header[aria-label="会话工具栏"]');
+      contrast.push(await checkUpdateContrast(session, theme, 'row'));
+      await screenshot(session, `ui-r7-r8-${theme}-row`);
+      await execute(session, `document.querySelector('#workspace-session-sidebar > details > summary').click()`);
+      await waitFor(session, `return document.querySelector('#workspace-session-sidebar details[open] h3')?.textContent === '修复启动崩溃' && document.querySelector('#workspace-session-sidebar details[open] li strong')?.textContent === '更稳定'`, "UI-5 formatted release notes");
+      contrast.push(await checkUpdateContrast(session, theme, 'open'));
+      await screenshot(session, `ui-r7-r8-${theme}-notes`);
+      for (const [selector, state] of [['summary', 'hover'], ['button:first-child', 'hover-action-0'], ['button:last-child', 'hover-action-1']]) {
+        await hoverElement(session, `#workspace-session-sidebar > details ${selector}`);
+        contrast.push(await checkUpdateContrast(session, theme, state));
+        await screenshot(session, `ui-r7-r8-${theme}-${state}`);
+      }
+      await execute(session, `Array.from(document.querySelectorAll('#workspace-session-sidebar details[open] button')).find(b => b.textContent === '稍后').click()`);
+      await waitFor(session, `return !document.querySelector('#workspace-session-sidebar > details')`, "UI-5 dismissed notice");
+    }
+    results.push({ case: "ui-r7-r8-sidebar-update-light-dark", status: "pass", contrast });
     return results;
   } catch (error) {
     await screenshot(session, `failure-${error instanceof DriverFailure ? "driver" : "assertion"}`).catch(() => {});

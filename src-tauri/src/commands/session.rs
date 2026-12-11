@@ -583,6 +583,7 @@ pub async fn update_session_model_config(
     drop(settings);
 
     let pool = state.db.read().await;
+    let mut tx = crate::storage::db::begin_write(&pool).await?;
     sqlx::query(
         "UPDATE sessions
          SET endpoint_id = ?, model_id = ?, model_policy = ?, updated_at = ?
@@ -593,8 +594,15 @@ pub async fn update_session_model_config(
     .bind(&policy)
     .bind(Utc::now().timestamp_millis())
     .bind(&session_id)
-    .execute(&*pool)
+    .execute(&mut *tx)
     .await?;
+    sqlx::query("INSERT INTO messages (id,session_id,role,content,completion_state,created_at) VALUES (?,?,'system',?,'turn_notice',?)")
+        .bind(format!("manual-model-switch:{}", uuid::Uuid::new_v4()))
+        .bind(&session_id)
+        .bind(format!("用户手动选择模型：{endpoint_id} / {model_id}"))
+        .bind(Utc::now().timestamp_millis())
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(
         sqlx::query_as::<_, Session>("SELECT * FROM sessions WHERE id = ?")
             .bind(&session_id)

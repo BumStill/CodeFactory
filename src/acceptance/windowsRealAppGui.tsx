@@ -8,6 +8,28 @@ import { MessageList } from "../components/MessageList";
 import { ModelPicker } from "../components/ModelPicker";
 import { PermissionModePicker } from "../components/PermissionModePicker";
 import { freshRuntime, useChatStore } from "../stores/chat";
+import { WorkspacePage } from "../pages/Workspace/WorkspacePage";
+import { useUpdaterStore } from "../stores/updater";
+import type { Update } from "@tauri-apps/plugin-updater";
+
+function UpdateNoticeFixture() {
+  return <WorkspacePage sessionId="ui5-fixture" onNewConversation={() => {}} onOpenSettings={() => {}} onOpenSession={() => {}} />;
+}
+
+function showUpdateNoticeFixture() {
+  useChatStore.setState({ loadSessions: async () => [] });
+  useUpdaterStore.setState({
+    phase: {
+      kind: "available",
+      checkedAt: Date.now(),
+      update: { version: "99.5.0", body: "### 修复启动崩溃\n\n- **更稳定**\n- 恢复上一次会话\n\n> 保留本地记录\n\n```text\nupdate-ready\n```" } as Update,
+    },
+    dismissedVersion: null,
+    dismiss: () => useUpdaterStore.setState({ dismissedVersion: "99.5.0" }),
+    install: async () => { throw new Error("The UI-5 fixture must not install updates"); },
+  });
+  createRoot(document.getElementById("root")!).render(<UpdateNoticeFixture />);
+}
 
 useChatStore.setState((state) => ({ runtime: { ...state.runtime, "m296-session": { ...freshRuntime(), contextUsage: { used: 42000, limit: 100000, maxLimit: 100000 } } } }));
 
@@ -84,4 +106,10 @@ function Acceptance() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<Acceptance />);
+const params = new URLSearchParams(location.search);
+if (params.has("ui5")) {
+  document.documentElement.dataset.theme = params.get("theme") === "dark" ? "dark" : "light";
+  showUpdateNoticeFixture();
+} else {
+  createRoot(document.getElementById("root")!).render(<Acceptance />);
+}
