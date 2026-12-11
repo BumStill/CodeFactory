@@ -812,8 +812,8 @@ mod settle_tests {
             sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES (?,'synthetic','/synthetic','model',1,1,'thin')")
                 .bind(id).execute(&db).await.unwrap();
             save(&db, id, &ThinState { state, ..ThinState::running() }).await.unwrap();
-            sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES (?,?,'fixture','user_requested',9999999999,'pending',1)")
-                .bind(id).bind(id).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,attempts,updated_at) VALUES (?,'用量上限',9999999999000,1,1)")
+                .bind(id).execute(&db).await.unwrap();
         }
         for id in ["running", "wait", "user"] {
             store.request_chat_session_cancel(id).await.unwrap();
@@ -821,9 +821,9 @@ mod settle_tests {
             let ended = load(&db, id).await.unwrap().unwrap();
             assert_eq!(ended.state, SessionState::Ended);
             assert_eq!(ended.reason.as_deref(), Some("cancelled：用户已停止会话"));
-            assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, id).await, 0, "{id}");
+            assert!(super::super::usage_windows::model_wait::load(&db, id).await.unwrap().is_none(), "{id}");
             if id == "running" {
-                assert_eq!(crate::agent::retired_schedule_fixture::pending_count(&db, "wait").await, 1);
+                assert!(super::super::usage_windows::model_wait::load(&db, "wait").await.unwrap().is_some());
             }
         }
         db.close().await;

@@ -3680,17 +3680,13 @@ impl ObjectiveStore {
                consecutive_failures=0,updated_at=excluded.updated_at",
         ).bind(now).bind(session_id).execute(&mut *tx).await?;
         }
-        // Cancel outstanding work before releasing the same durable stop fence.
-        // Some lightweight/legacy databases predate these optional tables.
-        for (table, statement) in [
-            ("wakeup_schedules", "UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending'"),
-            ("model_availability_waits", "DELETE FROM model_availability_waits WHERE session_id=?"),
-        ] {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)")
-                .bind(table).fetch_one(&mut *tx).await?;
-            if exists {
-                sqlx::query(statement).bind(session_id).execute(&mut *tx).await?;
-            }
+        // Cancel the supported model wait in the stop transaction. Legacy
+        // conversation schedules are retired (M326) and are not read at runtime.
+        let model_waits_exist: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_availability_waits')")
+            .fetch_one(&mut *tx).await?;
+        if model_waits_exist {
+            sqlx::query("DELETE FROM model_availability_waits WHERE session_id=?")
+                .bind(session_id).execute(&mut *tx).await?;
         }
         let approvals_exist: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_intents')")
             .fetch_one(&mut *tx).await?;
