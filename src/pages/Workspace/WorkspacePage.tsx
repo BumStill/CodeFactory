@@ -670,7 +670,7 @@ export function WorkspacePage({
     <div className="h-full flex flex-col bg-surface-0">
 
       {/* ── Header ────────────────────────────────────────────────────────── */}
-      <header aria-label="会话工具栏" className="flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-border/80 bg-surface-1/95 px-3 py-1.5">
+      <header aria-label="会话工具栏" className="ui3-toolbar flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-border/80 bg-surface-1/95 px-3 py-1.5">
         {!sidebarVisible && (
           <button
             type="button"
@@ -738,7 +738,7 @@ export function WorkspacePage({
               </span>
             )}
             {projectName && (
-              <span className="max-w-[40%] truncate rounded-lg border border-border bg-surface-2 px-2 py-0.5 text-caption font-normal text-gray-400">
+              <span className="ui3-project-chip max-w-[40%] truncate rounded-lg border border-border bg-surface-2 px-2 py-0.5 text-caption font-normal text-gray-400">
                 {projectName}
               </span>
             )}
@@ -841,7 +841,7 @@ export function WorkspacePage({
           <summary role="button" aria-label="更多会话操作" className="flex h-11 w-11 cursor-pointer list-none items-center justify-center rounded-lg text-gray-500 hover:bg-surface-3 hover:text-gray-200 lg:h-9 lg:w-9">
             <Ellipsis size={16} aria-hidden="true" />
           </summary>
-          <div className="absolute right-0 top-full z-50 mt-1 w-[min(22rem,calc(100vw-1.5rem))] rounded-lg border border-border bg-surface-1 p-2 text-note text-gray-200 shadow-lg">
+          <div className="ui3-workspace-info absolute right-0 top-full z-50 mt-1 w-[min(22rem,calc(100vw-1.5rem))] rounded-lg border border-border bg-surface-1 p-2 text-note text-gray-200 shadow-lg">
             <button type="button" aria-expanded={workspaceInfoOpen} onClick={() => setWorkspaceInfoOpen((open) => !open)} className="w-full rounded px-2 py-2 text-left hover:bg-surface-3">工作区信息</button>
             {workspaceInfoOpen && <dl className="space-y-2 px-2 py-1 text-caption">
                 {sourceCwd && <><dt>项目目录</dt><dd className="break-all font-mono">{sourceCwd}</dd></>}

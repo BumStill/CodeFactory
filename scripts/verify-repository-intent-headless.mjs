@@ -181,6 +181,70 @@ async function assertWorkspace(page, tag) {
   await page.screenshot({ path: path.join(artifactDir, `${tag}.png`), fullPage: true });
 }
 
+// Audit actual rendered text, compositing translucent CSS backgrounds and colors.
+async function assertUi3Contrast(page, selector, label) {
+  const result = await page.locator(selector).evaluate((root) => {
+    const parse = (css) => {
+      const parts = css.match(/^rgba?\(([^)]+)\)$/)?.[1].split(",").map(Number);
+      if (!parts || parts.some((part) => !Number.isFinite(part))) throw new Error(`Unsupported color: ${css}`);
+      return [parts[0], parts[1], parts[2], parts[3] ?? 1];
+    };
+    const over = (top, bottom) => top.slice(0, 3).map((channel, i) => channel * top[3] + bottom[i] * (1 - top[3]));
+    const luminance = (rgb) => rgb.reduce((sum, channel, i) => {
+      const c = channel / 255;
+      return sum + [0.2126, 0.7152, 0.0722][i] * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+    }, 0);
+    const failures = [];
+    let checked = 0;
+    for (const element of [root, ...root.querySelectorAll("*")]) {
+      const inputText = element.matches("input:not([type]), input[type=text], textarea");
+      const text = inputText ? element.value || element.placeholder : [...element.childNodes]
+        .filter((node) => node.nodeType === Node.TEXT_NODE).map((node) => node.textContent).join("").trim();
+      if (!text || !element.checkVisibility({ checkVisibilityCSS: true, checkOpacity: true })) continue;
+      const layers = [];
+      for (let parent = element; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.backgroundImage !== "none") throw new Error(`Unsupported background for ${text}`);
+        layers.unshift({ bg: parse(style.backgroundColor), opacity: Number(style.opacity) });
+        if (layers[0].bg[3] === 1 && layers[0].opacity === 1) break;
+      }
+      const fg = parse(getComputedStyle(element, inputText && !element.value ? "::placeholder" : null).color);
+      let background = [255, 255, 255];
+      const groupBackgrounds = layers.map(({ bg, opacity }) => {
+        const under = background;
+        const surface = over(bg, under);
+        background = over([...surface, opacity], under);
+        return { surface, under, opacity };
+      });
+      let foreground = over(fg, groupBackgrounds.at(-1).surface);
+      for (const { opacity, under } of groupBackgrounds.reverse()) foreground = over([...foreground, opacity], under);
+      const a = luminance(foreground);
+      const b = luminance(background);
+      const ratio = (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+      checked++;
+      if (ratio < 4.5) failures.push(`${text.slice(0, 90)}: ${ratio.toFixed(2)}:1`);
+    }
+    return { checked, failures };
+  });
+  assert(result.checked > 0 && result.failures.length === 0,
+    `${label}: ${result.checked} text elements checked; ${result.failures.join("; ")}`);
+  console.log(`UI-3 ${label}: ${result.checked} text elements at or above 4.5:1`);
+}
+
+async function assertUi3Surface(locator, token) {
+  await locator.evaluate((element, token) => {
+    const probe = document.createElement("span");
+    probe.style.backgroundColor = `var(${token})`;
+    element.append(probe);
+    const expected = getComputedStyle(probe).backgroundColor;
+    probe.remove();
+    const actual = getComputedStyle(element).backgroundColor;
+    if (actual !== expected || expected === "rgba(0, 0, 0, 0)") {
+      throw new Error(`${token}: expected ${expected}, got ${actual}`);
+    }
+  }, token);
+}
+
 async function run() {
   await rm(artifactDir, { recursive: true, force: true });
   await mkdir(artifactDir, { recursive: true });
@@ -206,13 +270,46 @@ async function run() {
     await localGitDrawer.waitFor();
     await page.getByTestId("git-changes-file-list").getByRole("button", { name: "查看 src/example.ts 差异" }).click();
     await page.getByText("export const sample = 2;", { exact: true }).waitFor();
+    const toolbar = page.getByRole("banner", { name: "会话工具栏" });
+    const changes = '[data-pane-kind="git"]';
+    const delivery = '[data-pane-kind="delivery"]';
     for (const theme of ["light", "dark"]) {
       await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
+      await page.mouse.move(0, 0);
+      await assertUi3Surface(toolbar.locator(".ui3-project-chip"), "--side");
+      await assertUi3Surface(page.locator(changes), "--panel");
+      const selectedRow = page.getByRole("button", { name: "查看 src/example.ts 差异" });
+      await assertUi3Surface(selectedRow.locator(".."), "--sel");
+      await assertUi3Surface(page.getByRole("combobox", { name: "切换本地分支" }), "--side");
+      await assertUi3Contrast(page, '[aria-label="会话工具栏"]', `${theme} header`);
+      await assertUi3Contrast(page, changes, `${theme} changes`);
       await page.screenshot({ path: path.join(artifactDir, `ui3-${theme}-changes.png`), fullPage: true });
+      const workInfo = toolbar.getByRole("button", { name: "更多会话操作" });
+      await workInfo.click();
+      await toolbar.getByRole("button", { name: "工作区信息" }).click();
+      await toolbar.getByText("codex/repo-owned-specs", { exact: true }).waitFor();
+      await assertUi3Surface(toolbar.locator(".ui3-workspace-info"), "--panel");
+      await assertUi3Contrast(page, '.ui3-workspace-info', `${theme} workspace info`);
+      await page.screenshot({ path: path.join(artifactDir, `ui3-${theme}-workspace-info.png`), fullPage: true });
+      await page.keyboard.press("Escape");
+      await toolbar.getByText("repository-owned-intent", { exact: true }).dblclick();
+      const titleInput = toolbar.getByRole("textbox");
+      await assertUi3Surface(titleInput, "--side");
+      await assertUi3Contrast(page, '[aria-label="会话工具栏"]', `${theme} rename input`);
+      await titleInput.press("Escape");
+      const checks = page.getByRole("button", { name: "检查", exact: true });
+      await checks.hover();
+      await assertUi3Surface(checks, "--hover");
+      await assertUi3Contrast(page, changes, `${theme} changes (hover)`);
+      await checks.click();
+      await page.locator(delivery).getByText("3373a69", { exact: true }).waitFor();
+      await assertUi3Surface(page.locator(delivery), "--panel");
+      await assertUi3Contrast(page, delivery, `${theme} checks`);
+      await page.screenshot({ path: path.join(artifactDir, `ui3-${theme}-checks.png`), fullPage: true });
+      await toolbar.getByRole("button", { name: "变更 · 1 个文件" }).click();
+      await selectedRow.click();
+      await page.getByText("export const sample = 2;", { exact: true }).waitFor();
     }
-    await page.getByRole("button", { name: "检查", exact: true }).click();
-    await page.locator('[data-pane-kind="delivery"]').getByText("3373a69", { exact: true }).waitFor();
-    await page.getByRole("banner", { name: "会话工具栏" }).getByRole("button", { name: "变更 · 1 个文件" }).click();
     assert((await page.getByRole("button", { name: /恢复 \d+/ }).count()) === 0, "unchanged checkpoints should not create a recovery action");
     await page.getByTitle("远程仓库（问题与拉取请求）").click();
     await page.getByText("Repository-owned specification", { exact: true }).click();

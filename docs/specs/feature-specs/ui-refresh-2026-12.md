@@ -28,6 +28,12 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 - Don't change backend behaviour. No new user settings.
 - Real-app acceptance is required (AGENTS.md "UX 行为变更必须实地验证"): list the concrete scenarios walked in the PR.
 
+## Additional acceptance — all UI refresh tasks
+
+- 亮色与暗色截图中，本任务修改的所有文字与实际背景的对比度必须 ≥ 4.5:1；在验收脚本中用浏览器计算样式自动断言，不以截图目测替代。
+- 默认面板、输入和侧面、悬停、选中状态使用 `ds.css` 的 `--panel`、`--side`、`--hover`、`--sel`；亮色模式不得出现深灰色块。
+- 进入合并队列前，分别对照 `A-light.png` 和 `B-dark-changes-panel.png` 检查实际截图，并记录比对结果。
+
 ## Implementation Notes — UI-3
 
 - UI-R4：项目标签取原项目目录名；路径、分支及执行工作区状态在「更多会话操作 → 工作区信息」查看。变更数量按文件去重；右侧沿用现有 Git 文件列表、DiffViewer 和交付检查数据。
