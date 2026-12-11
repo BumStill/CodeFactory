@@ -1012,7 +1012,6 @@ async fn restore_m313c_ended_sessions(
           AND NOT EXISTS (SELECT 1 FROM main.chat_run_controls r WHERE r.session_id = current.session_id AND r.status IN ('active', 'cancel_requested'))
           AND NOT EXISTS (SELECT 1 FROM main.queued_dispatch_messages q WHERE q.session_id = current.session_id AND q.status = 'pending')
           AND NOT EXISTS (SELECT 1 FROM main.pending_steer_messages p WHERE p.session_id = current.session_id AND p.status = 'pending')
-          AND NOT EXISTS (SELECT 1 FROM main.wakeup_schedules w WHERE w.session_id = current.session_id AND w.status = 'pending')
           AND NOT EXISTS (SELECT 1 FROM main.background_tasks b WHERE b.session_id = current.session_id AND (b.status = 'running' OR (b.wake_state = 'pending' AND NOT EXISTS (SELECT 1 FROM m313c_before.background_tasks old_task WHERE old_task.id = b.id AND old_task.wake_state = 'pending'))))")
         .execute(&mut *conn)
         .await?
@@ -2379,6 +2378,28 @@ pub fn run_headless_smoke_cli() -> bool {
     }
 }
 
+const DATABASE_UPGRADE_FAILED: &str = "Database upgrade failed. CodeFactory did not start. You can still use your previous version of CodeFactory.";
+
+// The release gate enters the real desktop setup but must never read or write
+// the user's app data. Require a pre-seeded database below the OS temp root.
+fn startup_migration_smoke_dir() -> std::io::Result<Option<std::path::PathBuf>> {
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("--startup-migration-smoke")) {
+        return Ok(None);
+    }
+    let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "expected an isolated temporary database fixture");
+    let requested = std::path::PathBuf::from(args.next().ok_or_else(invalid)?);
+    let dir = std::fs::canonicalize(&requested)?;
+    let temp = std::fs::canonicalize(std::env::temp_dir())?;
+    let db = dir.join("codefactory.db");
+    if args.next().is_some() || dir == temp || !dir.starts_with(&temp)
+        || !std::fs::symlink_metadata(db)?.file_type().is_file()
+    {
+        return Err(invalid());
+    }
+    Ok(Some(requested))
+}
+
 pub fn run() {
     let context = tauri::generate_context!();
     // A dead stdout/stderr pipe must not take the whole process with it; repair
@@ -2410,6 +2431,16 @@ pub fn run() {
             std::process::exit(1);
         }
     }
+    let mut context = context;
+    let smoke_dir = startup_migration_smoke_dir().unwrap_or_else(|error| {
+        eprintln!("Startup migration smoke rejected: {error}");
+        std::process::exit(2);
+    });
+    if smoke_dir.is_some() {
+        // Do not create a WebView or enter normal runtime initialization with a fixture.
+        context.config_mut().app.windows.clear();
+    }
+    let exit_dir = smoke_dir.clone();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -2420,7 +2451,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(
             tauri::plugin::Builder::<tauri::Wry, ()>::new("exit-observer")
-                .on_event(|app, event| match event {
+                .on_event(move |app, event| {
+                    if exit_dir.is_some() {
+                        return;
+                    }
+                    match event {
                     tauri::RunEvent::ExitRequested { code, .. } => {
                         if let Ok(dir) = app.path().app_data_dir() {
                             startup_recovery::record_exit(
@@ -2435,6 +2470,7 @@ pub fn run() {
                         }
                     }
                     _ => {}
+                    }
                 })
                 .build(),
         )
@@ -2447,42 +2483,22 @@ pub fn run() {
         .on_menu_event(|app, event| {
             crate::menu::handle_menu_event(app, event.id().as_ref());
         })
-        .setup(|app| {
+        .setup(move |app| {
             let setup_started = std::time::Instant::now();
-            let data_dir = app.path().app_data_dir().expect("app data dir unavailable");
+            let data_dir = match &smoke_dir {
+                Some(dir) => dir.clone(),
+                None => app.path().app_data_dir()?,
+            };
             std::fs::create_dir_all(&data_dir)?;
             // M267/R3：额度判定逐行落到应用数据目录，事后能直接查“当时按什么
             // 数据判成了什么”，不必再靠复现那一小时的调用。
             crate::agent::quota_cap::shared_quota_ledger()
                 .install_audit_log(data_dir.join("quota-decisions.jsonl"));
             startup_recovery::record(&data_dir, "setup", "started", std::time::Duration::ZERO);
-            crate::window_state::restore_and_track_main_window(app)?;
-
             // Before anything else can panic: a stripped release binary with
             // `panic = "abort"` leaves a crash report that names no symbols and
             // a message on a stderr nobody reads (v1.78.6, 2026-08-10).
             crate::panic_log::install(&data_dir);
-
-            // 原生菜单栏:「会话」菜单。菜单栏是唯一在窗口不活动时依然可靠的
-            // 原生命令通道,也是后台无障碍操作的入口。
-            if let Err(error) = crate::menu::install(app.handle()) {
-                tracing::warn!("session menu unavailable: {error}");
-            }
-
-            // U34: the local-only headless task entry. The menu bar above is the
-            // reliable channel for an unlocked screen; this socket is the one that
-            // still works with the screen locked or the window on another display.
-            // It never re-implements behaviour: every request is forwarded to the
-            // same code path the GUI uses (`src/lib/desktopDispatch.ts`).
-            #[cfg(unix)]
-            match crate::headless_dispatch::bridge::start(app.handle()) {
-                Ok(bridge) => {
-                    app.manage(bridge);
-                }
-                Err(error) => {
-                    tracing::warn!("local task entry unavailable: {}", error.message);
-                }
-            }
 
             // A version change snapshot must finish before connect_startup can
             // begin migrations. The marker is advanced only after startup
@@ -2501,20 +2517,50 @@ pub fn run() {
             }
 
             let db_url = format!("sqlite:{}", db_path.display());
-            let settings = config::settings::load();
-            // CF-WINDOW-R6：把持久化的会话豁免读回内存，重启后依然有效。
-            agent::usage_windows::hydrate_session_overrides();
-
             let db_started = std::time::Instant::now();
             startup_recovery::record(&data_dir, "database", "started", std::time::Duration::ZERO);
-            let pool = tauri::async_runtime::block_on(storage::db::connect_startup(&db_url))?;
+            let pool = match tauri::async_runtime::block_on(storage::db::connect_startup(&db_url)) {
+                Ok(pool) => pool,
+                Err(error) => {
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    tracing::error!(%error, "{DATABASE_UPGRADE_FAILED}");
+                    startup_recovery::record(&data_dir, "database", "failed", db_started.elapsed());
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                    app.dialog().message(DATABASE_UPGRADE_FAILED)
+                        .title("CodeFactory — Database upgrade failed")
+                        .kind(MessageDialogKind::Error)
+                        .show(|_| std::process::exit(1));
+                    return Ok(());
+                }
+            };
             match tauri::async_runtime::block_on(restore_m313c_ended_sessions(&pool, &data_dir)) {
                 Ok(restored) if restored > 0 => tracing::info!(restored, "M313c: restored ended session projections"),
                 Err(error) => tracing::warn!(%error, "M313c: session restore deferred to next startup"),
                 _ => {}
             }
+            tauri::async_runtime::block_on(storage::db::retire_legacy_framework_questions(&pool))?;
             record_successful_backup_version(&data_dir, &app_version)?;
             startup_recovery::record(&data_dir, "database", "completed", db_started.elapsed());
+            if smoke_dir.is_some() {
+                tauri::async_runtime::block_on(pool.close());
+                std::process::exit(0);
+            }
+
+            crate::window_state::restore_and_track_main_window(app)?;
+            if let Err(error) = crate::menu::install(app.handle()) {
+                tracing::warn!("session menu unavailable: {error}");
+            }
+            // U34: publish the local dispatch bridge only after startup migration.
+            #[cfg(unix)]
+            match crate::headless_dispatch::bridge::start(app.handle()) {
+                Ok(bridge) => { app.manage(bridge); }
+                Err(error) => tracing::warn!("local task entry unavailable: {}", error.message),
+            }
+            let settings = config::settings::load();
+            // CF-WINDOW-R6：把持久化的会话豁免读回内存，重启后依然有效。
+            agent::usage_windows::hydrate_session_overrides();
 
             // The ordinary daily snapshot runs only after migrations and schema
             // repair completed. Pruning occurs after any new snapshot is written.
@@ -2600,8 +2646,6 @@ pub fn run() {
             startup_recovery::record(&data_dir, "spend-rebuild", "completed", stage_started.elapsed());
             let spend_settings = delivery_settings.clone();
             tauri::async_runtime::spawn(async move { agent::daily_spend_live::refresh(&spend_settings, true).await; });
-            // Recovery may run long after window readiness. Only publish the
-            // background wake runtime once settlement has closed admission.
             // M191: 启动知识库自动更新（崩溃修复 + 全库对账 + 文件监听 + 定时兜底）。
             // M192 FTS upgrade may scan every chunk. Never run it on the
             // native setup thread; failed transactions remain retryable.
@@ -2669,11 +2713,8 @@ pub fn run() {
                 tracing::info!(count = reconciled_pm_workers, "startup: terminal PM workers settled and their PM sessions were woken");
             }
             crate::agent::background_tasks::start_runtime(app.clone());
-            // 阶段 2 P0/R2: thin sessions are heartbeat-only, so a row left
-            // `running` by a prior process (install restart) has no executor
-            // and no other owner. Resume it now instead of leaving it running
-            // forever; each resume continues the persisted root turn with the
-            // phase-1 R3 "you were interrupted" prompt.
+            // Resume only roots captured from an exited process. A cached
+            // session status or missing in-memory executor is not evidence.
             let resumed_thin_sessions = tauri::async_runtime::block_on(
                 agent::thin_restart::resume_running_without_executor(
                     app.clone(),
@@ -2681,6 +2722,9 @@ pub fn run() {
                     agent::thin_restart::ResumeOrigin::Startup,
                 ),
             );
+            tauri::async_runtime::block_on(agent::thin_restart::resume_running_without_executor(
+                app.clone(), &objective_pool, agent::thin_restart::ResumeOrigin::ModelAvailability,
+            ));
             if resumed_thin_sessions > 0 {
                 tracing::info!(
                     count = resumed_thin_sessions,
@@ -2995,7 +3039,6 @@ pub fn run() {
             commands::session::list_sessions,
             commands::background::list_session_background_activity,
             commands::background::stop_session_background_task,
-            commands::background::cancel_session_wakeup,
             agent::dispatch::dispatch_delivery_receipt,
             commands::session::create_session,
             commands::session::materialize_draft_session,

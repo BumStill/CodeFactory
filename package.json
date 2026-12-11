@@ -1,6 +1,6 @@
 {
   "name": "codefactory",
-  "version": "1.170.0",
+  "version": "1.180.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -66,16 +66,16 @@ pub(crate) async fn dead_process_run_control(db: &SqlitePool, session_id: &str) 
     if !has_table(db, "chat_run_controls").await? {
         return Ok(false);
     }
-    let foreign: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM chat_run_controls
+    let foreign: Vec<String> = sqlx::query_scalar(
+        "SELECT created_process_instance FROM chat_run_controls
          WHERE session_id=? AND status IN ('active','cancel_requested')
            AND created_process_instance<>?",
     )
     .bind(session_id)
     .bind(super::objective::current_process_instance())
-    .fetch_one(db)
+    .fetch_all(db)
     .await?;
-    Ok(foreign > 0)
+    Ok(foreign.iter().any(|owner| super::thin_restart::process_instance_exited(owner)))
 }
 
 /// 无主 live 控制行：会话维度上的排他锁，却没有任何活着的执行者。
@@ -393,21 +393,9 @@ pub async fn collect(
                 "background_tasks",
             )
             .await?,
-            pending_wakeups: count(
-                db,
-                "SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending'",
-                session_id,
-                "wakeup_schedules",
-            )
-            .await?,
-            overdue_wakeups: if has_table(db, "wakeup_schedules").await? {
-                sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules WHERE session_id=? AND status='pending' AND next_at<?")
-                    .bind(session_id).bind(now_ms() / 1000 - 120).fetch_one(db).await?
-            } else { 0 },
-            oldest_wakeup_delay_secs: if has_table(db, "wakeup_schedules").await? {
-                sqlx::query_scalar("SELECT MAX(0,COALESCE(?-MIN(next_at),0)) FROM wakeup_schedules WHERE session_id=? AND status='pending'")
-                    .bind(now_ms() / 1000).bind(session_id).fetch_one(db).await?
-            } else { 0 },
+            pending_wakeups: 0,
+            overdue_wakeups: 0,
+            oldest_wakeup_delay_secs: 0,
             wakeup_retry_count: if has_table(db, "wakeup_alerts").await? {
                 sqlx::query_scalar("SELECT retry_count FROM wakeup_alerts WHERE session_id=?")
                     .bind(session_id).fetch_optional(db).await?.unwrap_or(0)
@@ -499,7 +487,6 @@ pub async fn reset_session_state(db: &SqlitePool, session_id: &str) -> anyhow::R
         || (state.state == SessionState::WaitingWake
             && (state.wake_source.as_deref() == Some("系统周期恢复扫描")
                 || state.waiting_for.as_deref() == Some("系统自动重试/自愈：接续中断回合")))) {
-        super::background_tasks::cancel_session_wakeups(db, session_id).await;
         state = ThinState::ended("已手动重置会话状态：残留运行状态已清理", "本会话记录");
         super::thin_state::save(db, session_id, &state).await?;
     } else {
@@ -669,21 +656,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn m183_diagnostics_expose_overdue_wakes_without_prompt_content() {
-        let db = fixture("diag-overdue").await;
-        super::super::background_tasks::schedule_wakeup_at(&db, super::super::background_tasks::WakeupRequest {
-            session_id: "diag-overdue".into(), root_turn_id: None,
-            prompt: "synthetic-private-reason".into(),
-            source: super::super::background_tasks::TaskSource::AgentDecided,
-            after_sec: Some(60), every_sec: None,
-        }, 1).await.unwrap();
-        let report = collect(&db, "diag-overdue", "test", "test", "test").await.unwrap();
-        let json = serde_json::to_value(report).unwrap();
-        assert_eq!(json["evidence"]["overdue_wakeups"], 1);
-        assert!(json["evidence"]["oldest_wakeup_delay_secs"].as_i64().unwrap() > 120);
-        assert!(!json.to_string().contains("synthetic-private-reason"));
-    }
 
     /// R2：缓存 running 但没有任何执行者证据时，诊断要指出缓存与事实不一致。
     #[tokio::test]
@@ -697,12 +669,12 @@ mod tests {
         let report = collect(&db, "diag", "1.0.0", "windows", "powershell").await.unwrap();
         assert_eq!(report.schema, "codefactory.session_diagnostics.v1");
         assert_eq!(report.thin_session_state.as_ref().unwrap().state, "running");
-        assert_eq!(report.derived_state.state, "waiting_user");
-        assert!(!report.cache_matches_facts);
+        assert_eq!(report.derived_state.state, "running");
+        assert!(report.cache_matches_facts);
         assert_eq!(report.messages.count, 1);
         let json = serde_json::to_string(&report).unwrap();
         assert!(!json.contains("帮我改一下这个函数"), "诊断不得携带消息正文");
-        assert!(json.contains("目前无法自动继续"), "未回应任务应有可见原因");
+        assert!(!json.contains("目前无法自动继续"), "缺少可验证的退出证据时不得误报中断");
         assert_eq!(report.evidence.orphan_run_controls, 1);
         assert_eq!(report.run_controls.len(), 1);
         assert!(!report.run_controls[0].live_in_this_process);
@@ -727,7 +699,9 @@ mod tests {
         assert!(outcome.reset, "无活执行者时必须允许重置：{:?}", outcome.reason);
         assert_eq!(outcome.settled_cancel_intents, 1);
         assert_eq!(outcome.retired_run_controls, 1);
-        assert_eq!(outcome.resulting_state, "waiting_user");
+        // No reply and no verified process exit: resetting transport must not
+        // manufacture a question or settle the pending first message.
+        assert_eq!(outcome.resulting_state, "running");
         assert_eq!(outcome.messages_before, 1);
         assert_eq!(outcome.messages_after, 1, "R9：重置绝不删除消息");
         let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_session_cancel_intents WHERE session_id='stuck'")
@@ -740,11 +714,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, "completed");
-        // 重置后下一条消息不会再被残留状态挡住。
-        assert_eq!(super::super::thin_derive::derive_state(&db, "stuck").await.unwrap().state, SessionState::WaitingUser);
-        let settled = super::super::thin_state::load(&db, "stuck").await.unwrap().unwrap();
-        assert_eq!(settled.state, SessionState::WaitingUser);
-        assert!(settled.wake_source.is_none());
+        assert!(!live_run_control(&db, "stuck").await.unwrap());
+        let derived = super::super::thin_derive::derive_state(&db, "stuck").await.unwrap();
+        assert_eq!(derived.state, SessionState::Running);
+        assert!(derived.question.is_none());
+        let persisted = super::super::thin_state::load(&db, "stuck").await.unwrap().unwrap();
+        assert_eq!(persisted.state, SessionState::Running);
+        assert!(persisted.question.is_none());
+        assert!(persisted.wake_source.is_none());
+    }
+
+    #[tokio::test]
+    async fn m151_reset_ends_an_answered_session_with_stale_running_state() {
+        let db = fixture("answered").await;
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('reply','answered','assistant','已完成',200)")
+            .execute(&db)
+            .await
+            .unwrap();
+        super::super::thin_state::save(&db, "answered", &ThinState::running()).await.unwrap();
+
+        let outcome = reset_session_state(&db, "answered").await.unwrap();
+        assert!(outcome.reset);
+        assert_eq!(outcome.resulting_state, "ended");
+        assert_eq!(outcome.messages_before, 2);
+        assert_eq!(outcome.messages_after, 2);
+        let derived = super::super::thin_derive::derive_state(&db, "answered").await.unwrap();
+        assert_eq!(derived.state, SessionState::Ended);
+        assert!(derived.question.is_none());
     }
 
     /// R3：活着的回合不允许被重置。

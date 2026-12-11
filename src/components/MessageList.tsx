@@ -624,6 +624,8 @@ export function MessageList({
             key={msg.id}
             data-message-row={msg.id}
             data-message-flow={messageFlow}
+            data-message-role={msg.role}
+            data-message-final={msg.role === "assistant" && (msg.completionState == null || msg.completionState === "final") && Boolean(msg.content.trim())}
             className={spacing}
           >
             <MessageRow
@@ -681,8 +683,9 @@ function AuthoritativeTurnStatus({ view }: { view: TurnView }) {
   return (
     <div data-testid="inline-turn-status" data-status-tone={waiting && view.actor === "user" ? "warning" : "progress"} role="status" className="mt-1.5 flex items-start gap-1.5 break-words text-caption text-gray-500">
       <Icon size={14} aria-hidden="true" className={waiting ? "shrink-0" : "shrink-0 animate-spin motion-reduce:animate-none"} />
-      <span>{waiting ? view.on : view.detail}
-        {waiting && <> · {view.actor === "user" ? "审批截止" : "截止"} {new Date(view.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</>}
+      <span>{waiting && view.kind === "model" ? `等模型 · ${view.on}` : waiting ? view.on : view.detail}
+        {waiting && view.kind === "model" && view.until != null && <> · 最早 {new Date(view.until).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 自动尝试继续</>}
+        {waiting && view.kind !== "model" && <> · {view.actor === "user" ? "审批截止" : "截止"} {new Date(view.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</>}
         <span aria-hidden="true" className="tabular-nums"> · 已 {formatElapsedClock(Math.max(0, nowMs - view.started_at))}</span>
       </span>
     </div>
@@ -1345,9 +1348,9 @@ const MessageRow = memo(function MessageRow({
               className="inline-flex items-start gap-1.5 text-caption text-gray-400"
             >
               <span className="select-none">
-                {thin.state === "waiting_user" ? "需要你决定" : thin.state === "waiting_wake" ? "等唤醒" : "正在做"}
+                {thin.state === "waiting_user" ? null : thin.state === "waiting_wake" ? "等唤醒" : "正在做"}
               </span>
-              <span className="break-words text-gray-500">{copy.replace(/^(需要你决定|等唤醒|正在做)[：:]?/, "")}</span>
+              <span className="break-words text-gray-500">{thin.state === "waiting_user" ? copy : copy.replace(/^(等唤醒|正在做)[：:]?/, "")}</span>
             </div>
 
           </div>

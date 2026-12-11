@@ -22,13 +22,25 @@ pub(crate) const RUNNING_WITHOUT_EXECUTOR_GRACE_MS: i64 = 10 * 60 * 1_000;
 pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, process_instance TEXT NOT NULL)")
         .execute(db).await?;
-    sqlx::query("INSERT OR IGNORE INTO thin_restart_interruptions(root_turn_id,session_id,process_instance)
-        SELECT turn.root_turn_id,turn.session_id,control.created_process_instance
-        FROM chat_turn_state turn JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
-        WHERE control.status='active' AND control.created_process_instance<>?
-          AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL")
-        .bind(crate::agent::objective::current_process_instance()).execute(db).await?;
+    let previous = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT turn.root_turn_id,turn.session_id,control.created_process_instance
+         FROM chat_turn_state turn JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
+         WHERE control.status='active' AND control.created_process_instance<>?
+           AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL",
+    ).bind(crate::agent::objective::current_process_instance()).fetch_all(db).await?;
+    for (root, session, owner) in previous {
+        if !process_instance_exited(&owner) { continue; }
+        sqlx::query("INSERT OR IGNORE INTO thin_restart_interruptions(root_turn_id,session_id,process_instance) VALUES (?,?,?)")
+            .bind(root).bind(session).bind(owner).execute(db).await?;
+    }
     Ok(())
+}
+
+pub(crate) fn process_instance_exited(owner: &str) -> bool {
+    let Some((pid, token)) = owner.split_once(':') else { return false; };
+    let Ok(pid) = pid.parse::<u32>() else { return false; };
+    let token = (!token.is_empty() && token != "unknown-process-start").then_some(token);
+    pid != 0 && !crate::storage::db::process_identity_is_live(pid, token)
 }
 
 /// M189：恢复资格必须来自未结束的旧进程回合，而非过期的 running 投影。
@@ -36,6 +48,7 @@ async fn filter_restart_candidates(
     db: &SqlitePool,
     now_ms: i64,
     rows: Vec<String>,
+    exact_root: Option<&str>,
 ) -> sqlx::Result<Vec<String>> {
     let has_intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='permission_intents'")
         .fetch_one(db).await?;
@@ -57,26 +70,28 @@ async fn filter_restart_candidates(
     }
     let full_schema: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='chat_run_controls'")
         .fetch_one(db).await?;
-    if full_schema == 0 { return Ok(rows); }
+    if full_schema == 0 { return Ok(Vec::new()); }
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, process_instance TEXT NOT NULL)").execute(db).await?;
     let mut eligible = Vec::new();
     for session in rows {
-        let open: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM chat_turn_state turn
+        let owners = sqlx::query_scalar::<_, String>(
+            "SELECT CASE WHEN control.status='active' THEN control.created_process_instance ELSE interrupted.process_instance END FROM chat_turn_state turn
              JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
-             WHERE turn.session_id=? AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL
+             LEFT JOIN thin_restart_interruptions interrupted ON interrupted.root_turn_id=turn.root_turn_id
+             WHERE turn.session_id=? AND (? IS NULL OR turn.root_turn_id=?)
+               AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL
                AND ((control.status='active' AND control.created_process_instance<>?)
-                 OR EXISTS (SELECT 1 FROM thin_restart_interruptions interrupted
-                   WHERE interrupted.root_turn_id=turn.root_turn_id))
+                 OR (control.status<>'active' AND interrupted.root_turn_id IS NOT NULL))
                AND NOT EXISTS (SELECT 1 FROM messages answer WHERE answer.session_id=turn.session_id
                  AND answer.role='assistant' AND answer.created_at>=turn.started_at
                  AND TRIM(answer.content)<>''
                  AND (answer.tool_calls IS NULL OR answer.tool_calls='' OR answer.tool_calls='[]')
                  AND NOT EXISTS (SELECT 1 FROM tool_calls invocation WHERE invocation.message_id=answer.id)
                  AND (answer.completion_state IS NULL OR answer.completion_state='' OR answer.completion_state='final'))")
-            .bind(&session).bind(crate::agent::objective::current_process_instance())
-            .fetch_one(db).await?;
-        if open > 0 { eligible.push(session); }
+            .bind(&session).bind(exact_root).bind(exact_root)
+            .bind(crate::agent::objective::current_process_instance())
+            .fetch_all(db).await?;
+        if owners.iter().any(|owner| process_instance_exited(owner)) { eligible.push(session); }
     }
     Ok(eligible)
 }
@@ -90,7 +105,7 @@ pub(crate) async fn claim_restart(
 ) -> sqlx::Result<Option<String>> {
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_claims (claim_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, root_turn_id TEXT NOT NULL, claimed_at INTEGER NOT NULL)")
         .execute(db).await?;
-    if filter_restart_candidates(db, chrono::Utc::now().timestamp_millis(), vec![session.to_string()]).await?.is_empty() {
+    if filter_restart_candidates(db, chrono::Utc::now().timestamp_millis(), vec![session.to_string()], Some(root)).await?.is_empty() {
         return Ok(None);
     }
     sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS thin_restart_claim_root ON thin_restart_claims(root_turn_id)").execute(db).await?;
@@ -105,10 +120,8 @@ pub(crate) async fn claim_restart(
     let written = sqlx::query("INSERT OR IGNORE INTO thin_restart_claims(claim_key,session_id,root_turn_id,claimed_at) VALUES (?,?,?,?)")
         .bind(&key).bind(session).bind(root).bind(chrono::Utc::now().timestamp_millis())
         .execute(db).await?.rows_affected();
-    if written == 1 {
-        sqlx::query("DELETE FROM thin_restart_interruptions WHERE root_turn_id=?")
-            .bind(root).execute(db).await?;
-    }
+    // Keep interruption evidence so startup reconciliation cannot settle the
+    // original root between this claim and durable owner registration.
     Ok((written == 1).then_some(key))
 }
 
@@ -149,7 +162,7 @@ pub(crate) async fn running_without_executor(
             .bind(now_ms.saturating_sub(grace_ms))
             .bind(now_ms.saturating_sub(grace_ms))
             .bind(now_ms.saturating_sub(grace_ms)).fetch_all(db).await?;
-        return filter_restart_candidates(db, now_ms, rows.into_iter().filter(|session| !has_live_executor(session)).collect()).await;
+        return filter_restart_candidates(db, now_ms, rows.into_iter().filter(|session| !has_live_executor(session)).collect(), None).await;
     }
     crate::agent::thin_state::ensure(db).await?;
     let rows: Vec<String> = sqlx::query_scalar(
@@ -164,54 +177,31 @@ pub(crate) async fn running_without_executor(
     filter_restart_candidates(db, now_ms, rows
         .into_iter()
         .filter(|session| !has_live_executor(session))
-        .collect()).await
+        .collect(), None).await
 }
 
-/// 阶段 2 P0/R2：启动扫描。进程刚起来时执行者注册表天然为空，所以任何
-/// `running` 且没有活执行者的 thin 会话都是上一个进程留下的回合，必须立刻续跑——
-/// 不能套用心跳的 10 分钟宽限（v1.91.7 现场是回合开始后 66 秒重启，宽限把它挡掉了）。
+/// Startup considers only captured, unsettled roots whose previous owner exited.
 pub(crate) async fn running_interrupted_by_restart(
     db: &SqlitePool,
     now_ms: i64,
     mut has_live_executor: impl FnMut(&str) -> bool,
 ) -> sqlx::Result<Vec<String>> {
-    crate::agent::thin_state::ensure(db).await?;
-    let has_stop: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='chat_session_cancel_intents'",
-    )
-    .fetch_one(db)
-    .await?;
-    let rows: Vec<String> = if has_stop == 1 {
-        sqlx::query_scalar(
-            "SELECT state.session_id FROM thin_session_state state
-             JOIN sessions session ON session.id=state.session_id
-             WHERE session.delivery_mode='thin'
-               AND state.state='running'
-               AND state.updated_at<=?
-               AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop
-                 WHERE stop.session_id=state.session_id AND stop.status='requested')
-             ORDER BY state.updated_at ASC",
-        )
-        .bind(now_ms)
-        .fetch_all(db)
-        .await?
-    } else {
-        sqlx::query_scalar(
-            "SELECT state.session_id FROM thin_session_state state
-             JOIN sessions session ON session.id=state.session_id
-             WHERE session.delivery_mode='thin'
-               AND state.state='running'
-               AND state.updated_at<=?
-             ORDER BY state.updated_at ASC",
-        )
-        .bind(now_ms)
-        .fetch_all(db)
-        .await?
-    };
+    let captured: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_restart_interruptions')")
+        .fetch_one(db).await?;
+    if !captured { return Ok(Vec::new()); }
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT interruption.session_id FROM thin_restart_interruptions interruption
+         JOIN chat_turn_state turn ON turn.root_turn_id=interruption.root_turn_id AND turn.session_id=interruption.session_id
+         JOIN sessions session ON session.id=interruption.session_id
+         WHERE session.delivery_mode='thin' AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL
+           AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop
+             WHERE stop.session_id=turn.session_id AND (stop.status='requested' OR stop.requested_at>=turn.started_at))
+         ORDER BY interruption.session_id",
+    ).fetch_all(db).await?;
     filter_restart_candidates(db, now_ms, rows
         .into_iter()
         .filter(|session| !has_live_executor(session))
-        .collect()).await
+        .collect(), None).await
 }
 
 /// 阶段 2 P0/R2：中断现场标记。`pending`/`approved` 且没有结果的工具调用在重启后
@@ -298,6 +288,7 @@ pub(crate) async fn reconcile_interrupted_tool_calls_on_startup(
 pub(crate) enum ResumeOrigin {
     Startup,
     Heartbeat,
+    ModelAvailability,
 }
 
 impl ResumeOrigin {
@@ -305,6 +296,7 @@ impl ResumeOrigin {
         match self {
             Self::Startup => "startup",
             Self::Heartbeat => "heartbeat",
+            Self::ModelAvailability => "model-availability",
         }
     }
 
@@ -313,9 +305,19 @@ impl ResumeOrigin {
         self,
         db: &SqlitePool,
         now_ms: i64,
-        has_live_executor: impl FnMut(&str) -> bool,
+        mut has_live_executor: impl FnMut(&str) -> bool,
     ) -> sqlx::Result<Vec<String>> {
         match self {
+            Self::ModelAvailability => {
+                let rows = sqlx::query_scalar::<_, String>(
+                    "SELECT wait.session_id FROM model_availability_waits wait
+                     JOIN thin_session_state thin ON thin.session_id=wait.session_id
+                     WHERE thin.state IN ('running','waiting_wake')
+                       AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop
+                         WHERE stop.session_id=wait.session_id AND stop.status='requested')",
+                ).fetch_all(db).await?;
+                Ok(rows.into_iter().filter(|session| !has_live_executor(session)).collect())
+            }
             Self::Startup => running_interrupted_by_restart(db, now_ms, has_live_executor).await,
             Self::Heartbeat => {
                 running_without_executor(
@@ -382,46 +384,8 @@ pub(crate) async fn resume_running_without_executor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::no_window::NoWindow;
 
-    #[tokio::test]
-    async fn m200_restart_model_wait_is_not_orphaned_and_wakes_once() {
-        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
-        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('m200','synthetic','/synthetic','model',1,1,'thin');
-            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('m200-root','m200','working','active',1,1);
-            INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at) VALUES ('m200-run','m200','m200-root','active','synthetic-prior-process',1,1);")
-            .execute(&db).await.unwrap();
-        crate::agent::thin_state::save(&db, "m200", &crate::agent::thin_state::ThinState::running()).await.unwrap();
-        capture_restart_interruptions(&db).await.unwrap();
-        assert!(claim_restart(&db, "m200", "m200-root").await.unwrap().is_some());
-        let due = chrono::Utc::now().timestamp_millis() + 120_000;
-        let error = crate::agent::failover::ModelUnavailable { resume_at_ms: Some(due), notice: "合成模型等待，系统自动重试/自愈".into() }.encode();
-        crate::agent::thin_state::settle_error(&db, "m200", "m200-root", &error).await.unwrap();
-        // The startup/heartbeat reader must not retire this root while its wake owns it.
-        crate::agent::thin_derive::reconcile_orphan_turns(&db).await.unwrap();
-        let reason: Option<String> = sqlx::query_scalar("SELECT terminal_reason FROM chat_turn_state WHERE root_turn_id='m200-root'").fetch_one(&db).await.unwrap();
-        assert!(reason.is_none(), "a model wait is not an orphan: {reason:?}");
-        let state = crate::agent::thin_state::load(&db, "m200").await.unwrap().unwrap();
-        assert_eq!(state.state, crate::agent::thin_state::SessionState::WaitingWake);
-        let wakes = crate::agent::background_tasks::list_wakeups(&db, "m200").await.unwrap();
-        assert_eq!(wakes.len(), 1);
-        assert_eq!(wakes[0].status, "pending");
-        struct Sink(std::sync::Arc<std::sync::atomic::AtomicUsize>);
-        impl crate::agent::background_tasks::WakeSink for Sink {
-            fn enqueue(&self, session: String, text: String) -> crate::agent::background_tasks::WakeFuture {
-                assert_eq!(session, "m200");
-                assert!(text.contains("系统自动重试/自愈"));
-                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(async { true })
-            }
-        }
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let sink = Sink(calls.clone());
-        let at = (due + 999) / 1000;
-        assert_eq!(crate::agent::background_tasks::drain_due_wakeups_at(&db, &sink, at - 1).await, 0);
-        assert_eq!(crate::agent::background_tasks::drain_due_wakeups_at(&db, &sink, at).await, 1);
-        assert_eq!(crate::agent::background_tasks::drain_due_wakeups_at(&db, &sink, at + 1).await, 0);
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    }
 
     async fn fixture() -> SqlitePool {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
@@ -476,8 +440,9 @@ mod tests {
             assert!(running_without_executor(&db, now, 0, |_| false).await.unwrap().is_empty(), "completed turn must never dispatch another model run");
             assert!(running_interrupted_by_restart(&db, now, |_| false).await.unwrap().is_empty(), "restart must not reopen a final answer");
         }
-        crate::agent::thin_derive::refresh(&db, "m189-final").await.unwrap();
-        assert_eq!(crate::agent::thin_state::load(&db, "m189-final").await.unwrap().unwrap().state, crate::agent::thin_state::SessionState::Ended);
+        let view = crate::agent::thin_derive::refresh(&db, "m189-final").await.unwrap();
+        assert_eq!(view.state, crate::agent::thin_state::SessionState::Ended);
+        assert_eq!(crate::agent::thin_state::load(&db, "m189-final").await.unwrap().unwrap().state, crate::agent::thin_state::SessionState::Running, "a display read must not rewrite the old projection");
         let notices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id='m189-final' AND role='system'").fetch_one(&db).await.unwrap();
         assert_eq!(notices, 0);
     }
@@ -523,6 +488,32 @@ mod tests {
             assert!(claim_restart(&db, "m189-restart", "m189-root").await.unwrap().is_none(), "same process is not a restart");
             db.close().await;
         });
+        // A second app instance while the first owner is alive is not a restart.
+        // Seed a real process identity, then wait for that owner to exit before
+        // exercising the independent recovery process below.
+        #[cfg(unix)]
+        let mut owner = std::process::Command::new("sleep")
+            .no_window()
+            .arg("30")
+            .spawn()
+            .unwrap();
+        #[cfg(windows)]
+        let mut owner = std::process::Command::new("powershell.exe")
+            .no_window()
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 30"])
+            .spawn().unwrap();
+        let pid = owner.id();
+        let identity = format!("{pid}:unknown-process-start");
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            sqlx::query("UPDATE chat_run_controls SET created_process_instance=? WHERE run_instance_id='m189-run'")
+                .bind(&identity).execute(&db).await.unwrap();
+            capture_restart_interruptions(&db).await.unwrap();
+            assert!(claim_restart(&db, "m189-restart", "m189-root").await.unwrap().is_none(), "a different live process is not a restart");
+            db.close().await;
+        });
+        owner.kill().unwrap();
+        owner.wait().unwrap();
         for expected in ["yes", "no", "no"] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "agent::thin_restart::tests::m189_restart_claim_survives_real_process_restart", "--nocapture"])
@@ -545,19 +536,13 @@ mod tests {
         let selected = running_without_executor(&db, now, 0, |session| session == "live-running")
             .await
             .unwrap();
-        // R2: startup and heartbeat both protect newly started turns.
-        assert_eq!(selected, vec!["stale-running".to_string()]);
+        // A stale projection alone cannot prove that a previous process owned a turn.
+        assert!(selected.is_empty());
 
-        // The heartbeat grace keeps a freshly-updated `running` row alone, but a
-        // dead executor past the grace window is still picked up.
-        let heartbeat =
-            running_without_executor(&db, now, RUNNING_WITHOUT_EXECUTOR_GRACE_MS, |_| false)
-                .await
-                .unwrap();
-        assert_eq!(
-            heartbeat,
-            vec!["stale-running".to_string(), "live-running".to_string()]
-        );
+        let heartbeat = running_without_executor(&db, now, RUNNING_WITHOUT_EXECUTOR_GRACE_MS, |_| false)
+            .await
+            .unwrap();
+        assert!(heartbeat.is_empty());
     }
 
     #[tokio::test]
@@ -584,7 +569,7 @@ mod tests {
         state.updated_at = 1;
         crate::agent::thin_state::save(&db, "recent-user", &state).await.unwrap();
         sqlx::raw_sql("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('recent-root','recent-user','running','running',1,1);
-            INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at) VALUES ('recent-run','recent-user','recent-root','active','old-process',1,1);
+            INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at) VALUES ('recent-run','recent-user','recent-root','active','2147483647:unknown-process-start',1,1);
             INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('recent-message','recent-user','user','synthetic new task',9999000);")
             .execute(&db).await.unwrap();
         assert!(running_without_executor(&db, 10_000_000, 0, |_| false).await.unwrap().is_empty());
@@ -599,7 +584,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_running_row_is_never_left_unwatched_once_its_executor_is_gone() {
+    async fn a_running_projection_without_prior_owner_does_not_restart() {
         let db = fixture().await;
         let now = 10_000_000_i64;
         session(
@@ -613,7 +598,7 @@ mod tests {
             running_without_executor(&db, now, RUNNING_WITHOUT_EXECUTOR_GRACE_MS, |_| false)
                 .await
                 .unwrap();
-        assert_eq!(selected, vec!["restart".to_string()]);
+        assert!(selected.is_empty());
     }
 
     async fn turn_fixture(root_turn_id: &str) -> SqlitePool {
@@ -713,18 +698,15 @@ mod tests {
         assert!(!outcome_settles_final(false, false, "partial"));
     }
 
-    /// R2: nothing persisted to continue — the row must ask, never stay running.
+    /// R2: a known interruption without a resumable turn ends without asking.
     #[tokio::test]
-    async fn a_running_row_with_nothing_to_resume_asks_the_user() {
+    async fn a_running_row_with_nothing_to_resume_can_end_without_asking() {
         let db = turn_fixture("turn-orphan").await;
-        let state = crate::agent::thin_state::ask_user(&db, "s1", "要我继续吗？")
+        let state = crate::agent::thin_state::end_with_reason(&db, "s1", "未找到可续跑的回合；原记录已保留")
             .await
             .unwrap();
-        assert_eq!(
-            state.state,
-            crate::agent::thin_state::SessionState::WaitingUser
-        );
-        assert_eq!(state.question.as_deref(), Some("要我继续吗？"));
+        assert_eq!(state.state, crate::agent::thin_state::SessionState::Ended);
+        assert!(state.question.is_none());
         let loaded = crate::agent::thin_state::load(&db, "s1")
             .await
             .unwrap()
@@ -736,13 +718,23 @@ mod tests {
         );
     }
 
+    async fn seed_interruption(db: &SqlitePool, id: &str, at: i64) {
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES (?,?,'running','running',?,?)")
+            .bind(format!("root-{id}")).bind(id).bind(at).bind(at).execute(db).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at) VALUES (?,?,?,'active','2147483647:unknown-process-start',?,?)")
+            .bind(format!("run-{id}")).bind(id).bind(format!("root-{id}")).bind(at).bind(at).execute(db).await.unwrap();
+        capture_restart_interruptions(db).await.unwrap();
+    }
+
     /// 阶段 2 P0/R2：重启时，66 秒前还在跑的回合必须立刻续跑。v1.91.7 现场是
     /// `sleep 60` 中途重启（回合开始后 66 秒），心跳的 10 分钟宽限把它挡在门外。
     #[tokio::test]
     async fn restart_resumes_a_turn_interrupted_a_minute_ago() {
-        let db = fixture().await;
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
         let now = 10_000_000_i64;
-        session(&db, "interrupted", "running", now - 66_000).await;
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('interrupted','fixture','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        assert!(running_interrupted_by_restart(&db, now, |_| false).await.unwrap().is_empty());
+        seed_interruption(&db, "interrupted", now - 66_000).await;
         let selected = running_interrupted_by_restart(&db, now, |_| false)
             .await
             .unwrap();
@@ -758,10 +750,12 @@ mod tests {
     /// 跳过它——它等的是用户，不是执行者。用户已有决定、或审批已过期，才重新成为候选。
     #[tokio::test]
     async fn m281_pending_approval_session_is_not_a_restart_candidate() {
-        let db = fixture().await;
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
         let now = 10_000_000_i64;
-        session(&db, "awaiting", "running", now - 66_000).await;
-        sqlx::raw_sql("CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER);")
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('awaiting','fixture','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
+        seed_interruption(&db, "awaiting", now - 66_000).await;
+        // Use a minimal approval table so this test only exercises the scanner's predicate.
+        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER);")
             .execute(&db).await.unwrap();
         sqlx::query("INSERT INTO permission_intents VALUES ('i1','awaiting','pending',?,1)")
             .bind(now + 120_000).execute(&db).await.unwrap();

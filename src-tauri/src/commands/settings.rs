@@ -103,6 +103,7 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, AppErr
 
 #[tauri::command]
 pub async fn save_settings(
+    app: tauri::AppHandle,
     mut new_settings: Settings,
     state: State<'_, AppState>,
 ) -> Result<Settings, AppError> {
@@ -114,8 +115,21 @@ pub async fn save_settings(
         new_settings.delivery_ceiling_explicit = true;
     }
     settings::persist_git_remote_inline_tokens(&mut new_settings)?;
+    let routing_changed = current.openai_api_daily_cap != new_settings.openai_api_daily_cap
+        || current.endpoint_daily_spend_caps != new_settings.endpoint_daily_spend_caps
+        || current.subscription_quota_caps != new_settings.subscription_quota_caps
+        || serde_json::to_value(&current.endpoints)? != serde_json::to_value(&new_settings.endpoints)?;
     settings::save(&new_settings)?;
     *current = new_settings.clone();
+    drop(current);
+    if routing_changed {
+        let db = state.db.read().await.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::agent::thin_restart::resume_running_without_executor(
+                app, &db, crate::agent::thin_restart::ResumeOrigin::ModelAvailability,
+            ).await;
+        });
+    }
     Ok(new_settings)
 }
 

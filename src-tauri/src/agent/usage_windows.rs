@@ -480,14 +480,6 @@ pub(crate) mod model_wait {
             .bind(session)
             .execute(db)
             .await?;
-        // 唤醒表可能尚未建（只读/全新库），失败不影响等待事实的清除。
-        let _ = sqlx::query(
-            "UPDATE wakeup_schedules SET status='cancelled'
-              WHERE session_id=? AND status='pending' AND id LIKE 'model-availability-%'",
-        )
-        .bind(session)
-        .execute(db)
-        .await;
         Ok(())
     }
 

@@ -159,15 +159,15 @@ async function main() {
       await marker.click();
       const panel = section.getByRole("region", { name: "后台任务详情" });
       await panel.waitFor();
-      for (const needle of ["gh pr checks 742 --watch", "由 agent 启动", "运行中", "pnpm test",
-        "按你的要求", "退出码 0", "盯着 PR #742，合并了告诉我", "每 180 秒",
+      for (const needle of ["pnpm build", "由 agent 启动", "运行中", "pnpm test",
+        "按你的要求", "退出码 0",
         "卡在 npm install 已 6 分钟，无输出"]) {
         assert((await panel.textContent()).includes(needle), `${theme}: panel missing ${needle}`);
       }
-      assert(await section.getByRole("button", { name: /停止后台任务 gh pr checks 742 --watch/ }).isVisible(),
+      assert(await section.getByRole("button", { name: /停止后台任务 pnpm build/ }).isVisible(),
         `${theme}: stop control missing`);
-      assert(await section.getByRole("button", { name: /取消定时唤醒/ }).isVisible(),
-        `${theme}: cancel control missing`);
+      assert(await section.getByRole("button", { name: /取消定时唤醒/ }).count() === 0,
+        `${theme}: retired reminder control is still present`);
       assert(await section.getByRole("button", { name: /停止命令 npm install/ }).isVisible(),
         `${theme}: silent command stop control missing`);
       const box = await panel.boundingBox();

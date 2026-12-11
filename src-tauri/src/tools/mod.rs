@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod bash;
 pub mod background_task;
-pub mod wakeup;
 pub mod browser_session;
 pub mod web_fetch;
 pub mod delegate_tasks;
@@ -198,9 +197,6 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         background_task::list_definition(),
         background_task::output_definition(),
         background_task::stop_definition(),
-        wakeup::schedule_definition(),
-        wakeup::list_definition(),
-        wakeup::cancel_definition(),
         browser_session::definition(),
         web_fetch::definition(),
         pptx::definition(),
@@ -224,6 +220,7 @@ pub fn all_definitions() -> Vec<crate::openrouter::types::ToolDefinition> {
         view_image::definition(),
     ];
     definitions.extend(pm_runtime::definitions());
+    definitions.push(pm_runtime::observation_definition());
     definitions
 }
 
@@ -272,9 +269,6 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "background_task_list" => background_task::execute_list(args, ctx).await,
         "background_task_output" => background_task::execute_output(args, ctx).await,
         "background_task_stop" => background_task::execute_stop(args, ctx).await,
-        "schedule_wakeup" => wakeup::execute_schedule(args, ctx).await,
-        "wakeup_list" => wakeup::execute_list(args, ctx).await,
-        "wakeup_cancel" => wakeup::execute_cancel(args, ctx).await,
         "browser_session" => browser_session::execute(args, ctx).await,
         "web_fetch" => web_fetch::execute(args, ctx).await,
         "view_image" => Ok(view_image::execute(args, ctx).await),
@@ -293,7 +287,7 @@ pub async fn dispatch(name: &str, args: Value, ctx: &ExecCtx) -> Result<ToolOutp
         "read_xlsx" => xlsx::execute_read(args, ctx).await,
         "edit_xlsx" => xlsx::execute_edit(args, ctx).await,
         "delegate_tasks" => delegate_tasks::execute(args, ctx).await,
-        "pm_create_work_item" | "pm_update_work_item" | "pm_start_worker" | "pm_message_worker" | "pm_worker_status" | "pm_stop_worker" => pm_runtime::execute(name, args, ctx).await,
+        "pm_create_work_item" | "pm_update_work_item" | "pm_start_worker" | "pm_message_worker" | "pm_worker_status" | "pm_stop_worker" | "pm_observe" => pm_runtime::execute(name, args, ctx).await,
         "deliver_changes" => delivery::execute(args, ctx).await,
         "dispatch_parallel_tasks" => parallel::execute(args, ctx).await,
         "update_plan" => update_plan::execute(args, ctx).await,

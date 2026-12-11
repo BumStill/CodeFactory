@@ -203,6 +203,17 @@ impl PermissionGateway for DesktopPermissionGateway {
         args: &serde_json::Value,
         bash_command: Option<&str>,
     ) -> PermissionOutcome {
+        use crate::commands::pm_runtime::{is_local_router, router_tool_allowed, ROUTER_DENIAL};
+        if !router_tool_allowed(&tool_call.function.name)
+            && is_local_router(&self.db, &self.session_id).await.unwrap_or(true)
+        {
+            self.record_gate_basis("router.read_only", "deny", bash_command).await;
+            return PermissionOutcome::Deny(PermissionDenial {
+                content: ROUTER_DENIAL.into(),
+                reason: PermissionDenialReason::PolicyDenied,
+                duration_ms: 0,
+            });
+        }
         // M245/R4, M224/R6: a bypass is a policy denial, never an approval.
         // Check before receipt replay, heredoc proof, or owned-remote allows.
         if tool_call.function.name == "bash" {
@@ -234,6 +245,11 @@ impl PermissionGateway for DesktopPermissionGateway {
                 reason: PermissionDenialReason::PolicyDenied,
                 duration_ms: 0,
             });
+        }
+        if matches!(tool_call.function.name.as_str(), "pm_start_worker" | "pm_stop_worker")
+            && is_local_router(&self.db, &self.session_id).await.unwrap_or(false)
+        {
+            return PermissionOutcome::Allow;
         }
         if is_project_pm_ledger_write(&self.db, &self.session_id, &tool_call.function.name).await {
             return PermissionOutcome::Allow;
@@ -1519,7 +1535,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL)")
+        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'project')")
             .execute(&db)
             .await
             .unwrap();
@@ -1557,7 +1573,7 @@ mod tests {
             .unwrap();
         sqlx::raw_sql(
             "CREATE TABLE sessions (
-               id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL
+               id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'project'
              );
              CREATE TABLE objectives (
                id TEXT PRIMARY KEY, revision INTEGER NOT NULL, status TEXT NOT NULL
@@ -1568,7 +1584,7 @@ mod tests {
                resource_generation INTEGER NOT NULL,
                FOREIGN KEY(objective_id) REFERENCES objectives(id) ON DELETE CASCADE
              );
-             INSERT INTO sessions VALUES ('permission-test', 'standard');
+             INSERT INTO sessions (id, permission_mode) VALUES ('permission-test', 'standard');
              INSERT INTO objectives VALUES (
                '5eea633e-59f9-42bc-91f8-0a19a5c49711', 7, 'active'
              );
@@ -3567,13 +3583,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pdh1_router_denies_writes_before_approval_even_in_trusted_mode() {
+        let gateway = test_gateway("trusted").await;
+        sqlx::query("UPDATE sessions SET kind='project_pm'").execute(&gateway.db).await.unwrap();
+        for (name, command) in [("write_file", None), ("bash", Some("mkdir synthetic")), ("deliver_changes", None), ("delegate_tasks", None)] {
+            let args = serde_json::json!({"command": command});
+            let call = ToolCall { id: format!("pdh1-{name}"), r#type: "function".into(), function: FunctionCall { name: name.into(), arguments: args.to_string() } };
+            let outcome = gateway.authorize(&call, &args, command).await;
+            assert!(matches!(outcome, PermissionOutcome::Deny(ref d) if d.content == "要改东西请先立工作项"), "{outcome:?}");
+        }
+        assert!(gateway.pending_permissions.lock().await.is_empty());
+        let args = serde_json::json!({"path": "synthetic.txt"});
+        let read = ToolCall { id: "pdh1-read".into(), r#type: "function".into(), function: FunctionCall { name: "read_file".into(), arguments: args.to_string() } };
+        assert_eq!(gateway.authorize(&read, &args, None).await, PermissionOutcome::Allow);
+    }
+
+    #[tokio::test]
     async fn session_permission_policy_is_read_from_session_row() {
         let db = SqlitePoolOptions::new()
             .max_connections(1)
             .connect("sqlite::memory:")
             .await
             .unwrap();
-        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL)")
+        sqlx::query("CREATE TABLE sessions (id TEXT PRIMARY KEY, permission_mode TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'project')")
             .execute(&db)
             .await
             .unwrap();

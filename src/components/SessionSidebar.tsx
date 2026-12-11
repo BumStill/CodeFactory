@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { useTurnView } from "../lib/turnView";
 //
 // SessionSidebar — the Workspace's left rail: ONE recency-ordered list of
 // conversations, where a directory quietly becomes a collapsible group once
@@ -379,7 +380,11 @@ function SessionRow({
     if (t && t !== session.title) onRename(t);
   };
   const title = session.title || "未命名会话";
-  const statusIndicator = waitingPermission ? (
+  const turn = useTurnView(session.id);
+  const waitingModel = turn?.status === "waiting" && turn.kind === "model";
+  const statusIndicator = waitingModel ? (
+    <span className="shrink-0 text-caption text-status-warning">等模型</span>
+  ) : waitingPermission ? (
     <ShieldQuestion size={14} className="shrink-0 text-status-warning" aria-label="等待批准" />
   ) : running ? (
     <Loader2

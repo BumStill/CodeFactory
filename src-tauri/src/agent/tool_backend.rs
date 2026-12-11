@@ -409,7 +409,7 @@ fn desktop_command_and_kind(tool_name: &str, args: &serde_json::Value) -> (Strin
         // defaults to Mutation until it receives an audited typed classifier.
         "read_file" | "glob" | "grep" | "kb_search" | "kb_get_chunk" | "read_pptx"
         | "skill_list" | "skill_search" | "read_xlsx" | "background_task_list"
-        | "background_task_output" | "wakeup_list" | "web_fetch" | "pm_worker_status" => ToolKind::ReadOnly,
+        | "background_task_output" | "web_fetch" | "pm_worker_status" | "pm_observe" => ToolKind::ReadOnly,
         _ => ToolKind::Mutation,
     };
     (command, kind)
@@ -804,7 +804,7 @@ fn native_requires_mutation_receipt(
             Some("snapshot" | "tabs" | "read" | "find")
         ),
         "read_file" | "glob" | "grep" | "kb_search" | "kb_get_chunk" | "read_pptx"
-        | "skill_list" | "skill_search" | "read_xlsx" => false,
+        | "skill_list" | "skill_search" | "read_xlsx" | "pm_observe" => false,
         // update_plan mutates only CodeFactory's transactional control-plane
         // projection. A rejected schema/plan revision is known not-applied;
         // treating it as an unobservable external effect creates a false
@@ -2668,7 +2668,7 @@ impl ToolBackend for DesktopToolBackend {
         ).bind(session_id).fetch_one(&self.db).await;
         match pending {
             Ok(count) => super::background_tasks::external_wait_completion_hint(&self.db, session_id, count > 0).await,
-            Err(_) => Some("请重新检查交付等待状态，并为仍在进行的等待挂 schedule_wakeup。".into()),
+            Err(_) => Some("未能核验交付状态；请在当前回合重新检查，或报告最后确认的状态。".into()),
         }
     }
 
@@ -2707,6 +2707,14 @@ impl ToolBackend for DesktopToolBackend {
         ctx: &ToolCtx,
     ) -> Result<ToolInvocationResult, ToolError> {
         let mcp_server = self.mcp_manager.find_tool_server(&call.function.name).await;
+        if let Some(session) = ctx.session_id.as_deref() {
+            use crate::commands::pm_runtime::{is_local_router, router_tool_allowed, ROUTER_DENIAL};
+            if (mcp_server.is_some() || !router_tool_allowed(&call.function.name))
+                && is_local_router(&self.db, session).await.unwrap_or(true)
+            {
+                return Err(ToolError { message: ROUTER_DENIAL.into() });
+            }
+        }
         let is_mcp_tool = mcp_server.is_some()
             || self
                 .mcp_tool_names
@@ -3040,7 +3048,8 @@ mod tests {
         sqlx::raw_sql(
             "CREATE TABLE sessions (
                  id TEXT PRIMARY KEY,
-                 cwd TEXT NOT NULL
+                 cwd TEXT NOT NULL,
+                 kind TEXT NOT NULL DEFAULT 'project'
              );
              CREATE TABLE messages (
                  id TEXT PRIMARY KEY,
@@ -3190,7 +3199,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_completion_guard_reads_real_ci_wait_and_requires_own_timer() {
+    async fn desktop_completion_guard_reports_same_turn_ci_wait() {
         let backend = objective_backend(false).await;
         // Synthetic durable forge state; no production database or GitHub writes.
         sqlx::query("CREATE TABLE IF NOT EXISTS delivery_runs (session_id TEXT, status TEXT, stage TEXT)")
@@ -3199,14 +3208,7 @@ mod tests {
         sqlx::query("INSERT INTO delivery_runs (session_id,status,stage) VALUES ('watch-session','waiting','ci')")
             .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("other-session").await.is_none());
-        assert!(backend.external_wait_completion_hint("watch-session").await.unwrap().contains("schedule_wakeup"));
-        crate::agent::background_tasks::schedule_wakeup(&backend.db, crate::agent::background_tasks::WakeupRequest {
-            session_id: "watch-session".into(), root_turn_id: None, prompt: "Check synthetic CI and repair failures".into(),
-            source: crate::agent::background_tasks::TaskSource::AgentDecided, after_sec: Some(180), every_sec: None,
-        }).await.unwrap();
-        assert!(backend.external_wait_completion_hint("watch-session").await.is_none());
-        crate::agent::background_tasks::reclaim_session(&backend.db, "watch-session").await;
-        assert!(backend.external_wait_completion_hint("watch-session").await.is_some());
+        assert!(backend.external_wait_completion_hint("watch-session").await.unwrap().contains("当前回合"));
         sqlx::query("UPDATE delivery_runs SET status='completed' WHERE session_id='watch-session'")
             .execute(&backend.db).await.unwrap();
         assert!(backend.external_wait_completion_hint("watch-session").await.is_none());
@@ -3657,8 +3659,13 @@ mod tests {
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode) VALUES('ordinary-pm1e','ordinary',?,'synthetic-model',?,?,'project','standard')")
             .bind(dir.path().to_str().unwrap()).bind(now).bind(now).execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('pm1e-root',?,'user','create item',?)")
-            .bind(&pm.session_id).bind(now).execute(&db).await.unwrap();
+        let picture = dir.path().join("screenshot.png");
+        image::RgbImage::from_pixel(2, 2, image::Rgb([10_u8, 20, 30])).save(&picture).unwrap();
+        let picture_link = format!("![sample](<file://{}>)", picture.to_string_lossy().replace('\\', "/"));
+        let spec_link = "[spec](<file:///synthetic/spec with spaces.txt>)";
+        let original = format!("create item with attachments\n{picture_link}\n{spec_link}");
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('pm1e-root',?,'user',?,?)")
+            .bind(&pm.session_id).bind(&original).bind(now).execute(&db).await.unwrap();
         sqlx::query("INSERT INTO objectives(id,revision,kind,session_id,root_turn_id,status,decision_type,domain,autonomous_completion,requested_acceptance,requires_user_action,recovery_owner,created_surface,created_at,updated_at) VALUES('pm1e-objective',1,'local_mutation',?,'pm1e-root','active','continue','tool',1,'validated_change',0,'objective-supervisor','test',?,?)")
             .bind(&pm.session_id).bind(now).bind(now).execute(&db).await.unwrap();
         sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,resource_generation,identity_digest,created_at,updated_at) VALUES('pm1e-binding','pm1e-objective','chat','chat_root_turn','pm1e-root',1,'sha256:pm1e',?,?)")
@@ -3671,7 +3678,7 @@ mod tests {
             settings: std::sync::Arc::new(tokio::sync::RwLock::new(crate::config::settings::Settings::default())),
             mcp_tool_names: std::sync::Arc::new(std::sync::RwLock::new(HashSet::new())),
         };
-        let args = serde_json::json!({"client_key":"pm1e-item","title":"Observed item","specification":"Synthetic","priority":10});
+        let args = serde_json::json!({"client_key":"pm1e-item","repo":dir.path(),"title":"Observed item","specification":"Synthetic","priority":10});
         let pm_call = call_with_args("pm1e-pm-call", "pm_create_work_item", &args);
         sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES(?, 'pm1e-root','pm_create_work_item',?,'pending',?)")
             .bind(crate::trajectory::trace_record_id(&pm.session_id, &pm_call.id)).bind(args.to_string()).bind(now).execute(&db).await.unwrap();
@@ -3682,7 +3689,27 @@ mod tests {
         let ledger: (String, Option<String>) = sqlx::query_as("SELECT status,worker_session_id FROM pm_work_items WHERE pm_session_id=? AND client_key='pm1e-item'")
             .bind(&pm.session_id).fetch_one(&db).await.unwrap();
         assert_eq!(ledger.0, "running");
-        assert!(ledger.1.is_some(), "schedule_next must start the worker");
+        let cwd: String = sqlx::query_scalar("SELECT cwd FROM sessions WHERE id=?")
+            .bind(ledger.1.as_deref().unwrap()).fetch_one(&db).await.unwrap();
+        assert_eq!(std::path::Path::new(&cwd).canonicalize().unwrap(), dir.path().canonicalize().unwrap());
+        let first: String = sqlx::query_scalar("SELECT content FROM queued_dispatch_messages WHERE session_id=?")
+            .bind(ledger.1.as_deref().unwrap()).fetch_one(&db).await.unwrap();
+        assert!(first.lines().any(|line| line == picture_link));
+        assert!(first.lines().any(|line| line == spec_link));
+        let image_urls = |content: &str| crate::agent::attachments::extract_openai_parts(content)
+            .into_iter().filter_map(|part| part.image_url.map(|image| image.url)).collect::<Vec<_>>();
+        assert_eq!(image_urls(&original).len(), 1);
+        assert_eq!(image_urls(&first), image_urls(&original));
+        assert!(!first.contains("create item with attachments"));
+
+        let observed = backend.execute(&call("pm_observe"), &serde_json::json!({"subject":"ledger"}), &pm_ctx).await.unwrap();
+        assert!(!observed.is_error, "{}", observed.content);
+        let snapshot: serde_json::Value = serde_json::from_str(&observed.content).unwrap();
+        assert_eq!(snapshot["pm"]["sessionId"], pm.session_id);
+        assert_eq!(snapshot["items"][0]["workerSessionId"], ledger.1.as_deref().unwrap());
+        let rejected = backend.execute(&call("write_file"), &serde_json::json!({"path":"router-must-not-write.txt","content":"synthetic"}), &pm_ctx).await.unwrap_err();
+        assert_eq!(rejected.message, "要改东西请先立工作项");
+        assert!(!dir.path().join("router-must-not-write.txt").exists());
 
         let ordinary_ctx = ToolCtx { working_directory: dir.path().to_path_buf(), session_id: Some("ordinary-pm1e".into()), root_turn_id: Some("ordinary-root".into()), trajectory_session_id: Some("ordinary-pm1e".into()), ..Default::default() };
         sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES('ordinary-root','ordinary-pm1e','user','forbidden',?)")
@@ -4063,10 +4090,6 @@ mod tests {
             // `background_task_stop` stay Mutation, so they still need approval.
             "background_task_list",
             "background_task_output",
-            // CF-BG R2: listing scheduled wakeups only reads THIS session's rows.
-            // `schedule_wakeup` / `wakeup_cancel` create/cancel a timer, so they
-            // stay Mutation and keep going through approval.
-            "wakeup_list",
             // CF-WEB: fetching one URL is a network read — no local file, no
             // spawn, no session row. Private/loopback targets are refused unless
             // the operator opts in, and the body is returned labelled untrusted.
@@ -4074,6 +4097,7 @@ mod tests {
             "web_fetch",
             // PM-1e R1: this command only reads the durable PM ledger/status.
             "pm_worker_status",
+            "pm_observe",
         ];
         for definition in crate::tools::all_definitions() {
             let name = definition.function.name;

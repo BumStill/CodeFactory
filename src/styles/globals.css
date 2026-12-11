@@ -15,10 +15,49 @@
  */
 @import "@fontsource-variable/inter/wght.css";
 @import "@fontsource-variable/jetbrains-mono/wght.css";
+@import "./design-tokens.css";
 
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
+
+/* UI-R2: shared neutral treatment in both workspace composer states. */
+.composer-card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: var(--r-l);
+  color: var(--ink);
+}
+
+.composer-card .composer-text {
+  color: var(--ink);
+}
+
+.composer-card .composer-text::placeholder {
+  color: var(--muted);
+}
+
+.composer-card .composer-control {
+  min-width: 44px;
+  border-radius: var(--r);
+  background: transparent;
+  color: var(--muted);
+}
+
+@media (min-width: 1024px) {
+  .composer-card .composer-control { min-width: 36px; }
+}
+
+.composer-card .composer-control:enabled:hover:not(:focus-visible) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.composer-card .composer-control:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: -2px;
+  box-shadow: none;
+}
 
 /* ── Layout metrics (theme-independent) ─────────────────────────────────────── */
 

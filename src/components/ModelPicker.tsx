@@ -7,7 +7,6 @@ import { useSettingsStore } from "../stores/settings";
 import { refreshChatGptCatalogIfStale } from "../stores/chatgptCatalog";
 import { evaluateWindow, modelWindowKey } from "../lib/usageWindows";
 import { invoke } from "../lib/tauri";
-import { ReleaseUrgencyPicker } from "./ReleaseUrgencyPicker";
 import { ReasoningEffortPicker } from "./ReasoningEffortPicker";
 import { UsageWindowDialog } from "./UsageWindowDialog";
 
@@ -245,7 +244,6 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
               会话策略更改只从下一轮开始生效；当前运行中的回合不会改路。
             </p>
             <ReasoningEffortPicker embedded />
-            <ReleaseUrgencyPicker />
           </>
         )}
         {endpointKeys.length > 1 && (
@@ -423,7 +421,7 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
         className={`flex min-h-[44px] min-w-0 max-w-full items-center gap-1 rounded-lg px-2 py-1 text-label transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px] ${
           prominent
             ? "max-w-full border border-accent/30 bg-accent/5 font-medium text-gray-200 hover:border-accent/60 hover:bg-accent/10"
-            : "text-gray-400 hover:bg-surface-3 hover:text-gray-200"
+            : "composer-control text-gray-400 hover:bg-surface-3 hover:text-gray-200"
         }`}
         aria-label={`选择下一回合模型：${activeEndpoint} / ${displayed} · ${policyLabel}`}
         aria-expanded={open}
