@@ -27,3 +27,7 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 - Do not remove functionality; only move/restyle. Anything moved must stay reachable (menu, panel, or hover).
 - Don't change backend behaviour. No new user settings.
 - Real-app acceptance is required (AGENTS.md "UX 行为变更必须实地验证"): list the concrete scenarios walked in the PR.
+
+## Implementation Notes
+
+- UI-4（UI-R5、UI-R6、UI-R8）：覆盖工具输出默认折叠、完整日志可展开且高度受限、流式跟随底部与用户上滚后保持位置。运行状态使用简短文案；等待模型时保留原因与恢复信息。浅色、深色与 Windows 分别验证。
