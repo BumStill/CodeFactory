@@ -90,10 +90,18 @@ fn process_has_children(pid: u32) -> bool {
         }
         let mut entry: PROCESSENTRY32W = std::mem::zeroed();
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        // Windows reuses PIDs and never rewrites a process's recorded parent,
+        // so a process whose real parent exited can name `pid` while `pid`
+        // now belongs to someone else. Only a process created after `pid`
+        // itself can be its child.
+        let parent_created = process_created_at(pid);
         let mut found = false;
         let mut more = Process32FirstW(snapshot, &mut entry) != 0;
         while more {
-            if entry.th32ParentProcessID == pid && !is_console_host(&entry.szExeFile) {
+            if entry.th32ParentProcessID == pid
+                && !is_console_host(&entry.szExeFile)
+                && !created_before(process_created_at(entry.th32ProcessID), parent_created)
+            {
                 found = true;
                 break;
             }
@@ -101,6 +109,37 @@ fn process_has_children(pid: u32) -> bool {
         }
         CloseHandle(snapshot);
         found
+    }
+}
+
+/// True only when both creation times are known and the candidate predates
+/// the parent, which makes it an orphan of an earlier owner of the PID. An
+/// unreadable time keeps the conservative answer: treat it as a child.
+#[cfg(windows)]
+fn created_before(candidate: Option<u64>, parent: Option<u64>) -> bool {
+    matches!((candidate, parent), (Some(candidate), Some(parent)) if candidate < parent)
+}
+
+#[cfg(windows)]
+fn process_created_at(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME},
+        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    // SAFETY: opened with query rights only; every out-pointer is a valid
+    // local, and the handle is closed before returning.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut created: FILETIME = std::mem::zeroed();
+        let mut exited: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        let ok = GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) != 0;
+        CloseHandle(handle);
+        ok.then(|| ((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
     }
 }
 
@@ -247,6 +286,17 @@ pub async fn terminal_kill(id: String, state: State<'_, TerminalState>) -> Resul
 #[cfg(test)]
 mod m238_tests {
     use super::process_has_children;
+
+    #[cfg(windows)]
+    #[test]
+    fn an_orphan_from_an_earlier_owner_of_the_pid_is_not_a_child() {
+        use super::created_before;
+        assert!(created_before(Some(1), Some(2)), "created before the parent: orphan");
+        assert!(!created_before(Some(2), Some(2)));
+        assert!(!created_before(Some(3), Some(2)));
+        assert!(!created_before(None, Some(2)), "unknown time stays a child");
+        assert!(!created_before(Some(1), None), "unknown parent time stays a child");
+    }
     use crate::util::no_window::NoWindow;
 
     #[test]
