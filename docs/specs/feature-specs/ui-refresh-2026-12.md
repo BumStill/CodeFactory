@@ -27,3 +27,8 @@ Spec, Viewport (light + dark, real app via the dev wrapper or headless acceptanc
 - Do not remove functionality; only move/restyle. Anything moved must stay reachable (menu, panel, or hover).
 - Don't change backend behaviour. No new user settings.
 - Real-app acceptance is required (AGENTS.md "UX 行为变更必须实地验证"): list the concrete scenarios walked in the PR.
+
+## Implementation Notes — UI-3
+
+- UI-R4：项目标签取原项目目录名；路径、分支及执行工作区状态在「更多会话操作 → 工作区信息」查看。变更数量按文件去重；右侧沿用现有 Git 文件列表、DiffViewer 和交付检查数据。
+- UI-R8：同一套前端组件处理 Windows 与 macOS 路径，并在两种主题及宽、窄窗口验证。
