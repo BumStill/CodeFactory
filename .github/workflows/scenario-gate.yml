@@ -5,8 +5,9 @@ env:
   PYTHONIOENCODING: utf-8
 
 on:
-  push:
-    branches: [main]
+  # Push validation lives in scenario-gate-main.yml: the repository Actions
+  # event policy for this file allows only pull_request_target (2026-12-11:
+  # a push trigger here failed with startup_failure and blocked every release).
   pull_request_target:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
@@ -65,18 +66,3 @@ jobs:
             --head-sha "$HEAD_SHA" \
             --repository "$REPOSITORY" \
             --workflow scenario-execution.yml
-      - name: Verify scenario execution on the exact merged commit
-        if: github.event_name == 'push'
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          BASE_SHA: ${{ github.event.before }}
-          HEAD_SHA: ${{ github.sha }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          python candidate/tools/governance/scenario_execution.py await-github \
-            --registry policy/docs/testing/scenario-registry.json \
-            --repo candidate \
-            --base-sha "$BASE_SHA" \
-            --head-sha "$HEAD_SHA" \
-            --repository "$REPOSITORY" \
-            --event push
