@@ -208,6 +208,18 @@ function activeBrowserSession() {
 }
 
 describe("Workspace on-demand embedded browser pane", () => {
+  it.each(["/code/browser", "C:\\Projects\\browser"])("keeps the project path behind Workspace information (%s)", async (cwd) => {
+    const user = userEvent.setup();
+    useChatStore.setState({ activeSession: { ...projectSession, cwd } });
+    renderWorkspace();
+    const header = screen.getByRole("banner", { name: "会话工具栏" });
+    expect(within(header).getByText("browser")).toBeVisible();
+    expect(within(header).queryByText(cwd)).not.toBeInTheDocument();
+    await user.click(within(header).getByRole("button", { name: "更多会话操作" }));
+    await user.click(within(header).getByText("工作区信息"));
+    expect(within(header).getByText(cwd)).toBeVisible();
+  });
+
   beforeEach(() => {
     Object.values(mocks).forEach((mock) => mock.mockReset());
     taskState.tasks = {};
