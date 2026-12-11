@@ -805,6 +805,31 @@ mod settle_tests {
     }
 
     #[tokio::test]
+    async fn m331_stop_cancels_pending_wakes_in_every_thin_state() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let store = crate::agent::objective::ObjectiveStore::new(db.clone());
+        for (id, state) in [("running", SessionState::Running), ("wait", SessionState::WaitingWake), ("user", SessionState::WaitingUser)] {
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES (?,'synthetic','/synthetic','model',1,1,'thin')")
+                .bind(id).execute(&db).await.unwrap();
+            save(&db, id, &ThinState { state, ..ThinState::running() }).await.unwrap();
+            sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,attempts,updated_at) VALUES (?,'用量上限',9999999999000,1,1)")
+                .bind(id).execute(&db).await.unwrap();
+        }
+        for id in ["running", "wait", "user"] {
+            store.request_chat_session_cancel(id).await.unwrap();
+            store.consume_chat_session_cancel(id).await.unwrap();
+            let ended = load(&db, id).await.unwrap().unwrap();
+            assert_eq!(ended.state, SessionState::Ended);
+            assert_eq!(ended.reason.as_deref(), Some("cancelled：用户已停止会话"));
+            assert!(super::super::usage_windows::model_wait::load(&db, id).await.unwrap().is_none(), "{id}");
+            if id == "running" {
+                assert!(super::super::usage_windows::model_wait::load(&db, "wait").await.unwrap().is_some());
+            }
+        }
+        db.close().await;
+    }
+
+    #[tokio::test]
     async fn r6_exact_objective_cancel_ends_thin_state() {
         let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
         sqlx::query("INSERT INTO sessions (id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('exact','synthetic','/synthetic','model',1,1,'thin')")

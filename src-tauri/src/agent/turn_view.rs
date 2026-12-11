@@ -131,10 +131,17 @@ pub(crate) async fn read(db: &SqlitePool, session: &str) -> sqlx::Result<TurnVie
             } else if thin.state == SessionState::Running {
                 TurnView::ended("")
             } else {
-                TurnView::ended(thin.reason.or(thin.waiting_for).unwrap_or_default())
+                TurnView::Waiting(Wait {
+                    on: thin.waiting_for.or(thin.reason).unwrap_or_else(|| "等待唤醒".into()),
+                    actor: Actor::System, until: None, started_at: thin.updated_at, kind: None,
+                })
             }
         }
-        Some(thin) => TurnView::ended(thin.question.or(thin.reason).unwrap_or_default()),
+        Some(thin) if thin.state == SessionState::WaitingUser => TurnView::Waiting(Wait {
+            on: thin.question.or(thin.reason).unwrap_or_else(|| "等待你的回复".into()),
+            actor: Actor::User, until: None, started_at: thin.updated_at, kind: None,
+        }),
+        Some(thin) => TurnView::ended(thin.reason.unwrap_or_default()),
         None => TurnView::ended(""),
     };
     Ok(crate::session_executor_view(session)
