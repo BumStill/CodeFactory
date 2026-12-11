@@ -133,7 +133,7 @@ pub(crate) async fn execute_with(args: Value, fetch: FetchContext) -> Result<Too
 
     let (bytes, truncated) = read_capped(response).await?;
     let (title, body, js_only) = match classify(&content_type, &bytes) {
-        Kind::Pdf => (None, crate::knowledge::pdf_text_from_bytes(&bytes), false),
+        Kind::Pdf => (None, super::pdf_text::text_from_bytes(&bytes), false),
         Kind::Json => {
             let text = match serde_json::from_slice::<Value>(&bytes) {
                 Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| {

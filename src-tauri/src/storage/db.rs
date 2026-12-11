@@ -405,7 +405,55 @@ async fn initialize(pool: &SqlitePool, startup: bool) -> crate::errors::Result<(
             tx.commit().await?;
         }
     }
+    retire_unused_feature_tables(pool).await?;
     Ok(())
+}
+
+/// Historical SQLx migrations are immutable. Remove their retired tables only
+/// after schema repair, with the emptiness check and DROP under a writer lock.
+async fn retire_unused_feature_tables(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    // Child-first. If a child has data, its populated parent cannot be dropped
+    // (but an empty parent may still be referenced by an empty legacy schema).
+    const TABLES: &[(&str, &[&str])] = &[
+        ("benchmark_trials", &[]),
+        ("benchmark_runs", &["benchmark_trials"]),
+        ("knowledge_fts", &[]),
+        ("knowledge_chunks", &[]),
+        ("knowledge_documents", &["knowledge_chunks"]),
+        ("knowledge_libraries", &["knowledge_documents"]),
+        ("retrieval_events", &[]),
+        ("memories", &[]),
+        ("memory_settings", &[]),
+    ];
+    let mut tx = begin_write(pool).await?;
+    let mut present: std::collections::HashSet<String> = sqlx::query_scalar(
+        "SELECT name FROM main.sqlite_schema WHERE type = 'table'",
+    )
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .collect();
+    for &(table, children) in TABLES {
+        if !present.contains(table) {
+            continue;
+        }
+        // FTS5 owns its shadow tables; check for indexed rows on the virtual
+        // table and let SQLite remove the shadows together with it.
+        let has_rows: bool = sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM main.\"{table}\" LIMIT 1)"
+        ))
+        .fetch_one(&mut *tx)
+        .await?;
+        if has_rows || children.iter().any(|child| present.contains(*child)) {
+            tracing::warn!(table, has_rows, "M316: retaining retired SQLite table with data or retained child");
+            continue;
+        }
+        sqlx::query(&format!("DROP TABLE main.\"{table}\""))
+            .execute(&mut *tx)
+            .await?;
+        present.remove(table);
+    }
+    tx.commit().await
 }
 
 /// Make sure every column the application code expects actually exists on
@@ -1774,13 +1822,6 @@ async fn ensure_schema_inner(pool: &SqlitePool, startup: bool) -> crate::errors:
         Err(e) => tracing::warn!("session activity backfill failed (non-fatal): {e}"),
     }
 
-    if startup {
-        crate::knowledge::ensure_schema_for_startup(pool).await?;
-    } else {
-        crate::knowledge::ensure_schema(pool).await?;
-    }
-    crate::benchmark::ensure_schema(pool).await?;
-
     Ok(())
 }
 
@@ -1998,6 +2039,70 @@ fn sidecar_path(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn m316_knowledge_tools_are_not_registered() {
+        let names: Vec<_> = crate::tools::all_definitions().into_iter().map(|tool| tool.function.name).collect();
+        for retired in ["kb_search", "kb_get_chunk"] {
+            assert!(!names.iter().any(|name| name == retired), "retired tool registered: {retired}");
+        }
+        assert!(names.iter().any(|name| name == "read_file"));
+        let commands = include_str!("../lib.rs");
+        assert!(!commands.contains("commands::knowledge::"));
+    }
+
+    #[test]
+    fn m316_dispatch_rejects_retired_memory_operations() {
+        for raw in [
+            r#"{"operation":"list_memories"}"#,
+            r#"{"operation":"delete_memory","id":"synthetic"}"#,
+            r#"{"operation":"set_memory_enabled","enabled":false}"#,
+        ] {
+            assert!(crate::headless_dispatch::parse_request(raw).is_err(), "retired operation accepted: {raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn m316_startup_removes_empty_retired_tables_without_changing_other_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("synthetic-upgrade.sqlite").display());
+        let legacy = super::pool_builder().connect_with(super::pool_connect_options(&url).unwrap()).await.unwrap();
+        sqlx::migrate!("./migrations").run(&legacy).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE benchmark_runs (id TEXT PRIMARY KEY); CREATE TABLE benchmark_trials (run_id TEXT REFERENCES benchmark_runs(id) ON DELETE CASCADE);")
+            .execute(&legacy).await.unwrap();
+        sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1000) INSERT INTO sessions (id,title,cwd,model_id,created_at,updated_at) SELECT 'session-'||i,'Synthetic','.','synthetic',i,i FROM n")
+            .execute(&legacy).await.unwrap();
+        sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10000) INSERT INTO messages (id,session_id,role,content,created_at) SELECT 'message-'||i,'session-'||(1+(i%1000)),'user','Synthetic',i FROM n")
+            .execute(&legacy).await.unwrap();
+        super::close_and_release_files(legacy).await;
+        for _ in 0..2 {
+            let upgraded = super::connect_startup(&url).await.unwrap();
+            let retired: Vec<String> = sqlx::query_scalar("SELECT name FROM sqlite_schema WHERE type='table' AND (name IN ('knowledge_libraries','knowledge_documents','knowledge_chunks','retrieval_events','memories','memory_settings','benchmark_runs','benchmark_trials') OR name GLOB 'knowledge_fts*') ORDER BY name")
+                .fetch_all(&upgraded).await.unwrap();
+            assert!(retired.is_empty(), "retired tables still present: {retired:?}");
+            for (table, expected) in [("sessions", 1000), ("messages", 10000)] {
+                let count: i64 = sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}")).fetch_one(&upgraded).await.unwrap();
+                assert_eq!(count, expected, "unexpected row count for {table}");
+            }
+            super::close_and_release_files(upgraded).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn m316_startup_preserves_populated_retired_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", dir.path().join("synthetic-opt-out.sqlite").display());
+        let legacy = super::pool_builder().connect_with(super::pool_connect_options(&url).unwrap()).await.unwrap();
+        sqlx::migrate!("./migrations").run(&legacy).await.unwrap();
+        sqlx::query("INSERT INTO knowledge_libraries (id,name,root_path,created_at) VALUES ('library','Synthetic','/synthetic','1')").execute(&legacy).await.unwrap();
+        super::close_and_release_files(legacy).await;
+        for _ in 0..2 {
+            let upgraded = super::connect_startup(&url).await.unwrap();
+            let identity: String = sqlx::query_scalar("SELECT id FROM knowledge_libraries").fetch_one(&upgraded).await.unwrap();
+            assert_eq!(identity, "library");
+            super::close_and_release_files(upgraded).await;
+        }
+    }
+
     #[tokio::test]
     async fn m330_startup_retires_schedules_after_checksum_mismatch() {
         let dir = tempfile::tempdir().unwrap();
@@ -2766,13 +2871,7 @@ mod tests {
             "cost_entries",
             "task_runs",
             "task_dependencies",
-            "knowledge_libraries",
-            "knowledge_documents",
-            "knowledge_chunks",
-            "retrieval_events",
             "tool_calls",
-            "benchmark_runs",
-            "benchmark_trials",
             "learning_events",
             "evolution_jobs",
             "evolution_job_events",
