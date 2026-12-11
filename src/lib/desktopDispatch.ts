@@ -22,7 +22,7 @@ export const DISPATCH_REQUEST_EVENT = "dispatch:request";
 
 import { invoke } from "./tauri";
 import type { QuotaCapInput } from "./subscriptionQuota";
-import { isDispatchRequestError } from "./dispatchErrors";
+import { DispatchRequestError, isDispatchRequestError } from "./dispatchErrors";
 
 /** 权限模式，与 `headless_dispatch.rs` / `menu_spec.rs` 一致。 */
 export const DISPATCH_PERMISSION_MODES = ["safe", "standard", "trusted"] as const;
@@ -126,7 +126,7 @@ function invalid(message: string): DispatchOutcome {
 
 function requiredString(value: unknown, field: string): string {
   if (typeof value !== "string" || !value.trim()) {
-    throw new Error(`${field} must be a non-empty string`);
+    throw new DispatchRequestError("invalid_request", `${field} must be a non-empty string`);
   }
   return value;
 }
@@ -142,11 +142,11 @@ function optionalString(value: unknown, field: string): string | undefined {
  */
 function optionalPermissionNote(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
-  if (typeof value !== "string") throw new Error("note must be a string");
+  if (typeof value !== "string") throw new DispatchRequestError("invalid_request", "note must be a string");
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   if (trimmed.length > DISPATCH_PERMISSION_NOTE_MAX_CHARS) {
-    throw new Error(`note must be at most ${DISPATCH_PERMISSION_NOTE_MAX_CHARS} characters`);
+    throw new DispatchRequestError("invalid_request", `note must be at most ${DISPATCH_PERMISSION_NOTE_MAX_CHARS} characters`);
   }
   return trimmed;
 }
@@ -159,12 +159,12 @@ function optionalPermissionNote(value: unknown): string | undefined {
  */
 function requiredReleaseUrgency(value: unknown): "immediate" | "default" | "hold" {
   if (value === "immediate" || value === "default" || value === "hold") return value;
-  throw new Error("release_urgency must be immediate, default or hold");
+  throw new DispatchRequestError("invalid_request", "release_urgency must be immediate, default or hold");
 }
 
 function requiredDeliveryAuthorization(value: unknown): boolean {
   if (typeof value !== "boolean") {
-    throw new Error("delivery_authorized must be an explicit boolean");
+    throw new DispatchRequestError("invalid_request", "delivery_authorized must be an explicit boolean");
   }
   return value;
 }
@@ -172,7 +172,7 @@ function requiredDeliveryAuthorization(value: unknown): boolean {
 function requiredPermissionMode(value: unknown): DispatchPermissionMode {
   const mode = requiredString(value, "permission_mode");
   if (!(DISPATCH_PERMISSION_MODES as readonly string[]).includes(mode)) {
-    throw new Error(`permission_mode must be one of ${DISPATCH_PERMISSION_MODES.join(", ")}`);
+    throw new DispatchRequestError("invalid_request", `permission_mode must be one of ${DISPATCH_PERMISSION_MODES.join(", ")}`);
   }
   return mode as DispatchPermissionMode;
 }
@@ -184,7 +184,7 @@ function requiredPermissionMode(value: unknown): DispatchPermissionMode {
 function requiredSendMode(value: unknown): DispatchSendMode {
   const mode = requiredString(value, "mode");
   if (!(DISPATCH_SEND_MODES as readonly string[]).includes(mode)) {
-    throw new Error(`mode must be one of ${DISPATCH_SEND_MODES.join(", ")}`);
+    throw new DispatchRequestError("invalid_request", `mode must be one of ${DISPATCH_SEND_MODES.join(", ")}`);
   }
   return mode as DispatchSendMode;
 }
@@ -379,17 +379,16 @@ export async function applyDispatchRequest(
     if (isDispatchRequestError(error)) {
       return { ok: false, error: { code: error.code, message: error.message } };
     }
-    const message = error instanceof Error ? error.message : String(error);
-    // 校验失败与执行失败都是 fail-closed：请求没有被执行，客户端必须知道。
-    return /must be|unsupported/.test(message)
-      ? invalid(message)
-      : { ok: false, error: { code: "internal", message } };
+    console.warn("Dispatch operation failed", event.operation, error);
+    return { ok: false, error: { code: "internal", message: event.operation === "stop"
+      ? "Could not stop the session. Check its status before retrying."
+      : "The app could not complete this request." } };
   }
 }
 
 function requiredDeliveryBoolean(value: unknown, field: string): boolean {
   if (typeof value !== "boolean") {
-    throw new Error(`${field} must be an explicit boolean`);
+    throw new DispatchRequestError("invalid_request", `${field} must be an explicit boolean`);
   }
   return value;
 }

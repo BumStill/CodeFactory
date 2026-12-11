@@ -685,7 +685,7 @@ function AuthoritativeTurnStatus({ view }: { view: TurnView }) {
       <Icon size={14} aria-hidden="true" className={waiting ? "shrink-0" : "shrink-0 animate-spin motion-reduce:animate-none"} />
       <span>{waiting && view.kind === "model" ? `等模型 · ${view.on}` : waiting ? view.on : view.detail}
         {waiting && view.kind === "model" && view.until != null && <> · 最早 {new Date(view.until).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 自动尝试继续</>}
-        {waiting && view.kind !== "model" && <> · {view.actor === "user" ? "审批截止" : "截止"} {new Date(view.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</>}
+        {waiting && view.kind !== "model" && view.until != null && <> · {view.actor === "user" ? "审批截止" : "截止"} {new Date(view.until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</>}
         <span aria-hidden="true" className="tabular-nums"> · 已 {formatElapsedClock(Math.max(0, nowMs - view.started_at))}</span>
       </span>
     </div>

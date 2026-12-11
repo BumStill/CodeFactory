@@ -791,6 +791,7 @@ pub async fn cancel_chat(
     if let Some(control) = control.as_ref() {
         clear_chat_running_if_current(&state.chat_cancels, &session_id, control).await;
     }
+    crate::agent::turn_view::changed(&session_id);
     tracing::info!("cancel_chat: durably stopped {stopped} objective(s) for session {session_id}");
     Ok(())
 }
@@ -866,7 +867,7 @@ async fn settle_chat_stop_with_retry(
         error = ?last_error,
         "M145: 停止结算重试耗尽；意图保持 requested，用户的下一条消息会完成结算"
     );
-    Ok(0)
+    Err(AppError::Other("Could not finish stopping the session".into()))
 }
 
 async fn cancel_system_owned_chat(

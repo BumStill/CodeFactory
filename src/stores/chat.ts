@@ -1135,55 +1135,17 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     // emits turn_settled. Transport-level done/error is not durable settlement.
     try {
       await invoke("cancel_chat", { sessionId: id });
+    } catch (error) {
+      console.warn("Native chat stop failed", error);
+      const detail = "停止请求未送达或未完成；请检查会话状态后再试。";
       set((s) => {
         const prev = s.runtime[id];
         if (!prev) return {};
-        return {
-          runtime: {
-            ...s.runtime,
-            [id]: {
-              ...prev,
-              // A queued user message is released only by the authoritative
-              // turn_settled event. Historical recovered turns have no live
-              // stream/queue, so they return to Send immediately here.
-              streaming: prev.streaming && prev.queue.length > 0,
-              pendingPermission: null,
-              messages: prev.messages.map((message) => {
-                const activity = message.turnActivity;
-                const status = activity?.objectiveStatus;
-                if (
-                  !activity ||
-                  !status ||
-                  ["completed", "cancelled", "legacy_orphan"].includes(status)
-                ) {
-                  return message;
-                }
-                return {
-                  ...message,
-                  turnActivity: {
-                    ...activity,
-                    objectiveStatus: "cancelled",
-                    terminalReason: "explicit_cancel",
-                  },
-                };
-              }),
-              revision: prev.revision + 1,
-            },
-          },
-        };
-      });
-      // M236: stopping is not itself a delivery boundary — the settlement event
-      // that follows is. Draining here would double-fire the queue.
-      return true;
-    } catch {
-      const detail =
-        "停止请求未送达；当前运行仍在继续，系统已保留原运行状态。请稍后再次停止。";
-      set((s) => {
-        const prev = s.runtime[id];
-        if (!prev) return {};
-        const currentAssistantId =
-          s._streamingMsgId[id] ??
-          [...prev.messages].reverse().find((message) => message.role === "assistant")?.id;
+        let currentAssistantId = s._streamingMsgId[id];
+        for (let index = prev.messages.length - 1; !currentAssistantId && index >= 0; index--) {
+          const message = prev.messages[index];
+          if (message.role === "assistant") currentAssistantId = message.id;
+        }
         if (!currentAssistantId) return {};
         return {
           runtime: {
@@ -1194,14 +1156,8 @@ export const useChatStore = create<ChatStore>((set, get) => ({
                 message.id === currentAssistantId
                   ? {
                       ...message,
-                      content: message.content
-                        ? `${message.content}\n\n${detail}`
-                        : detail,
-                      runtimeError: {
-                        code: "CHAT_STOP_FAILED",
-                        endpointId: null,
-                        recoverable: true,
-                      },
+                      content: message.content ? `${message.content}\n\n${detail}` : detail,
+                      runtimeError: { code: "CHAT_STOP_FAILED", endpointId: null, recoverable: true },
                     }
                   : message,
               ),
@@ -1212,6 +1168,41 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       });
       return false;
     }
+    set((s) => {
+      // No live listener is required for a recovered turn. Update the target's
+      // cached running flag as well as the local message projection.
+      const markStopped = (session: Session) => session.id === id && session.is_running
+        ? { ...session, is_running: false }
+        : session;
+      const sessionProjection = {
+        sessions: s.sessions.map(markStopped),
+        activeSession: s.activeSession ? markStopped(s.activeSession) : null,
+      };
+      const prev = s.runtime[id];
+      if (!prev) return sessionProjection;
+      return {
+        ...sessionProjection,
+        runtime: {
+          ...s.runtime,
+          [id]: {
+            ...prev,
+            // Only turn_settled may release the next queued user message.
+            streaming: prev.streaming && prev.queue.length > 0,
+            pendingPermission: null,
+            messages: prev.messages.map((message) => {
+              const activity = message.turnActivity;
+              const status = activity?.objectiveStatus;
+              if (!activity || !status || ["completed", "failed", "cancelled", "legacy_orphan"].includes(status)) {
+                return message;
+              }
+              return { ...message, turnActivity: { ...activity, objectiveStatus: "cancelled", terminalReason: "explicit_cancel" } };
+            }),
+            revision: prev.revision + 1,
+          },
+        },
+      };
+    });
+    return true;
   },
 
   respondPermission: async (allow, opts) => {

@@ -3680,6 +3680,24 @@ impl ObjectiveStore {
                consecutive_failures=0,updated_at=excluded.updated_at",
         ).bind(now).bind(session_id).execute(&mut *tx).await?;
         }
+        // Cancel outstanding work before releasing the same durable stop fence.
+        // Some lightweight/legacy databases predate these optional tables.
+        for (table, statement) in [
+            ("wakeup_schedules", "UPDATE wakeup_schedules SET status='cancelled' WHERE session_id=? AND status='pending'"),
+            ("model_availability_waits", "DELETE FROM model_availability_waits WHERE session_id=?"),
+        ] {
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)")
+                .bind(table).fetch_one(&mut *tx).await?;
+            if exists {
+                sqlx::query(statement).bind(session_id).execute(&mut *tx).await?;
+            }
+        }
+        let approvals_exist: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='permission_intents')")
+            .fetch_one(&mut *tx).await?;
+        if approvals_exist {
+            sqlx::query("UPDATE permission_intents SET status='cancelled', failure_code='permission_cancelled', decided_at=?, updated_at=? WHERE session_id=? AND status='pending'")
+                .bind(now).bind(now).bind(session_id).execute(&mut *tx).await?;
+        }
         // M293 R2：停止栅栏、thin 终态、未完成工具/回合和活性 lease 必须在
         // 同一事务内结算。否则 UI 会从任一残留投影继续显示「正在做/等待中」。
         settle_session_terminal_residue_in_tx(
