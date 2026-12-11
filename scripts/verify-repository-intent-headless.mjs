@@ -234,8 +234,9 @@ async function assertUi3Contrast(page, selector, label) {
 async function assertUi3Surface(locator, token) {
   const colors = await locator.evaluate(async (element, token) => {
     const probe = document.createElement("span");
-    probe.style.backgroundColor = `var(${token})`;
-    element.append(probe);
+    // Void inputs cannot render child nodes, so resolve the inherited token on a sibling.
+    probe.style.backgroundColor = getComputedStyle(element).getPropertyValue(token).trim();
+    element.after(probe);
     const expected = getComputedStyle(probe).backgroundColor;
     probe.remove();
     getComputedStyle(element).backgroundColor;
