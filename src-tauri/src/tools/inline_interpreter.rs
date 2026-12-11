@@ -368,3 +368,56 @@ fn literal<'a>(s: &'a str, kind: &str) -> Option<&'a str> {
     }
     (end > start).then(|| &s[end..])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn positive_literal_boundary() {
+        for s in [
+            "python3 -c 'print(1)'",
+            "python3.11 -I -c 'print(\"git reset --hard\")'",
+            "/usr/bin/python3 -c 'pass # no operation'",
+            "node -e 'console.log(\"git reset --hard\")'",
+            "grep 'python -c evil' file",
+            "echo 'git reset --hard'",
+            "python3 tools/check.py",
+            "python3 -c 'print(1)' --ignored",
+            "python3 -c'print(1)'",
+        ] {
+            assert!(!unproved(s), "{s}");
+        }
+        for s in [
+            "python3 -c 'eval(\"print(1)\")'",
+            "python3 -c 'print(f\"{evil()}\")'",
+            "python3 -c 'print(1+f())'",
+            "python3 -c 'print(1); evil()'",
+            "python3 -",
+            "python3 -m module",
+            "python3 -c",
+            "python3 -X foo -c 'print(1)'",
+            // #1043 proved this one; main asks (stricter). Keep main's choice.
+            "bash -c 'git status --short'",
+        ] {
+            assert!(unproved(s), "{s}");
+        }
+    }
+    #[test]
+    fn resource_and_parse_failures_are_unproved() {
+        assert!(unproved(&" ".repeat(MAX_SOURCE + 1)));
+        assert!(unproved("python3 -c 'unterminated"));
+        let source = format!(
+            "for a in {}; do for b in {}; do echo ok; done; done",
+            (0..64).map(|i| i.to_string()).collect::<Vec<_>>().join(" "),
+            (0..64).map(|i| i.to_string()).collect::<Vec<_>>().join(" ")
+        );
+        assert!(unproved(&source));
+        // A global traversal budget also bounds loops that emit no commands.
+        let values = (0..64).map(|i| i.to_string()).collect::<Vec<_>>().join(" ");
+        let mut empty = ";".to_string();
+        for _ in 0..5 {
+            empty = format!("for x in {values}; do {empty} done;");
+        }
+        assert!(unproved(&empty));
+    }
+}
