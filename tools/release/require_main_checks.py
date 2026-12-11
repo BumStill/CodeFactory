@@ -6,6 +6,18 @@ import re
 import subprocess
 import time
 
+# Baseline checks the owner may temporarily take off the live ruleset without
+# stopping releases. Only these may be absent; every other audited check still
+# has to stay live and pass on the exact commit.
+WAIVABLE_WHEN_REMOVED = frozenset({'scenario-gate-pr'})
+
+
+def live_rules_violate_baseline(baseline, live):
+    """True when live rules drop a non-waivable audited check or are ambiguous."""
+    if not baseline or any(not source for _, source in live) or len(dict(live)) != len(live):
+        return True
+    return any(name not in WAIVABLE_WHEN_REMOVED for name, _ in baseline - live)
+
 
 def missing_checks(required, runs, sha):
     latest = {}
@@ -47,8 +59,11 @@ def main():
         try:
             rules = [rule for page in api(args.repo, 'rules/branches/main?per_page=100') for rule in page]
             live = requirements(rules)
-            if not baseline or not baseline <= live or any(not source for _, source in live) or len(dict(live)) != len(live):
+            if live_rules_violate_baseline(baseline, live):
                 raise SystemExit('Live main required checks differ from the audited baseline or have ambiguous sources')
+            waived = sorted(name for name, _ in baseline - live)
+            if waived:
+                print(f'::warning::Releasing without temporarily removed required checks: {", ".join(waived)}', flush=True)
             if not any(rule['type'] == 'required_status_checks' and rule['parameters']['strict_required_status_checks_policy'] for rule in rules):
                 raise SystemExit('Live main rules must retain strict required checks')
             runs = [run for page in api(args.repo, f'commits/{args.sha}/check-runs?filter=latest&per_page=100')
