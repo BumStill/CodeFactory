@@ -123,7 +123,7 @@ async function main() {
     for (const id of ["live-stream-stale-waiting", "server-running-stale-waiting"]) {
       const text = await banner(id).innerText();
       assert(
-        text.includes("正在调用模型"),
+        text === "正在想下一步…",
         `fixture "${id}" should show the live work, got: ${text}`,
       );
       for (const forbidden of ["等待", "重试"]) {

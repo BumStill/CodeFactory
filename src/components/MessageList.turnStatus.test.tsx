@@ -34,7 +34,7 @@ describe("inline active-turn status", () => {
     vi.useRealTimers();
   });
 
-  it("shows one compact Thinking line with the whole turn clock", () => {
+  it("shows one compact Thinking line without an elapsed clock", () => {
     render(
       <MessageList
         messages={[assistant()]}
@@ -45,7 +45,7 @@ describe("inline active-turn status", () => {
     );
 
     const status = screen.getByTestId("inline-turn-status");
-    expect(status).toHaveTextContent("正在调用模型 · 已 01:24");
+    expect(status).toHaveTextContent("正在想下一步…");
     expect(screen.queryByText("正在处理")).not.toBeInTheDocument();
     expect(screen.queryByText(/^运行中/)).not.toBeInTheDocument();
   });
@@ -90,7 +90,7 @@ describe("inline active-turn status", () => {
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      new RegExp(`${label}.*已 01:24`),
+      new RegExp(`^${label}$`),
     );
   });
 
@@ -98,7 +98,7 @@ describe("inline active-turn status", () => {
     render(<MessageList messages={[assistant({ content: "上次进度" })]} streaming={false} cwd={null}
       turnView={{ status: "waiting", kind: "model", on: "DeepSeek 余额不足，充值后自动继续", actor: "user", until: null, started_at: NOW }} />);
     const status = screen.getByTestId("inline-turn-status");
-    expect(status).toHaveTextContent("等模型");
+    expect(status).toHaveTextContent("暂停：现在没有可用的模型");
     expect(status).toHaveTextContent("DeepSeek 余额不足，充值后自动继续");
     expect(status).not.toHaveTextContent(/审批截止|Invalid Date/);
   });
@@ -113,7 +113,7 @@ describe("inline active-turn status", () => {
       />,
     );
 
-    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("正在整理上下文 · 已 01:24");
+    expect(screen.getByTestId("inline-turn-status")).toHaveTextContent("正在整理上下文");
   });
 
   it("shows a durable long-running delivery tool as executing", () => {
@@ -141,7 +141,7 @@ describe("inline active-turn status", () => {
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "正在执行工具：deliver_changes · 已 01:24",
+      "正在执行工具：deliver_changes",
     );
   });
 
@@ -171,7 +171,7 @@ describe("inline active-turn status", () => {
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      /等 CI：PR #12.*已 01:24/,
+      /^等 CI：PR #12$/,
     );
   });
 
@@ -215,7 +215,7 @@ describe("inline active-turn status", () => {
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "正在准备模型请求 · 已 00:00",
+      "正在准备模型请求",
     );
   });
 
@@ -249,12 +249,12 @@ describe("inline active-turn status", () => {
       );
 
       expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-        "正在执行工具：bash · 已 01:24",
+        "正在执行工具：bash",
       );
     },
   );
 
-  it("keeps counting from the root user turn across newer assistant segments", () => {
+  it("keeps the plain running status across newer assistant segments", () => {
     render(
       <MessageList
         messages={[
@@ -286,11 +286,11 @@ describe("inline active-turn status", () => {
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "正在调用模型 · 已 02:00",
+      "正在想下一步…",
     );
   });
 
-  it("keeps the root clock while a steered assistant segment awaits projection", () => {
+  it("keeps the plain running status while a steered assistant segment awaits projection", () => {
     render(
       <MessageList
         messages={[
@@ -334,7 +334,7 @@ describe("inline active-turn status", () => {
     );
 
     expect(screen.getByTestId("inline-turn-status")).toHaveTextContent(
-      "正在调用模型 · 已 02:00",
+      "正在想下一步…",
     );
   });
 

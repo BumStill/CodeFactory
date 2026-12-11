@@ -159,8 +159,8 @@ async function main() {
     const inlineStatus = running.getByTestId("inline-turn-status");
     assert(
       (await inlineStatus.count()) === 1
-        && /^正在执行工具：deliver_changes · 已 \d{2}:\d{2}$/.test((await inlineStatus.textContent() ?? "").trim()),
-      "a durable long-running tool must render exactly one executing status/clock receipt",
+        && (await inlineStatus.textContent() ?? "").trim() === "正在执行工具：deliver_changes",
+      "a durable long-running tool must render exactly one plain executing status",
     );
     assert(
       (await incident.getByTestId("inline-turn-status").count()) === 0,

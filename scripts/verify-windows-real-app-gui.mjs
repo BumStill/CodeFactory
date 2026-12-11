@@ -247,6 +247,24 @@ async function runAcceptance() {
       await waitFor(session, `return !!document.querySelector('button[aria-label="发送"]:disabled')`, "composer stopped and cleared");
     }
     results.push({ case: "ui-r1-r2-composer-light-dark-idle-running", status: "pass" });
+    await execute(session, `document.querySelector('[data-testid="ui4-open"]').click()`);
+    const step = '[data-tool-status="done"] button[aria-expanded]';
+    const log = '[role="region"][aria-label="操作详情"]';
+    for (const theme of ["light", "dark"]) {
+      await execute(session, `document.documentElement.dataset.theme = arguments[0]`, [theme]);
+      await waitFor(session, `return document.querySelector('[data-testid="inline-turn-status"]')?.innerText === '正在想下一步…'`, "plain running status");
+      assert.equal(await execute(session, `const b = document.querySelector(arguments[0]); return b?.getAttribute('aria-expanded') === 'false' && b.innerText.includes('67 通过') && !document.querySelector(arguments[1]);`, [step, log]), true, "test summary must start collapsed");
+      await screenshot(session, `ui4-${theme}-collapsed-running`);
+      await execute(session, `document.querySelector(arguments[0]).click()`, [step]);
+      await waitFor(session, `const log = document.querySelector('[role="region"][aria-label="操作详情"]'); return log && log.clientHeight <= 192 && log.scrollHeight > log.clientHeight && log.textContent.includes('日志结束');`, "bounded full log");
+      assert.equal(await execute(session, `const answer = document.querySelector('[data-message-row="ui4-result"] [data-segment="final"]'); return !!answer && answer.getBoundingClientRect().bottom <= window.innerHeight;`), true, "the conclusion must remain in view");
+      await screenshot(session, `ui4-${theme}-expanded`);
+      await execute(session, `document.querySelector(arguments[0]).click(); document.querySelector('[data-testid="ui4-wait"]').click();`, [step]);
+      await waitFor(session, `const text = document.querySelector('[data-testid="inline-turn-status"]')?.innerText ?? ''; return text.includes('暂停：现在没有可用的模型') && text.includes('充值后自动继续');`, "plain unavailable notice");
+      await screenshot(session, `ui4-${theme}-waiting`);
+      await execute(session, `document.querySelector('[data-testid="ui4-wait"]').click();`);
+    }
+    results.push({ case: "ui-r5-r6-r8-process-and-status-light-dark", status: "pass" });
     const contrast = [];
     const url = await execute(session, "return location.href");
     for (const theme of ["light", "dark"]) {
