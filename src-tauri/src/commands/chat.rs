@@ -2694,6 +2694,7 @@ async fn converge_aborted_chat_setup(
             let retry = crate::agent::failover::ModelUnavailable::parse(reason)
                 .map(|_| reason.to_string())
                 .or_else(|| reason.contains("no_model_available").then(|| reason.to_string()))
+                .or_else(|| crate::storage::db::is_lock_contention_message(reason).then(|| reason.to_string()))
                 .or_else(|| reason.contains("repository workspace allocation is owned by another live process").then(|| reason.to_string()))
                 .or_else(|| failure_text.is_none().then(|| crate::agent::failover::ModelUnavailable {
                     resume_at_ms: Some(Utc::now().timestamp_millis() + 60_000),
