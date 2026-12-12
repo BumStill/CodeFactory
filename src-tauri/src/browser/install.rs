@@ -254,11 +254,11 @@ pub enum InstallState {
 /// must be present. Reporting that as `Missing` is what makes a broken install
 /// self-healing rather than a permanent error.
 pub fn detect(root: &Path, platform: Platform) -> InstallState {
-    let Some(version) = read_marker(root) else {
+    let Some((version, expected)) = read_marker(root) else {
         return InstallState::Missing { previous: None };
     };
     let binary = version_dir(root, &version).join(platform.binary_relative_path());
-    if binary.is_file() {
+    if expected.as_deref().is_some_and(|digest| crate::runtime_manifest::matches(&binary, digest)) {
         InstallState::Ready(ChromiumInstall { version, binary })
     } else {
         InstallState::Missing {
@@ -305,22 +305,27 @@ pub fn detect_in_any(candidates: &[PathBuf], platform: Platform) -> (Option<Path
 
 /// Record a completed install. Written only after the binary is in place, so a
 /// crashed download can never look like a finished one.
-pub fn write_marker(root: &Path, version: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(root)?;
-    std::fs::write(root.join(MARKER), version)
+pub fn write_marker(root: &Path, version: &str, platform: Platform) -> std::io::Result<()> {
+    use std::io::Write;
+    let binary = version_dir(root, version).join(platform.binary_relative_path());
+    let digest = crate::runtime_manifest::fingerprint(&binary)?;
+    let mut marker = tempfile::NamedTempFile::new_in(root)?;
+    writeln!(marker, "{version}\n{digest}")?;
+    marker.persist(root.join(MARKER)).map_err(|error| error.error)?;
+    Ok(())
 }
 
-fn read_marker(root: &Path) -> Option<String> {
+fn read_marker(root: &Path) -> Option<(String, Option<String>)> {
     let raw = std::fs::read_to_string(root.join(MARKER)).ok()?;
-    let version = raw.trim();
+    let mut lines = raw.trim().lines();
+    let version = lines.next()?;
     // Reject anything that isn't a plain version, so a corrupted marker can't
     // steer path construction.
     let ok = !version.is_empty()
         && version.len() <= 32
-        && version
-            .chars()
-            .all(|c| c.is_ascii_digit() || c == '.' );
-    ok.then(|| version.to_string())
+        && version.split('.').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    let digest = lines.next().filter(|digest| digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+    ok.then(|| (version.to_string(), digest.map(str::to_owned)))
 }
 
 /// Pick this platform's download entry out of the Chrome for Testing index.
@@ -422,7 +427,7 @@ mod tests {
             .join(Platform::Linux64.binary_relative_path());
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::write(&binary, "#!/bin/sh\n").unwrap();
-        write_marker(root.path(), "151.0.7922.47").unwrap();
+        write_marker(root.path(), "151.0.7922.47", Platform::Linux64).unwrap();
 
         assert_eq!(
             detect(root.path(), Platform::Linux64),
@@ -434,11 +439,28 @@ mod tests {
     }
 
     #[test]
+    fn h3_tampered_managed_program_is_refused_then_rebuilt() {
+        let root = tempfile::tempdir().unwrap();
+        let platform = Platform::Linux64;
+        let version = "151.0.7922.47";
+        let binary = version_dir(root.path(), version).join(platform.binary_relative_path());
+        std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+        std::fs::write(&binary, b"trusted fixture").unwrap();
+        write_marker(root.path(), version, platform).unwrap();
+        assert!(matches!(detect(root.path(), platform), InstallState::Ready(_)));
+        std::fs::write(&binary, b"changed fixture").unwrap();
+        assert_eq!(detect(root.path(), platform), InstallState::Missing { previous: Some(version.into()) });
+        std::fs::write(&binary, b"trusted fixture").unwrap();
+        write_marker(root.path(), version, platform).unwrap();
+        assert!(matches!(detect(root.path(), platform), InstallState::Ready(_)));
+    }
+
+    #[test]
     fn an_interrupted_install_repairs_instead_of_failing_forever() {
         // Marker present, binary never finished extracting. This must read as
         // "download again", not as a usable install.
         let root = tempfile::tempdir().unwrap();
-        write_marker(root.path(), "151.0.7922.47").unwrap();
+        std::fs::write(root.path().join(MARKER), "151.0.7922.47").unwrap();
 
         assert_eq!(
             detect(root.path(), Platform::Linux64),
@@ -608,7 +630,7 @@ mod tests {
             version_dir(&fallback, "151.0.7922.47").join(Platform::Linux64.binary_relative_path());
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::write(&binary, "#!/bin/sh\n").unwrap();
-        write_marker(&fallback, "151.0.7922.47").unwrap();
+        write_marker(&fallback, "151.0.7922.47", Platform::Linux64).unwrap();
 
         let (root, state) = detect_in_any(&[preferred, fallback.clone()], Platform::Linux64);
 
@@ -628,13 +650,14 @@ mod tests {
         // through a "repair" that re-downloads a browser they already have.
         let base = tempfile::tempdir().unwrap();
         let broken = base.path().join("broken");
-        write_marker(&broken, "150.0.0.1").unwrap();
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(MARKER), "150.0.0.1").unwrap();
         let good = base.path().join("good");
         let binary =
             version_dir(&good, "151.0.7922.47").join(Platform::Linux64.binary_relative_path());
         std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
         std::fs::write(&binary, "#!/bin/sh\n").unwrap();
-        write_marker(&good, "151.0.7922.47").unwrap();
+        write_marker(&good, "151.0.7922.47", Platform::Linux64).unwrap();
 
         let (root, state) = detect_in_any(&[broken, good.clone()], Platform::Linux64);
 
@@ -647,7 +670,8 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let empty = base.path().join("empty");
         let broken = base.path().join("broken");
-        write_marker(&broken, "151.0.7922.47").unwrap();
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(MARKER), "151.0.7922.47").unwrap();
 
         let (root, state) = detect_in_any(&[empty, broken.clone()], Platform::Linux64);
 
