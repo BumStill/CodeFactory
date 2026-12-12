@@ -42,6 +42,7 @@ pub fn run_headless_dispatch_cli() -> bool {
 mod agent;
 mod ai_text;
 mod browser;
+mod runtime_manifest;
 mod build_cache;
 mod codex_auth;
 mod commands;
