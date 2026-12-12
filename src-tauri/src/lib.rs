@@ -2630,6 +2630,7 @@ pub fn run() {
             app.manage(scheduler_handles);
             app.manage(commands::terminal::TerminalState::new());
             let app = app.handle().clone();
+            codex_auth::start_catalog_refresh(app.clone());
             agent::turn_view::install(app.clone());
             let recovery_log_dir = data_dir.clone();
             startup_recovery::spawn(data_dir.clone(), move || {

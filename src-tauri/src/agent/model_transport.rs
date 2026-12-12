@@ -1368,6 +1368,7 @@ impl DesktopModelTransport {
         let status = response.status();
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
+            crate::codex_auth::signal_model_error(&text);
             return Err(crate::errors::AppError::Other(format!(
                 "ChatGPT 后端请求失败（{status}）：{text}"
             )));
@@ -1388,7 +1389,9 @@ impl DesktopModelTransport {
             crate::agent::quota_cap::shared_quota_ledger().record_server_usage(&self.base_url, quota);
         }
 
-        self.parse_chatgpt_response(response, finalization_response).await
+        self.parse_chatgpt_response(response, finalization_response).await.inspect_err(|error| {
+            crate::codex_auth::signal_model_error(&error.to_string());
+        })
     }
 
     // Shared by the authenticated request and local protocol acceptance. Auth
