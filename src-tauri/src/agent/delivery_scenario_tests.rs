@@ -58,6 +58,44 @@ fn owned_group_observation_rejects_empty_missing_leader_and_truncation() {
     }
 }
 
+/// A supervised worker fails only when it stops making progress. Each
+/// `M256 stage=` line it logs restarts the stall window, so a slow runner that
+/// is still moving through the fixture is not mistaken for a hang, while a
+/// worker stuck inside one stage still fails after `WORKER_STAGE_STALL`.
+/// `WORKER_TOTAL_CAP` bounds the whole worker regardless of progress.
+///
+/// The old single 45s budget for the whole worker sat at the real duration of
+/// a fake-forge delivery on the shared Windows runner: under a slow full-suite
+/// run, `success`, `wrong-tag` and `slice2-failure` workers all hit it inside
+/// `delivery-run` while the rest of the suite still passed.
+const WORKER_STAGE_STALL: Duration = Duration::from_secs(90);
+const WORKER_TOTAL_CAP: Duration = Duration::from_secs(240);
+
+fn worker_stage_count(log: &str) -> usize {
+    log.matches("M256 stage=").count()
+}
+
+fn worker_deadline_passed(started: Instant, last_progress: Instant, now: Instant) -> bool {
+    now >= last_progress + WORKER_STAGE_STALL || now >= started + WORKER_TOTAL_CAP
+}
+
+#[test]
+fn m256_worker_deadline_tracks_stage_progress_not_total_time() {
+    let started = Instant::now();
+    let at = |secs: u64| started + Duration::from_secs(secs);
+    // Still inside its first stage window.
+    assert!(!worker_deadline_passed(started, started, at(89)));
+    // No new stage for the whole stall window: a hang.
+    assert!(worker_deadline_passed(started, started, at(90)));
+    // A stage logged at 80s keeps a slow but moving worker alive past 90s.
+    assert!(!worker_deadline_passed(started, at(80), at(120)));
+    assert!(worker_deadline_passed(started, at(80), at(170)));
+    // Progress never extends the worker past the total cap.
+    assert!(worker_deadline_passed(started, at(230), at(240)));
+    assert_eq!(worker_stage_count("running 1 test\n"), 0);
+    assert_eq!(worker_stage_count("M256 stage=worker-enter pid=1\nM256 stage=runtime-build phase=x\n"), 2);
+}
+
 fn worker_diagnostic(phase: &str, pid: u32, elapsed: Duration, log: &str) -> String {
     let stage = log.lines().rev().find(|line| line.contains("M256 stage="))
         .unwrap_or("worker process startup");
@@ -688,6 +726,7 @@ async fn slice2_prepare(world: &Path) -> serde_json::Value {
     let patch: serde_json::Value = response.json().await.unwrap();
     assert_eq!(patch["expression"], "value * 2");
     let requests = server.join().unwrap();
+    eprintln!("M256 stage=slice2-repair-loop");
     let (steers, exits) = repair::repair_in_loop(world, patch["expression"].as_str().unwrap()).await;
     let trace = json!({"steers": steers, "provider_requests": requests, "verification_exits": exits});
     std::fs::write(world.join("slice2-trace.json"), serde_json::to_vec(&trace).unwrap()).unwrap();
@@ -707,6 +746,7 @@ async fn slice2_run(world: &Path, forge: &FakeForge, phase: &str) -> (DeliveryOu
             domain: crate::agent::objective::RecoveryDomain::Delivery,
             requested_acceptance: "implement double, verify, and deliver once".into(), created_surface: "synthetic-fixture".into(),
         }).await.unwrap();
+        eprintln!("M256 stage=slice2-prepare phase={phase}");
         slice2_prepare(world).await;
     }
     let objective = objectives.get("synthetic-objective").await.unwrap().unwrap();
@@ -733,7 +773,9 @@ async fn slice2_run(world: &Path, forge: &FakeForge, phase: &str) -> (DeliveryOu
     let owner = ProcessIdentity::new(format!("worker-{}", std::process::id()), "synthetic", "synthetic");
     let epoch = create_delivery_run(&db, &run, &owner, 100, 90_000).await.unwrap();
     std::fs::write(world.join("ci-state"), if phase == "slice2-failure" { "failure" } else { "success" }).unwrap();
+    eprintln!("M256 stage=slice2-deliver phase={phase}");
     let outcome = run_delivery(world, forge).await;
+    eprintln!("M256 stage=slice2-record phase={phase}");
     assert!(mark_delivery_claim_reconciled(&db, &run.id, &owner, epoch, 101).await.unwrap());
     let next_head = outcome.commit_sha.clone().unwrap();
     let revision = if next_head != run.expected_head_sha {
@@ -969,7 +1011,8 @@ impl Worker {
 
     fn wait(&mut self) {
         let started = Instant::now();
-        let deadline = started + Duration::from_secs(45);
+        let mut last_progress = started;
+        let mut stages_seen = 0;
         loop {
             if self.exited_without_reaping().unwrap() {
                 let status = self.terminate_then_reap().unwrap();
@@ -981,11 +1024,17 @@ impl Worker {
                 );
                 return;
             }
+            // Lossy: the worker may be mid-write when this polls its log.
+            let log = String::from_utf8_lossy(&std::fs::read(&self.log).unwrap()).into_owned();
+            let stages = worker_stage_count(&log);
+            if stages > stages_seen {
+                stages_seen = stages;
+                last_progress = Instant::now();
+            }
             assert!(
-                Instant::now() < deadline,
+                !worker_deadline_passed(started, last_progress, Instant::now()),
                 "{}",
-                worker_diagnostic(&self.phase, self.child.id(), started.elapsed(),
-                    &std::fs::read_to_string(&self.log).unwrap())
+                worker_diagnostic(&self.phase, self.child.id(), started.elapsed(), &log)
             );
             std::thread::sleep(Duration::from_millis(25));
         }
