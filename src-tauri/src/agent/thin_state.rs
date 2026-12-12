@@ -452,7 +452,21 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
     } else if crate::storage::db::is_lock_contention_message(error_text) {
         // M231/R3: internal storage contention never enters model replay as a
         // failed tool result. Count durable retries separately from model waits.
-        let mut tx = crate::storage::db::begin_write(db).await?;
+        crate::commands::queued_delivery::ensure_schema(db).await.map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        let mut delay = std::time::Duration::from_millis(250);
+        // The handoff itself needs the writer. Retain ownership of this turn
+        // while the store is unavailable; retry only transaction acquisition,
+        // never the step that produced the error. Recheck cancellation under lock.
+        let mut tx = loop {
+            match crate::storage::db::begin_write(db).await {
+                Ok(tx) => break tx,
+                Err(error) if crate::storage::db::is_lock_contention_message(&error.to_string()) => {
+                    tokio::time::sleep(delay).await;
+                    delay = (delay * 2).min(std::time::Duration::from_secs(5));
+                }
+                Err(error) => return Err(error),
+            }
+        };
         let previous: Option<(String, Option<String>, i64)> = sqlx::query_as(
             "SELECT state,reason,consecutive_failures FROM thin_session_state WHERE session_id=?",
         ).bind(session_id).fetch_optional(&mut *tx).await?;
@@ -463,26 +477,21 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
         let attempt = sqlx::query_scalar::<_, i64>(
             "SELECT consecutive_failures FROM thin_session_state WHERE session_id=? AND failure_signature='local_store_contended'",
         ).bind(session_id).fetch_optional(&mut *tx).await?.unwrap_or(0) + 1;
-        let reason = if attempt >= FAILURE_LIMIT {
-            format!("本地数据库持续繁忙，系统已尝试 {attempt} 次有界写入与自动恢复，任务明确失败；保留的改动和执行记录见本会话")
-        } else {
-            format!("本地数据库忙，系统自动重试/自愈：稍后自动继续（第 {attempt} 次）")
-        };
-        if attempt < FAILURE_LIMIT {
-            let question = "本地数据库在有界写入重试后仍繁忙，当前步骤未完成；执行记录已保留";
-            persist_technical_handoff(&mut tx, session_id, "local_store_contended", attempt, question).await?;
-            tx.commit().await?;
-            let state = load(db, session_id).await?.unwrap();
-            project_turn(db, root_turn_id, &state).await?;
-            return Ok(state);
-        }
-        let next_state = if attempt >= FAILURE_LIMIT { "ended" } else { "waiting_wake" };
+        let reason = "本地数据库忙，系统自动重试/自愈：执行记录已保留，写锁释放后在本会话继续。";
+        let key = format!("local-store-retry:{root_turn_id}");
+        sqlx::query("INSERT INTO queued_dispatch_messages(id,session_id,content,client_message_id,root_turn_id,status,created_at,updated_at) VALUES (?,?,?,?,?,'queued',?,?) ON CONFLICT(session_id,client_message_id) DO NOTHING")
+            .bind(uuid::Uuid::new_v4().to_string()).bind(session_id)
+            .bind("本地数据库已恢复，请核对持久收据并继续原任务，不要重复执行已有副作用的工具。")
+            .bind(&key).bind(uuid::Uuid::new_v4().to_string()).bind(now()).bind(now()).execute(&mut *tx).await?;
+        let next_state = "waiting_wake";
         sqlx::query("INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,reason,failure_signature,consecutive_failures,updated_at) VALUES (?,?,? ,?,?, 'local_store_contended',?,?) ON CONFLICT(session_id) DO UPDATE SET state=excluded.state,waiting_for=excluded.waiting_for,wake_source=excluded.wake_source,reason=excluded.reason,question=NULL,failure_signature=excluded.failure_signature,consecutive_failures=excluded.consecutive_failures,updated_at=excluded.updated_at")
             .bind(session_id).bind(next_state).bind("本地数据库写锁释放")
-            .bind(if attempt < FAILURE_LIMIT { Some("local-store-retry") } else { None })
-            .bind(&reason).bind(attempt).bind(now()).execute(&mut *tx).await?;
+            .bind("系统已排队，当前步骤退出后自动继续")
+            .bind(reason).bind(attempt).bind(now()).execute(&mut *tx).await?;
         tx.commit().await?;
-        load(db, session_id).await?.unwrap()
+        let state = load(db, session_id).await?.ok_or(sqlx::Error::RowNotFound)?;
+        project_turn(db, root_turn_id, &state).await?;
+        return Ok(state);
     } else if error_text.contains("no_model_available") {
         let state = ThinState::ended("当前没有可用模型；服务方未提供恢复时间。本轮已结束。", "本会话路由失败记录");
         persist_model_failure(db, session_id, root_turn_id, &state).await?;
@@ -722,11 +731,28 @@ mod settle_tests {
         assert!(projected.wake_source.is_none());
         assert!(projected.question.is_none());
         assert_eq!(load(&db, "m231").await.unwrap().unwrap().state, SessionState::WaitingWake, "projection must not rewrite legacy state");
-        let state = settle_error(&db, "m231", "m231-root", "Database error (code: 5) database is locked").await.unwrap();
-        assert_eq!(state.state, SessionState::Ended);
+        // Exhaust the step's actual write budget on a second connection. The
+        // handoff must survive another exhausted acquisition of its own.
+        let contended = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect_with(url.parse::<sqlx::sqlite::SqliteConnectOptions>().unwrap()
+                .busy_timeout(std::time::Duration::from_millis(5))).await.unwrap();
+        crate::commands::queued_delivery::ensure_schema(&db).await.unwrap();
+        let holder = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let err = crate::storage::db::begin_write(&contended).await.unwrap_err();
+        let text = err.to_string();
+        let recovery = settle_error(&contended, "m231", "m231-root", &text);
+        tokio::pin!(recovery);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(600), &mut recovery).await.is_err());
+        assert_ne!(load(&db, "m231").await.unwrap().unwrap().state, SessionState::Ended);
+        holder.commit().await.unwrap();
+        let state = tokio::time::timeout(std::time::Duration::from_secs(5), recovery).await.unwrap().unwrap();
+        assert_eq!(state.state, SessionState::WaitingWake, "a busy database is not a terminal result");
         assert!(state.question.is_none());
         assert!(state.reason.as_deref().unwrap().contains("本地数据库"));
-        assert!(!super::super::background_tasks::wake_source_cover(&db, "m231").await.is_covered());
+        assert!(super::super::background_tasks::wake_source_cover(&db, "m231").await.is_covered());
+        let queued = crate::commands::queued_delivery::claim_next(&db, "m231").await.unwrap().unwrap();
+        assert_eq!(queued.client_message_id, "local-store-retry:m231-root");
+        assert_eq!(queued.session_id, "m231");
         let stopped = ThinState::ended("cancelled：用户停止", "本会话记录");
         save(&db, "m231", &stopped).await.unwrap();
         let state = settle_error(&db, "m231", "m231-root", "database is locked").await.unwrap();

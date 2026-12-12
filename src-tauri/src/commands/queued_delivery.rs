@@ -60,6 +60,11 @@ pub struct QueuedDispatchMessage {
 }
 
 pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
+    // The client-message index is created last, after the legacy rows are
+    // backfilled. Once it exists, queue observers need only a read snapshot.
+    let ready: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND tbl_name='queued_dispatch_messages' AND name='idx_queued_dispatch_client_message')")
+        .fetch_one(db).await?;
+    if ready { return Ok(()); }
     sqlx::raw_sql(
         "CREATE TABLE IF NOT EXISTS queued_dispatch_messages (
             id TEXT PRIMARY KEY,
@@ -564,6 +569,16 @@ mod tests {
             .connect(&format!("sqlite:{}?mode=rwc", path.display()))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn m336_initialized_queue_read_needs_no_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        ensure_schema(&db).await.unwrap();
+        let other = temp_db(dir.path()).await;
+        let _writer = other.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(1), pending(&db, "session")).await.expect("reading an initialized queue must not compete for SQLite's writer").unwrap();
     }
 
     #[tokio::test]
