@@ -445,6 +445,7 @@ export function SettingsPage({
     im_webhook_format: NonNullable<Settings["im_webhook_format"]>;
     sandbox_mode: NonNullable<Settings["sandbox_mode"]>;
     sandbox_image: string;
+    dispatch_privileged_ops: boolean;
   } | null>(null);
   const [generalSaved, setGeneralSaved] = useState(false);
   const [showImBindingDialog, setShowImBindingDialog] = useState(false);
@@ -487,6 +488,7 @@ export function SettingsPage({
       im_webhook_format: settings.im_webhook_format ?? "wecom",
       sandbox_mode: settings.sandbox_mode ?? "off",
       sandbox_image: settings.sandbox_image ?? "ubuntu:24.04",
+      dispatch_privileged_ops: settings.dispatch_privileged_ops ?? false,
     });
   }, [settings]);
 
@@ -596,6 +598,7 @@ export function SettingsPage({
       im_webhook_format: generalDraft.im_webhook_format,
       sandbox_mode: generalDraft.sandbox_mode,
       sandbox_image: generalDraft.sandbox_image.trim() || "ubuntu:24.04",
+      dispatch_privileged_ops: generalDraft.dispatch_privileged_ops,
     } as Settings & { auto_create_pr: boolean });
 
     setGeneralSaved(true);
@@ -1189,6 +1192,22 @@ export function SettingsPage({
                 )}
               </div>
             </div>
+
+            {/Mac|Linux/.test(navigator.platform) && (
+              <section className="space-y-1">
+                <label className="flex items-center gap-2 text-label text-gray-300">
+                  <input
+                    type="checkbox"
+                    checked={generalDraft.dispatch_privileged_ops}
+                    onChange={(event) => setGeneralDraft({ ...generalDraft, dispatch_privileged_ops: event.target.checked })}
+                  />
+                  允许本地派单执行特权操作
+                </label>
+                <p className="text-caption leading-5 text-gray-600">
+                  默认关闭。开启后，持有本地派单令牌的程序可处理审批、停止任务、更改设置、授予交付权限或创建信任会话；仍需遵守原有权限规则。
+                </p>
+              </section>
+            )}
 
             {/* R9 `trusted_command_sandbox` 是内部回退开关，不是产品选项：
                 可信模式下的系统沙箱始终生效，会话内不再暴露"关闭沙箱"的入口。
