@@ -8,6 +8,24 @@
 mod auth_recovery;
 #[path = "../src/agent/provider_recovery.rs"]
 mod provider_recovery;
+#[path = "../src/agent/dispatch_subscription_policy.rs"]
+mod dispatch_subscription_policy;
+
+#[tokio::test]
+async fn subscription_dispatch_never_readmits_an_in_flight_post() {
+    let db = pool().await;
+    let permit = insert_claimed_provider_objective(&db).await;
+    let store = ProviderRecoveryStore::new(db.clone());
+    store.open_episode(&permit, &episode(), NOW).await.unwrap();
+    // Tag the existing fixture after normal episode admission to isolate the
+    // actual write-ahead transition from the rest of the route planner.
+    sqlx::query("UPDATE provider_route_episodes SET session_id=? WHERE id='episode-1'")
+        .bind(format!("{}fixture", dispatch_subscription_policy::SESSION_PREFIX))
+        .execute(&db).await.unwrap();
+    store.begin_attempt(&permit, &attempt("posted", "episode-1", "a"), NOW + 1).await.unwrap();
+    assert!(matches!(store.mark_in_flight(&permit, "posted", NOW + 2).await.unwrap(), ProviderMutation::Applied(_)));
+    assert!(matches!(store.mark_in_flight(&permit, "posted", NOW + 3).await.unwrap(), ProviderMutation::Fenced));
+}
 
 // `provider_recovery` takes its write lock through the shared entry point. This
 // crate includes production modules directly rather than linking the library,

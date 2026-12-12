@@ -34,11 +34,11 @@ impl DispatchHost for RecordingHost {
         match request {
             // CF-HDE-R1/R2: a project that does not exist is refused by the host,
             // not silently turned into "create a project somewhere".
-            Request::CreateAndSend { project, .. } => {
+            Request::CreateAndSend { project, subscription_only, .. } => {
                 if !self.projects_that_exist.iter().any(|known| known == project) {
                     return Err(ErrorBody::not_found("project not found".to_string()));
                 }
-                Ok(serde_json::json!({ "session_id": "created-1" }))
+                Ok(serde_json::json!({ "session_id": "created-1", "subscription_only": subscription_only }))
             }
             Request::Status { session_id } => Ok(serde_json::json!({
                 "session_id": session_id,
@@ -89,6 +89,24 @@ fn harness() -> Harness {
 
 fn send(h: &Harness, raw: &str) -> Response {
     client::request(&h.socket, raw).expect("the server answers on a real socket")
+}
+
+#[test]
+fn subscription_dispatch_cli_preserves_opt_in_and_rejects_model_override() {
+    let h = harness();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/dispatch-task.mjs");
+    let request = r#"{"operation":"create_and_send","project":"/tmp/known-project","message":"synthetic","client_request_id":"cf-dot-fixture","subscription_only":true,"delivery_authorized":false}"#;
+    let run = |raw: &str| std::process::Command::new("node")
+        .current_dir(h.socket.parent().unwrap())
+        .env("CODEFACTORY_DISPATCH_DIR", h.socket.parent().unwrap())
+        .arg(&script).arg(raw).output().expect("run dispatch CLI");
+    let accepted = run(request);
+    assert!(accepted.status.success(), "{}", String::from_utf8_lossy(&accepted.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&accepted.stdout).unwrap();
+    assert_eq!(json["result"]["subscription_only"], true);
+    let refused = run(&request.replace("\"subscription_only\":true", "\"subscription_only\":true,\"model\":\"deepseek\""));
+    assert!(!refused.status.success());
+    assert_eq!(h.seen.lock().unwrap().as_slice(), ["create_and_send"]);
 }
 
 #[test]

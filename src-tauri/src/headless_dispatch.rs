@@ -73,6 +73,8 @@ pub enum Request {
     CreateAndSend {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_request_id: Option<String>,
+        #[serde(default)]
+        subscription_only: bool,
         project: String,
         message: String,
         #[serde(default)]
@@ -310,12 +312,16 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
     match request {
         Request::CreateAndSend {
             client_request_id,
+            subscription_only,
             project,
             message,
             model,
             permission_mode,
             ..
         } => {
+            if *subscription_only && (client_request_id.is_none() || model.is_some()) {
+                return Err(ErrorBody::invalid("subscription_only requires client_request_id and does not accept a model override"));
+            }
             if let Some(key) = client_request_id { require_non_empty("client_request_id", key)?; }
             require_non_empty("project", project)?;
             require_non_empty("message", message)?;

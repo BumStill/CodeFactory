@@ -235,12 +235,34 @@ pub async fn materialize_dispatch_session(
     cwd: Option<String>,
     model_id: String,
     first_message: String,
+    subscription_only: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<(Session, String), AppError> {
-    if client_request_id.trim().is_empty() {
-        return Err(AppError::Other("client_request_id must not be empty".into()));
+    if client_request_id.trim().is_empty() || first_message.trim().is_empty() {
+        return Err(AppError::Other("client_request_id and first message must not be empty".into()));
     }
     let (draft_id, first_message_id) = dispatch_identity(&client_request_id);
+    if subscription_only == Some(true) {
+        if !model_id.is_empty() {
+            return Err(AppError::Other("CF-DOT-001: model override forbidden".into()));
+        }
+        let cwd = cwd.filter(|p| !p.trim().is_empty() && std::path::Path::new(p).is_dir())
+            .ok_or_else(|| AppError::Other("CF-DOT-001: project directory does not exist".into()))?;
+        let settings = state.settings.read().await;
+        let endpoint = settings.endpoints.get("chatgpt")
+            .filter(|e| e.api_style == crate::config::settings::ApiStyle::Chatgpt && e.base_url == crate::codex_auth::CHATGPT_BASE_URL)
+            .ok_or_else(|| AppError::Other("CF-DOT-001: ChatGPT login endpoint unavailable".into()))?;
+        let model = endpoint.active_model.clone().filter(|m| !m.trim().is_empty())
+            .ok_or_else(|| AppError::Other("CF-DOT-001: no active subscription model".into()))?;
+        drop(settings);
+        let pool = state.db.read().await;
+        let id = format!("{}{draft_id}", crate::agent::dispatch_subscription_policy::SESSION_PREFIX);
+        let session = materialize_session_and_first_message(&pool, &id, "project", &cwd, "chatgpt", &model, "fixed", &first_message_id, &first_message, Utc::now().timestamp_millis()).await?;
+        if session.cwd != cwd || session.endpoint_id.as_deref() != Some("chatgpt") || session.model_policy != "fixed" {
+            return Err(AppError::Other("CF-DOT-001: existing request does not match the pinned session".into()));
+        }
+        return Ok((session, first_message_id));
+    }
     let session = materialize_draft_session(draft_id, cwd, model_id, first_message_id.clone(), first_message, state).await?;
     Ok((session, first_message_id))
 }
@@ -261,6 +283,9 @@ pub async fn materialize_draft_session(
     first_message: String,
     state: State<'_, AppState>,
 ) -> Result<Session, AppError> {
+    if crate::agent::dispatch_subscription_policy::is_pinned(&draft_id) {
+        return Err(AppError::Other("Reserved dispatch session identity".into()));
+    }
     if first_message.trim().is_empty() {
         return Err(AppError::Other("First message cannot be empty".into()));
     }
@@ -534,6 +559,9 @@ pub async fn update_session_model(
     model_id: String,
     state: State<'_, AppState>,
 ) -> Result<Session, AppError> {
+    if crate::agent::dispatch_subscription_policy::is_pinned(&session_id) {
+        return Err(AppError::Other("CF-DOT-001: subscription dispatch route is fixed".into()));
+    }
     let pool = state.db.read().await;
     let now = Utc::now().timestamp_millis();
     sqlx::query("UPDATE sessions SET model_id = ?, updated_at = ? WHERE id = ?")
@@ -559,6 +587,9 @@ pub async fn update_session_model_config(
     policy: String,
     state: State<'_, AppState>,
 ) -> Result<Session, AppError> {
+    if crate::agent::dispatch_subscription_policy::is_pinned(&session_id) {
+        return Err(AppError::Other("CF-DOT-001: subscription dispatch route is fixed".into()));
+    }
     validate_model_policy(&policy)?;
     let settings = state.settings.read().await;
     let endpoint = settings
