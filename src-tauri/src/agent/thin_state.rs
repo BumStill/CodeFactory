@@ -539,12 +539,19 @@ pub async fn settle_outcome(
     // not a real technical failure. Use the persisted typed turn fact, never
     // model prose or the broad PlatformIncident label alone.
     if !finished && stop_label == "PlatformIncident" {
-        let permission_wait: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=?
+        let permission_wait: Option<String> = sqlx::query_scalar(
+            "SELECT terminal_reason FROM chat_turn_state WHERE root_turn_id=?
              AND session_id=? AND status='waiting'
-             AND terminal_reason IN ('permission_channel_closed','permission_timed_out'))",
-        ).bind(root_turn_id).bind(session_id).fetch_one(db).await?;
-        if permission_wait {
+             AND terminal_reason IN ('permission_channel_closed','permission_timed_out')",
+        ).bind(root_turn_id).bind(session_id).fetch_optional(db).await?;
+        if permission_wait.as_deref() == Some("permission_timed_out") {
+            // Live expiry is normally resolved inside the gateway. A returned timeout
+            // means it could not establish a new approval for the original operation.
+            let state = end_with_reason(db, session_id, "需要授权的操作未执行：无法重新发起审批。请在本会话重新请求该操作。").await?;
+            project_turn(db, root_turn_id, &state).await?;
+            return Ok(state);
+        }
+        if permission_wait.is_some() {
             // M332: a dead approval transport is not a denial. Preserve the
             // typed wait on the original root so startup can recover it once
             // the owning process has exited; do not complete the objective.
@@ -746,6 +753,16 @@ mod settle_tests {
              INSERT INTO objectives (id,status) VALUES ('o-1','active');",
         ).execute(&db).await.unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn m333_unrenewable_timeout_ends_with_resume_instruction() {
+        let db = db().await;
+        sqlx::query("UPDATE chat_turn_state SET status='waiting',terminal_reason='permission_timed_out' WHERE root_turn_id='root-1'").execute(&db).await.unwrap();
+        let state = settle_outcome(&db, "s-1", "root-1", false, false, "", "PlatformIncident", None).await.unwrap();
+        assert_eq!(state.state, SessionState::Ended);
+        let reason = state.reason.unwrap();
+        assert!(reason.contains("操作未执行") && reason.contains("重新请求"));
     }
 
     #[tokio::test]
