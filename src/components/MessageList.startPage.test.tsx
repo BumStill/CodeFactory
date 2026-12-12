@@ -132,7 +132,7 @@ function startPageMarkup(seed: () => void): string {
     />,
   );
   const markup = container.innerHTML;
-  expect(container.textContent).toContain("CodeFactory");
+  expect(container.textContent).toContain("灵台");
   expect(container.textContent).toContain("可以试试");
   expect(
     container.querySelector('[data-testid="conversation-reading-column"]'),
@@ -187,7 +187,7 @@ describe("new session start page", () => {
         conversationKey={draft.id}
       />,
     );
-    expect(container.textContent).toContain("CodeFactory");
+    expect(container.textContent).toContain("灵台");
   });
 
   it("opens at its own top instead of inheriting the previous scroll offset", () => {

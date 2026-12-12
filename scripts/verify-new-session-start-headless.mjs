@@ -94,7 +94,7 @@ function probeLayout() {
   const scroller = wrapper?.querySelector(":scope > div.absolute.inset-0") ?? null;
   const textarea = shell?.querySelector("textarea") ?? null;
   const usageCard = main.querySelector('section[role="region"][aria-label="今日用量与过去 4 周趋势"]');
-  const hero = main.querySelector('section[aria-label="CodeFactory 欢迎"]');
+  const hero = main.querySelector('section[aria-label="灵台 欢迎"]');
   const shellRect = shell ? shell.getBoundingClientRect() : null;
   const usageRect = usageCard ? usageCard.getBoundingClientRect() : null;
   const textareaRect = textarea ? textarea.getBoundingClientRect() : null;
@@ -149,7 +149,7 @@ async function runEntryPath(page, entry) {
   // Give the browser a frame so the offset is committed before the switch.
   await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   await page.evaluate(({ key }) => window.__startPageAcceptance.startNewSession(key), { key: entry.key });
-  await page.getByRole("region", { name: "CodeFactory 欢迎" }).waitFor({ timeout: 10_000 });
+  await page.getByRole("region", { name: "灵台 欢迎" }).waitFor({ timeout: 10_000 });
 
   const layout = await page.evaluate(probeLayout);
   assert(layout.startPageRendered, `${entry.key}: the start page did not render (${JSON.stringify(layout)})`);
