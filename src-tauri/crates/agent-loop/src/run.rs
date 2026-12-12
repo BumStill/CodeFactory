@@ -3213,6 +3213,15 @@ pub async fn run_agent_loop(
             name: None,
             reasoning_content: None,
         });
+        // Budget the actual tools-disabled envelope, including the summary prompt.
+        // Keep compaction local to this request, not the continuing conversation.
+        use crate::context::ContextRecoveryOutcome;
+        let estimated = crate::context::estimate_prompt_tokens_with_tools(
+            &messages,
+            system_prompt,
+            &[],
+        );
+        let (checkpoint_limit, _) = context_policy.context_window(estimated).await;
         let checkpoint_options = crate::transport::RoundOptions {
             require_tool: false,
             tool_outcomes_so_far: completion_sequence as usize,
@@ -3220,6 +3229,87 @@ pub async fn run_agent_loop(
         };
         let checkpoint_round = model_round_index;
         model_round_index = model_round_index.saturating_add(1);
+        let checkpoint_response = {
+            let side_effect_started = evidence.last_mutation_sequence.is_some();
+            let settle = |outcome, attempt| {
+                settle_context_recovery(
+                    persistence.as_ref(),
+                    events.as_ref(),
+                    root_turn_id.as_deref(),
+                    outcome,
+                    attempt,
+                    output_started_in_run,
+                    side_effect_started,
+                    &completion_gate,
+                    (total_input_tokens, total_output_tokens),
+                    &last_final_text,
+                )
+            };
+            let mut payload = std::borrow::Cow::Borrowed(&messages);
+            let mut retry = false;
+            loop {
+                if context_compression {
+                    context_compaction_gate
+                        .authorize_compaction()
+                        .await
+                        .map_err(|reason| {
+                            TransportError::Fatal(format!("CONTEXT_RECOVERY_FENCED: {reason}"))
+                        })?;
+                    let limit = if retry {
+                        (checkpoint_limit / 5).max(1) * 4
+                    } else {
+                        checkpoint_limit
+                    };
+                    let compression = crate::services::compact_with_measurement(
+                        compactor.as_ref(),
+                        payload.into_owned(),
+                        system_prompt,
+                        limit,
+                        &[],
+                    );
+                    if retry && !compression.shrank() {
+                        return settle(ContextRecoveryOutcome::CompactionExhausted, 1).await;
+                    }
+                    if retry {
+                        if let Some(root_turn_id) = root_turn_id.as_deref() {
+                            persistence
+                                .record_recovery_attempt(&RecoveryAttemptRow {
+                                    root_turn_id: root_turn_id.to_string(),
+                                    domain: "context".into(),
+                                    attempt_index: 1,
+                                    failure_code: "CONTEXT_OVERFLOW".into(),
+                                    failure_class: "context_capacity".into(),
+                                    output_started: output_started_in_run,
+                                    side_effect_started,
+                                    terminal_decision: "continue".into(),
+                                })
+                                .await?;
+                        }
+                    }
+                    if compression.shrank() {
+                        events.emit(crate::types::StreamEvent::ContextCompressed {
+                            elided_count: compression.elided_count,
+                            tokens_freed: compression.tokens_freed(),
+                        });
+                    }
+                    payload = std::borrow::Cow::Owned(compression.messages);
+                }
+                match transport.complete(&payload, &[], &checkpoint_options).await {
+                    Ok(response) => break response,
+                    Err(error) if crate::context::is_context_overflow(&error.to_string()) => {
+                        if !context_compression {
+                            return settle(ContextRecoveryOutcome::CompressionUnavailable, 1).await;
+                        }
+                        if retry {
+                            return settle(ContextRecoveryOutcome::OverflowAfterCompaction, 2).await;
+                        }
+                        // Retry only this summary, never the segment or its tools.
+                        retry = true;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
         let crate::transport::ModelResponse {
             text: checkpoint_text,
             tool_calls: checkpoint_tool_calls,
@@ -3227,9 +3317,7 @@ pub async fn run_agent_loop(
             reasoning: checkpoint_reasoning,
             effective_route: checkpoint_effective_route,
             route_change: checkpoint_route_change,
-        } = transport
-            .complete(&messages, &[], &checkpoint_options)
-            .await?;
+        } = checkpoint_response;
         persist_route_change(
             persistence.as_ref(),
             events.as_ref(),
@@ -7020,6 +7108,191 @@ mod tests {
         assert!(error.to_string().contains("IMAGE_INPUT_UNSUPPORTED"));
         assert!(transport.advertised_tool_counts().is_empty());
         assert!(persistence.notices.lock().expect("notices").is_empty());
+    }
+
+    fn long_checkpoint_inputs() -> LoopInputs {
+        let mut input = inputs();
+        let mut history = input.messages[0].clone();
+        history.role = "assistant".into();
+        history.content = MessageContent::Text("synthetic history ".repeat(8_000));
+        input.messages.insert(0, history);
+        input
+    }
+
+    fn checkpoint_transport(
+        replies: Vec<Result<ModelResponse, TransportError>>,
+    ) -> Arc<ScriptedTransport> {
+        let writes = (0..2).map(|round| {
+            Ok(response(
+                "",
+                vec![call(
+                    &format!("write-{round}"),
+                    "write_file",
+                    serde_json::json!({"path": "src/lib.rs", "content": round.to_string()}),
+                )],
+                round,
+            ))
+        });
+        Arc::new(ScriptedTransport::from_results(writes.chain(replies).collect()))
+    }
+
+    fn checkpoint_overflow() -> Result<ModelResponse, TransportError> {
+        Err(TransportError::Fatal("maximum context length exceeded".into()))
+    }
+
+    #[tokio::test]
+    async fn checkpoint_preflight_checks_the_augmented_prompt_before_sending() {
+        #[derive(Default)]
+        struct WindowProbe(Mutex<Vec<u32>>);
+
+        #[async_trait::async_trait]
+        impl crate::services::ContextPolicy for WindowProbe {
+            async fn context_window(&self, estimate: u32) -> (u32, u32) {
+                let mut estimates = self.0.lock().unwrap();
+                estimates.push(estimate);
+                let limit = if estimates.len() == 3 { 16_000 } else { 100_000 };
+                (limit, limit)
+            }
+
+            async fn supports_vision(&self) -> bool {
+                true
+            }
+
+            async fn round_reasoning_effort(&self) -> String {
+                String::new()
+            }
+        }
+
+        let transport = checkpoint_transport(vec![Err(TransportError::Fatal("stop probe".into()))]);
+        let probe = Arc::new(WindowProbe::default());
+        let events = Arc::new(CollectingEventSink::new());
+        let mut svc = services(
+            transport.clone(),
+            Arc::new(RecordingPersistence::default()),
+            events.clone(),
+        );
+        svc.context_policy = probe.clone();
+        let error = run_agent_loop(long_checkpoint_inputs(), config(), svc).await.unwrap_err();
+        assert!(error.to_string().contains("stop probe"));
+        assert_eq!(transport.advertised_tool_counts(), [1, 1, 0]);
+        let estimates = probe.0.lock().unwrap();
+        assert_eq!(estimates.len(), 3, "checkpoint skipped context_window");
+        let requests = transport.requests();
+        let mut uncompressed = requests[2].clone();
+        uncompressed[0] = requests[1][0].clone();
+        assert_eq!(estimates[2], crate::context::estimate_prompt_tokens_with_tools(
+            &uncompressed, "test system", &[],
+        ));
+        assert!(estimates[2] > 16_000);
+        assert!(crate::context::estimate_prompt_tokens(&requests[2], "test system") <= 16_000);
+        assert!(events.events().iter().any(|event| matches!(event,
+            StreamEvent::ContextCompressed { tokens_freed, .. } if *tokens_freed > 0)));
+    }
+
+    #[tokio::test]
+    async fn checkpoint_overflow_retries_only_the_smaller_summary_then_waits() {
+        let transport = checkpoint_transport(vec![checkpoint_overflow(), checkpoint_overflow()]);
+        let persistence = Arc::new(RecordingPersistence::default());
+        let mut svc = services(
+            transport.clone(),
+            persistence.clone(),
+            Arc::new(CollectingEventSink::new()),
+        );
+        svc.compactor = Arc::new(EmergencyShrinkingCompressor);
+        let outcome = run_agent_loop(long_checkpoint_inputs(), config(), svc).await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::PlatformIncident);
+        assert_eq!(transport.advertised_tool_counts(), [1, 1, 0, 0]);
+        assert_eq!(&transport.require_tool_flags()[2..], &[false, false]);
+        let requests = transport.requests();
+        assert!(crate::context::estimate_prompt_tokens(&requests[3], "test system")
+            < crate::context::estimate_prompt_tokens(&requests[2], "test system"));
+        assert_eq!(persistence.tool_call_count.load(Ordering::SeqCst), 2);
+        assert_eq!(*persistence.usage_ids.lock().unwrap(), ["run:0", "run:1"]);
+        let attempts = persistence.recovery_attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert!(attempts.iter().all(|a| a.domain == "context" && a.side_effect_started));
+        assert_eq!(attempts[0].terminal_decision, "continue");
+        assert_eq!(attempts[1].terminal_decision, "waiting_system");
+        assert_eq!(attempts[1].failure_code, "CONTEXT_OVERFLOW_AFTER_COMPACTION");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_overflow_without_measured_shrink_never_resends() {
+        for (enabled, code) in [
+            (true, "CONTEXT_COMPACTION_EXHAUSTED"),
+            (false, "CONTEXT_COMPRESSION_UNAVAILABLE"),
+        ] {
+            let transport = checkpoint_transport(vec![checkpoint_overflow()]);
+            let persistence = Arc::new(RecordingPersistence::default());
+            let mut svc = services(
+                transport.clone(),
+                persistence.clone(),
+                Arc::new(CollectingEventSink::new()),
+            );
+            svc.compactor = Arc::new(LyingNoShrinkCompressor);
+            let mut cfg = config();
+            cfg.context_compression = enabled;
+            let outcome = run_agent_loop(long_checkpoint_inputs(), cfg, svc).await.unwrap();
+            assert_eq!(outcome.stop_reason, StopReason::PlatformIncident);
+            assert_eq!(transport.advertised_tool_counts(), [1, 1, 0]);
+            let attempts = persistence.recovery_attempts.lock().unwrap();
+            assert_eq!(attempts.len(), 1);
+            assert_eq!(attempts[0].failure_code, code);
+            assert_eq!(attempts[0].terminal_decision, "waiting_system");
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_fences_both_preflight_and_emergency_retry() {
+        for allowed in [2, 3] {
+            let transport = checkpoint_transport(vec![checkpoint_overflow()]);
+            let persistence = Arc::new(RecordingPersistence::default());
+            let mut svc = services(
+                transport.clone(),
+                persistence.clone(),
+                Arc::new(CollectingEventSink::new()),
+            );
+            let mut decisions = vec![Ok(()); allowed];
+            decisions.push(Err("claim changed".into()));
+            svc.context_compaction_gate = Arc::new(ScriptedContextCompactionGate::new(decisions));
+            svc.compactor = Arc::new(EmergencyShrinkingCompressor);
+            let error = run_agent_loop(long_checkpoint_inputs(), config(), svc).await.unwrap_err();
+            assert!(error.to_string().contains("CONTEXT_RECOVERY_FENCED: claim changed"));
+            assert_eq!(transport.requests().len(), allowed);
+            assert!(persistence.recovery_attempts.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_retry_preserves_history_and_still_requires_verification() {
+        let transport = checkpoint_transport(vec![
+            checkpoint_overflow(),
+            Ok(response("checkpoint summary", vec![], 2)),
+            Ok(response(
+                "",
+                vec![call("verify", "bash", serde_json::json!({"command": "cargo test"}))],
+                3,
+            )),
+            Ok(response("修复完成，测试已通过。", vec![], 4)),
+        ]);
+        let persistence = Arc::new(RecordingPersistence::default());
+        let mut svc = services(
+            transport.clone(),
+            persistence.clone(),
+            Arc::new(CollectingEventSink::new()),
+        );
+        svc.compactor = Arc::new(EmergencyShrinkingCompressor);
+        run_agent_loop(long_checkpoint_inputs(), config(), svc).await.unwrap();
+        assert_eq!(transport.advertised_tool_counts(), [1, 1, 0, 0, 1, 1]);
+        let requests = transport.requests();
+        assert!(matches!(&requests[4][0].content, MessageContent::Text(text)
+            if text == &"synthetic history ".repeat(8_000)));
+        assert_eq!(persistence.tool_call_count.load(Ordering::SeqCst), 3);
+        assert_eq!(*persistence.usage_ids.lock().unwrap(),
+            ["run:0", "run:1", "run:2", "run:3", "run:4"]);
+        assert_eq!(persistence.messages.lock().unwrap().iter()
+            .filter(|(role, text, _)| role == "assistant" && text == "checkpoint summary")
+            .count(), 1);
     }
 
     #[tokio::test]
