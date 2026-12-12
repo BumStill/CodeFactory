@@ -1063,31 +1063,14 @@ impl RoutedDesktopModelTransport {
         }))
     }
 
-    async fn check_subscription_dispatch_quota(&self, route: &RouteCandidate) -> std::result::Result<(), TransportError> {
-        use super::dispatch_subscription_policy::{admit, Reading, Window};
-        use super::quota_cap::{shared_quota_ledger, SubscriptionBudget, UsageSource, SERVER_READING_MAX_AGE_MS};
+    fn validate_subscription_dispatch_route(&self, route: &RouteCandidate) -> std::result::Result<(), TransportError> {
         if route.api_style != ApiStyle::Chatgpt || route.endpoint_name != "chatgpt"
             || route.base_url != crate::codex_auth::CHATGPT_BASE_URL
             || self.route_state.candidate_identity_snapshot().len() != 1
         {
             return Err(TransportError::Fatal("CF-DOT-001: invalid subscription route".into()));
         }
-        let live = self.route_state.usage_settings().ok_or_else(|| TransportError::Fatal("CF-DOT-001: no quota policy".into()))?;
-        let cap = live.read().await.quota_cap_for(&route.endpoint_name);
-        let now = chrono::Utc::now().timestamp_millis();
-        let reading = shared_quota_ledger().snapshot(&route.base_url, SubscriptionBudget::default(), now)
-            .filter(|q| !q.source.is_estimate() && q.weekly.resets_at_ms.is_some_and(|r| r > now))
-            .map(|q| Reading {
-                observed_at_ms: q.observed_at_ms,
-                weekly_percent: q.weekly.used_percent(now),
-                five_hour: match q.five_hour.resets_at_ms {
-                    Some(r) if r > now => Window::Metered(q.five_hour.used_percent(now)),
-                    None if q.source == UsageSource::LiveQuery && q.five_hour.used_ratio == 0.0 => Window::NotMetered,
-                    _ => Window::Unknown,
-                },
-            });
-        admit(true, false, reading, now, cap.five_hour_percent, cap.weekly_percent, 2, SERVER_READING_MAX_AGE_MS)
-            .map_err(|reason| TransportError::Fatal(format!("CF-DOT-001: {reason:?}")))
+        Ok(())
     }
 
     async fn transport_for(
@@ -2389,7 +2372,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
             let pinned = super::dispatch_subscription_policy::is_pinned(&self.session_id);
             let route = self.route_state.current();
             if pinned {
-                self.check_subscription_dispatch_quota(&route).await?;
+                self.validate_subscription_dispatch_route(&route)?;
             }
             let admission = if is_thin {
                 self.route_state.admit_model_availability(self.cancel.as_deref(), super::usage_windows::session_ignores_windows(&self.session_id), Some(self.events.as_ref())).await
@@ -2498,7 +2481,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
             // from being embedded recursively in the outer routed future.
             super::turn_view::progress(&self.session_id, super::turn_view::TurnView::running(format!("正在连接模型 {}", route.model_id)));
             if pinned {
-                self.check_subscription_dispatch_quota(&route).await?;
+                self.validate_subscription_dispatch_route(&route)?;
             }
             match Box::pin(transport.complete(messages, tools, opts)).await {
                 Ok(mut response) => {
@@ -4745,6 +4728,34 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
             "the continued turn's tool call must leave a real side effect on disk"
         );
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[tokio::test]
+    async fn subscription_dispatch_needs_no_scheduler_quota_to_reach_provider_ownership() {
+        let mut route = openai_candidate("chatgpt", "fixture", crate::codex_auth::CHATGPT_BASE_URL.into());
+        route.api_style = ApiStyle::Chatgpt;
+        route.legacy_inline_api_key = None;
+        let transport = RoutedDesktopModelTransport {
+            http: test_client(),
+            events: Arc::new(super::super::events::CollectingEventSink::new()),
+            session_id: format!("{}fixture", super::super::dispatch_subscription_policy::SESSION_PREFIX),
+            route_state: ActiveRouteState::from_plan_with_health(
+                super::super::failover::RouteCandidatePlan::new(route),
+                super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120)),
+            ),
+            cancel: None,
+            turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
+            db: sqlx::sqlite::SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap(),
+            root_turn_id: None,
+            mutation_permit: None,
+            context_authorization: None,
+            anonymous: false,
+            durable_provider_required: true,
+        };
+        // No provider owner: the ordinary ownership gate must stop this test before auth or I/O.
+        let error = transport.complete(&[], &[], &RoundOptions::default()).await.unwrap_err();
+        assert!(error.to_string().contains("PROVIDER_DURABLE_IDENTITY_MISSING"), "{error}");
     }
 
     #[tokio::test]
