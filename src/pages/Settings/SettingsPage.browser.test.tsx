@@ -149,6 +149,26 @@ beforeEach(() => {
   });
 });
 
+it("requires explicit save to enable and revoke privileged local dispatch", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
+  settingsState.save.mockClear();
+  try {
+    renderBrowserTab();
+    await userEvent.click(await screen.findByRole("tab", { name: "通用" }));
+    const toggle = screen.getByRole("checkbox", { name: "允许本地派单执行特权操作" });
+    expect(toggle).not.toBeChecked();
+    await userEvent.click(toggle);
+    expect(settingsState.save).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByRole("button", { name: /^保存$/ }));
+    expect(settingsState.save).toHaveBeenLastCalledWith(expect.objectContaining({ dispatch_privileged_ops: true }));
+    await userEvent.click(toggle);
+    await userEvent.click(await screen.findByRole("button", { name: "已保存" }));
+    expect(settingsState.save).toHaveBeenLastCalledWith(expect.objectContaining({ dispatch_privileged_ops: false }));
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
 describe("browser bridge pairing panel", () => {
   it("copies diagnostics without the pairing token and offers reconnect", async () => {
     renderBrowserTab();
