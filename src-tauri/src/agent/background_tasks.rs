@@ -859,6 +859,13 @@ impl WakeSourceCover {
 
 /// R5 / D11：本会话当前的唤醒源（运行中的后台任务 + 待触发的定时唤醒）。
 pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourceCover {
+    let pending_wakeups = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND client_message_id LIKE 'local-store-retry:%' AND status IN ('queued','delivering'))")
+        .bind(session_id).fetch_one(pool).await.unwrap_or(0) as usize;
+    let task_present: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_tasks')")
+        .fetch_one(pool).await.unwrap_or(false);
+    if !task_present {
+        return WakeSourceCover { running_tasks: 0, pending_wakeups, external_observations: 0 };
+    }
     let running_tasks: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM background_tasks WHERE session_id = ? AND status = 'running'",
     )
@@ -866,8 +873,6 @@ pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourc
     .fetch_one(pool)
     .await
     .unwrap_or(0);
-    let pending_wakeups: usize = sqlx::query_scalar::<_, i64>("SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND client_message_id LIKE 'local-store-retry:%' AND status IN ('queued','delivering'))")
-        .bind(session_id).fetch_one(pool).await.unwrap_or(0) as usize;
     let external_observations: i64 = if ensure_external_table(pool).await.is_ok() {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM thin_external_observations WHERE session_id = ? AND completed_reason IS NULL",
