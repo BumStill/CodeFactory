@@ -734,11 +734,14 @@ mod tests {
     #[test]
     fn h3_sensitive_directories_are_denied_without_denying_the_entire_home() {
         let mut profile = String::new();
-        append_sensitive_read_denials(&mut profile, Path::new("/synthetic-home"));
+        let home = Path::new("/synthetic-home");
+        append_sensitive_read_denials(&mut profile, home);
         for dir in [".ssh", ".gnupg", ".aws", ".config/gcloud", "Library/Keychains"] {
-            assert!(profile.contains(&format!("(subpath \"/synthetic-home/{dir}\")")), "{profile}");
+            let path = escape(&home.join(dir).to_string_lossy());
+            assert!(profile.contains(&format!("(subpath \"{path}\")")), "{profile}");
         }
-        assert!(!profile.contains("(subpath \"/synthetic-home\")"));
+        let home = escape(&home.to_string_lossy());
+        assert!(!profile.contains(&format!("(subpath \"{home}\")")));
     }
 
     #[test]
