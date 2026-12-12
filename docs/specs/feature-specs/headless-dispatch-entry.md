@@ -37,8 +37,27 @@ the equivalent private named pipe is not implemented in this change — see the
 leftover section of the PR.
 
 ### Protocol
-One JSON object per line, one response line per connection. `operation` is the
-discriminator; the schema is closed (`deny_unknown_fields`). `delivery_authorized`
+One JSON object per line, one response line per connection. On Unix, the app
+atomically installs a new user-owned `0600` `dispatch.token` next to
+`dispatch.sock` every time it installs the listener (including the first launch
+after installation or update). Both `codefactory --dispatch` and
+`scripts/dispatch-task.mjs` read it automatically; their arguments remain unchanged.
+A direct socket client must reread the sibling file on each request (64 lowercase
+hex characters), then send `JSON.stringify({ auth, request }) + "\n"` where
+`auth` is that file's contents and `request` is the original object. Both paths
+honor `CODEFACTORY_DISPATCH_DIR`; on macOS the default directory is
+`~/Library/Application Support/com.codefactory.app`, otherwise on Unix
+`~/.config/com.codefactory.app`. Do not export, print, or log the token. The
+server checks the peer UID and token before deserializing the request schema.
+
+Privileged operations return `forbidden_by_setting` unless the user saves the
+“允许本地派单执行特权操作” option in Settings → General. This covers approval
+resolution, stopping, settings changes, explicit delivery authorization, and
+explicit trust at session creation. The next request sees the saved setting
+without restarting. Existing application permissions still apply. This boundary
+does not isolate arbitrary code already running with the same user's file access.
+
+`operation` is the request discriminator; the schema is closed (`deny_unknown_fields`). `delivery_authorized`
 is a **required** boolean with no default, so an unstated delivery request does
 not parse at all.
 

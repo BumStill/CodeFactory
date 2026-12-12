@@ -9,11 +9,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+const TOKEN = "a".repeat(64);
 const SCRIPT = join(process.cwd(), "scripts/dispatch-task.mjs");
 
 /** 跑一次示例脚本，收集退出码和输出。 */
@@ -40,13 +41,16 @@ function startStubServer(reply) {
       buffer += chunk;
       const newline = buffer.indexOf("\n");
       if (newline < 0) return;
-      const request = JSON.parse(buffer.slice(0, newline));
-      connection.end(`${JSON.stringify(reply(request))}\n`);
+      const envelope = JSON.parse(buffer.slice(0, newline));
+      connection.end(`${JSON.stringify(envelope.auth === TOKEN && envelope.request
+        ? reply(envelope.request)
+        : { ok: false, error: { code: "unauthenticated" } })}\n`);
     });
   });
   return new Promise((resolve) => {
     server.listen(socketPath, () => {
       chmodSync(socketPath, 0o600);
+      writeFileSync(join(dir, "dispatch.token"), TOKEN, { mode: 0o600 });
       resolve({
         dir,
         close: () =>
@@ -118,5 +122,5 @@ test("应用不在时给出明确错误，而不是谎报成功", async () => {
     CODEFACTORY_DISPATCH_DIR: join(tmpdir(), "cf-dispatch-absent"),
   });
   assert.equal(result.code, 2);
-  assert.match(result.stderr, /not accepting local tasks/);
+  assert.match(result.stderr, /unauthenticated/);
 });

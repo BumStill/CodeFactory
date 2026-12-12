@@ -12,9 +12,10 @@
 //   * 请求体必须正好是协议认识的那些字段；
 //   * 只连本机 Unix domain socket，不用任何网络地址。
 
+import { constants, openSync, fstatSync, readSync, closeSync } from "node:fs";
 import { connect } from "node:net";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 const OPERATIONS = new Set([
   "create_and_send",
@@ -112,6 +113,23 @@ function socketPath() {
   return join(base, "dispatch.sock");
 }
 
+function readToken(path) {
+  const fd = openSync(join(dirname(path), "dispatch.token"), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o777) !== 0o600 || stat.size !== 64) {
+      throw new Error("invalid token file");
+    }
+    const bytes = Buffer.alloc(65);
+    const length = readSync(fd, bytes);
+    const token = bytes.toString("ascii", 0, length);
+    if (length !== 64 || !/^[0-9a-f]{64}$/.test(token)) throw new Error("invalid token");
+    return token;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 async function readStdin() {
   const chunks = [];
   for await (const chunk of process.stdin) chunks.push(chunk);
@@ -132,11 +150,18 @@ async function main() {
   }
   const request = validate(parsed);
   const path = socketPath();
+  let auth;
+  try {
+    auth = readToken(path);
+  } catch {
+    console.error("unauthenticated: no usable dispatch token; start or update CodeFactory");
+    process.exit(2);
+  }
 
   const response = await new Promise((resolve) => {
     const socket = connect(path);
     let buffer = "";
-    socket.on("connect", () => socket.write(`${JSON.stringify(request)}\n`));
+    socket.on("connect", () => socket.write(`${JSON.stringify({ auth, request })}\n`));
     socket.on("data", (chunk) => {
       buffer += chunk.toString("utf8");
       if (buffer.includes("\n")) {
