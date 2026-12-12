@@ -504,7 +504,43 @@ fn build_profile(
     profile.push_str("(deny default)\n");
     profile.push_str("(allow process*)\n");
     profile.push_str("(allow sysctl-read)\n");
-    profile.push_str("(allow mach-lookup)\n");
+    // Name each service explicitly so other Mach services remain denied.
+    profile.push_str("(allow mach-lookup\n");
+    for service in [
+        "com.apple.system.logger",
+        "com.apple.logd",
+        "com.apple.syslogd",
+        "com.apple.cfprefsd.agent",
+        "com.apple.cfprefsd.daemon",
+        "com.apple.distributed_notifications@Uv3",
+        "com.apple.distributed_notifications@1v3",
+        "com.apple.CoreServices.coreservicesd",
+        "com.apple.system.DirectoryService.libinfo_v1",
+        "com.apple.system.DirectoryService.membership_v1",
+        "com.apple.bsd.dirhelper",
+        "com.apple.mDNSResponder",
+        "com.apple.mDNSResponder.reconfirm",
+        "com.apple.SystemConfiguration.configd",
+        "com.apple.SystemConfiguration.DNSConfiguration",
+        "com.apple.trustd",
+        "com.apple.trustd.agent",
+        "com.apple.ocspd",
+        "com.apple.security.syspolicy",
+        "com.apple.fonts",
+        "com.apple.FontObjectsServer",
+        "com.apple.fontserver",
+        "com.apple.coreservices.quarantine-resolver",
+        "com.apple.tccd",
+        "com.apple.tccd.system",
+        "com.apple.hiservices-xpcservice",
+        "com.apple.FSEvents",
+        "com.apple.fseventsd",
+        "com.apple.DiskArbitration.diskarbitrationd",
+        "com.apple.audio.coreaudiod",
+    ] {
+        profile.push_str(&format!("    (global-name \"{service}\")\n"));
+    }
+    profile.push_str(")\n");
     // 构建/测试工具会结束自己的子进程（vitest worker、cargo 子任务），也会用
     // POSIX 信号量做 worker 协调。信号只放行到**同一沙箱内**的目标：子进程继承
     // 沙箱，所以够用；而同一用户下沙箱外的进程（编辑器、其它会话、系统服务）
@@ -512,21 +548,10 @@ fn build_profile(
     // 外进程，两者都不可接受。
     profile.push_str("(allow signal (target same-sandbox))\n");
     profile.push_str("(allow ipc-posix-sem)\n");
+    profile.push_str("(allow ipc-posix-shm)\n");
     profile.push_str("(allow file-read*)\n");
-    // M324-R4: unrestricted reads must not expose SSH credentials. Resolve the
-    // real home as well as its canonical spelling; never rely on shell text.
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()) {
-        let ssh = home.join(".ssh");
-        let mut paths = vec![ssh.clone()];
-        if let Ok(real) = ssh.canonicalize() {
-            paths.push(real);
-        } else if let Ok(real_home) = home.canonicalize() {
-            paths.push(real_home.join(".ssh"));
-        }
-        for path in paths {
-            let path = escape(&path.to_string_lossy());
-            profile.push_str(&format!("(deny file-read* (literal \"{path}\") (subpath \"{path}\"))\n"));
-        }
+        append_sensitive_read_denials(&mut profile, &home);
     }
     profile.push_str("(deny file-write*)\n");
     // R3：白名单先写"登记工作区"，再写调用方显式登记的支撑路径；写在 deny 之后才生效。
@@ -552,6 +577,26 @@ fn build_profile(
         profile.push_str("(allow network*)\n");
     }
     profile
+}
+
+// Resolve existing symlinked ancestors even when the final directory doesn't
+// exist yet; emit both spellings without duplicating identical Seatbelt rules.
+fn append_sensitive_read_denials(profile: &mut String, home: &Path) {
+    let mut paths = std::collections::BTreeSet::new();
+    for relative in [
+        ".ssh", ".gnupg", ".aws", ".azure", ".kube", ".config/gcloud",
+        "Library/Keychains", "Library/Mail", "Library/Messages", "Library/Safari",
+    ] {
+        let path = home.join(relative);
+        if let Ok(resolved) = canonical_entry(&path, true) {
+            paths.insert(resolved.path);
+        }
+        paths.insert(path);
+    }
+    for path in paths {
+        let path = escape(&path.to_string_lossy());
+        profile.push_str(&format!("(deny file-read* (literal \"{path}\") (subpath \"{path}\"))\n"));
+    }
 }
 
 /// 从 stderr 里挑出被拒绝的路径（Seatbelt / 语言的错误信息格式不一，按 token 兜底）。
@@ -681,6 +726,19 @@ mod tests {
             "signal 不得无目标放行（会给同用户任意进程发信号）: {profile}"
         );
         assert!(profile.contains("(allow ipc-posix-sem)"), "{profile}");
+        assert!(profile.contains("(allow ipc-posix-shm)"), "{profile}");
+        assert!(!profile.contains("(allow mach-lookup)"), "{profile}");
+        assert!(profile.contains("(global-name \"com.apple.logd\")"), "{profile}");
+    }
+
+    #[test]
+    fn h3_sensitive_directories_are_denied_without_denying_the_entire_home() {
+        let mut profile = String::new();
+        append_sensitive_read_denials(&mut profile, Path::new("/synthetic-home"));
+        for dir in [".ssh", ".gnupg", ".aws", ".config/gcloud", "Library/Keychains"] {
+            assert!(profile.contains(&format!("(subpath \"/synthetic-home/{dir}\")")), "{profile}");
+        }
+        assert!(!profile.contains("(subpath \"/synthetic-home\")"));
     }
 
     #[test]

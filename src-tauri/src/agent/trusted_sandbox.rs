@@ -127,8 +127,15 @@ pub fn sandbox_paths(workspace: &Path) -> (Vec<WritablePath>, Vec<WritablePath>)
         extras.push(WritablePath::tree(cache));
     }
 
-    let (git_allow, git_block) = git_paths(workspace);
+    let (git_allow, mut git_block) = git_paths(workspace);
     extras.extend(git_allow);
+    // The host executes these binaries and trusts their integrity markers.
+    // Keep both read-only even when a configured cache overlaps the workspace.
+    for root in crate::browser::install::install_root_candidates() {
+        if root.is_absolute() && root.parent().is_some_and(Path::exists) {
+            git_block.push(WritablePath::tree(root));
+        }
+    }
 
     // 只登记真实存在的目录：不存在的路径无法规范化，而 fail-closed 会让整个
     // 沙箱构建失败（构建缓存目录由构建层在需要时创建）。单文件条目（literal）允许

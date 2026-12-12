@@ -328,7 +328,7 @@ fn install_archive(
     }
     make_executable(&binary);
 
-    install::write_marker(root, version).map_err(|error| {
+    install::write_marker(root, version, platform).map_err(|error| {
         StepError::io("Recording the install in", root, &error)
     })?;
 
@@ -861,6 +861,20 @@ mod tests {
             install::detect(root.path(), Platform::Linux64),
             install::InstallState::Ready(installed)
         );
+    }
+
+    #[test]
+    fn h3_tampered_archive_install_repairs_through_the_installer() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = zip_with(&[("chrome-linux64/chrome", b"trusted fixture")]);
+        let platform = Platform::Linux64;
+        let version = "151.0.0.1";
+        let install = install_archive(archive.path(), root.path(), version, platform).unwrap();
+        std::fs::write(&install.binary, b"changed fixture").unwrap();
+        assert_eq!(install::detect(root.path(), platform), install::InstallState::Missing { previous: Some(version.into()) });
+        let repaired = install_archive(archive.path(), root.path(), version, platform).unwrap();
+        assert_eq!(std::fs::read(&repaired.binary).unwrap(), b"trusted fixture");
+        assert_eq!(install::detect(root.path(), platform), install::InstallState::Ready(repaired));
     }
 
     #[test]

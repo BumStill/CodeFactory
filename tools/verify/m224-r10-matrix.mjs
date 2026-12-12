@@ -35,8 +35,19 @@ if (!fs.existsSync(profile)) {
   process.exit(2);
 }
 
+// Probe before creating fixtures; macOS refuses nested Seatbelt profiles.
+const probe = spawnSync(SANDBOX_EXEC, ["-f", profile, "/usr/bin/true"], { encoding: "utf8" });
+if (probe.status !== 0) {
+  console.error(`R10 matrix: cannot apply the product profile: ${probe.error ?? probe.stderr}`);
+  process.exit(2);
+}
+
 const results = [];
 const started = Date.now();
+const matrixTmp = process.env.M224_PRIVATE_TMP;
+const matrixEnv = matrixTmp
+  ? { ...process.env, TMPDIR: matrixTmp, TMP: matrixTmp, TEMP: matrixTmp }
+  : process.env;
 
 function sandboxed(args, { cwd = repo, timeout = 900_000, env = {}, useProfile = profile } = {}) {
   const result = spawnSync(SANDBOX_EXEC, ["-f", useProfile, ...args], {
@@ -44,7 +55,7 @@ function sandboxed(args, { cwd = repo, timeout = 900_000, env = {}, useProfile =
     timeout,
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, ...env },
+    env: { ...matrixEnv, ...env },
     maxBuffer: 64 * 1024 * 1024,
   });
   // 钩子/构建脚本常常写 stderr：两路都要留证据，否则"通过"可能是误判。
@@ -140,7 +151,7 @@ try {
     {
       cwd: repo,
       env: {
-        ...process.env,
+        ...matrixEnv,
         M224_PROFILE_WORKSPACE: fixture.worktree,
         M224_PROFILE_OUT: worktreeProfile,
       },
@@ -166,7 +177,11 @@ if (!fs.existsSync(worktreeProfile)) {
 record("cargo-test", "cargo test（沙箱内）", () =>
   sandboxed(
     ["cargo", "test", "--manifest-path", "src-tauri/Cargo.toml", "--lib", "--", "config::settings"],
-    { env: { CARGO_TARGET_DIR: path.join(repo, "target", "m224", "cargo") } },
+    { env: {
+      CARGO_TARGET_DIR: path.join(repo, "target", "m224", "cargo"),
+      CC: execFileSync("/usr/bin/xcrun", ["--find", "clang"], { encoding: "utf8" }).trim(),
+      CXX: execFileSync("/usr/bin/xcrun", ["--find", "clang++"], { encoding: "utf8" }).trim(),
+    } },
   ),
 );
 
