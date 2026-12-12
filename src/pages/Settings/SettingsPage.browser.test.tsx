@@ -89,11 +89,11 @@ import { SettingsPage } from "./SettingsPage";
 /** Emitted progress handlers, so a test can drive the download bar. */
 let emit: ((payload: Record<string, unknown>) => void) | null = null;
 
-function renderBrowserTab() {
+function renderBrowserTab(initialTab: "browser" | "general" = "browser") {
   return render(
     <SettingsPage
       onBack={() => {}}
-      initialTab="browser"
+      initialTab={initialTab}
       onOpenSession={() => {}}
       onOpenJobLog={() => {}}
       onOpenResources={() => {}}
@@ -103,6 +103,17 @@ function renderBrowserTab() {
     />,
   );
 }
+
+it("only saves plaintext credential fallback after opt-in", async () => {
+  settingsState.save.mockClear();
+  renderBrowserTab("general");
+  const toggle = screen.getByRole("checkbox", { name: /允许凭据明文回退/ });
+  expect(toggle).not.toBeChecked();
+  await userEvent.click(toggle);
+  expect(settingsState.save).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: "保存" }));
+  expect(settingsState.save).toHaveBeenCalledWith(expect.objectContaining({ plaintext_key_fallback: true }));
+});
 
 beforeEach(() => {
   mocks.invoke.mockReset();

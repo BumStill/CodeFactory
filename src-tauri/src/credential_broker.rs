@@ -30,7 +30,7 @@ type CredentialResult = Result<Option<String>, CredentialError>;
 type Reader = Arc<dyn Fn(&str) -> CredentialResult + Send + Sync>;
 
 enum CredentialSlot {
-    Loading(Vec<oneshot::Sender<CredentialResult>>),
+    Loading(Arc<()>, Vec<oneshot::Sender<CredentialResult>>),
     Ready(CredentialResult),
 }
 
@@ -38,10 +38,14 @@ pub struct CredentialBroker {
     slots: Arc<Mutex<HashMap<String, CredentialSlot>>>,
     reader: Reader,
     timeout: Duration,
+    fallback_policy: Option<fn() -> bool>,
+    last_fallback_policy: Mutex<Option<bool>>,
 }
 
 static GLOBAL: Lazy<Arc<CredentialBroker>> = Lazy::new(|| {
-    Arc::new(CredentialBroker::new(
+    Arc::new(CredentialBroker {
+        fallback_policy: Some(crate::config::settings::plaintext_key_fallback_enabled),
+        ..CredentialBroker::new(
         Arc::new(|key_ref| {
             crate::secrets::get_key(key_ref).map_err(|error| CredentialError {
                 kind: CredentialErrorKind::Store,
@@ -49,7 +53,8 @@ static GLOBAL: Lazy<Arc<CredentialBroker>> = Lazy::new(|| {
             })
         }),
         DEFAULT_LOOKUP_TIMEOUT,
-    ))
+        )
+    })
 });
 
 impl CredentialBroker {
@@ -58,6 +63,8 @@ impl CredentialBroker {
             slots: Arc::new(Mutex::new(HashMap::new())),
             reader,
             timeout,
+            fallback_policy: None,
+            last_fallback_policy: Mutex::new(None),
         }
     }
 
@@ -66,24 +73,33 @@ impl CredentialBroker {
     }
 
     pub async fn get(&self, key_ref: &str) -> CredentialResult {
+        let policy_before = self.fallback_policy.map(|policy| policy());
         let (receiver, launch) = {
             let mut slots = self.slots.lock().await;
+            if let Some(policy) = self.fallback_policy {
+                let mut previous = self.last_fallback_policy.lock().await;
+                let enabled = policy();
+                if previous.replace(enabled).is_some_and(|old| old != enabled) {
+                    slots.clear();
+                }
+            }
             match slots.get_mut(key_ref) {
                 Some(CredentialSlot::Ready(result)) => return result.clone(),
-                Some(CredentialSlot::Loading(waiters)) => {
+                Some(CredentialSlot::Loading(_, waiters)) => {
                     let (sender, receiver) = oneshot::channel();
                     waiters.push(sender);
-                    (receiver, false)
+                    (receiver, None)
                 }
                 None => {
                     let (sender, receiver) = oneshot::channel();
-                    slots.insert(key_ref.to_string(), CredentialSlot::Loading(vec![sender]));
-                    (receiver, true)
+                    let lookup = Arc::new(());
+                    slots.insert(key_ref.to_string(), CredentialSlot::Loading(lookup.clone(), vec![sender]));
+                    (receiver, Some(lookup))
                 }
             }
         };
 
-        if launch {
+        if let Some(lookup) = launch {
             let slots = self.slots.clone();
             let reader = self.reader.clone();
             let lookup_ref = key_ref.to_string();
@@ -99,8 +115,12 @@ impl CredentialBroker {
                     });
                 let waiters = {
                     let mut slots = slots.lock().await;
-                    match slots.insert(lookup_ref, CredentialSlot::Ready(result.clone())) {
-                        Some(CredentialSlot::Loading(waiters)) => waiters,
+                    match slots.get_mut(&lookup_ref) {
+                        Some(CredentialSlot::Loading(active, waiters)) if Arc::ptr_eq(active, &lookup) => {
+                            let waiters = std::mem::take(waiters);
+                            slots.insert(lookup_ref, CredentialSlot::Ready(result.clone()));
+                            waiters
+                        }
                         _ => Vec::new(),
                     }
                 };
@@ -111,7 +131,11 @@ impl CredentialBroker {
         }
 
         match tokio::time::timeout(self.timeout, receiver).await {
-            Ok(Ok(result)) => result,
+            Ok(Ok(result)) if self.fallback_policy.map(|policy| policy()) == policy_before => result,
+            Ok(Ok(_)) => Err(CredentialError {
+                kind: CredentialErrorKind::Unavailable,
+                message: "凭据存储设置已更改，请重试".into(),
+            }),
             Ok(Err(_)) => Err(CredentialError {
                 kind: CredentialErrorKind::Store,
                 message: "凭据读取任务提前结束".into(),
@@ -136,10 +160,7 @@ impl CredentialBroker {
                 kind: CredentialErrorKind::Store,
                 message: error.to_string(),
             })?;
-        self.slots.lock().await.insert(
-            key_ref.to_string(),
-            CredentialSlot::Ready(Ok(Some(value.to_string()))),
-        );
+        self.slots.lock().await.remove(key_ref);
         Ok(())
     }
 

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use once_cell::sync::Lazy;
@@ -38,34 +38,12 @@ fn fallback_keys_path() -> PathBuf {
     secret_config_dir().join("credentials-fallback.json")
 }
 
-fn load_legacy_map() -> HashMap<String, String> {
-    let path = legacy_keys_path();
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
-}
-
-fn save_legacy_map(map: &HashMap<String, String>) -> crate::errors::Result<()> {
-    let path = legacy_keys_path();
-    if map.is_empty() {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        return Ok(());
+fn load_map(path: &Path) -> crate::errors::Result<HashMap<String, String>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(error) => Err(error.into()),
     }
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(&path, serde_json::to_string_pretty(map)?)?;
-    Ok(())
-}
-
-fn load_map(path: &std::path::Path) -> HashMap<String, String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|contents| serde_json::from_str(&contents).ok())
-        .unwrap_or_default()
 }
 
 fn save_map(path: &std::path::Path, map: &HashMap<String, String>) -> crate::errors::Result<()> {
@@ -96,57 +74,65 @@ fn save_map(path: &std::path::Path, map: &HashMap<String, String>) -> crate::err
     Ok(())
 }
 
-fn select_stored_key(
-    os_result: crate::errors::Result<Option<String>>,
-    recovery_copy: Option<String>,
-    prefer_recovery: bool,
-) -> crate::errors::Result<Option<String>> {
-    if prefer_recovery && recovery_copy.is_some() {
-        return Ok(recovery_copy);
-    }
-    match os_result {
-        Ok(value) => Ok(value.or(recovery_copy)),
-        Err(_) if recovery_copy.is_some() => Ok(recovery_copy),
-        Err(error) => Err(error),
-    }
-}
-
-fn fallback_key(account: &str) -> Option<String> {
-    let _guard = FALLBACK_FILE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    load_map(&fallback_keys_path()).get(account).cloned()
-}
-
-fn save_fallback_key(account: &str, value: &str) -> crate::errors::Result<()> {
-    let _guard = FALLBACK_FILE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let path = fallback_keys_path();
-    let mut map = load_map(&path);
-    map.insert(account.to_string(), value.to_string());
-    save_map(&path, &map)
-}
-
-fn remove_fallback_key(account: &str) -> crate::errors::Result<bool> {
-    let _guard = FALLBACK_FILE_LOCK
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    let path = fallback_keys_path();
-    let mut map = load_map(&path);
-    let removed = map.remove(account).is_some();
-    if removed {
-        save_map(&path, &map)?;
-    }
-    Ok(removed)
-}
-
-fn remove_legacy_key(account: &str) -> crate::errors::Result<()> {
-    let mut map = load_legacy_map();
+fn remove_from_map(path: &Path, account: &str) -> crate::errors::Result<()> {
+    let mut map = load_map(path)?;
     if map.remove(account).is_some() {
-        save_legacy_map(&map)?;
+        save_map(path, &map)?;
     }
     Ok(())
+}
+
+// The recovery file may contain a rotated key newer than the OS copy. Import
+// it before consulting the OS; only remove it after verified persistence.
+fn import_key(
+    fallback: &Path,
+    legacy: &Path,
+    account: &str,
+    allow_fallback: bool,
+    write_verified: impl FnOnce(&str, &str) -> crate::errors::Result<()>,
+) -> crate::errors::Result<Option<String>> {
+    let recovery = load_map(fallback)?.remove(account);
+    let value = match recovery {
+        Some(value) => value,
+        None => match load_map(legacy)?.remove(account) {
+            Some(value) => value,
+            None => return Ok(None),
+        },
+    };
+    match write_verified(account, &value) {
+        Ok(()) => {
+            // Clean the older source first, so cleanup failure cannot expose
+            // an older value on the next lookup.
+            remove_from_map(legacy, account)?;
+            remove_from_map(fallback, account)?;
+        }
+        Err(_) if allow_fallback => {}
+        Err(error) => return Err(error),
+    }
+    Ok(Some(value))
+}
+
+fn store_key(
+    fallback: &Path,
+    legacy: &Path,
+    account: &str,
+    value: &str,
+    allow_fallback: bool,
+    write_verified: impl FnOnce(&str, &str) -> crate::errors::Result<()>,
+) -> crate::errors::Result<()> {
+    match write_verified(account, value) {
+        Ok(()) => {
+            remove_from_map(legacy, account)?;
+            remove_from_map(fallback, account)
+        }
+        Err(_) if allow_fallback => {
+            let mut map = load_map(fallback)?;
+            map.insert(account.to_owned(), value.to_owned());
+            save_map(fallback, &map)?;
+            remove_from_map(legacy, account)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn entry(account: &str) -> crate::errors::Result<keyring::Entry> {
@@ -193,27 +179,14 @@ pub fn get_key(account: &str) -> crate::errors::Result<Option<String>> {
 }
 
 fn get_key_normal(account: &str) -> crate::errors::Result<Option<String>> {
-    let recovery_copy = fallback_key(account);
-    // macOS always keeps a user-only recovery copy after an authorized save.
-    // Prefer it so lock-screen keychain availability cannot block model calls.
-    if let Some(value) = select_stored_key(
-        if recovery_copy.is_some() {
-            Ok(None)
-        } else {
-            get_os_key(account)
-        },
-        recovery_copy,
-        cfg!(target_os = "macos"),
+    let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(value) = import_key(
+        &fallback_keys_path(), &legacy_keys_path(), account,
+        crate::config::settings::plaintext_key_fallback_enabled(), write_verified,
     )? {
         return Ok(Some(value));
     }
-
-    let Some(legacy_value) = load_legacy_map().get(account).cloned() else {
-        return Ok(None);
-    };
-
-    set_key(account, &legacy_value)?;
-    Ok(Some(legacy_value))
+    get_os_key(account)
 }
 
 pub fn set_key(account: &str, value: &str) -> crate::errors::Result<()> {
@@ -221,41 +194,20 @@ pub fn set_key(account: &str, value: &str) -> crate::errors::Result<()> {
 }
 
 fn set_key_normal(account: &str, value: &str) -> crate::errors::Result<()> {
-    if fallback_key(account).is_some() {
-        save_fallback_key(account, value)?;
-        remove_legacy_key(account)?;
-        return Ok(());
-    }
+    let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    store_key(
+        &fallback_keys_path(), &legacy_keys_path(), account, value,
+        crate::config::settings::plaintext_key_fallback_enabled(), write_verified,
+    )
+}
 
-    let os_result = set_os_key(account, value).and_then(|_| {
-        let stored = get_os_key(account)?.ok_or_else(|| {
-            crate::errors::AppError::Other(format!(
-                "OS credential write for key_ref '{}' did not persist a readable value",
-                account
-            ))
-        })?;
-        if stored != value {
-            return Err(crate::errors::AppError::Other(format!(
-                "OS credential read-back mismatch for key_ref '{}'",
-                account
-            )));
-        }
-        Ok(())
-    });
-    match os_result {
-        Ok(()) => {}
-        Err(error) if !cfg!(target_os = "macos") => return Err(error),
-        Err(_) => tracing::warn!(
-            "OS credential store unavailable; using the user-only local fallback for key_ref '{}'",
-            account
-        ),
+fn write_verified(account: &str, value: &str) -> crate::errors::Result<()> {
+    set_os_key(account, value)?;
+    if get_os_key(account)?.as_deref() != Some(value) {
+        return Err(crate::errors::AppError::Other(format!(
+            "OS credential read-back mismatch for key_ref '{account}'"
+        )));
     }
-    if cfg!(target_os = "macos") {
-        // Keep the availability copy even when the first keychain read-back
-        // succeeds: a later locked-screen read can otherwise strand the user.
-        save_fallback_key(account, value)?;
-    }
-    remove_legacy_key(account)?;
     Ok(())
 }
 
@@ -264,14 +216,10 @@ pub fn delete_key(account: &str) -> crate::errors::Result<()> {
 }
 
 fn delete_key_normal(account: &str) -> crate::errors::Result<()> {
-    let had_fallback = remove_fallback_key(account)?;
-    if let Err(error) = delete_os_key(account) {
-        if !cfg!(target_os = "macos") || !had_fallback {
-            return Err(error);
-        }
-    }
-    remove_legacy_key(account)?;
-    Ok(())
+    let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    delete_os_key(account)?;
+    remove_from_map(&legacy_keys_path(), account)?;
+    remove_from_map(&fallback_keys_path(), account)
 }
 
 #[cfg(test)]
@@ -280,13 +228,54 @@ mod tests {
     use uuid::Uuid;
 
     #[test]
-    fn macos_read_failure_uses_the_persisted_recovery_copy() {
-        let os_error = crate::errors::AppError::Other("keychain locked".into());
+    fn h2_default_settings_disable_plaintext_fallback() {
+        let settings = crate::config::settings::Settings::default();
+        let mut old = serde_json::to_value(&settings).unwrap();
+        old.as_object_mut().unwrap().remove("plaintext_key_fallback");
+        assert!(!settings.plaintext_key_fallback);
+        assert!(!serde_json::from_value::<crate::config::settings::Settings>(old)
+            .unwrap()
+            .plaintext_key_fallback);
+    }
 
-        assert_eq!(
-            select_stored_key(Err(os_error), Some("recovery".into()), true).unwrap(),
-            Some("recovery".into())
-        );
+    #[test]
+    fn h2_default_write_does_not_create_plaintext_on_store_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let fallback = root.path().join("fallback.json");
+        let legacy = root.path().join("legacy.json");
+        let fail = |_: &str, _: &str| Err(crate::errors::AppError::Other("locked".into()));
+        assert!(store_key(&fallback, &legacy, "account", "fixture", false, fail).is_err());
+        assert!(!fallback.exists());
+        store_key(&fallback, &legacy, "account", "fixture", true, fail).unwrap();
+        assert_eq!(load_map(&fallback).unwrap()["account"], "fixture");
+    }
+
+    #[test]
+    fn h2_upgrade_migrates_usable_credentials_and_preserves_failed_accounts() {
+        let root = tempfile::tempdir().unwrap();
+        let fallback = root.path().join("fallback.json");
+        let legacy = root.path().join("legacy.json");
+        save_map(&fallback, &HashMap::from([
+            ("working".into(), "current".into()), ("locked".into(), "keep".into()),
+        ])).unwrap();
+        let mut os = HashMap::from([("working".to_owned(), "stale".to_owned())]);
+        for (account, expected) in [("working", "current"), ("locked", "keep")] {
+            let migrated = import_key(&fallback, &legacy, account, false, |key, value| {
+                if key == "locked" {
+                    return Err(crate::errors::AppError::Other("locked".into()));
+                }
+                os.insert(key.to_owned(), value.to_owned());
+                Ok(())
+            });
+            if account == "locked" {
+                assert!(migrated.is_err());
+                assert_eq!(load_map(&fallback).unwrap()[account], expected);
+            } else {
+                assert_eq!(migrated.unwrap().as_deref(), Some(expected));
+                assert_eq!(os[account], expected);
+                assert!(!load_map(&fallback).unwrap().contains_key(account));
+            }
+        }
     }
 
     #[test]
@@ -301,7 +290,7 @@ mod tests {
         save_map(&path, &map).unwrap();
 
         assert_eq!(
-            load_map(&path).get("account").map(String::as_str),
+            load_map(&path).unwrap().get("account").map(String::as_str),
             Some("updated-secret")
         );
         #[cfg(unix)]

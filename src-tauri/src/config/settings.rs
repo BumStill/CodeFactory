@@ -112,6 +112,9 @@ pub struct Settings {
     /// cross-session mining does not require this flag.
     #[serde(default)]
     pub remote_postmortem_enabled: bool,
+    /// Explicit opt-in to unencrypted credential storage if the OS store fails.
+    #[serde(default)]
+    pub plaintext_key_fallback: bool,
     #[serde(default)]
     pub theme: Theme,
     /// UI typeface. Monospace is a separate setting: JetBrains Mono used to be
@@ -860,6 +863,7 @@ impl Default for Settings {
             git_remotes: vec![],
             auto_create_pr: false,
             remote_postmortem_enabled: false,
+            plaintext_key_fallback: false,
             theme: Theme::Dark,
             font_family: default_font_family(),
             mono_font_family: default_mono_font_family(),
@@ -1231,6 +1235,23 @@ fn config_path_for(config_root: &Path, is_debug: bool) -> PathBuf {
             "com.codefactory.app"
         })
         .join("settings.json")
+}
+
+/// Read just the persisted policy without calling `load`, which itself may
+/// migrate inline credentials via the secret store. Missing or invalid is off.
+pub(crate) fn plaintext_key_fallback_enabled() -> bool {
+    if !matches!(crate::desktop_context::current(), crate::desktop_context::DesktopContext::Normal) {
+        return false;
+    }
+    #[derive(Deserialize)]
+    struct Policy {
+        #[serde(default)]
+        plaintext_key_fallback: bool,
+    }
+    std::fs::read(config_path())
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Policy>(&bytes).ok())
+        .is_some_and(|policy| policy.plaintext_key_fallback)
 }
 
 pub fn config_path() -> PathBuf {

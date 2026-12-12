@@ -668,6 +668,7 @@ export interface Settings {
   /** Opt-in for sending a bounded, redacted post-mortem summary to the
    * configured model after a session. Local deterministic mining is unaffected. */
   remote_postmortem_enabled?: boolean;
+  plaintext_key_fallback?: boolean;
   theme: Theme;
   font_family: string;
   mono_font_family: string;
