@@ -2660,7 +2660,7 @@ function AboutTab() {
           <Package size={20} />
         </div>
         <div>
-          <h2 className="text-title font-semibold text-gray-100">CodeFactory</h2>
+          <h2 className="text-title font-semibold text-gray-100">灵台</h2>
           <p className="font-mono text-label text-gray-500">
             {currentVersion ? `v${currentVersion}` : "版本加载中…"}
           </p>

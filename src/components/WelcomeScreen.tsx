@@ -98,12 +98,12 @@ export function WelcomeScreen({ onUsePrompt, onOpenUsage, onOpenSession, onPickP
     <div>
       <div className="mx-auto max-w-3xl space-y-4 px-4 py-5 sm:px-6 sm:py-6">
         {/* Hero */}
-        <section role="region" aria-label="CodeFactory 欢迎" className="flex flex-wrap items-center gap-3">
+        <section role="region" aria-label="灵台 欢迎" className="flex flex-wrap items-center gap-3">
           <div className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500 to-red-600 shadow-sm">
             <GemMark size={20} />
           </div>
           <div className="min-w-0">
-            <h1 className="text-heading font-semibold leading-tight text-gray-100">CodeFactory</h1>
+            <h1 className="text-heading font-semibold leading-tight text-gray-100">灵台</h1>
             <p className="mt-0.5 text-label text-gray-400">带上代码库，说明目标，直接交付。</p>
           </div>
           {activeSession && (
