@@ -973,8 +973,8 @@ impl DesktopPermissionGateway {
                 serde_json::json!({"arguments":args, "_permission":{"rule":rule, "reason":reason}});
         }
         let now = chrono::Utc::now().timestamp_millis();
-        let expires_at = now + PERMISSION_WAIT.as_millis() as i64;
-        let durable_intent = if self.anonymous {
+        let mut expires_at = now + PERMISSION_WAIT.as_millis() as i64;
+        let mut durable_intent = if self.anonymous {
             None
         } else {
             match self
@@ -992,6 +992,7 @@ impl DesktopPermissionGateway {
                 }
             }
         };
+        loop {
         let intent_id = durable_intent
             .as_ref()
             .map(|intent| intent.intent_id.clone())
@@ -1116,7 +1117,7 @@ impl DesktopPermissionGateway {
         self.pending_permissions.lock().await.remove(&intent_id);
         let intent_store = PermissionIntentStore::new(self.db.clone());
         let intent_key = durable_intent.as_ref().map(|intent| intent.prompt_key());
-        match response {
+        return match response {
             PermissionResponse::Allow => {
                 if let Some(key) = intent_key.as_ref() {
                     match intent_store
@@ -1148,8 +1149,22 @@ impl DesktopPermissionGateway {
                     PermissionIntentStatus::TimedOut,
                 )
                 .await;
+                // Only a cancellable run can own an open-ended approval wait.
+                // Detached callers must return a bounded, non-authorizing result.
+                if intent_key.is_some() && self.cancel.is_some() {
+                    let now = chrono::Utc::now().timestamp_millis();
+                    expires_at = now + PERMISSION_WAIT.as_millis() as i64;
+                    match intent_store.rehydrate_interrupted(&intent_id, &crate::agent::objective::current_process_instance(), expires_at, now).await {
+                        Ok(next) if next.status == PermissionIntentStatus::Pending => {
+                            tracing::info!(intent_id, successor = %next.intent_id, "live approval deadline elapsed; asking again");
+                            durable_intent = Some(next);
+                            continue;
+                        }
+                        result => tracing::warn!(intent_id, ?result, "live approval deadline elapsed; cannot renew exact permission"),
+                    }
+                }
                 PermissionOutcome::Deny(PermissionDenial {
-                content: "No one answered this permission request before it expired, so it was recorded as not answered — that is not a user denial. The requested action was not executed; do not substitute another source as equivalent evidence.".to_string(),
+                content: format!("工具 {} 的权限请求已过期，操作未执行。要恢复，请在本会话重新请求该操作。", tc.function.name),
                 reason: PermissionDenialReason::TimedOut,
                 duration_ms,
             })
@@ -1176,6 +1191,7 @@ impl DesktopPermissionGateway {
                 .await;
                 PermissionOutcome::Cancelled
             }
+        };
         }
     }
 
@@ -2293,10 +2309,18 @@ mod tests {
                 arguments: args.to_string(),
             },
         };
-        assert!(matches!(
-            gateway.authorize(&call, &args, Some(unsafe_command)).await,
-            PermissionOutcome::Deny(_)
-        ));
+        let decision = gateway.authorize(&call, &args, Some(unsafe_command));
+        tokio::pin!(decision);
+        tokio::select! {
+            outcome = &mut decision => panic!("expected permission prompt, got {outcome:?}"),
+            intent = wait_for_durable_intent(&gateway) => {
+                PermissionIntentStore::new(gateway.db.clone())
+                    .record_user_response(&intent.prompt_key(), PermissionPromptResponse::Deny, chrono::Utc::now().timestamp_millis())
+                    .await.unwrap();
+                take_pending_sender(&gateway).await.send(deny()).unwrap();
+                assert_denied_for(decision.await, PermissionDenialReason::DeniedByUser);
+            }
+        }
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "unchanged");
         let prompt: String = sqlx::query_scalar("SELECT prompt_args_json FROM permission_intents WHERE provider_tool_call_id='m198-outside'").fetch_one(&gateway.db).await.unwrap();
         let prompt: serde_json::Value = serde_json::from_str(&prompt).unwrap();
@@ -3597,10 +3621,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m333_live_expiry_reasks_before_allowing_the_same_call() {
+        let mut gateway = durable_test_gateway().await;
+        Arc::get_mut(&mut gateway).unwrap().cancel = Some(Arc::new(AtomicBool::new(false)));
+        let (call, args) = browser_call("m333-expiry", "press");
+        let worker = gateway.clone();
+        let mut authorization = tokio::spawn(async move { worker.authorize(&call, &args, None).await });
+        let first = wait_for_durable_intent(&gateway).await;
+        let store = PermissionIntentStore::new(gateway.db.clone());
+        let renewed = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                tokio::select! {
+                    result = &mut authorization => panic!("approval expiry ended the live wait: {result:?}"),
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+                let id = gateway.pending_permissions.lock().await.keys().next().cloned();
+                if let Some(id) = id.filter(|id| id != &first.intent_id) {
+                    break store.get(&id).await.unwrap().unwrap();
+                }
+            }
+        }).await.expect("same call should ask again");
+        assert_eq!(first.action_signature, renewed.action_signature);
+        assert_eq!(first.provider_tool_call_id, renewed.provider_tool_call_id);
+        assert_eq!(store.get(&first.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::TimedOut);
+        assert_eq!(renewed.status, PermissionIntentStatus::Pending);
+        store.record_user_response(&renewed.prompt_key(), PermissionPromptResponse::Allow, chrono::Utc::now().timestamp_millis()).await.unwrap();
+        take_pending_sender(&gateway).await.send(allow()).unwrap();
+        assert_eq!(authorization.await.unwrap(), PermissionOutcome::Allow);
+    }
+
+    #[tokio::test]
     async fn durable_gateway_timeout_is_recoverable_projection_not_user_denial() {
-        let gateway = durable_test_gateway().await;
+        let mut gateway = durable_test_gateway().await;
+        Arc::get_mut(&mut gateway).unwrap().cancel = Some(Arc::new(AtomicBool::new(false)));
         let (tool_call, args) = browser_call("durable-timeout", "press");
-        let outcome = gateway.authorize(&tool_call, &args, None).await;
+        let worker = gateway.clone();
+        let task = tokio::spawn(async move { worker.authorize(&tool_call, &args, None).await });
+        let first = wait_for_durable_intent(&gateway).await;
+        sqlx::query("UPDATE objectives SET revision=revision+1 WHERE id=?").bind(&first.scope.objective_id).execute(&gateway.db).await.unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
         assert_denied_for(outcome, PermissionDenialReason::TimedOut);
         let row = sqlx::query(
             "SELECT status, failure_code FROM permission_intents
