@@ -260,14 +260,11 @@ jobs:
           if-no-files-found: error
 
 
-      # Run the Rust test suite. New regressions like the v0.3.7
-      # "old sessions won't open" bug land here as failing tests so we
-      # catch them before tagging a release instead of after a user
-      # reports it.
-
-  check-rust:
-    # Rust build, tests and executable smokes. Needs no pnpm — every smoke here shells out to `cargo run`.
-    runs-on: windows-latest
+  # Keep the required context on the final fan-in job below.
+  rust-scope:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -282,8 +279,7 @@ jobs:
       # the two docs paths the code reads (docs/agent-task-template.md is
       # include_str!-ed; docs/testing/ feeds scenario tests). Renames are split
       # so moving a source file into docs/ still counts as touching its origin.
-      # The job itself still runs and reports success, so the required check,
-      # the merge queue and release classification see the usual conclusion.
+      # Only an explicit docs-only result may skip the Rust graph.
       - name: Change scope
         id: scope
         shell: bash
@@ -306,47 +302,68 @@ jobs:
             { echo "### check-rust: docs-only change, Rust build, tests and smokes skipped"; echo; sed 's/^/- /' "$changed"; } >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  rust-build:
+    needs: rust-scope
+    if: ${{ needs.rust-scope.outputs.run == 'true' }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: Install Rust stable
-        if: ${{ steps.scope.outputs.run != 'false' }}
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
-
       - name: Rust cache
-        if: ${{ steps.scope.outputs.run != 'false' }}
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri
+          cache-all-crates: true
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.143
+      - name: Build Rust test archive and full inventory
+        working-directory: src-tauri
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP/rust-tests.tar.zst"
+          $elapsed = Measure-Command {
+            cargo nextest archive --locked -p codefactory -p codefactory-agent-core -p codefactory-agent-loop -p codefactory-agent-headless --archive-file $archive --zstd-level 1 | Out-Host
+            if ($LASTEXITCODE -ne 0) { throw "nextest archive failed ($LASTEXITCODE)" }
+          }
+          "Build and archive: $([math]::Round($elapsed.TotalSeconds, 1)) s" >> $env:GITHUB_STEP_SUMMARY
+          cargo nextest list --archive-file $archive --workspace-remap . --message-format json > "$env:RUNNER_TEMP/rust-inventory.json"
+          if ($LASTEXITCODE -ne 0) { throw "nextest inventory failed ($LASTEXITCODE)" }
+      - name: Upload Rust test archive and inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-rust-tests
+          path: |
+            ${{ runner.temp }}/rust-tests.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+      - name: Upload Rust test inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-rust-inventory
+          path: ${{ runner.temp }}/rust-inventory.json
+          if-no-files-found: error
+          retention-days: 3
 
-      - name: Cargo test
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
-        run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml --quiet
-
-      # The command classifier and shared execution contracts live in their
-      # own workspace member. If this package is omitted, a production command
-      # such as `npm test` can silently change from verification to mutation
-      # while the root and loop test jobs remain green.
-      - name: Cargo test (agent-core crate)
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
-        run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml -p codefactory-agent-core --quiet
-
-      # The root `cargo test` covers only the `codefactory` package. The shared
-      # tauri-free loop crate (keystone slice 4) is a separate workspace member,
-      # so test it explicitly — future slices move real loop logic here.
-      - name: Cargo test (agent-loop crate)
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
-        run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml -p codefactory-agent-loop --quiet
-
-      # Same reason as agent-loop: the headless eval sidecar is its own workspace
-      # member, so neither the root `cargo test` nor the agent-loop step compiles
-      # it. Without this step its tests are invisible to CI — which is exactly how
-      # #260 shipped three red sidecar tests (tool_choice regressions) unnoticed.
-      - name: Cargo test (agent-headless crate)
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
-        run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml -p codefactory-agent-headless --quiet
+      # Nextest does not run doctests. Retain each original Cargo package's
+      # doctests and retry scope, on the runner with the warm build artifacts.
+      - name: Cargo doctests
+        if: ${{ !cancelled() }}
+        run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml --doc --quiet
+      - name: Cargo doctests (agent-core crate)
+        if: ${{ !cancelled() }}
+        run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml -p codefactory-agent-core --doc --quiet
+      - name: Cargo doctests (agent-loop crate)
+        if: ${{ !cancelled() }}
+        run: python tools/governance/run_flaky_retry.py --job check-rust -- cargo test --manifest-path src-tauri/Cargo.toml -p codefactory-agent-loop --doc --quiet
 
       - name: Evolution executable closed-loop smoke
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "evolution-smoke.json"
@@ -365,7 +382,7 @@ jobs:
       # loader path #166 made fragile. Runs on the actual executable, not the
       # unit-test EXE, which is the safe place to exercise the headless seam.
       - name: Headless AgentLoop construction smoke
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "headless-smoke.json"
@@ -384,7 +401,7 @@ jobs:
       # "message admitted -> first model POST" path executable. Reuses the binary
       # the smokes above already built.
       - name: First-request latency fixture
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           cargo build --manifest-path src-tauri/Cargo.toml --bin codefactory
@@ -399,7 +416,7 @@ jobs:
       # exact receipt, runs a real project test, and settles the same Objective
       # without manufacturing a second user turn.
       - name: Unattended long-task cross-process smoke
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "unattended-long-task-smoke.json"
@@ -434,7 +451,7 @@ jobs:
       # adopt the exact write-ahead receipt once, while foreign identity drift
       # remains mutation-free and reaches a bounded parked incident.
       - name: Delivery recovery cross-process smoke
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "delivery-recovery-smoke.json"
@@ -465,7 +482,7 @@ jobs:
       # E2E-002/E2E-003/E2E-007: use production SQLite admission, cancellation
       # and recovery exhaustion through distinct copies of this exact executable.
       - name: Browser extension loopback lifecycle smoke
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "browser-extension-lifecycle.json"
@@ -480,7 +497,7 @@ jobs:
           Get-Content $receipt
 
       - name: Historical session continue/stop/incident cross-process smoke
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "history-session-smoke.json"
@@ -511,7 +528,7 @@ jobs:
       # removes its lease instead of leaving a headless browser daemon behind.
       - name: Browser session lifecycle smoke
         id: browser_smoke
-        if: ${{ !cancelled() && steps.scope.outputs.run != 'false' }}
+        if: ${{ !cancelled() }}
         shell: pwsh
         env:
           # The runner has Chrome preinstalled but nobody at the keyboard, so
@@ -552,3 +569,71 @@ jobs:
           name: browser-session-smoke-${{ runner.os }}
           path: ${{ runner.temp }}/browser-session-smoke.json
           if-no-files-found: warn
+
+  rust-shard:
+    needs: rust-build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.143
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-rust-tests
+          path: ${{ runner.temp }}/rust-input
+      - name: Run Windows Rust test partition
+        working-directory: src-tauri
+        shell: pwsh
+        env:
+          SHARD: ${{ matrix.shard }}
+          RUST_INPUT: ${{ runner.temp }}/rust-input
+        run: |
+          python ../tools/governance/run_flaky_retry.py --job check-rust --quarantine ../docs/testing/flaky-quarantine.json -- cargo-nextest nextest run --archive-file "$env:RUST_INPUT/rust-tests.tar.zst" --workspace-remap . --profile ci-shard --partition "hash:$env:SHARD/4" --no-fail-fast --no-tests fail --status-level fail
+          if ($LASTEXITCODE -ne 0) { throw "Rust shard $env:SHARD failed ($LASTEXITCODE)" }
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: windows-rust-shard-${{ matrix.shard }}
+          path: src-tauri/target/nextest/ci-shard/junit.xml
+          if-no-files-found: error
+          retention-days: 3
+
+  check-rust:
+    needs: [rust-scope, rust-build, rust-shard]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require successful Windows jobs or explicit docs-only scope
+        env:
+          SCOPE_RESULT: ${{ needs.rust-scope.result }}
+          RUN_RUST: ${{ needs.rust-scope.outputs.run }}
+          BUILD_RESULT: ${{ needs.rust-build.result }}
+          SHARD_RESULT: ${{ needs.rust-shard.result }}
+        run: |
+          case "$SCOPE_RESULT/$RUN_RUST/$BUILD_RESULT/$SHARD_RESULT" in
+            success/false/skipped/skipped) echo 'Docs-only: Rust suite not needed.' ;;
+            success/true/success/success) echo 'All Windows Rust jobs succeeded.' ;;
+            *) echo "::error::Rust gate failed: $SCOPE_RESULT/$RUN_RUST/$BUILD_RESULT/$SHARD_RESULT"; exit 1 ;;
+          esac
+      - uses: actions/checkout@v4
+        if: ${{ needs.rust-scope.outputs.run == 'true' }}
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.rust-scope.outputs.run == 'true' }}
+        with:
+          name: windows-rust-inventory
+          path: ${{ runner.temp }}/rust-inventory
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.rust-scope.outputs.run == 'true' }}
+        with:
+          pattern: windows-rust-shard-*
+          path: ${{ runner.temp }}/rust-reports
+      - name: Check full Rust execution coverage
+        if: ${{ needs.rust-scope.outputs.run == 'true' }}
+        env:
+          RUNNER_TEMP_DIR: ${{ runner.temp }}
+        run: python tools/governance/check_rust_shards.py "$RUNNER_TEMP_DIR/rust-inventory/rust-inventory.json" "$RUNNER_TEMP_DIR/rust-reports" 4
