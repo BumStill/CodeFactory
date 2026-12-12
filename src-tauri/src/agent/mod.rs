@@ -1562,7 +1562,9 @@ impl AgentLoop {
             events: self.events.clone(),
             budget: std::sync::Arc::new(codefactory_agent_loop::journal::NullBudget),
             // Today's token-based elision, unchanged (slice 4.8c seam).
-            compactor: std::sync::Arc::new(codefactory_agent_loop::services::DefaultCompressor),
+            compactor: std::sync::Arc::new(codefactory_agent_loop::services::ExcerptCompressor(
+                crate::trajectory::redact_text,
+            )),
             context_compaction_gate,
             permission: std::sync::Arc::new(self.permission_gateway(root_turn_id)),
             hooks,

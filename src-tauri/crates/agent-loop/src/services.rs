@@ -253,9 +253,12 @@ pub fn compact_with_measurement(
 
 /// The desktop compactor: today's `compress_if_needed` + the OpenAI tool-call
 /// protocol repair, byte-identical to the pre-4.8c inline block.
-pub struct DefaultCompressor;
+pub struct ExcerptCompressor(pub fn(&str, usize) -> String);
 
-impl ContextCompactor for DefaultCompressor {
+#[allow(non_upper_case_globals)]
+pub const DefaultCompressor: ExcerptCompressor = ExcerptCompressor(|text, _| text.to_owned());
+
+impl ContextCompactor for ExcerptCompressor {
     fn compact(
         &self,
         messages: Vec<crate::types::ChatMessage>,
@@ -263,11 +266,12 @@ impl ContextCompactor for DefaultCompressor {
         context_limit: u32,
         tool_definitions: &[crate::types::ToolDefinition],
     ) -> CompactionOutcome {
-        let compression = crate::context::compress_if_needed_with_tools(
+        let compression = crate::context::compress_with_redaction(
             messages,
             system_prompt,
             context_limit,
             tool_definitions,
+            self.0,
         );
         CompactionOutcome {
             // Storage repair is not enough: compression can change the final
