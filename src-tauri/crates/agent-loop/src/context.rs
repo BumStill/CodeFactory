@@ -62,6 +62,30 @@ pub fn estimate_prompt_tokens(messages: &[ChatMessage], system_prompt: &str) -> 
     estimate_prompt_tokens_with_tools(messages, system_prompt, &[])
 }
 
+/// The wire part has a URL but no pixel dimensions. Budget roughly a high-detail
+/// image (base + eight tiles), independent of URL/base64 length. This is local
+/// input headroom, not a provider usage report or an output reservation.
+const ESTIMATED_IMAGE_TOKENS: u32 = 1_500;
+
+fn estimate_content_tokens(content: &MessageContent) -> u32 {
+    let text = estimate_tokens(&content_text(content));
+    let MessageContent::Parts(parts) = content else {
+        return text;
+    };
+    parts.iter().fold(text, |total, part| {
+        if part.r#type == "image_url"
+            && part
+                .image_url
+                .as_ref()
+                .is_some_and(|img| !img.url.is_empty())
+        {
+            total.saturating_add(ESTIMATED_IMAGE_TOKENS)
+        } else {
+            total
+        }
+    })
+}
+
 /// Estimate the complete prompt envelope that is sent to a provider. Besides
 /// message text and tool calls, this includes replayed reasoning and the exact
 /// tool definitions active for this round. The estimate is intentionally
@@ -80,24 +104,24 @@ pub fn estimate_prompt_tokens_with_tools(
 
     let mut total = estimate_tokens(system_prompt);
     for m in messages {
-        total += PER_MESSAGE_OVERHEAD;
-        total += estimate_tokens(&content_text(&m.content));
+        total = total.saturating_add(PER_MESSAGE_OVERHEAD);
+        total = total.saturating_add(estimate_content_tokens(&m.content));
         if let Some(reasoning) = &m.reasoning_content {
-            total += estimate_tokens(reasoning);
+            total = total.saturating_add(estimate_tokens(reasoning));
         }
         if let Some(tcs) = &m.tool_calls {
             for tc in tcs {
-                total += estimate_tokens(&tc.function.name);
-                total += estimate_tokens(&tc.function.arguments);
+                total = total.saturating_add(estimate_tokens(&tc.function.name));
+                total = total.saturating_add(estimate_tokens(&tc.function.arguments));
             }
         }
     }
     for tool in tools {
-        total += TOOL_ENVELOPE_OVERHEAD;
-        total += estimate_tokens(&tool.r#type);
-        total += estimate_tokens(&tool.function.name);
-        total += estimate_tokens(&tool.function.description);
-        total += estimate_tokens(&tool.function.parameters.to_string());
+        total = total.saturating_add(TOOL_ENVELOPE_OVERHEAD);
+        total = total.saturating_add(estimate_tokens(&tool.r#type));
+        total = total.saturating_add(estimate_tokens(&tool.function.name));
+        total = total.saturating_add(estimate_tokens(&tool.function.description));
+        total = total.saturating_add(estimate_tokens(&tool.function.parameters.to_string()));
     }
     total
 }
@@ -384,6 +408,72 @@ mod tests {
 
     fn content_of(msg: &ChatMessage) -> String {
         super::content_text(&msg.content)
+    }
+
+    fn pictured(urls: &[&str]) -> ChatMessage {
+        use crate::types::{ContentPart, ImageUrl};
+        let mut user = msg("user", "");
+        let mut parts = vec![ContentPart {
+            r#type: "text".into(),
+            text: Some("inspect".into()),
+            image_url: None,
+        }];
+        parts.extend(urls.iter().map(|url| ContentPart {
+            r#type: "image_url".into(),
+            text: None,
+            image_url: Some(ImageUrl { url: (*url).into() }),
+        }));
+        user.content = MessageContent::Parts(parts);
+        user
+    }
+
+    #[test]
+    fn media_budget_counts_each_image_not_the_encoded_length() {
+        let estimate = |user| estimate_prompt_tokens(&[user], "sys");
+        let plain = estimate(msg("user", "inspect"));
+        assert_eq!(plain, 8);
+        assert_eq!(estimate(pictured(&[""])), plain);
+        let url = "https://example.invalid/a.png";
+        let data = format!("data:image/png;base64,{}", "A".repeat(100_000));
+        let one = estimate(pictured(&[url]));
+        let two = estimate(pictured(&[url, &data]));
+        eprintln!("input estimates: plain={plain}, one={one}, two={two}");
+        assert!(one > plain);
+        assert_eq!(one, estimate(pictured(&[&data])));
+        assert_eq!(two - one, one - plain);
+    }
+
+    #[test]
+    fn media_budget_triggers_tool_compaction_with_output_headroom() {
+        let window = 2_304;
+        let trigger = (window as f32 * super::COMPRESSION_TRIGGER) as u32;
+        let output_reserve = window - trigger;
+        let history = |user| vec![msg("tool", &"T".repeat(1_080)), user];
+        let plain = history(msg("user", "inspect"));
+        let mixed = history(pictured(&["data:image/png;base64,AAAA"]));
+        let text = estimate_prompt_tokens(&plain, "sys");
+        let before = estimate_prompt_tokens(&mixed, "sys");
+        let result = compress_if_needed(mixed, "sys", window);
+        let after = estimate_prompt_tokens(&result.messages, "sys");
+        eprintln!("tool input: plain={text}, mixed={before}, after={after}, trigger={trigger}");
+        assert_eq!(text, 372);
+        assert!(!compress_if_needed(plain, "sys", window).compressed);
+        assert!(before <= window && before + output_reserve > window);
+        assert!(result.compressed && after + output_reserve <= window);
+        assert_eq!(crate::protocol::image_part_count(&result.messages), 1);
+    }
+
+    #[test]
+    fn media_budget_still_reports_pressure_at_two_protected_turns() {
+        let users = vec![msg("user", "first"), pictured(&["a", "b"])];
+        let result = compress_if_needed(users, "sys", 1_024);
+        let remaining = estimate_prompt_tokens(&result.messages, "sys");
+        eprintln!("protected input: remaining={remaining}, limit=1024");
+        assert!(!result.compressed);
+        assert_eq!(result.messages.len(), 2);
+        assert_eq!(content_of(&result.messages[0]), "first");
+        assert_eq!(crate::protocol::image_part_count(&result.messages), 2);
+        assert!(remaining > 1_024);
     }
 
     #[test]
