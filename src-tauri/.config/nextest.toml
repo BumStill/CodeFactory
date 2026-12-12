@@ -1,0 +1,5 @@
+[profile.ci-shard]
+retries = 0
+
+[profile.ci-shard.junit]
+path = "junit.xml"
