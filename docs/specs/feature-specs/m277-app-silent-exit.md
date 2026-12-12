@@ -18,6 +18,13 @@
 - 退出路径不得因此阻塞或崩溃：写日志失败不得影响退出本身。
 
 ### R2 `--dispatch` 遇到连接被拒时自动拉起应用并重试一次（本次补交付）
+
+**CF-DOT-009 收紧 R2 的适用范围**：下述拉起、等待和重试仅适用于通过校验的 `create_and_send`、`send`、`pm_send`。只读探针和其他非提交请求只尝试当前入口，连接不存在或被拒时返回 `dispatch_not_ready`（退出码 2），不创建锁、不启动、不重发。只有首次 `connect` 的错误类型可以触发冷启动；认证、写入或回复失败均不得据错误文本重放。
+
+macOS 正常桌面按用户和应用数据目录持有 `desktop.lock` 独占锁，早于窗口、迁移和恢复；改派单目录不改变桌面锁。锁文件存在不代表活跃，内核释放后可复用；不可验证的锁拒绝接管。原生提交方以独立的 `dispatch-launch.lock` 合并并发冷启动；已有持锁者时只等待入口，不发信号、不换锁。仅允许替换归属和权限合格、连接明确被拒且身份未变的旧 socket。只检查路径存在不足以判定就绪。
+
+验收：`headless_dispatch::m277_launch_retry_tests::dot009_` 使用临时私有目录、合成请求和虚拟启动器，覆盖双发、活锁无 socket、活监听拒绝替换、原进程恢复接单、陈旧端点和不安全锁；不以真实任务做探针。
+
 - CLI 客户端首次连接失败且失败原因是「应用没在监听」（socket 不存在 / `ECONNREFUSED`）时：
   1. 在后台拉起应用（同一个可执行文件、不带参数、脱离当前终端会话）；
   2. 有界等待入口就绪（socket 出现且可连接）；
@@ -40,6 +47,6 @@
 
 ## Implementation Notes
 - 退出记录复用 `startup_recovery::record_exit`，写入与 `record` 同一 `startup.log`；`lib.rs` 用 `Builder::build(context)` + `run(|app, event|)` 接管 `RunEvent::ExitRequested` / `RunEvent::Exit`。
-- 拉起/重试逻辑抽成纯函数 `dispatch_with_launch(socket, payload, request, launch, ready, timeout)`，`request` / `launch` / `ready` 由调用方注入，测试用闭包注入，不依赖真实应用进程。
+- 拉起/重试逻辑抽成纯函数 `dispatch_with_launch(socket, payload, request, reserve, launch, ready, timeout)`，`request` / `reserve` / `launch` / `ready` 由调用方注入，测试用闭包注入，不依赖真实应用进程。
 - 拉起实现：`std::process::Command::new(current_exe())`，无参数，stdin/stdout/stderr 接空设备，Unix 下 `setsid` 语义（`pre_exec`）脱离终端。
 - 就绪探测：有界轮询（默认 60s，100ms 间隔）socket 路径可连接；超时视为拉起失败并进入「已尝试拉起」错误分支。
