@@ -187,6 +187,17 @@
       "gates": ["pull_request", "nightly", "release_artifact"]
     },
     {
+      "id": "CXD-003",
+      "name": "后台派单固定 ChatGPT 登录订阅",
+      "category": "conversation_delivery",
+      "priority": "P1",
+      "source_kind": "product_contract",
+      "change_patterns": ["src-tauri/src/agent/dispatch_subscription_policy*.rs", "src-tauri/src/session_title.rs"],
+      "automated_by": ["rust:only_first_attempt_on_fixed_login_route", "rust:rejects_unknown_or_stale_windows", "rust:preserves_caps_and_uses_conservative_headroom", "rust:subscription_dispatch_rejects_paid_route_before_network", "path:src/lib/desktopDispatch.test.ts"],
+      "required_evidence": ["L1", "L2"],
+      "gates": ["pull_request"]
+    },
+    {
       "id": "UI-001",
       "name": "草稿项目选择与 compact composer",
       "category": "workspace_session",

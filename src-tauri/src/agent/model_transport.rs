@@ -4748,6 +4748,33 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     }
 
     #[tokio::test]
+    async fn subscription_dispatch_rejects_paid_route_before_network() {
+        let (url, hits) = serve_responses(vec![("503 Service Unavailable", "application/json", "{}")]);
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        let plan = super::super::failover::RouteCandidatePlan::new(openai_candidate("deepseek", "fixture", url));
+        let transport = RoutedDesktopModelTransport {
+            http: test_client(),
+            events: Arc::new(super::super::events::CollectingEventSink::new()),
+            session_id: format!("{}test", super::super::dispatch_subscription_policy::SESSION_PREFIX),
+            route_state: ActiveRouteState::from_plan_with_health(plan,
+                super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120))),
+            cancel: None,
+            turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
+            db: pool,
+            root_turn_id: None,
+            mutation_permit: None,
+            context_authorization: None,
+            anonymous: false,
+            durable_provider_required: true,
+        };
+        assert!(matches!(transport.complete(&[], &[], &RoundOptions::default()).await,
+            Err(TransportError::Fatal(reason)) if reason.contains("invalid subscription route")));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn routed_transport_visits_each_candidate_until_the_third_succeeds() {
         const DOWN: (&str, &str, &str) = (
             "503 Service Unavailable",
