@@ -175,6 +175,9 @@ pub struct Settings {
     /// 关闭后信任模式回到 M224 之前的文字证明审批路径，不会变成"无边界直接执行"。
     #[serde(default = "default_trusted_command_sandbox")]
     pub trusted_command_sandbox: bool,
+    /// Explicit opt-in to privileged operations from the local dispatch socket.
+    #[serde(default)]
+    pub dispatch_privileged_ops: bool,
     /// True once the user explicitly saves a delivery ceiling from Settings or
     /// onboarding. Older settings files may contain `pr_only` only because it
     /// used to be the product default; without this marker, load-time migration
@@ -876,6 +879,7 @@ impl Default for Settings {
             sandbox_mode: SandboxMode::Off,
             sandbox_image: default_sandbox_image(),
             trusted_command_sandbox: default_trusted_command_sandbox(),
+            dispatch_privileged_ops: false,
             delivery_ceiling_explicit: false,
             delivery_merge_method: MergeMethod::Squash,
             delivery_exclude_globs: Vec::new(),
