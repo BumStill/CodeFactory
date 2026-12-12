@@ -1838,7 +1838,14 @@ impl ProviderRecoveryStore {
         now: i64,
     ) -> Result<ProviderMutation<ProviderAttemptSnapshot>> {
         permit.validate()?;
-        let mut tx = self.pool.begin().await?;
+        // For this dispatch mode, serialize the previous-POST check with the
+        // write-ahead transition. A committed, different request may be a
+        // legitimate next round; an unknown or identical request never is.
+        let mut tx = if to == "in_flight" {
+            crate::storage::db::begin_write(&self.pool).await?
+        } else {
+            self.pool.begin().await?
+        };
         if !permit_is_current(&mut tx, permit, now).await? {
             return Ok(ProviderMutation::Fenced);
         }
@@ -1848,6 +1855,27 @@ impl ProviderRecoveryStore {
         ensure_attempt_identity(&attempt, permit)?;
         if !attempt_owner_is_current(&attempt, permit) {
             return Ok(ProviderMutation::Fenced);
+        }
+        if to == "in_flight" {
+            let prior: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM provider_route_episodes current
+                 JOIN provider_route_episodes previous ON previous.session_id=current.session_id
+                    AND previous.root_turn_id=current.root_turn_id
+                 JOIN provider_route_attempts sent ON sent.episode_id=previous.id
+                 WHERE current.id=? AND substr(current.session_id,1,length(?))=?
+                   AND sent.started_at IS NOT NULL
+                   AND (sent.id=? OR sent.status<>'response_committed' OR sent.request_digest=?))",
+            )
+            .bind(&attempt.episode_id)
+            .bind(super::dispatch_subscription_policy::SESSION_PREFIX)
+            .bind(super::dispatch_subscription_policy::SESSION_PREFIX)
+            .bind(attempt_id)
+            .bind(&attempt.request_digest)
+            .fetch_one(&mut *tx)
+            .await?;
+            if prior {
+                return Ok(ProviderMutation::Fenced);
+            }
         }
         if attempt.status == to {
             tx.commit().await?;

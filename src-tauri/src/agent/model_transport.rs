@@ -1063,6 +1063,33 @@ impl RoutedDesktopModelTransport {
         }))
     }
 
+    async fn check_subscription_dispatch_quota(&self, route: &RouteCandidate) -> std::result::Result<(), TransportError> {
+        use super::dispatch_subscription_policy::{admit, Reading, Window};
+        use super::quota_cap::{shared_quota_ledger, SubscriptionBudget, UsageSource, SERVER_READING_MAX_AGE_MS};
+        if route.api_style != ApiStyle::Chatgpt || route.endpoint_name != "chatgpt"
+            || route.base_url != crate::codex_auth::CHATGPT_BASE_URL
+            || self.route_state.candidate_identity_snapshot().len() != 1
+        {
+            return Err(TransportError::Fatal("CF-DOT-001: invalid subscription route".into()));
+        }
+        let live = self.route_state.usage_settings().ok_or_else(|| TransportError::Fatal("CF-DOT-001: no quota policy".into()))?;
+        let cap = live.read().await.quota_cap_for(&route.endpoint_name);
+        let now = chrono::Utc::now().timestamp_millis();
+        let reading = shared_quota_ledger().snapshot(&route.base_url, SubscriptionBudget::default(), now)
+            .filter(|q| !q.source.is_estimate() && q.weekly.resets_at_ms.is_some_and(|r| r > now))
+            .map(|q| Reading {
+                observed_at_ms: q.observed_at_ms,
+                weekly_percent: q.weekly.used_percent(now),
+                five_hour: match q.five_hour.resets_at_ms {
+                    Some(r) if r > now => Window::Metered(q.five_hour.used_percent(now)),
+                    None if q.source == UsageSource::LiveQuery && q.five_hour.used_ratio == 0.0 => Window::NotMetered,
+                    _ => Window::Unknown,
+                },
+            });
+        admit(true, false, reading, now, cap.five_hour_percent, cap.weekly_percent, 2, SERVER_READING_MAX_AGE_MS)
+            .map_err(|reason| TransportError::Fatal(format!("CF-DOT-001: {reason:?}")))
+    }
+
     async fn transport_for(
         &self,
         route: &RouteCandidate,
@@ -2359,6 +2386,11 @@ impl ModelTransport for RoutedDesktopModelTransport {
         let is_thin = super::thin::is_thin(&self.db, &self.session_id).await;
         loop {
             let opts = downgraded_options.as_ref().unwrap_or(opts);
+            let pinned = super::dispatch_subscription_policy::is_pinned(&self.session_id);
+            let route = self.route_state.current();
+            if pinned {
+                self.check_subscription_dispatch_quota(&route).await?;
+            }
             let admission = if is_thin {
                 self.route_state.admit_model_availability(self.cancel.as_deref(), super::usage_windows::session_ignores_windows(&self.session_id), Some(self.events.as_ref())).await
             } else {
@@ -2369,6 +2401,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                     TransportError::Fatal(self.route_state.model_wait_error(""))
                 } else { classify_transport_error(reason) }
             })? {
+                if pinned { return Err(TransportError::Fatal("CF-DOT-001: route changed".into())); }
                 transitions.push(change);
             }
             let route = self.route_state.current();
@@ -2392,6 +2425,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
             let provider_attempt = self
                 .prepare_provider_attempt(&route, messages, tools, opts)
                 .await?;
+            if pinned && provider_attempt.is_none() {
+                return Err(TransportError::Fatal("CF-DOT-001: durable provider ownership required".into()));
+            }
             let transport = match self
                 .transport_for(
                     &route,
@@ -2461,6 +2497,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
             // branches around this future; boxing here prevents those states
             // from being embedded recursively in the outer routed future.
             super::turn_view::progress(&self.session_id, super::turn_view::TurnView::running(format!("正在连接模型 {}", route.model_id)));
+            if pinned {
+                self.check_subscription_dispatch_quota(&route).await?;
+            }
             match Box::pin(transport.complete(messages, tools, opts)).await {
                 Ok(mut response) => {
                     self.turn_uncommitted_output.store(false, Ordering::SeqCst);
@@ -2513,7 +2552,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                     if let Some(attempt) = provider_attempt.as_ref() {
                         let _ = attempt.settle_failure(&error).await?;
                     }
-                    if error.to_string().contains(REQUIRED_TOOL_CHOICE_NEEDS_NEW_ATTEMPT)
+                    if !pinned && error.to_string().contains(REQUIRED_TOOL_CHOICE_NEEDS_NEW_ATTEMPT)
                         && downgraded_options.is_none()
                     {
                         downgraded_options = Some(RoundOptions {
@@ -2526,6 +2565,13 @@ impl ModelTransport for RoutedDesktopModelTransport {
                     return Err(self.failure_with_chain(error));
                 }
                 Err(TransportError::Retryable(reason)) => {
+                    if pinned {
+                        let error = TransportError::Fatal(reason);
+                        if let Some(attempt) = provider_attempt.as_ref() {
+                            let _ = attempt.settle_failure(&error).await?;
+                        }
+                        return Err(error);
+                    }
                     if is_replay_safe_stream_interruption(&reason)
                         && !round_side_effect_started.load(Ordering::SeqCst)
                         && !side_effect_before_round

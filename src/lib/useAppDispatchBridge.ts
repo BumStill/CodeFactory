@@ -12,7 +12,10 @@ import type { DispatchApproval } from "./desktopDispatch";
 export function useAppDispatchBridge(showWorkspace: () => void): void {
   useDesktopDispatchBridge({ handlers: {
     getUsageWindows, setUsageWindow, setSessionUsageWindowOverride, getQuota, setQuotaCap,
-    createAndSend: async ({ clientRequestId, project, message, model, permissionMode, deliveryAuthorized, releaseUrgency }) => {
+    createAndSend: async ({ subscriptionOnly, clientRequestId, project, message, model, permissionMode, deliveryAuthorized, releaseUrgency }) => {
+      if (subscriptionOnly && (!clientRequestId || model != null)) {
+        throw new Error("subscription_only requires client_request_id and forbids model overrides");
+      }
       const selected = model ? await dispatchSetModel({ model }) : null;
       const store = useChatStore.getState();
       // M200/R3: a keyed dispatch must be durable before it is sent, so a
@@ -21,7 +24,8 @@ export function useAppDispatchBridge(showWorkspace: () => void): void {
       let rootTurnId: string | undefined;
       if (clientRequestId) {
         [session, rootTurnId] = await invoke<[Session, string]>("materialize_dispatch_session", {
-          clientRequestId, cwd: project, modelId: selected?.model ?? store.activeModel, firstMessage: message,
+          clientRequestId, cwd: project, modelId: subscriptionOnly ? "" : (selected?.model ?? store.activeModel), firstMessage: message,
+          ...(subscriptionOnly ? { subscriptionOnly: true } : {}),
         });
         await store.loadSessions();
         await store.selectSession(session.id);

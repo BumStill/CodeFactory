@@ -53,6 +53,7 @@ pub(crate) mod permission_intent;
 pub mod persistence;
 mod power_assertion;
 pub(crate) mod provider_recovery;
+pub(crate) mod dispatch_subscription_policy;
 pub mod quota_cap;
 pub mod quota_live;
 pub mod scheduler;
@@ -1249,7 +1250,7 @@ impl AgentLoop {
         // Session-local task delegation depends on the live Tauri scheduler and
         // a persisted project session. It is offered only for an interactive
         // project session; anonymous, headless, and subagent runs cannot use it.
-        if !exposes_delegate_tasks(
+        if dispatch_subscription_policy::is_pinned(&self.session_id) || !exposes_delegate_tasks(
             self.app.is_some(),
             self.anonymous,
             self.execution_context.as_ref(),
