@@ -2307,10 +2307,18 @@ mod tests {
                 arguments: args.to_string(),
             },
         };
-        assert!(matches!(
-            gateway.authorize(&call, &args, Some(unsafe_command)).await,
-            PermissionOutcome::Deny(_)
-        ));
+        let decision = gateway.authorize(&call, &args, Some(unsafe_command));
+        tokio::pin!(decision);
+        tokio::select! {
+            outcome = &mut decision => panic!("expected permission prompt, got {outcome:?}"),
+            intent = wait_for_durable_intent(&gateway) => {
+                PermissionIntentStore::new(gateway.db.clone())
+                    .record_user_response(&intent.prompt_key(), PermissionPromptResponse::Deny, chrono::Utc::now().timestamp_millis())
+                    .await.unwrap();
+                take_pending_sender(&gateway).await.send(deny()).unwrap();
+                assert_denied_for(decision.await, PermissionDenialReason::DeniedByUser);
+            }
+        }
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "unchanged");
         let prompt: String = sqlx::query_scalar("SELECT prompt_args_json FROM permission_intents WHERE provider_tool_call_id='m198-outside'").fetch_one(&gateway.db).await.unwrap();
         let prompt: serde_json::Value = serde_json::from_str(&prompt).unwrap();
