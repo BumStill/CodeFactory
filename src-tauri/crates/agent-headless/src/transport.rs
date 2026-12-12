@@ -74,6 +74,14 @@ pub(crate) async fn request_model(
     first
 }
 
+#[test]
+fn shell_schema_keeps_independent_reads_separate() {
+    let schema = run_shell_schema();
+    let description = schema["function"]["description"].as_str().unwrap();
+    assert!(description.contains("one direct command per independent read"));
+    assert!(!description.contains("Batch related reads"));
+}
+
 /// The one and only `run_shell` tool schema.
 ///
 /// Both the outbound wire payload and the shared loop's `tool_defs` read this,
@@ -84,7 +92,7 @@ pub(crate) fn run_shell_schema() -> Value {
         "type": "function",
         "function": {
             "name": "run_shell",
-            "description": "Run one bounded shell script in the task environment. Batch related reads, compatible edits, and focused checks into this call when their order and failure handling are clear, so end-to-end build, install, runtime, and test stages finish within the execution budget.",
+            "description": "Run a bounded shell command in the task environment. Use one direct command per independent read, in separate calls even within one response. Do not join simple reads via interpreters or shell chains. Keep writes and verification separate and preserve approval boundaries.",
             "parameters": {
                 "type": "object",
                 "properties": {
