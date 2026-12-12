@@ -938,22 +938,35 @@ pub mod socket {
         Ok(())
     }
 
-    /// Remove a stale socket, but never clobber something we did not create.
-    pub fn prepare_socket(path: &Path) -> Result<(), ErrorBody> {
-        match std::fs::symlink_metadata(path) {
-            Ok(metadata) => {
-                let owned = metadata.uid() == current_uid();
-                let private = metadata.mode() & 0o077 == 0;
-                if !metadata.file_type().is_socket() || !owned || !private {
-                    return Err(ErrorBody::denied(
-                        "refusing to replace a dispatch endpoint we do not own".to_string(),
-                    ));
-                }
-                std::fs::remove_file(path)
-                    .map_err(|error| ErrorBody::denied(format!("stale socket: {error}")))
-            }
-            Err(_) => Ok(()),
+    /// Only a refused connection to this exact private socket proves staleness.
+    /// A legacy listener may still be live even if it predates the app lock.
+    pub(super) fn stale_socket(path: &Path) -> Result<Option<std::fs::Metadata>, ErrorBody> {
+        let inspect = |error| ErrorBody::denied(format!("dispatch endpoint: {error}"));
+        let metadata = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(inspect(e)),
+        };
+        let uid = current_uid();
+        validate_socket(path, uid, uid)?;
+        match UnixStream::connect(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => Ok(Some(metadata)),
+            Err(e) => Err(inspect(e)),
+            Ok(_) => Err(ErrorBody::denied("dispatch listener is already active")),
         }
+    }
+
+    pub fn prepare_socket(path: &Path) -> Result<(), ErrorBody> {
+        if let Some(stale) = stale_socket(path)? {
+            let current = std::fs::symlink_metadata(path)
+                .map_err(|e| ErrorBody::denied(format!("dispatch endpoint: {e}")))?;
+            if (current.dev(), current.ino()) != (stale.dev(), stale.ino()) {
+                return Err(ErrorBody::denied("dispatch endpoint changed"));
+            }
+            std::fs::remove_file(path)
+                .map_err(|error| ErrorBody::denied(format!("stale socket: {error}")))?;
+        }
+        Ok(())
     }
 
     /// Create the socket with mode `0600` before anyone can connect.
@@ -962,8 +975,9 @@ pub mod socket {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)
                 .map_err(|error| ErrorBody::denied(format!("dispatch dir: {error}")))?;
-            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             validate_socket_dir(dir, uid)?;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+                .map_err(|error| ErrorBody::denied(format!("dispatch dir: {error}")))?;
         }
         prepare_socket(path)?;
         let listener = bind_private(path)?;
@@ -1181,7 +1195,13 @@ pub mod client {
 
     fn connect(socket_path: &Path) -> Result<UnixStream, ErrorBody> {
         UnixStream::connect(socket_path).map_err(|error| {
-            ErrorBody::internal(format!("CodeFactory is not accepting local tasks ({}): {error}", socket_path.display()))
+            let message = format!("CodeFactory is not accepting local tasks ({}): {error}", socket_path.display());
+            match error.kind() {
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused => {
+                    ErrorBody { code: "dispatch_not_ready".into(), message }
+                }
+                _ => ErrorBody::internal(message),
+            }
         })
     }
 
@@ -1237,7 +1257,7 @@ pub mod client {
 ///   CodeFactory --dispatch '<json request>'
 ///   CodeFactory --dispatch -            (read the request JSON from stdin)
 #[cfg(unix)]
-pub fn run_client_cli() -> bool {
+pub fn run_client_cli(identifier: &str) -> bool {
     let args: Vec<String> = std::env::args().collect();
     let Some(flag) = args.get(1).map(String::as_str) else {
         return false;
@@ -1265,6 +1285,7 @@ pub fn run_client_cli() -> bool {
         &socket_path,
         &payload,
         client::request,
+        || instance::reserve_launch(&instance::app_dir(identifier)?, &socket_path),
         launch_retry::launch_app,
         launch_retry::endpoint_ready,
         launch_retry::READY_TIMEOUT,
@@ -1287,18 +1308,70 @@ pub fn run_client_cli() -> bool {
     }
 }
 
-// ---------------------------------------------------------------------------
-// M277 R2: launch the app when the task entry point is not listening
-// ---------------------------------------------------------------------------
+// CF-DOT-009: a kernel lock, not socket readiness or a PID/age heuristic,
+// establishes ownership. Never unlink lock files: existing descriptors must
+// continue to refer to the same inode across crashes and subsequent starts.
+#[cfg(unix)]
+pub(crate) mod instance {
+    use super::{socket, ErrorBody};
+    use std::fs::{DirBuilder, File, OpenOptions, TryLockError};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+    use std::path::{Path, PathBuf};
 
-/// `--dispatch` used to fail with a bare `Connection refused` whenever the app
-/// was not running. R2: on a refused connection, start the app in the
-/// background, wait for the entry point to answer, and retry the exact same
-/// request once. Only *refused* connections trigger this — a request that was
-/// actually delivered never relaunches the app.
+    const OWNER: &str = "desktop.lock";
+
+    // Same scope as Tauri's app_data_dir, even with a dispatch dir override.
+    pub fn app_dir(identifier: &str) -> Result<PathBuf, ErrorBody> {
+        dirs::data_dir().map(|root| root.join(identifier))
+            .ok_or_else(|| ErrorBody::internal("no app data directory"))
+    }
+
+    fn lock(dir: &Path, name: &str) -> Result<Option<File>, ErrorBody> {
+        let failed = |e| ErrorBody::denied(format!("instance lock unavailable: {e}"));
+        DirBuilder::new().recursive(true).mode(0o700).create(dir).map_err(failed)?;
+        socket::validate_socket_dir(dir, socket::current_uid())?;
+        let file = OpenOptions::new().read(true).write(true).create(true).truncate(false)
+            .mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(dir.join(name)).map_err(failed)?;
+        let meta = file.metadata().map_err(failed)?;
+        if !meta.is_file() || meta.nlink() != 1 || meta.uid() != socket::current_uid()
+            || meta.mode() & 0o777 != 0o600
+        {
+            return Err(ErrorBody::denied("unsafe instance lock"));
+        }
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => Err(failed(e)),
+        }
+    }
+
+    pub(super) fn claim(dir: &Path, path: &Path) -> Result<Option<File>, ErrorBody> {
+        let Some(owner) = lock(dir, OWNER)? else { return Ok(None) };
+        socket::stale_socket(path)?;
+        Ok(Some(owner))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn enter(identifier: &str) -> Result<Option<File>, ErrorBody> {
+        let path = socket::default_socket_path()
+            .ok_or_else(|| ErrorBody::internal("no dispatch path"))?;
+        claim(&app_dir(identifier)?, &path)
+    }
+
+    // Serialize cold CLI launches through publication. The child must be able
+    // to acquire OWNER independently; only the launcher holds this second lock.
+    pub fn reserve_launch(dir: &Path, path: &Path) -> Result<Option<File>, ErrorBody> {
+        let Some(ticket) = lock(dir, "dispatch-launch.lock")? else { return Ok(None) };
+        let Some(_idle) = claim(dir, path)? else { return Ok(None) };
+        Ok(Some(ticket))
+    }
+}
+
+/// M277 R2: only validated task submissions may cold-start the desktop.
 #[cfg(unix)]
 pub mod launch_retry {
-    use super::{client, socket, ErrorBody, Response};
+    use super::{client, ErrorBody, Request, Response};
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -1308,29 +1381,26 @@ pub mod launch_retry {
 
     /// True only for "nothing is listening on that path" failures.
     pub fn is_connection_refused(error: &ErrorBody) -> bool {
-        const MARKERS: [&str; 5] = [
-            "Connection refused",
-            "No such file or directory",
-            "os error 2",
-            "os error 61",
-            "os error 111",
-        ];
-        MARKERS.iter().any(|marker| error.message.contains(marker))
+        // Only connect() sets this local code. Never match OS text in an
+        // auth, write or reply failure: the task may already have run.
+        error.code == "dispatch_not_ready"
     }
 
     /// Send the request; when the socket refuses it, launch once, wait for the
     /// entry point, and retry once. Everything is injected so the retry contract
     /// is testable without starting a real app.
-    pub fn dispatch_with_launch<Req, Launch, Ready>(
+    pub fn dispatch_with_launch<Req, Reserve, Launch, Ready>(
         socket_path: &Path,
         payload: &str,
         mut request: Req,
+        reserve: Reserve,
         mut launch: Launch,
         ready: Ready,
         ready_timeout: Duration,
     ) -> Result<Response, ErrorBody>
     where
         Req: FnMut(&Path, &str) -> Result<Response, ErrorBody>,
+        Reserve: FnOnce() -> Result<Option<std::fs::File>, ErrorBody>,
         Launch: FnMut() -> Result<(), String>,
         Ready: Fn(&Path) -> bool,
     {
@@ -1338,14 +1408,22 @@ pub mod launch_retry {
             Ok(response) => return Ok(response),
             Err(error) => error,
         };
-        if !is_connection_refused(&first) {
+        if !is_connection_refused(&first) || !matches!(
+            super::parse_request(payload),
+            Ok(Request::CreateAndSend { .. } | Request::Send { .. } | Request::PmSend { .. })
+        ) {
             return Err(first);
         }
-        let launch_note = match launch() {
-            Ok(()) => "launched CodeFactory in the background and retried once".to_string(),
-            Err(error) => format!(
-                "tried to launch CodeFactory in the background ({error}) and retried once"
-            ),
+        let ticket = reserve()?;
+        let launch_note = if ticket.is_none() {
+            "CodeFactory already running or starting; no launch".to_string()
+        } else {
+            match launch() {
+                Ok(()) => "launched CodeFactory in the background and retried once".to_string(),
+                Err(error) => format!(
+                    "tried to launch CodeFactory in the background ({error}) and retried once"
+                ),
+            }
         };
         let deadline = Instant::now() + ready_timeout;
         while Instant::now() < deadline && !ready(socket_path) {
@@ -1382,8 +1460,8 @@ pub mod launch_retry {
 
     /// The entry point answers only after the app finished binding it.
     pub fn endpoint_ready(socket_path: &Path) -> bool {
-        let uid = socket::current_uid();
-        socket::validate_socket(socket_path, uid, uid).is_ok()
+        client::endpoint_ready(socket_path).is_ok()
+            && std::os::unix::net::UnixStream::connect(socket_path).is_ok()
     }
 }
 
@@ -2163,10 +2241,159 @@ mod m277_launch_retry_tests {
     const SOCKET: &str = "/tmp/m277-synthetic.sock";
     const TIMEOUT: Duration = Duration::from_millis(20);
 
+    const SEND: &str = r#"{"operation":"send","session_id":"fake","message":"once","delivery_authorized":false}"#;
+
     fn refused() -> ErrorBody {
-        ErrorBody::internal(format!(
-            "CodeFactory is not accepting local tasks ({SOCKET}): Connection refused (os error 61)"
-        ))
+        ErrorBody { code: "dispatch_not_ready".into(), message: "Connection refused".into() }
+    }
+
+    #[test]
+    fn dot009_read_only_never_launches_or_replays() {
+        let attempts = Cell::new(0);
+        let launches = Cell::new(0);
+        let dir = super::short_socket::short_socket_dir();
+        let path = dir.path().join("dispatch.sock");
+        let result = dispatch_with_launch(
+            &path,
+            r#"{"operation":"list_approvals"}"#,
+            |_, _| { attempts.set(attempts.get() + 1); Err(refused()) },
+            || panic!("probe must not reserve"),
+            || { launches.set(launches.get() + 1); Ok(()) },
+            |_| false,
+            TIMEOUT,
+        );
+        assert!(result.is_err());
+        assert_eq!(launches.get(), 0);
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
+    fn dot009_live_listener_cannot_be_displaced() {
+        let dir = super::short_socket::short_socket_dir();
+        let path = dir.path().join("dispatch.sock");
+        let _owner = super::socket::bind(&path).unwrap();
+        assert!(super::socket::bind(&path).is_err());
+    }
+
+    #[test]
+    fn dot009_double_start_and_stale_owner_recovery() {
+        use super::{instance, launch_retry, socket};
+        let dir = super::short_socket::short_socket_dir();
+        let path = dir.path().join("dispatch.sock");
+        let barrier = std::sync::Barrier::new(2);
+        let owners = std::thread::scope(|scope| {
+            let start = || {
+                barrier.wait();
+                instance::claim(dir.path(), &path).unwrap()
+            };
+            let other = scope.spawn(start);
+            [start(), other.join().unwrap()]
+        });
+        assert_eq!(owners.iter().flatten().count(), 1);
+        assert!(instance::reserve_launch(dir.path(), &path).unwrap().is_none());
+        drop(socket::bind(&path).unwrap());
+        super::install_dispatch_token(dir.path()).unwrap();
+        assert!(!launch_retry::endpoint_ready(&path));
+        assert!(instance::claim(dir.path(), &path).unwrap().is_none());
+        drop(owners);
+        let ticket = instance::reserve_launch(dir.path(), &path).unwrap().unwrap();
+        assert!(instance::reserve_launch(dir.path(), &path).unwrap().is_none());
+        let _new_owner = instance::claim(dir.path(), &path).unwrap().unwrap();
+        drop(ticket);
+        let _listener = socket::bind(&path).unwrap();
+        assert!(launch_retry::endpoint_ready(&path));
+    }
+
+    #[test]
+    fn dot009_concurrent_cold_requests_share_one_virtual_launcher() {
+        use std::sync::{Barrier, atomic::{AtomicUsize, Ordering}};
+        let dir = super::short_socket::short_socket_dir();
+        let path = dir.path().join("dispatch.sock");
+        let launches = AtomicUsize::new(0);
+        let reservations = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let submit = || {
+                let mut attempts = 0;
+                let reply = dispatch_with_launch(
+                    &path,
+                    SEND,
+                    |_, _| {
+                        attempts += 1;
+                        if attempts == 1 { Err(refused()) } else { Ok(Response::ok(true.into())) }
+                    },
+                    || {
+                        let ticket = super::instance::reserve_launch(dir.path(), &path);
+                        reservations.wait();
+                        ticket
+                    },
+                    || {
+                        launches.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |_| true,
+                    TIMEOUT,
+                ).unwrap();
+                assert!(reply.ok);
+                assert_eq!(attempts, 2);
+            };
+            scope.spawn(submit);
+            submit();
+        });
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn dot009_unsafe_lock_is_not_reclaimed() {
+        let dir = super::short_socket::short_socket_dir();
+        let path = dir.path().join("dispatch.sock");
+        let target = dir.path().join("sentinel");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("desktop.lock")).unwrap();
+        assert!(super::instance::claim(dir.path(), &path).is_err());
+        assert!(super::instance::reserve_launch(dir.path(), &path).is_err());
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "keep");
+    }
+
+    #[test]
+    fn dot009_unready_owner_then_same_process_accepts_once() {
+        use super::{client, instance, socket};
+        use std::io::{BufRead, BufReader, Write};
+        let dir = super::short_socket::short_socket_dir();
+        let path = dir.path().join("dispatch.sock");
+        let _owner = instance::claim(dir.path(), &path).unwrap().unwrap();
+        let no_launch = || panic!("never launch a second app");
+        for op in ["status", "list_approvals", "list_queued_messages", "get_usage_windows",
+                   "get_quota", "usage_status", "list_models", "pm_status", "pm_list_decisions", "unknown"] {
+            let raw = if op == "status" {
+                r#"{"operation":"status","session_id":"fake"}"#.to_owned()
+            } else {
+                serde_json::json!({"operation": op}).to_string()
+            };
+            let error = dispatch_with_launch(&path, &raw, client::request,
+                || panic!("probe must not reserve"), no_launch, |_| panic!(), TIMEOUT).unwrap_err();
+            assert_eq!(error.code, "dispatch_not_ready");
+        }
+        assert!(dispatch_with_launch(&path, SEND, client::request,
+            || instance::reserve_launch(dir.path(), &path), no_launch, |_| false, Duration::ZERO).is_err());
+        assert!(instance::claim(dir.path(), &path).unwrap().is_none());
+        let listener = socket::bind(&path).unwrap();
+        let token = super::install_dispatch_token(dir.path()).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut raw = String::new();
+            BufReader::new(&stream).read_line(&mut raw).unwrap();
+            assert_eq!(super::authenticate_line(raw.trim(), &token).unwrap(), super::parse_request(SEND).unwrap());
+            let response = Response::ok(serde_json::json!({"pid": std::process::id()}));
+            writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+            listener
+        });
+        let reply = dispatch_with_launch(&path, SEND, client::request,
+            || panic!("already connected"), no_launch, |_| panic!(), TIMEOUT).unwrap();
+        assert_eq!(reply.result.unwrap()["pid"], std::process::id());
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     }
 
     /// M277 R2 T3: a refused first connection launches the app once, waits for
@@ -2178,7 +2405,7 @@ mod m277_launch_retry_tests {
         let waited = Cell::new(0);
         let result = dispatch_with_launch(
             Path::new(SOCKET),
-            "{}",
+            SEND,
             |_, _| {
                 attempts.set(attempts.get() + 1);
                 if attempts.get() == 1 {
@@ -2187,6 +2414,7 @@ mod m277_launch_retry_tests {
                     Ok(Response::ok(serde_json::json!({ "dispatched": true })))
                 }
             },
+            || Ok(Some(tempfile::tempfile().unwrap())),
             || {
                 launches.set(launches.get() + 1);
                 Ok(())
@@ -2212,11 +2440,12 @@ mod m277_launch_retry_tests {
         let launches = Cell::new(0);
         let error = dispatch_with_launch(
             Path::new(SOCKET),
-            "{}",
+            SEND,
             |_, _| {
                 attempts.set(attempts.get() + 1);
                 Err(refused())
             },
+            || Ok(Some(tempfile::tempfile().unwrap())),
             || {
                 launches.set(launches.get() + 1);
                 Ok(())
@@ -2247,11 +2476,12 @@ mod m277_launch_retry_tests {
         let launches = Cell::new(0);
         let error = dispatch_with_launch(
             Path::new(SOCKET),
-            "{}",
+            SEND,
             |_, _| {
                 attempts.set(attempts.get() + 1);
                 Err(ErrorBody::internal("malformed reply: expected value"))
             },
+            || Ok(Some(tempfile::tempfile().unwrap())),
             || {
                 launches.set(launches.get() + 1);
                 Ok(())
@@ -2271,8 +2501,9 @@ mod m277_launch_retry_tests {
         let launches = Cell::new(0);
         let result = dispatch_with_launch(
             Path::new(SOCKET),
-            "{}",
+            SEND,
             |_, _| Ok(Response::ok(serde_json::json!({ "dispatched": true }))),
+            || Ok(Some(tempfile::tempfile().unwrap())),
             || {
                 launches.set(launches.get() + 1);
                 Ok(())
@@ -2289,8 +2520,8 @@ mod m277_launch_retry_tests {
     #[test]
     fn m277_connection_refused_classifier() {
         assert!(is_connection_refused(&refused()));
-        assert!(is_connection_refused(&ErrorBody::internal(
-            "could not connect (os error 2): No such file or directory"
+        assert!(!is_connection_refused(&ErrorBody::internal(
+            "could not read reply (os error 2): No such file or directory"
         )));
         assert!(!is_connection_refused(&ErrorBody::internal("malformed reply: x")));
         assert!(!is_connection_refused(&ErrorBody::denied("task was denied")));
