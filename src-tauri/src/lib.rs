@@ -9,7 +9,7 @@ pub mod headless_dispatch;
 /// Platform-neutral wrapper for the dispatch CLI client entry. On platforms
 /// without a private per-user socket implementation this is a no-op, so the GUI
 /// still starts normally.
-pub fn run_headless_dispatch_cli() -> bool {
+pub fn run_headless_dispatch_cli(identifier: &str) -> bool {
     #[cfg(not(test))]
     if std::env::args().nth(1).as_deref() == Some("--measure-first-request-latency") {
         // Windows gives the main thread a 1 MiB stack, which the AgentLoop future
@@ -31,10 +31,11 @@ pub fn run_headless_dispatch_cli() -> bool {
     }
     #[cfg(unix)]
     {
-        headless_dispatch::run_client_cli()
+        headless_dispatch::run_client_cli(identifier)
     }
     #[cfg(not(unix))]
     {
+        let _ = identifier;
         false
     }
 }
@@ -2411,7 +2412,7 @@ pub fn run() {
     // after the context is fixed (desktop isolation contract)
     // and before any Tauri/GUI work starts. It never re-implements behaviour: the
     // request goes to the same code path the GUI uses (`src/lib/desktopDispatch.ts`).
-    if run_headless_dispatch_cli() {
+    if run_headless_dispatch_cli(&context.config().identifier) {
         return;
     }
     match desktop_context::initialize(&context) {
@@ -2437,6 +2438,22 @@ pub fn run() {
         // Do not create a WebView or enter normal runtime initialization with a fixture.
         context.config_mut().app.windows.clear();
     }
+    // CF-DOT-009: keep the guard through the whole event loop. A contender
+    // exits before plugins, windows, migrations or recovery can run. Synthetic
+    // startup fixtures never claim a production directory.
+    #[cfg(target_os = "macos")]
+    let _instance = if smoke_dir.is_none() {
+        match headless_dispatch::instance::enter(&context.config().identifier) {
+            Ok(Some(owner)) => Some(owner),
+            Ok(None) => return,
+            Err(error) => {
+                eprintln!("CodeFactory startup refused: {}", error.message);
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let exit_dir = smoke_dir.clone();
     tracing_subscriber::fmt()
         .with_env_filter(
