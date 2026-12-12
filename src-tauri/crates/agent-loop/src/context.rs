@@ -10,6 +10,9 @@
 
 use crate::types::{ChatMessage, MessageContent, ToolDefinition};
 
+#[path = "continuity.rs"]
+mod continuity;
+
 /// Compression kicks in above this fraction of the window. 0.75 leaves
 /// headroom for the system prompt, tool definitions, and the new user
 /// turn we're about to add.
@@ -269,7 +272,6 @@ pub fn compress_if_needed_with_tools(
 
     let half = messages.len() / 2;
     let mut elided_count = 0;
-    let mut tokens_freed: u32 = 0;
     let dynamic_message_cap = ((limit as usize / 4) * 2).clamp(400, MAX_SINGLE_MESSAGE_CHARS);
 
     // Pass 1: hard-bound individually oversized messages anywhere, then
@@ -280,7 +282,7 @@ pub fn compress_if_needed_with_tools(
         .enumerate()
         .map(|(i, mut m)| {
             let model_generated = m.role == "tool" || m.role == "assistant";
-            if model_generated {
+            if model_generated && !continuity::is_note(&m) {
                 let original = content_text(&m.content);
                 let est = estimate_tokens(&original);
                 let original_chars = original.chars().count();
@@ -295,9 +297,7 @@ pub fn compress_if_needed_with_tools(
                         },
                         est,
                     );
-                    let new_est = estimate_tokens(&replacement);
-                    tokens_freed =
-                        tokens_freed.saturating_add(est.saturating_sub(new_est));
+                    let replacement = continuity::keep_evidence(&m.role, &original, replacement);
                     elided_count += 1;
                     m.content = MessageContent::Text(replacement);
                 } else if i < half && est >= MIN_ELIDE_TOKENS {
@@ -313,8 +313,7 @@ pub fn compress_if_needed_with_tools(
                         preview,
                         if original.chars().count() > 120 { "…" } else { "" },
                     );
-                    let new_est = estimate_tokens(&replacement);
-                    tokens_freed = tokens_freed.saturating_add(est.saturating_sub(new_est));
+                    let replacement = continuity::keep_evidence(&m.role, &original, replacement);
                     elided_count += 1;
                     m.content = MessageContent::Text(replacement);
                 }
@@ -328,32 +327,45 @@ pub fn compress_if_needed_with_tools(
     // at least MIN_KEEP_PAIRS user messages as conversation skeleton.
     const MIN_KEEP_PAIRS: usize = 2;
     let mut trimmed = messages;
-    loop {
-        let est = estimate_prompt_tokens_with_tools(&trimmed, system_prompt, tools);
-        if est <= limit {
-            break;
-        }
-        let user_count = trimmed.iter().filter(|m| m.role == "user").count();
-        if user_count <= MIN_KEEP_PAIRS {
-            // At minimum skeleton — stop here. Dropping more would lose
-            // the thread of the conversation.
-            break;
-        }
-        // Drop the oldest user message and everything that belongs to that
-        // turn (following assistant/tool messages until the next user).
-        let first_user = trimmed.iter().position(|m| m.role == "user").unwrap();
-        let next_user = trimmed
+    let mut remaining = estimate_prompt_tokens_with_tools(&trimmed, system_prompt, tools);
+    if remaining > limit {
+        // Charge the excerpt to this same envelope. Only drop whole turns;
+        // never sacrifice either protected user turn just to fit a note.
+        let users: Vec<_> = trimmed
             .iter()
-            .skip(first_user + 1)
-            .position(|m| m.role == "user")
-            .map(|p| first_user + 1 + p)
-            .unwrap_or(trimmed.len());
-        for msg in trimmed.drain(first_user..next_user) {
-            tokens_freed =
-                tokens_freed.saturating_add(estimate_tokens(&content_text(&msg.content)));
-            elided_count += 1;
+            .enumerate()
+            .filter_map(|(i, m)| (m.role == "user").then_some(i))
+            .collect();
+        if users.len() > MIN_KEEP_PAIRS {
+            let first = users[0];
+            let previous = first
+                .checked_sub(1)
+                .filter(|&i| continuity::is_note(&trimmed[i]));
+            let start = previous.unwrap_or(first);
+            let mut facts = continuity::Facts::restore(previous.map(|i| &trimmed[i]));
+            remaining =
+                remaining.saturating_sub(estimate_prompt_tokens(&trimmed[start..first], ""));
+            let mut end = first;
+            let budget = (limit / 5).min(2048);
+            for &next in &users[1..=users.len() - MIN_KEEP_PAIRS] {
+                facts.observe(&trimmed[end..next]);
+                remaining =
+                    remaining.saturating_sub(estimate_prompt_tokens(&trimmed[end..next], ""));
+                end = next;
+                if remaining.saturating_add(budget) <= limit {
+                    break;
+                }
+            }
+            let note = facts.note(budget.min(limit.saturating_sub(remaining)));
+            elided_count += end - first;
+            trimmed.splice(start..end, note);
         }
     }
+    let tokens_freed = estimate.saturating_sub(estimate_prompt_tokens_with_tools(
+        &trimmed,
+        system_prompt,
+        tools,
+    ));
 
     CompressionResult {
         messages: trimmed,
