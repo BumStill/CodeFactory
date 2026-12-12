@@ -416,6 +416,32 @@ mod tests {
     }
 
     #[test]
+    fn continuity_uses_trajectory_redaction_before_quoting() {
+        use codefactory_agent_loop::services::{ContextCompactor, ExcerptCompressor};
+        use codefactory_agent_loop::types::{ChatMessage, MessageContent};
+        let rows: Vec<ChatMessage> = [
+            "目标：核对 G-78 passwd=syntheticOnly443".to_string(),
+            "padding".repeat(3000),
+            "continue".into(),
+            "resume".into(),
+        ]
+        .into_iter()
+        .map(|s| ChatMessage {
+            role: "user".into(),
+            content: MessageContent::Text(s),
+            tool_calls: None,
+            tool_call_id: None,
+            name: None,
+            reasoning_content: None,
+        })
+        .collect();
+        let result = ExcerptCompressor(redact_text).compact(rows, "", 4096, &[]);
+        let wire = serde_json::to_string(&result.messages).unwrap();
+        assert!(wire.contains("G-78") && wire.contains("<redacted>"));
+        assert!(!wire.contains("syntheticOnly443"));
+    }
+
+    #[test]
     fn redaction_masks_secret_keys_and_token_patterns() {
         let value = json!({
             "command": "curl -H 'Authorization: Bearer live-token-123' https://example.test",

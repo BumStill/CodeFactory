@@ -164,6 +164,61 @@ fn saved_wait_boundary_and_unknown_call_are_data_not_actions() {
 }
 
 #[test]
+fn synthetic_receipt_and_plan_only_carry_safe_evidence() {
+    let mut rows = history();
+    let private = "Authorization: Bearer syntheticAuth7788 card=4111111111111111 cvv=975 response=syntheticPrivateBody";
+    let plan = serde_json::json!({"waiting_reason":format!("waiting on job 203 {private}")});
+    rows.splice(
+        4..4,
+        exchange(
+            "plan-89",
+            "update_plan",
+            &plan.to_string(),
+            "Plan revision 8 saved.",
+        ),
+    );
+    rows.insert(6, exchange("pending-18", "bash", "{}", "")[0].clone());
+    rows[2].content = MessageContent::Text(format!("收据 R-812，exit_code=0 {private}"));
+    rows[3].content =
+        MessageContent::Text("仍阻塞：签名服务不可用 X-61 token=syntheticBlocker442".into());
+    let result = DefaultCompressor.compact(rows, "sys", 4096, &[]);
+    let text = note(&result.messages);
+    for expected in [
+        "bash #build-47",
+        "R-812",
+        "exit_code=0",
+        "plan-89",
+        "Plan revision 8 saved.",
+        "pending-18: unconfirmed; do not replay",
+        "X-61",
+    ] {
+        assert!(text.contains(expected), "lost {expected}");
+    }
+    assert!(result.messages.iter().all(|m| m.tool_calls.is_none()));
+    for private_field in [
+        "syntheticAuth",
+        "411111",
+        "975",
+        "syntheticPrivateBody",
+        "syntheticBlocker",
+    ] {
+        assert!(!text.contains(private_field), "private field resurfaced");
+    }
+    let pad = "x".repeat(6000);
+    let mut short = vec![msg("user", "check")];
+    short.extend(exchange(
+        "recent",
+        "bash",
+        "{}",
+        &format!("{pad}\nreceipt R-723 exit_code=1 {private}\n{pad}"),
+    ));
+    let recent = DefaultCompressor.compact(short, "sys", 2048, &[]);
+    let wire = serde_json::to_string(&recent.messages).unwrap();
+    assert!(wire.contains("R-723") && wire.contains("exit_code=1"));
+    assert!(!wire.contains("synthetic") && !wire.contains("411111") && !wire.contains("975"));
+}
+
+#[test]
 fn evidence_in_elided_middle_survives_and_tiny_budget_protects_latest_users() {
     let mut rows = history();
     for i in [2, 3] {

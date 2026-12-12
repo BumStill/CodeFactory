@@ -50,10 +50,107 @@ fn evidence<'a>(role: &str, text: &'a str) -> Option<&'a str> {
     text.lines().rev().find(|line| matches(line, markers))
 }
 
-// Pass one can otherwise erase the only evidence before turn eviction runs.
-pub(super) fn keep_evidence(role: &str, text: &str, mut preview: String) -> String {
+type Redact = fn(&str, usize) -> String;
+
+// Never forward an arbitrary tool line. Extract only a short labelled ID and
+// numeric exit status, even when the response also contains free-form data.
+fn receipt(line: &str) -> String {
+    let fields: Vec<_> = line
+        .split(|c: char| c.is_whitespace() || ",，;:：=\"{}".contains(c))
+        .filter(|s| !s.is_empty())
+        .take(128)
+        .collect();
+    let mut id = None;
+    let mut exit = None;
+    for (index, pair) in fields.windows(2).enumerate() {
+        let value = pair[1];
+        match pair[0].to_ascii_lowercase().as_str() {
+            "收据" | "receipt" | "receipt_id"
+                if value.len() <= 40
+                    && value.contains('-')
+                    && value.bytes().any(|c| c.is_ascii_digit())
+                    && safe_id(value) =>
+            {
+                id = Some(value)
+            }
+            "exit_code" => exit = value.parse::<i16>().ok(),
+            "code" if index > 0 && fields[index - 1].eq_ignore_ascii_case("exit") => {
+                exit = value.parse::<i16>().ok();
+            }
+            _ => {}
+        }
+    }
+    let mut result = id.map_or_else(
+        || "tool result observed".to_owned(),
+        |v| format!("收据 {v}"),
+    );
+    if let Some(code) = exit {
+        result.push_str(&format!("，exit_code={code}"));
+    }
+    result
+}
+
+fn safe_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 96
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        && !matches(s, &["sk-", "ghp_", "token", "secret", "password"])
+        && s.bytes().filter(u8::is_ascii_digit).count() < 13
+}
+
+// The desktop supplies trajectory::redact_text. Payment/response fields are
+// not covered by that credential filter; omit the rest of such lines.
+fn prose(text: &str, redact: Redact) -> String {
+    let clean = redact(text, usize::MAX);
+    let lower = clean.to_ascii_lowercase();
+    let stop = [
+        "authorization",
+        "bearer ",
+        "token=",
+        "token:",
+        "api_key",
+        "password",
+        "credential",
+        "cookie",
+        "secret",
+        "private key",
+        "sk-",
+        "ghp_",
+        "card",
+        "cvv",
+        "payment",
+        "支付",
+        "卡号",
+        "密码",
+        "密钥",
+        "response",
+        "响应",
+        "{",
+        "```",
+    ]
+    .iter()
+    .filter_map(|marker| lower.find(marker))
+    .min()
+    .unwrap_or(clean.len());
+    let prefix = &clean[..stop];
+    if prefix.bytes().filter(u8::is_ascii_digit).count() >= 13 {
+        return "[redacted]".into();
+    }
+    excerpt(prefix)
+}
+
+fn evidence_quote(role: &str, line: &str, redact: Redact) -> String {
+    if role == "tool" {
+        receipt(&redact(line, usize::MAX))
+    } else {
+        prose(line, redact)
+    }
+}
+
+pub(super) fn keep_evidence(role: &str, text: &str, mut preview: String, redact: Redact) -> String {
     if let Some(line) = evidence(role, text) {
-        let quote = excerpt(line);
+        let quote = evidence_quote(role, line, redact);
         if !preview.contains(&quote) {
             preview.push_str("\nExcerpt: ");
             preview.push_str(&quote);
@@ -84,20 +181,20 @@ impl Facts {
         );
     }
 
-    pub(super) fn observe(&mut self, turn: &[ChatMessage]) {
+    pub(super) fn observe(&mut self, turn: &[ChatMessage], redact: Redact) {
         self.turns = self.turns.saturating_add(1);
         let user = content_text(&turn[0].content);
         if !self.quotes.contains_key("goal") {
-            self.record("goal", "user", &user);
+            self.record("goal", "user", &prose(&user, redact));
         } else if !matches!(user.trim(), "继续" | "继续。" | "continue" | "ok" | "") {
-            self.record("latest", "user", &user);
+            self.record("latest", "user", &prose(&user, redact));
         }
         for line in user.lines() {
             if matches(
                 line,
                 &["更正", "纠正", "改用", "改为", "correction", "instead"],
             ) {
-                self.record("correction", "user", line);
+                self.record("correction", "user", &prose(line, redact));
             }
             if matches(
                 line,
@@ -114,10 +211,10 @@ impl Facts {
                     "permission",
                 ],
             ) {
-                self.record("boundary", "user", line);
+                self.record("boundary", "user", &prose(line, redact));
             }
             if matches(line, &["验收", "通过条件", "acceptance", "done when"]) {
-                self.record("acceptance", "user", line);
+                self.record("acceptance", "user", &prose(line, redact));
             }
         }
         for (i, m) in turn
@@ -127,13 +224,20 @@ impl Facts {
             .filter(|(_, m)| m.role == "assistant")
         {
             if let Some(line) = evidence("assistant", &content_text(&m.content)) {
-                self.record("blocker_or_checkpoint", "assistant", line);
+                self.record("blocker_or_checkpoint", "assistant", &prose(line, redact));
             }
             for call in m.tool_calls.iter().flatten() {
+                let identifier = |s: &str| {
+                    if safe_id(s) {
+                        redact(s, 96)
+                    } else {
+                        "[redacted]".into()
+                    }
+                };
                 let source = format!(
                     "tool {} #{}",
-                    excerpt(&call.function.name),
-                    excerpt(&call.id)
+                    identifier(&call.function.name),
+                    identifier(&call.id)
                 );
                 let output = turn[i + 1..]
                     .iter()
@@ -154,19 +258,33 @@ impl Facts {
                 {
                     self.record("unknown", &source, "unconfirmed; do not replay");
                 } else if call.function.name == "update_plan" {
-                    // Only reuse the waiting reason paired with a saved revision.
-                    if output.starts_with("Plan revision ")
-                        && output.trim_end().ends_with(" saved.")
+                    // Never quote waiting_reason; emit only state and a strict numeric job reference.
+                    if let Some(revision) = output
+                        .trim()
+                        .strip_prefix("Plan revision ")
+                        .and_then(|s| s.strip_suffix(" saved."))
+                        .and_then(|s| s.parse::<u32>().ok())
                     {
+                        let mut status = format!("Plan revision {revision} saved.");
                         if let Ok(plan) =
                             serde_json::from_str::<serde_json::Value>(&call.function.arguments)
                         {
-                            let reason = plan["waiting_reason"].as_str().unwrap_or("");
-                            self.record("plan", &source, &format!("{output} {reason}"));
+                            if let Some(reason) =
+                                plan["waiting_reason"].as_str().filter(|s| !s.is_empty())
+                            {
+                                status.push_str(" waiting");
+                                if let Some(job) = reason
+                                    .strip_prefix("waiting on job ")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                {
+                                    status.push_str(&format!(" on job {job}"));
+                                }
+                            }
                         }
+                        self.record("plan", &source, &status);
                     }
                 } else if let Some(line) = evidence("tool", &output) {
-                    self.record("receipt", &source, line);
+                    self.record("receipt", &source, &evidence_quote("tool", line, redact));
                 }
             }
         }

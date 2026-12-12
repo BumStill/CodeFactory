@@ -258,6 +258,16 @@ pub fn compress_if_needed_with_tools(
     limit: u32,
     tools: &[ToolDefinition],
 ) -> CompressionResult {
+    compress_with_redaction(messages, system_prompt, limit, tools, |s, _| s.to_owned())
+}
+
+pub(crate) fn compress_with_redaction(
+    messages: Vec<ChatMessage>,
+    system_prompt: &str,
+    limit: u32,
+    tools: &[ToolDefinition],
+    redact: fn(&str, usize) -> String,
+) -> CompressionResult {
     let trigger = (limit as f32 * COMPRESSION_TRIGGER) as u32;
     let estimate = estimate_prompt_tokens_with_tools(&messages, system_prompt, tools);
 
@@ -297,7 +307,7 @@ pub fn compress_if_needed_with_tools(
                         },
                         est,
                     );
-                    let replacement = continuity::keep_evidence(&m.role, &original, replacement);
+                    let replacement = continuity::keep_evidence(&m.role, &original, replacement, redact);
                     elided_count += 1;
                     m.content = MessageContent::Text(replacement);
                 } else if i < half && est >= MIN_ELIDE_TOKENS {
@@ -313,7 +323,7 @@ pub fn compress_if_needed_with_tools(
                         preview,
                         if original.chars().count() > 120 { "…" } else { "" },
                     );
-                    let replacement = continuity::keep_evidence(&m.role, &original, replacement);
+                    let replacement = continuity::keep_evidence(&m.role, &original, replacement, redact);
                     elided_count += 1;
                     m.content = MessageContent::Text(replacement);
                 }
@@ -348,7 +358,7 @@ pub fn compress_if_needed_with_tools(
             let mut end = first;
             let budget = (limit / 5).min(2048);
             for &next in &users[1..=users.len() - MIN_KEEP_PAIRS] {
-                facts.observe(&trimmed[end..next]);
+                facts.observe(&trimmed[end..next], redact);
                 remaining =
                     remaining.saturating_sub(estimate_prompt_tokens(&trimmed[end..next], ""));
                 end = next;
