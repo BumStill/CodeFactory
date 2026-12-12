@@ -1149,7 +1149,9 @@ impl DesktopPermissionGateway {
                     PermissionIntentStatus::TimedOut,
                 )
                 .await;
-                if intent_key.is_some() {
+                // Only a cancellable run can own an open-ended approval wait.
+                // Detached callers must return a bounded, non-authorizing result.
+                if intent_key.is_some() && self.cancel.is_some() {
                     let now = chrono::Utc::now().timestamp_millis();
                     expires_at = now + PERMISSION_WAIT.as_millis() as i64;
                     match intent_store.rehydrate_interrupted(&intent_id, &crate::agent::objective::current_process_instance(), expires_at, now).await {
@@ -3620,7 +3622,8 @@ mod tests {
 
     #[tokio::test]
     async fn m333_live_expiry_reasks_before_allowing_the_same_call() {
-        let gateway = durable_test_gateway().await;
+        let mut gateway = durable_test_gateway().await;
+        Arc::get_mut(&mut gateway).unwrap().cancel = Some(Arc::new(AtomicBool::new(false)));
         let (call, args) = browser_call("m333-expiry", "press");
         let worker = gateway.clone();
         let mut authorization = tokio::spawn(async move { worker.authorize(&call, &args, None).await });
@@ -3649,7 +3652,8 @@ mod tests {
 
     #[tokio::test]
     async fn durable_gateway_timeout_is_recoverable_projection_not_user_denial() {
-        let gateway = durable_test_gateway().await;
+        let mut gateway = durable_test_gateway().await;
+        Arc::get_mut(&mut gateway).unwrap().cancel = Some(Arc::new(AtomicBool::new(false)));
         let (tool_call, args) = browser_call("durable-timeout", "press");
         let worker = gateway.clone();
         let task = tokio::spawn(async move { worker.authorize(&tool_call, &args, None).await });
