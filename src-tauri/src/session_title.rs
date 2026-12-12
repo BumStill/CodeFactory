@@ -659,6 +659,9 @@ pub(crate) fn spawn_title_generation(
     user_message: String,
     assistant_summary: Option<String>,
 ) -> bool {
+    if crate::agent::dispatch_subscription_policy::is_pinned(&session_id) {
+        return false;
+    }
     let Some(input) = prepared_title_input(&user_message, assistant_summary.as_deref()) else {
         return false;
     };

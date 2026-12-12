@@ -78,6 +78,7 @@ export interface DispatchApproval {
  */
 export interface DispatchHandlers {
   createAndSend: (input: {
+    subscriptionOnly?: boolean;
     clientRequestId?: string;
     project: string;
     message: string;
@@ -205,6 +206,7 @@ export async function applyDispatchRequest(
     switch (event.operation) {
       case "create_and_send":
         result = await handlers.createAndSend({
+          ...(body.subscription_only === true ? { subscriptionOnly: true } : {}),
           ...(body.client_request_id === undefined ? {} : { clientRequestId: requiredString(body.client_request_id, "client_request_id") }),
           project: requiredString(body.project, "project"),
           message: requiredString(body.message, "message"),
