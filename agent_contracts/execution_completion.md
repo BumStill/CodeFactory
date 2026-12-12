@@ -111,10 +111,19 @@ shared by the desktop Agent and headless evaluation runtime.
    and terminate any child or in-flight tool process that does not exit within
    that deadline. No child may continue working against a workspace after the
    caller starts workspace cleanup.
-10. Reduce model round trips during autonomous work. Batch related workspace
-   reads, compatible edits, and focused checks into one bounded tool call when
-   their ordering and failure handling remain clear. Do not serialize a list of
-   independent one-line inspections into separate model requests. The inspection
+10. Reduce model round trips, not approval boundaries. Use one tool call per independent read;
+   group separate calls in the same model response when supported. When available,
+   prefer `glob`, `grep` and bounded `read_file` for workspace files and scenario IDs.
+   With only shell access, use a direct bounded read such as `rg -n -m 3 HLT-001 docs/testing/scenario-registry.json`.
+   For authorized Git or CI metadata use one direct read per call (e.g. `git status --short` or
+   `gh pr checks 42 --json name,state`), substituting the actual target.
+   Do not wrap simple queries in an interpreter, shell chain, pipeline,
+   heredoc or temporary script. Summarize the returned metadata per item as
+   `source | scope | status | evidence` (path:line, scenario ID, or check name/state);
+   distinguish empty, truncated, failed and denied reads. Do not infer success.
+   Keep mutations and verification separate from reads. Never split or disguise
+   a restricted action to evade approval. Batch compatible edits using a native
+   batch form when available. The inspection
    budget applies again after every mutation: once the bounded post-change read
    window is exhausted, make the smallest corrective edit or run a bounded
    functional verification before continuing pure inspection. A mutation or

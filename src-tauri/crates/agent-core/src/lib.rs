@@ -199,8 +199,9 @@ missing. During the convergence window, follow each successful mutation with a s
 machine-checked verification that exits nonzero on mismatch before another edit or exploration. \
 If that check only copies examples from the request, follow it with a project test, dedicated \
 verifier, generated/property check, or at least one machine-checked non-example case before finalizing. \
-To reduce model round trips, batch related reads and edits into one \
-bounded tool call when their order and failure handling remain clear. If all blockers are resolved, \
+If inspection is necessary, use one tool call per independent read; group calls in one \
+response when supported, never in an interpreter or shell chain. Batch only compatible edits \
+using native batch forms. If all blockers are resolved, \
 return the final response now. Current completion \
 blockers: {blockers}."
     )
@@ -6111,6 +6112,40 @@ mod tests {
     }
 
     #[test]
+    fn independent_read_examples_are_direct_probes_in_both_system_prompts() {
+        for prompt in [build_product_system_prompt(true), build_system_prompt(false)] {
+            let prompt = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(prompt.contains("one tool call per independent read"));
+            assert!(!prompt.contains("Batch related workspace reads"));
+            assert!(prompt.contains("`glob`, `grep` and bounded `read_file`"));
+            assert!(prompt.contains("Do not wrap simple queries in an interpreter"));
+            assert!(prompt.contains("source | scope | status | evidence"));
+            assert!(prompt.contains("empty, truncated, failed and denied"));
+            // Classify the actual examples offered to the model. No shell or network I/O.
+            let reads: Vec<_> = prompt
+                .split('`')
+                .skip(1)
+                .step_by(2)
+                .filter(|s| s.starts_with("rg ") || s.starts_with("git ") || s.starts_with("gh "))
+                .collect();
+            assert_eq!(
+                reads,
+                [
+                    "rg -n -m 3 HLT-001 docs/testing/scenario-registry.json",
+                    "git status --short",
+                    "gh pr checks 42 --json name,state"
+                ]
+            );
+            for command in reads {
+                assert!(command_is_read_only_probe(command), "{command}");
+            }
+        }
+        for action in ["git branch -D example", "gh pr merge 42"] {
+            assert!(!command_is_read_only_probe(action), "{action}");
+        }
+    }
+
+    #[test]
     fn product_prompt_names_the_workspace_write_boundary() {
         let prompt = build_product_system_prompt(false);
         assert!(prompt.contains("writable workspace"));
@@ -8470,7 +8505,8 @@ gh pr view --json number,state,title 2>&1 | head -5";
         assert!(prompt.contains("3 model rounds remain"));
         assert!(prompt.contains("build, install, run outside the source directory"));
         assert!(prompt.contains("separate machine-checked verification"));
-        assert!(prompt.contains("batch related reads and edits"));
+        assert!(prompt.contains("one tool call per independent read"));
+        assert!(!prompt.contains("batch related reads and edits into one"));
         assert!(prompt.contains("compatible dependency version"));
         assert!(prompt.contains("local import aliases"));
         assert!(prompt.contains("PID, logs, bounded readiness"));
