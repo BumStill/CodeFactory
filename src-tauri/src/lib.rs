@@ -2843,6 +2843,7 @@ pub fn run() {
             // M151 R10: a managed worktree can drift (branch switched by the
             // session itself, directory deleted) while the app is closed. Heal
             // those once on startup instead of letting the session sit parked.
+            agent::merged_pr_reconcile::spawn(objective_pool.clone());
             agent::execution_workspace::spawn_incident_healer(objective_pool.clone());
             agent::quota_live::spawn_refresh(app.clone());
 
