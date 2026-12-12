@@ -73,12 +73,24 @@ impl CredentialBroker {
     }
 
     pub async fn get(&self, key_ref: &str) -> CredentialResult {
-        let policy_before = self.fallback_policy.map(|policy| policy());
+        for _ in 0..2 {
+            let policy = self.fallback_policy.map(|read| read());
+            let result = self.get_under_policy(key_ref, policy).await;
+            if self.fallback_policy.map(|read| read()) == policy {
+                return result;
+            }
+        }
+        Err(CredentialError {
+            kind: CredentialErrorKind::Unavailable,
+            message: "凭据存储设置正在切换".into(),
+        })
+    }
+
+    async fn get_under_policy(&self, key_ref: &str, policy: Option<bool>) -> CredentialResult {
         let (receiver, launch) = {
             let mut slots = self.slots.lock().await;
-            if let Some(policy) = self.fallback_policy {
+            if let Some(enabled) = policy {
                 let mut previous = self.last_fallback_policy.lock().await;
-                let enabled = policy();
                 if previous.replace(enabled).is_some_and(|old| old != enabled) {
                     slots.clear();
                 }
@@ -131,11 +143,7 @@ impl CredentialBroker {
         }
 
         match tokio::time::timeout(self.timeout, receiver).await {
-            Ok(Ok(result)) if self.fallback_policy.map(|policy| policy()) == policy_before => result,
-            Ok(Ok(_)) => Err(CredentialError {
-                kind: CredentialErrorKind::Unavailable,
-                message: "凭据存储设置已更改，请重试".into(),
-            }),
+            Ok(Ok(result)) => result,
             Ok(Err(_)) => Err(CredentialError {
                 kind: CredentialErrorKind::Store,
                 message: "凭据读取任务提前结束".into(),
