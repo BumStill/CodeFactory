@@ -18,6 +18,7 @@ pub mod delivery_run;
 pub mod dispatch;
 pub mod events;
 pub(crate) mod execution_workspace;
+pub(crate) mod merged_pr_reconcile;
 pub(crate) mod thin;
 pub(crate) mod thin_derive;
 pub(crate) mod thin_restart;
