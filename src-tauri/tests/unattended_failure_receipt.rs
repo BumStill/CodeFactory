@@ -12,7 +12,9 @@ fn formal_binary_writes_a_safe_failure_receipt_before_exit_one() {
     std::fs::write(&invalid_temp_root, b"synthetic fixture boundary\n")
         .expect("create invalid temporary root");
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_codefactory"))
+    let binary = std::env::var_os("NEXTEST_BIN_EXE_codefactory")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_codefactory").into());
+    let mut child = Command::new(binary)
         .args([
             "--unattended-long-task-smoke",
             receipt_path.to_str().unwrap(),

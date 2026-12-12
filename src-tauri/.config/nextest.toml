@@ -1,5 +1,11 @@
 [profile.ci-shard]
 retries = 0
 
+# These fixtures assert tight process-start/exit bounds. Reserve the runner's
+# test threads so concurrent test processes cannot starve their child shells.
+[[profile.ci-shard.overrides]]
+filter = 'test(=agent::background_tasks::tests::start_returns_immediately_instead_of_waiting_for_the_command) | test(=util::process_tree::tests::std_process_tree_sweep_reaps_a_detached_descendant)'
+threads-required = "num-test-threads"
+
 [profile.ci-shard.junit]
 path = "junit.xml"
