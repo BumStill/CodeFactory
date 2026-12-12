@@ -258,8 +258,12 @@ impl Response {
 /// Validation is fail-closed: anything the entry point cannot fully understand
 /// is rejected here, before the host is asked to do anything.
 pub fn parse_request(raw: &str) -> Result<Request, ErrorBody> {
-    let mut request: Request = serde_json::from_str(raw)
+    let request: Request = serde_json::from_str(raw)
         .map_err(|error| ErrorBody::invalid(format!("malformed dispatch request: {error}")))?;
+    validate_and_normalize(request)
+}
+
+fn validate_and_normalize(mut request: Request) -> Result<Request, ErrorBody> {
     validate_request(&request)?;
     if let Request::ResolveApproval { note, .. } = &mut request {
         // Validation proved the length; normalization makes what reaches the
@@ -470,6 +474,13 @@ pub struct AuditEntry {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivery_authorized: Option<bool>,
+    /// Audit only the authorization outcome, never token material.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeline: Option<String>,
 }
 
 impl AuditEntry {
@@ -483,6 +494,9 @@ impl AuditEntry {
             project: None,
             message: None,
             delivery_authorized: None,
+            tier: Some(request_tier(request).to_string()),
+            auth: Some("ok".into()),
+            timeline: is_privileged_request(request).then(|| TIMELINE_LOCAL_ENTRY.to_string()),
         };
         match request {
             Request::CreateAndSend {
@@ -629,6 +643,165 @@ pub fn authorize_peer(peer_uid: u32, current_uid: u32) -> Result<(), ErrorBody> 
         ));
     }
     Ok(())
+}
+
+pub fn unauthenticated(message: impl Into<String>) -> ErrorBody {
+    ErrorBody {
+        code: "unauthenticated".into(),
+        message: message.into(),
+    }
+}
+
+pub fn forbidden_by_setting(message: impl Into<String>) -> ErrorBody {
+    ErrorBody {
+        code: "forbidden_by_setting".into(),
+        message: message.into(),
+    }
+}
+
+pub const PRIVILEGED_SETTING_MESSAGE: &str = "请在设置中开启「允许本地派单执行特权操作」";
+
+pub const TIMELINE_LOCAL_ENTRY: &str = "由本地任务入口执行特权操作";
+
+pub fn is_privileged_request(request: &Request) -> bool {
+    match request {
+        Request::ResolveApproval { .. } | Request::Stop { .. } | Request::SetPermission { .. }
+        | Request::SetModel { .. } | Request::SetUsageWindow { .. }
+        | Request::SetSessionUsageWindowOverride { .. } | Request::SetQuotaCap { .. } => true,
+        Request::CreateAndSend { delivery_authorized, permission_mode, .. } => {
+            *delivery_authorized || permission_mode.as_deref() == Some("trusted")
+        }
+        Request::Send { delivery_authorized, .. } => *delivery_authorized,
+        Request::Status { .. } | Request::ListApprovals {} | Request::ListQueuedMessages { .. }
+        | Request::GetUsageWindows {} | Request::GetQuota {} | Request::UsageStatus {}
+        | Request::ListModels { .. } | Request::SwitchSession { .. }
+        | Request::CloseObjective { .. } | Request::FocusMainDisplay {} | Request::CleanBuildCache {}
+        | Request::PmSend { .. } | Request::PmStatus { .. } | Request::PmListDecisions { .. } => false,
+    }
+}
+
+pub fn request_tier(request: &Request) -> &'static str {
+    if is_privileged_request(request) {
+        "C"
+    } else if matches!(
+        request,
+        Request::Status { .. }
+            | Request::ListApprovals {}
+            | Request::GetQuota {}
+            | Request::UsageStatus {}
+            | Request::GetUsageWindows {}
+    ) {
+        "A"
+    } else {
+        "B"
+    }
+}
+
+pub fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    let mut diff = left.len() ^ right.len();
+    let len = left.len().max(right.len());
+    for index in 0..len {
+        let l = left.get(index).copied().unwrap_or(0);
+        let r = right.get(index).copied().unwrap_or(0);
+        diff |= (l ^ r) as usize;
+    }
+    diff == 0
+}
+
+/// 在目录里原子写入 0600 令牌。目录保持 0700。令牌不进日志。
+#[cfg(unix)]
+pub fn install_dispatch_token(dir: &std::path::Path) -> Result<String, ErrorBody> {
+    socket::validate_socket_dir(dir, socket::current_uid())?;
+    let mut bytes = [0_u8; 32];
+    getrandom::getrandom(&mut bytes)
+        .map_err(|error| ErrorBody::internal(format!("dispatch token: {error}")))?;
+    let token = hex_encode(&bytes);
+    write_token_file(dir, &token)?;
+    Ok(token)
+}
+
+#[cfg(unix)]
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+#[cfg(unix)]
+fn write_token_file(dir: &std::path::Path, token: &str) -> Result<(), ErrorBody> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    let install = || -> std::io::Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(dir)?;
+        file.as_file().set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        file.write_all(token.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(dir.join("dispatch.token"))?;
+        Ok(())
+    };
+    install().map_err(|error| ErrorBody::internal(format!("dispatch token install: {error}")))
+}
+
+#[cfg(unix)]
+pub fn read_dispatch_token(dir: &std::path::Path) -> Result<String, ErrorBody> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let invalid = || unauthenticated("No usable local dispatch token; start or update CodeFactory");
+    let mut file = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("dispatch.token")).map_err(|_| invalid())?;
+    let meta = file.metadata().map_err(|_| invalid())?;
+    if !meta.is_file() || meta.uid() != socket::current_uid() || meta.mode() & 0o777 != 0o600 || meta.len() != 64 {
+        return Err(invalid());
+    }
+    let mut bytes = [0; 64];
+    file.read_exact(&mut bytes).map_err(|_| invalid())?;
+    if !bytes.iter().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b)) {
+        return Err(invalid());
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| invalid())
+}
+
+#[cfg(all(test, unix))]
+fn remove_dispatch_token(dir: &std::path::Path) {
+    let _ = std::fs::remove_file(dir.join("dispatch.token"));
+}
+
+/// 只看 `auth`。令牌不对时不反序列化内层请求。
+pub fn authenticate_line(line: &str, expected: &str) -> Result<Request, ErrorBody> {
+    #[derive(Deserialize)]
+    struct Credential { auth: String }
+    let credential: Credential = serde_json::from_str(line)
+        .map_err(|_| unauthenticated("A valid local dispatch token is required"))?;
+    if !constant_time_eq(&credential.auth, expected) {
+        return Err(unauthenticated("A valid local dispatch token is required"));
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        #[serde(rename = "auth")]
+        _auth: serde::de::IgnoredAny,
+        request: Request,
+    }
+    let envelope: Envelope = serde_json::from_str(line)
+        .map_err(|_| ErrorBody::invalid("malformed dispatch request"))?;
+    validate_and_normalize(envelope.request)
+}
+
+pub fn privileged_ops_enabled() -> bool {
+    let Ok(text) = std::fs::read_to_string(crate::config::settings::config_path()) else {
+        return false;
+    };
+    serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|value| value.get("dispatch_privileged_ops").and_then(|item| item.as_bool()))
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -868,6 +1041,8 @@ mod server {
         host: &Arc<dyn DispatchHost>,
         audit: Option<&AuditLog>,
         current_uid: u32,
+        token: &str,
+        privileged_ops: impl FnOnce() -> bool,
     ) {
         let peer = match socket::peer_uid_of(&stream) {
             Ok(uid) => uid,
@@ -895,15 +1070,22 @@ mod server {
         });
 
         let response = match socket::read_line_capped(&mut reader) {
-            Ok(line) => match super::parse_request(line.trim()) {
+            Ok(line) => match super::authenticate_line(line.trim(), token) {
                 Ok(request) => {
-                    if let Some(audit) = audit {
-                        let entry = AuditEntry::for_request(&request, chrono::Utc::now());
-                        let _ = audit.append(&entry);
-                    }
-                    match host.execute(&request) {
-                        Ok(result) => Response::ok(result),
-                        Err(error) => Response::failed(error),
+                    if super::is_privileged_request(&request) && !privileged_ops() {
+                        Response::failed(super::forbidden_by_setting(super::PRIVILEGED_SETTING_MESSAGE))
+                    } else {
+                        if let Some(audit) = audit {
+                            let mut entry = AuditEntry::for_request(&request, chrono::Utc::now());
+                            for field in [&mut entry.session_id, &mut entry.project, &mut entry.message].into_iter().flatten() {
+                                *field = field.replace(token, "[redacted]");
+                            }
+                            let _ = audit.append(&entry);
+                        }
+                        match host.execute(&request) {
+                            Ok(result) => Response::ok(result),
+                            Err(error) => Response::failed(error),
+                        }
                     }
                 }
                 Err(error) => Response::failed(error),
@@ -924,15 +1106,20 @@ mod server {
         listener: UnixListener,
         host: Arc<dyn DispatchHost>,
         audit: Option<AuditLog>,
+        token: String,
+        privileged_ops: impl Fn() -> bool + Send + Sync + 'static,
     ) -> std::io::Result<()> {
+        let privileged_ops = Arc::new(privileged_ops);
         let current_uid = socket::current_uid();
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
                     let host = Arc::clone(&host);
                     let audit = audit.clone();
+                    let token = token.clone();
+                    let privileged_ops = Arc::clone(&privileged_ops);
                     std::thread::spawn(move || {
-                        handle_connection(stream, &host, audit.as_ref(), current_uid)
+                        handle_connection(stream, &host, audit.as_ref(), current_uid, &token, || privileged_ops())
                     });
                 }
                 Err(error) => tracing::warn!("dispatch accept failed: {error}"),
@@ -948,10 +1135,13 @@ mod server {
         audit: Option<AuditLog>,
     ) -> Result<(), ErrorBody> {
         let listener = socket::bind(path)?;
+        let dir = path.parent().ok_or_else(|| ErrorBody::internal("dispatch socket has no directory"))?;
+        let token = super::install_dispatch_token(dir)?;
+        let privileged_ops = super::privileged_ops_enabled;
         std::thread::Builder::new()
             .name("headless-dispatch".to_string())
             .spawn(move || {
-                if let Err(error) = serve(listener, host, audit) {
+                if let Err(error) = serve(listener, host, audit, token, privileged_ops) {
                     tracing::warn!("headless dispatch server stopped: {error}");
                 }
             })
@@ -977,12 +1167,17 @@ pub mod client {
 
     /// Send one raw request line and return the raw response line.
     pub fn request_raw(socket_path: &Path, request_json: &str) -> Result<String, ErrorBody> {
-        let mut stream = UnixStream::connect(socket_path).map_err(|error| {
-            ErrorBody::internal(format!(
-                "CodeFactory is not accepting local tasks ({}): {error}",
-                socket_path.display()
-            ))
-        })?;
+        let stream = connect(socket_path)?;
+        exchange(stream, request_json)
+    }
+
+    fn connect(socket_path: &Path) -> Result<UnixStream, ErrorBody> {
+        UnixStream::connect(socket_path).map_err(|error| {
+            ErrorBody::internal(format!("CodeFactory is not accepting local tasks ({}): {error}", socket_path.display()))
+        })
+    }
+
+    fn exchange(mut stream: UnixStream, request_json: &str) -> Result<String, ErrorBody> {
         stream
             .write_all(request_json.trim().as_bytes())
             .and_then(|()| stream.write_all(b"\n"))
@@ -1005,7 +1200,15 @@ pub mod client {
 
     /// Send a request and parse the structured reply.
     pub fn request(socket_path: &Path, request_json: &str) -> Result<Response, ErrorBody> {
-        let raw = request_raw(socket_path, request_json)?;
+        let stream = connect(socket_path)?;
+        let uid = socket::current_uid();
+        socket::validate_socket(socket_path, socket::peer_uid_of(&stream)?, uid)?;
+        let dir = socket_path.parent().ok_or_else(|| super::unauthenticated("No local dispatch directory"))?;
+        let token = super::read_dispatch_token(dir)?;
+        let inner: serde_json::Value = serde_json::from_str(request_json)
+            .map_err(|_| ErrorBody::invalid("malformed dispatch request"))?;
+        let envelope = serde_json::json!({ "auth": token, "request": inner });
+        let raw = exchange(stream, &envelope.to_string())?;
         serde_json::from_str(&raw)
             .map_err(|error| ErrorBody::internal(format!("malformed reply: {error}")))
     }
@@ -1013,7 +1216,9 @@ pub mod client {
     /// Convenience: does the endpoint exist and look private?
     pub fn endpoint_ready(socket_path: &Path) -> Result<(), ErrorBody> {
         let uid = socket::current_uid();
-        socket::validate_socket(socket_path, uid, uid)
+        socket::validate_socket(socket_path, uid, uid)?;
+        let dir = socket_path.parent().ok_or_else(|| super::unauthenticated("No local dispatch directory"))?;
+        super::read_dispatch_token(dir).map(|_| ())
     }
 }
 
@@ -1728,12 +1933,13 @@ mod unix_tests {
         let path = dir.path().join("window.sock");
         let audit_path = dir.path().join("audit.jsonl");
         let listener = socket::bind(&path).unwrap();
+        let token = install_dispatch_token(dir.path()).unwrap();
         let host: std::sync::Arc<dyn DispatchHost> = std::sync::Arc::new(WindowHost(std::sync::Mutex::new(crate::config::settings::Settings::default())));
         let audit = AuditLog::new(&audit_path);
         let worker = std::thread::spawn(move || {
             for _ in 0..4 {
                 let (stream, _) = listener.accept().unwrap();
-                server::handle_connection(stream, &host, Some(&audit), socket::current_uid());
+                server::handle_connection(stream, &host, Some(&audit), socket::current_uid(), &token, || true);
             }
         });
         for (model, mode) in [("pro","custom"),("flash","anytime")] {
@@ -1776,10 +1982,11 @@ mod unix_tests {
         let path = dir.path().join("dispatch.sock");
         let audit_path = dir.path().join("dispatch-audit.log");
         let listener = socket::bind(&path).unwrap();
+        let token = install_dispatch_token(dir.path()).unwrap();
         let host: std::sync::Arc<dyn DispatchHost> = std::sync::Arc::new(Recording);
         let audit = AuditLog::new(&audit_path);
         std::thread::spawn(move || {
-            let _ = server::serve(listener, host, Some(audit));
+            let _ = server::serve(listener, host, Some(audit), token, || true);
         });
 
         let response = client::request(
@@ -1804,6 +2011,126 @@ mod unix_tests {
             logged.contains("status") && !logged.contains("\"operation\":\"exec\""),
             "only parsed requests are audited: {logged}"
         );
+    }
+
+    #[test]
+    fn h1_wrong_or_missing_auth_is_unauthenticated_before_the_request_is_parsed() {
+        let wrong = authenticate_line(
+            r#"{"auth":"not-the-token","request":{"operation":"this-is-not-a-real-operation"}}"#,
+            "expected-token",
+        )
+        .unwrap_err();
+        assert_eq!(wrong.code, "unauthenticated");
+        let missing = authenticate_line(
+            r#"{"operation":"status","session_id":"s-1"}"#,
+            "expected-token",
+        )
+        .unwrap_err();
+        assert_eq!(missing.code, "unauthenticated");
+    }
+
+    #[test]
+    fn h1_token_file_is_private_and_changes_every_install() {
+        let dir = private_dir();
+        let first = install_dispatch_token(dir.path()).unwrap();
+        let second = install_dispatch_token(dir.path()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(first.len(), 64);
+        let path = dir.path().join("dispatch.token");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        remove_dispatch_token(dir.path());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn h1_privileged_ops_default_off_returns_forbidden_by_setting_without_calling_the_host() {
+        struct CountingHost(std::sync::atomic::AtomicUsize);
+        impl DispatchHost for CountingHost {
+            fn execute(&self, _request: &Request) -> Result<serde_json::Value, ErrorBody> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!({"called": true}))
+            }
+        }
+        let dir = private_dir();
+        let path = dir.path().join("dispatch.sock");
+        let token = install_dispatch_token(dir.path()).unwrap();
+        let listener = socket::bind(&path).unwrap();
+        let host = std::sync::Arc::new(CountingHost(std::sync::atomic::AtomicUsize::new(0)));
+        let dyn_host: std::sync::Arc<dyn DispatchHost> = host.clone();
+        let token_for_server = token.clone();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            server::handle_connection(stream, &dyn_host, None, socket::current_uid(), &token_for_server, || false);
+        });
+        let body = serde_json::json!({
+            "auth": token,
+            "request": {"operation":"resolve_approval","approval_id":"a-1","approve":true}
+        });
+        let reply = client::request_raw(&path, &body.to_string()).unwrap();
+        let reply: Response = serde_json::from_str(&reply).unwrap();
+        assert!(!reply.ok);
+        assert_eq!(reply.error.unwrap().code, "forbidden_by_setting");
+        worker.join().unwrap();
+        assert_eq!(host.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let downgrade = Request::SetPermission {
+            session_id: "s-1".into(),
+            permission_mode: "safe".into(),
+        };
+        assert!(is_privileged_request(&downgrade));
+        assert_eq!(request_tier(&downgrade), "C");
+        let deny = Request::ResolveApproval {
+            approval_id: "a-1".into(),
+            approve: false,
+            note: None,
+        };
+        assert!(is_privileged_request(&deny));
+    }
+
+    #[test]
+    fn h1_privileged_ops_reach_the_host_when_the_setting_is_on_and_the_token_is_not_audited() {
+        struct CountingHost(std::sync::atomic::AtomicUsize);
+        impl DispatchHost for CountingHost {
+            fn execute(&self, _request: &Request) -> Result<serde_json::Value, ErrorBody> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!({"called": true}))
+            }
+        }
+        let dir = private_dir();
+        let path = dir.path().join("dispatch.sock");
+        let audit_path = dir.path().join("audit.jsonl");
+        let token = install_dispatch_token(dir.path()).unwrap();
+        let listener = socket::bind(&path).unwrap();
+        let host = std::sync::Arc::new(CountingHost(std::sync::atomic::AtomicUsize::new(0)));
+        let dyn_host: std::sync::Arc<dyn DispatchHost> = host.clone();
+        let token_for_server = token.clone();
+        let audit_for_server = audit_path.clone();
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let audit = AuditLog::new(audit_for_server);
+            server::handle_connection(stream, &dyn_host, Some(&audit), socket::current_uid(), &token_for_server, || true);
+        });
+        let body = serde_json::json!({
+            "auth": token,
+            "request": {"operation":"resolve_approval","approval_id":"a-1","approve":true}
+        });
+        let reply = client::request_raw(&path, &body.to_string()).unwrap();
+        let reply: Response = serde_json::from_str(&reply).unwrap();
+        assert!(reply.ok, "{reply:?}");
+        worker.join().unwrap();
+        assert_eq!(host.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let logged = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(logged.contains("\"tier\":\"C\""));
+        assert!(logged.contains("\"auth\":\"ok\""));
+        assert!(logged.contains(TIMELINE_LOCAL_ENTRY));
+        assert!(!logged.contains(&token), "the token must not be written to the audit log");
     }
 }
 
