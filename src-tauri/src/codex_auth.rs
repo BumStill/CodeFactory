@@ -15,6 +15,9 @@
 //!     uses to talk to the ChatGPT backend Responses API on the user's
 //!     subscription.
 
+mod catalog_refresh;
+pub(crate) use catalog_refresh::{refresh_catalog, signal_model_error, start_catalog_refresh};
+
 use base64::Engine;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -708,6 +711,7 @@ fn build_codex_models_request(
     );
     let mut request = client
         .get(url)
+        .timeout(Duration::from_secs(20))
         .bearer_auth(access_token)
         .header("Accept", "application/json")
         .header("originator", "codex_cli_rs");
@@ -1277,6 +1281,7 @@ pub async fn codex_account() -> Result<Option<CodexAccount>> {
 
 #[tauri::command]
 pub async fn codex_models() -> Result<Vec<CustomModel>> {
+    let _flight = catalog_refresh::CATALOG_FLIGHT.lock().await;
     let (access_token, account_id, auth_revision) = valid_access_token_snapshot().await?;
     let models = fetch_codex_models(
         &reqwest::Client::new(),

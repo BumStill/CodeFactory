@@ -169,6 +169,7 @@ pub enum Request {
     /// M286/R8: read-only model catalog through the lock-screen-safe local entry.
     /// The response contains model ids and prices only.
     ListModels { #[serde(default)] endpoint: Option<String> },
+    RefreshModels {},
     /// CF-QUOTA-R2: partial per-endpoint cap update; no paid endpoint changes.
     SetQuotaCap {
         endpoint: String,
@@ -392,7 +393,7 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
             if let Some(model) = model { require_non_empty("model", model)?; }
             if let Some(rule) = rule { rule.validate().map_err(ErrorBody::invalid)?; }
         }
-        Request::CleanBuildCache {} | Request::GetQuota {} | Request::UsageStatus {} => {}
+        Request::RefreshModels {} | Request::CleanBuildCache {} | Request::GetQuota {} | Request::UsageStatus {} => {}
         Request::ListModels { endpoint } => {
             if let Some(endpoint) = endpoint { require_non_empty("endpoint", endpoint)?; }
         }
@@ -537,7 +538,7 @@ impl AuditEntry {
             Request::SetUsageWindow { endpoint, model, rule } => {
                 entry.message = Some(format!("endpoint={endpoint}; model={}; rule={}", model.as_deref().unwrap_or("<endpoint>"), serde_json::to_string(rule).unwrap_or_default()));
             }
-            Request::GetQuota {} | Request::UsageStatus {} | Request::ListModels { .. } | Request::ListQueuedMessages { session_id: None } => {}
+            Request::RefreshModels {} | Request::GetQuota {} | Request::UsageStatus {} | Request::ListModels { .. } | Request::ListQueuedMessages { session_id: None } => {}
             Request::SetQuotaCap { endpoint, five_hour_percent, weekly_percent } => {
                 entry.message = Some(format!("endpoint={endpoint}; five_hour_percent={five_hour_percent:?}; weekly_percent={weekly_percent:?}"));
             }
@@ -582,6 +583,7 @@ pub fn operation_of(request: &Request) -> &'static str {
         Request::SetUsageWindow { .. } => "set_usage_window",
         Request::GetQuota {} => "get_quota",
         Request::UsageStatus {} => "usage_status",
+        Request::RefreshModels {} => "refresh_models",
         Request::ListModels { .. } => "list_models",
         Request::SetQuotaCap { .. } => "set_quota_cap",
     }
@@ -667,7 +669,7 @@ pub fn is_privileged_request(request: &Request) -> bool {
     match request {
         Request::ResolveApproval { .. } | Request::Stop { .. } | Request::SetPermission { .. }
         | Request::SetModel { .. } | Request::SetUsageWindow { .. }
-        | Request::SetSessionUsageWindowOverride { .. } | Request::SetQuotaCap { .. } => true,
+        | Request::SetSessionUsageWindowOverride { .. } | Request::RefreshModels {} | Request::SetQuotaCap { .. } => true,
         Request::CreateAndSend { delivery_authorized, permission_mode, .. } => {
             *delivery_authorized || permission_mode.as_deref() == Some("trusted")
         }
@@ -1483,6 +1485,8 @@ pub mod bridge {
             match request {
                 // Window placement has no interface-side equivalent, so it is
                 // done natively — and it does not need the screen unlocked.
+                Request::RefreshModels {} => tauri::async_runtime::block_on(crate::codex_auth::refresh_catalog(&self.app))
+                    .map_err(|_| ErrorBody::internal("ChatGPT catalog refresh unsuccessful")),
                 Request::FocusMainDisplay {} => super::focus_main_display(&self.app),
                 _ => self.ask_interface(request),
             }
@@ -1742,6 +1746,14 @@ mod tests {
             ))
             .is_ok());
         }
+    }
+
+    #[test]
+    fn m334_refresh_models_requires_privilege_and_has_closed_schema() {
+        let request = parse_request(r#"{"operation":"refresh_models"}"#).unwrap();
+        assert_eq!(operation_of(&request), "refresh_models");
+        assert!(is_privileged_request(&request));
+        assert!(parse_request(r#"{"operation":"refresh_models","token":"secret"}"#).is_err());
     }
 
     #[test]

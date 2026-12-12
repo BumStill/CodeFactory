@@ -107,6 +107,7 @@ pub async fn begin_write(pool: &SqlitePool) -> sqlx::Result<Transaction<'static,
     const FIRST_BACKOFF: Duration = Duration::from_millis(50);
     const MAX_BACKOFF: Duration = Duration::from_millis(400);
 
+    let started_acquiring = std::time::Instant::now();
     let mut backoff = FIRST_BACKOFF;
     let mut attempt = 0_u32;
     loop {
@@ -132,6 +133,9 @@ pub async fn begin_write(pool: &SqlitePool) -> sqlx::Result<Transaction<'static,
                 backoff = (backoff * 2).min(MAX_BACKOFF);
             }
             Err(error) => {
+                if is_lock_contention(&error) {
+                    tracing::warn!(statement="BEGIN IMMEDIATE", elapsed_ms=started_acquiring.elapsed().as_millis() as u64, competing_writer="unknown", "SQLite write acquisition exhausted");
+                }
                 // Self-recovery: a leaked transaction on an idle pooled
                 // connection keeps code 5 forever. Release it and give the
                 // caller one final chance instead of requiring a restart.

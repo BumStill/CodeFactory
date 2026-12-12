@@ -105,6 +105,8 @@
     { "pattern": "src/pages/ControlPlane/ControlPlanePage.tsx", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/attachments.rs", "scenario_id": "UI-007" },
     { "pattern": "src-tauri/src/credential_broker.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/codex_auth.rs", "scenario_id": "UI-015" },
+    { "pattern": "src-tauri/src/codex_auth/catalog_refresh.rs", "scenario_id": "UI-015" },
     { "pattern": "src-tauri/src/agent/model_transport.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/objective.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/cloud-node/Cargo.toml", "scenario_id": "HLT-001" },
