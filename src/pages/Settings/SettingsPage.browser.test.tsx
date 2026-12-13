@@ -104,15 +104,31 @@ function renderBrowserTab(initialTab: "browser" | "general" = "browser") {
   );
 }
 
-it("only saves plaintext credential fallback after opt-in", async () => {
+it.each([undefined, false, true])("keeps credential fallback (%s) out of General and its save draft", async (value) => {
+  const original = settingsState.settings;
+  const loaded = value === undefined ? original : { ...original, plaintext_key_fallback: value };
+  settingsState.settings = loaded;
   settingsState.save.mockClear();
+  try {
+    renderBrowserTab("general");
+    expect(screen.queryByRole("checkbox", { name: /允许凭据明文回退/ })).toBeNull();
+    expect(screen.queryByText(/明文回退|未加密的文件|旧凭据在使用时/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "保存" }));
+    expect(settingsState.save).toHaveBeenCalledTimes(1);
+    const saved = settingsState.save.mock.calls[0][0];
+    expect(saved).not.toHaveProperty("plaintext_key_fallback");
+    expect(saved.endpoints).toEqual(original.endpoints);
+    if (value !== undefined) expect(loaded).toHaveProperty("plaintext_key_fallback", value);
+  } finally {
+    settingsState.settings = original;
+  }
+});
+
+it("shows only the short backup note after the existing storage description", () => {
   renderBrowserTab("general");
-  const toggle = screen.getByRole("checkbox", { name: /允许凭据明文回退/ });
-  expect(toggle).not.toBeChecked();
-  await userEvent.click(toggle);
-  expect(settingsState.save).not.toHaveBeenCalled();
-  await userEvent.click(screen.getByRole("button", { name: "保存" }));
-  expect(settingsState.save).toHaveBeenCalledWith(expect.objectContaining({ plaintext_key_fallback: true }));
+  expect(screen.getByText(/设置备份不包含 API 密钥/).textContent?.trim()).toBe(
+    "所有会话、消息和设置都保存在这里。卸载并重装后依然保留。设置备份不包含 API 密钥。",
+  );
 });
 
 beforeEach(() => {
