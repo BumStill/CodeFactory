@@ -392,6 +392,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
   ];
   const commandCandidate = parseSlashCommand(value.trim());
 
+  const retryingSave = useRef(false);
   const submit = async ({ forceQueue = false }: { forceQueue?: boolean } = {}) => {
     if (uploading) return;
     // 真实 DOM 值优先:粘贴、无障碍写值、菜单栏剪贴板发送都不经过 React 的
@@ -411,6 +412,25 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
       ref.current!.style.height = "auto";
       void onCommand(command);
       return;
+    }
+    if (sessionId && text === "重试" && !attachments.length && (streaming || guidanceActive)) {
+      if (retryingSave.current) return;
+      retryingSave.current = true;
+      try {
+        if (await invoke<boolean>("retry_login_save", { sessionId, text })) {
+          if (ref.current && readComposerText(ref.current, value) === text) {
+            setValue("");
+            ref.current.style.height = "auto";
+          }
+          setGuidanceState({ kind: "idle" });
+          return;
+        }
+      } catch {
+        // Uncertain delivery: leave the draft intact, never send it twice.
+        return;
+      } finally {
+        retryingSave.current = false;
+      }
     }
     if (guidanceActive && !forceQueue && text && onGuide) {
       setGuidanceState({ kind: "pending" });

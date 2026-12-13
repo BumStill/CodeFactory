@@ -396,6 +396,16 @@ export function reduceChatStreamEvent(
       };
     }
 
+    case "login_save_message": {
+      const index = state.messages.findIndex((m) => m.id === msgId);
+      if (index < 0 || state.messages.some((m) => m.id === event.id)) return state;
+      const messages = [...state.messages];
+      messages.splice(index, 0, {
+        id: event.id, role: event.content === "重试" ? "user" : "assistant",
+        content: event.content, createdAt: Date.now(), rootTurnId: messages[index].rootTurnId,
+      });
+      return { ...state, messages };
+    }
     case "text_delta":
       return {
         ...state,

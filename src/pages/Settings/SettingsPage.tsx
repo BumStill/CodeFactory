@@ -437,7 +437,6 @@ export function SettingsPage({
     shell: string;
     auto_create_pr: boolean;
     remote_postmortem_enabled: boolean;
-    plaintext_key_fallback: boolean;
     reasoning_effort: Settings["reasoning_effort"];
     max_parallel_tasks: number;
     subagent_isolation: NonNullable<Settings["subagent_isolation"]>;
@@ -481,7 +480,6 @@ export function SettingsPage({
       shell: settings.shell.shell,
       auto_create_pr: (settings as Settings & { auto_create_pr?: boolean }).auto_create_pr ?? false,
       remote_postmortem_enabled: settings.remote_postmortem_enabled ?? false,
-      plaintext_key_fallback: settings.plaintext_key_fallback ?? false,
       reasoning_effort: settings.reasoning_effort ?? "medium",
       max_parallel_tasks: settings.max_parallel_tasks ?? 3,
       subagent_isolation: settings.subagent_isolation ?? "shared",
@@ -591,7 +589,6 @@ export function SettingsPage({
       shell: { shell: generalDraft.shell },
       auto_create_pr: generalDraft.auto_create_pr,
       remote_postmortem_enabled: generalDraft.remote_postmortem_enabled,
-      plaintext_key_fallback: generalDraft.plaintext_key_fallback,
       reasoning_effort: generalDraft.reasoning_effort,
       max_parallel_tasks: Math.min(8, Math.max(1, Math.round(generalDraft.max_parallel_tasks) || 3)),
       subagent_isolation: generalDraft.subagent_isolation,
@@ -892,21 +889,6 @@ export function SettingsPage({
                 <span className="block text-label font-medium text-gray-200">允许远程会话复盘（发送摘要到模型）</span>
                 <span className="block text-label leading-5 text-gray-500">
                   仅控制这一项：会话结束后把有限、脱敏的摘要发送到当前配置的模型以生成候选，默认关闭。本地跨会话挖掘与进化审查是确定性的、不发送任何数据，会话结束后始终自动运行——与此开关无关。
-                </span>
-              </span>
-            </label>
-
-            <label className="flex items-start gap-3 rounded-lg border border-border bg-surface-1 px-3 py-2.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={generalDraft.plaintext_key_fallback}
-                onChange={(e) => setGeneralDraft({ ...generalDraft, plaintext_key_fallback: e.target.checked })}
-                className="mt-0.5"
-              />
-              <span>
-                <span className="block text-label font-medium text-gray-200">允许凭据明文回退</span>
-                <span className="block text-label leading-5 text-gray-500">
-                  默认关闭。启用后，系统凭据库不可用时可将凭据以未加密的文件保存到本机。旧凭据在使用时会尝试迁移，迁移失败的条目会保留。
                 </span>
               </span>
             </label>
@@ -2794,8 +2776,7 @@ function DataSection() {
         </div>
         <p className="text-caption text-gray-600 leading-relaxed">
           所有会话、消息和设置都保存在这里。卸载并重装后依然保留。
-          API Key 不包含在设置备份内。系统凭据库和可选的本机明文回退文件独立于设置备份；
-          删除端点时两份都会清理。
+          API Key 不包含在设置备份内。
         </p>
       </div>
 

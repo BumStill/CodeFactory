@@ -211,6 +211,57 @@ fn write_verified(account: &str, value: &str) -> crate::errors::Result<()> {
     Ok(())
 }
 
+/// ChatGPT rotation never consults the optional plaintext setting. Only a
+/// rejected write is retryable; an accepted but unreadable write is unknown.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum LoginSave { Rejected, Unknown, Verified }
+
+fn save_login_with(
+    fallback: &Path, legacy: &Path, account: &str, value: &str,
+    write: impl FnOnce(&str, &str) -> crate::errors::Result<()>,
+    read: impl FnOnce(&str) -> crate::errors::Result<Option<String>>,
+) -> LoginSave {
+    if write(account, value).is_err() { return LoginSave::Rejected; }
+    if !matches!(read(account), Ok(Some(saved)) if saved == value)
+        || remove_from_map(legacy, account).is_err()
+        || remove_from_map(fallback, account).is_err() {
+        return LoginSave::Unknown;
+    }
+    LoginSave::Verified
+}
+
+pub(crate) fn save_login(account: &str, value: &str) -> LoginSave {
+    let mut outcome = LoginSave::Unknown;
+    let result = crate::desktop_context::write_secret(|| {
+        let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        outcome = save_login_with(&fallback_keys_path(), &legacy_keys_path(), account, value, set_os_key, get_os_key);
+        Ok(())
+    });
+    if result.is_err() { LoginSave::Unknown } else { outcome }
+}
+
+pub(crate) fn read_login_os(account: &str) -> crate::errors::Result<Option<String>> {
+    crate::desktop_context::read_secret(|| {
+        let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        get_os_key(account)
+    })
+}
+
+#[test]
+fn login_write_failure_is_not_unknown_or_plaintext() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("keys.json");
+    let fallback = dir.path().join("credentials-fallback.json");
+    let err = || crate::errors::AppError::Other("synthetic".into());
+    let run = |write, read| save_login_with(&fallback, &legacy, "login", "fake", |_, _| write, |_| read);
+    assert_eq!(run(Err(err()), Ok(None)), LoginSave::Rejected);
+    assert_eq!(run(Ok(()), Err(err())), LoginSave::Unknown);
+    assert_eq!(run(Ok(()), Ok(Some("old".into()))), LoginSave::Unknown);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    assert_eq!(run(Ok(()), Ok(Some("fake".into()))), LoginSave::Verified);
+    assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+}
+
 pub fn delete_key(account: &str) -> crate::errors::Result<()> {
     crate::desktop_context::write_secret(|| delete_key_normal(account))
 }

@@ -104,15 +104,13 @@ function renderBrowserTab(initialTab: "browser" | "general" = "browser") {
   );
 }
 
-it("only saves plaintext credential fallback after opt-in", async () => {
+it("hides plaintext fallback and leaves the stored preference untouched", async () => {
   settingsState.save.mockClear();
   renderBrowserTab("general");
-  const toggle = screen.getByRole("checkbox", { name: /允许凭据明文回退/ });
-  expect(toggle).not.toBeChecked();
-  await userEvent.click(toggle);
-  expect(settingsState.save).not.toHaveBeenCalled();
+  expect(screen.queryByText(/允许凭据明文回退|以未加密的文件/)).not.toBeInTheDocument();
   await userEvent.click(screen.getByRole("button", { name: "保存" }));
-  expect(settingsState.save).toHaveBeenCalledWith(expect.objectContaining({ plaintext_key_fallback: true }));
+  expect(settingsState.save).toHaveBeenCalledTimes(1);
+  expect(settingsState.save.mock.calls[0][0]).not.toHaveProperty("plaintext_key_fallback");
 });
 
 beforeEach(() => {
