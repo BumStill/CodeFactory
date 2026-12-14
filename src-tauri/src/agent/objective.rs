@@ -6186,7 +6186,7 @@ impl ObjectiveStore {
     async fn retire_legacy_objective_on_thin_session(
         &self,
         current: &ObjectiveSnapshot,
-        loop_owned: bool,
+        permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
     ) -> anyhow::Result<Option<ObjectiveSnapshot>> {
         let Some(session) = current.session_id.as_deref() else {
             return Ok(None);
@@ -6197,12 +6197,12 @@ impl ObjectiveStore {
         if !super::thin::is_thin(&self.pool, session).await {
             return Ok(None);
         }
-        // 阶段 2 P0/R1：`running` 的 thin 会话正在跑的那个回合只能由执行者
-        // （`loop_owned`）或重启续跑推进。legacy 决策（incident controller、
-        // 启动收敛）既不退休目标、也不写任何终态——什么都不做。
+        // The executing turn or restart reconciliation owns thin settlement.
         // v1.91.7：正是这里的退休把正在跑 `sleep 60` 的目标变成 `legacy_orphan`，
         // 随后启动收敛把回合写成 `objective_already_terminal`。
-        if !loop_owned && self.thin_session_still_running(session).await {
+        // A recovery permit is not evidence that the executing turn has left.
+        // Recheck below under the write lock, including for claimed decisions.
+        if self.thin_session_still_running(session).await {
             tracing::info!(
                 objective_id = %current.id,
                 session_id = session,
@@ -6215,8 +6215,83 @@ impl ObjectiveStore {
         if super::thin_derive::unfinished_delivery(&self.pool, session).await?.is_some() {
             return self.get(&current.id).await;
         }
-        let now = Utc::now().timestamp_millis();
         let mut tx = crate::storage::db::begin_write(&self.pool).await?;
+        // This is a veto on retiring a compatibility identity, never a proof of
+        // progress or authority to execute. In particular, admission may have
+        // reserved the session but not yet populated the root/objective pair.
+        // Do not use an old run's settled row to ignore a replacement control.
+        // Pre-projection stores can have a thin session without the state
+        // table. Distinguish that schema from a missing row in a current store.
+        let has_projection: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_session_state')",
+        )
+        .fetch_one(&mut *tx)
+        .await?;
+        let state: Option<String> = if has_projection {
+            sqlx::query_scalar("SELECT state FROM thin_session_state WHERE session_id=?")
+                .bind(session)
+                .fetch_optional(&mut *tx)
+                .await?
+        } else {
+            None
+        };
+        let protected: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_run_controls
+                           WHERE session_id=?1 AND status IN ('active','cancel_requested')
+                             AND (objective_id=?2 OR objective_id IS NULL OR root_turn_id=?3))
+                 OR EXISTS(SELECT 1 FROM chat_session_cancel_intents
+                           WHERE session_id=?1 AND status='requested')
+                 OR (?6 AND NOT EXISTS(SELECT 1 FROM chat_run_controls
+                                    WHERE session_id=?1 AND objective_id=?2 AND root_turn_id=?3
+                                      AND objective_revision=?4 AND status='completed'
+                                      AND settled_at IS NOT NULL))
+                 OR EXISTS(SELECT 1 FROM objective_remediations
+                           WHERE objective_id=?2 AND status='claimed' AND ?5=0)",
+        )
+        .bind(session)
+        .bind(&current.id)
+        .bind(&current.root_turn_id)
+        .bind(current.revision)
+        .bind(permit.is_some())
+        .bind(has_projection && state.is_none())
+        .fetch_one(&mut *tx)
+        .await?;
+        if protected || state.as_deref() == Some("running") {
+            tx.rollback().await?;
+            return self.get(&current.id).await;
+        }
+        let now = Utc::now().timestamp_millis();
+        if let Some(permit) = permit {
+            let authorized: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM objectives o
+                 JOIN objective_remediations r ON r.id=o.remediation_id AND r.objective_id=o.id
+                 JOIN objective_bindings b ON b.id=r.binding_id AND b.objective_id=o.id
+                 WHERE o.id=?1 AND o.revision=?2 AND o.status='waiting_system'
+                   AND o.lease_owner=?3 AND o.lease_expires_at>?4
+                   AND r.id=?5 AND r.status='claimed' AND r.lease_owner=?3
+                   AND r.lease_expires_at>?4 AND r.attempt_index=?6
+                   AND b.id=?7 AND b.resource_generation=?8)",
+            )
+            .bind(&current.id)
+            .bind(current.revision)
+            .bind(&permit.owner)
+            .bind(now)
+            .bind(&permit.remediation_id)
+            .bind(permit.claim_epoch)
+            .bind(&permit.binding_id)
+            .bind(permit.resource_generation)
+            .fetch_one(&mut *tx)
+            .await?;
+            if permit.objective_id != current.id || !authorized {
+                bail!("remediation claim expired or changed before thin retirement");
+            }
+        }
+        // Host registration can precede durable admission. Absence of a registry
+        // entry alone is not exit evidence; an unreadable registry also vetoes.
+        if crate::session_executor_alive(session) != Some(false) {
+            tx.rollback().await?;
+            return self.get(&current.id).await;
+        }
         let changed = transition_objective_in_tx(
             &mut tx, &current.id, "objective_store", "thin_session_takeover", now,
             sqlx::query(
@@ -6279,7 +6354,7 @@ impl ObjectiveStore {
         // without a decision row, a remediation or a transcript message.
         if decision.status != ObjectiveStatus::Cancelled {
             if let Some(retired) = self
-                .retire_legacy_objective_on_thin_session(&current, permit.is_some())
+                .retire_legacy_objective_on_thin_session(&current, permit)
                 .await?
             {
                 return Ok(retired);
@@ -14558,6 +14633,145 @@ CREATE TABLE objectives (
             .unwrap()
     }
 
+    async fn dot018b_fixture() -> (SqlitePool, ObjectiveStore, ObjectiveSnapshot) {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        crate::agent::thin_state::ensure(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('b18','test','/synthetic','model',1,1,'legacy')").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('root18','b18','working','active',1,1)").execute(&pool).await.unwrap();
+        let store = ObjectiveStore::new(pool.clone());
+        let current = store.ensure_chat_objective("b18", "root18", ObjectiveKind::LocalMutation, "validated_change").await.unwrap();
+        (pool, store, current)
+    }
+
+    async fn dot018b_control(pool: &SqlitePool, current: &ObjectiveSnapshot) {
+        sqlx::query("UPDATE sessions SET delivery_mode='thin' WHERE id='b18'").execute(pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,objective_id,objective_revision,status,created_process_instance,created_at,updated_at) VALUES ('run18','b18','root18',?,?,'active',?,1,1)")
+            .bind(&current.id).bind(current.revision).bind(current_process_instance()).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot018b_host_registration_precedes_durable_control() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        crate::agent::thin_state::ensure(&pool).await.unwrap();
+        let session = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES (?,'test','/synthetic','model',1,1,'thin')")
+            .bind(&session).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('host18',?,'working','active',1,1)")
+            .bind(&session).execute(&pool).await.unwrap();
+        let store = ObjectiveStore::new(pool.clone());
+        let current = store.ensure_chat_objective(&session, "host18", ObjectiveKind::LocalMutation, "validated_change").await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        crate::register_session_executor(&session, &control);
+        assert_eq!(crate::session_executor_alive(&session), Some(true));
+        let result = store.retire_legacy_objective_on_thin_session(&current, None).await;
+        crate::unregister_session_executor(&session, &control);
+        let kept = result.unwrap().unwrap();
+        assert_eq!((kept.status, kept.revision), (current.status, current.revision));
+    }
+
+    #[tokio::test]
+    async fn dot018b_old_exit_cannot_retire_a_registering_successor() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        crate::agent::thin_state::ensure(&pool).await.unwrap();
+        let session = Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?,'test','/synthetic','model',1,1,'thin')")
+            .bind(&session).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                     VALUES ('prior18',?,'working','active',1,1)")
+            .bind(&session).execute(&pool).await.unwrap();
+        let store = ObjectiveStore::new(pool.clone());
+        let current = store.ensure_chat_objective(
+            &session, "prior18", ObjectiveKind::LocalMutation, "validated_change",
+        ).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls
+                     (run_instance_id,session_id,root_turn_id,objective_id,objective_revision,
+                      status,created_process_instance,created_at,settled_at,updated_at)
+                     VALUES ('prior-run',?,'prior18',?,?,'completed',?,1,2,2)")
+            .bind(&session).bind(&current.id).bind(current.revision)
+            .bind(current_process_instance()).execute(&pool).await.unwrap();
+
+        // Both attempts see the same durable exit. Only the host registry differs.
+        let successor = crate::ChatRunControl::pending();
+        crate::register_session_executor(&session, &successor);
+        let result = store.retire_legacy_objective_on_thin_session(&current, None).await;
+        crate::unregister_session_executor(&session, &successor);
+        let kept = result.unwrap().unwrap();
+        assert_eq!((kept.status, kept.revision), (current.status, current.revision));
+        let retired = store.retire_legacy_objective_on_thin_session(&current, None)
+            .await.unwrap().unwrap();
+        assert_eq!(retired.status, ObjectiveStatus::LegacyOrphan);
+        assert_eq!(retired.revision, current.revision + 1);
+    }
+
+    #[tokio::test]
+    async fn dot018b_active_control_prevents_retirement_before_thin_projection() {
+        let (pool, store, current) = dot018b_fixture().await;
+        dot018b_control(&pool, &current).await;
+        let result = store.retire_legacy_objective_on_thin_session(&current, None).await.unwrap().unwrap();
+        assert_eq!((result.status, result.revision), (current.status, current.revision));
+    }
+
+    #[tokio::test]
+    async fn dot018b_valid_claim_cannot_retire_live_execution() {
+        let (pool, store, current) = dot018b_fixture().await;
+        let failure = |o: &ObjectiveSnapshot| DecisionRouter::route(o, RouteSignal::TechnicalFailure {
+            domain: RecoveryDomain::Chat, failure_code: "provider_timeout".into(),
+            failure_signature: "sha256:linked-timeout".into(),
+            next_observation_at: Utc::now().timestamp_millis() - 1,
+            resume_cursor: Some("root18".into()),
+        }).unwrap();
+        store.apply_decision(current.revision, failure(&current)).await.unwrap();
+        let claim = store.claim_due_remediations("owner18", 1, 30_000).await.unwrap().pop().unwrap();
+        let permit = codefactory_agent_loop::tool::MutationPermit {
+            objective_id: claim.objective.id.clone(), remediation_id: claim.remediation_id,
+            owner: "owner18".into(), claim_epoch: claim.claim_epoch,
+            binding_id: claim.binding_id, resource_generation: claim.resource_generation,
+        };
+        dot018b_control(&pool, &claim.objective).await;
+        crate::agent::thin_state::save(&pool, "b18", &crate::agent::thin_state::ThinState::running()).await.unwrap();
+        let result = store.apply_claimed_decision(claim.objective.revision, failure(&claim.objective), &permit).await.unwrap();
+        assert_eq!((result.status, result.revision), (claim.objective.status, claim.objective.revision));
+
+        // A stale claimant must not win even after both live protections leave.
+        sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id='run18'")
+            .execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM thin_session_state WHERE session_id='b18'").execute(&pool).await.unwrap();
+        let mut stale = permit.clone();
+        stale.claim_epoch -= 1;
+        let error = store.retire_legacy_objective_on_thin_session(&claim.objective, Some(&stale)).await.unwrap_err();
+        assert!(error.to_string().contains("claim expired or changed"));
+        let retired = store.retire_legacy_objective_on_thin_session(&claim.objective, Some(&permit)).await.unwrap().unwrap();
+        assert_eq!((retired.status, retired.revision), (ObjectiveStatus::LegacyOrphan, claim.objective.revision + 1));
+    }
+
+    #[tokio::test]
+    async fn dot018b_replacement_wins_and_exit_event_is_atomic() {
+        let (pool, store, current) = dot018b_fixture().await;
+        dot018b_control(&pool, &current).await;
+        sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id='run18'")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,objective_id,objective_revision,status,created_process_instance,created_at,updated_at)
+            SELECT 'next18',session_id,root_turn_id,objective_id,objective_revision,'active',created_process_instance,3,3 FROM chat_run_controls WHERE run_instance_id='run18'")
+            .execute(&pool).await.unwrap();
+        let kept = store.retire_legacy_objective_on_thin_session(&current, None).await.unwrap().unwrap();
+        assert_eq!((kept.status, kept.revision), (current.status, current.revision));
+        sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=4 WHERE run_instance_id='next18'")
+            .execute(&pool).await.unwrap();
+        sqlx::query("CREATE TRIGGER fail_terminal BEFORE INSERT ON objective_events WHEN NEW.event_type='status_transition' AND NEW.status='legacy_orphan' BEGIN SELECT RAISE(ABORT,'terminal fault'); END")
+            .execute(&pool).await.unwrap();
+        let err = store.retire_legacy_objective_on_thin_session(&current, None).await.unwrap_err();
+        assert!(format!("{err:#}").contains("terminal fault"));
+        let unchanged = store.get(&current.id).await.unwrap().unwrap();
+        assert_eq!((unchanged.status, unchanged.revision), (current.status, current.revision));
+        sqlx::query("DROP TRIGGER fail_terminal").execute(&pool).await.unwrap();
+        let retired = store.retire_legacy_objective_on_thin_session(&current, None).await.unwrap().unwrap();
+        assert_eq!((retired.status, retired.revision), (ObjectiveStatus::LegacyOrphan, current.revision + 1));
+        let events: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM objective_events WHERE objective_id=? AND event_type='status_transition' AND status='legacy_orphan'")
+            .bind(&current.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(events, 1);
+    }
+
     /// Phase 2 P0 / R4: the legacy incident controller must not settle a thin
     /// session. Before this guard it parked a `waiting_wake` session as
     /// `technical_recovery_exhausted` and wrote
@@ -14573,7 +14787,7 @@ CREATE TABLE objectives (
         let current = store.ensure_chat_objective("m255", "root", ObjectiveKind::Delivery, "delivery_receipt").await.unwrap();
         sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_refs(session_id TEXT PRIMARY KEY,branch TEXT NOT NULL,pr_number INTEGER NOT NULL,ceiling TEXT NOT NULL)").execute(&pool).await.unwrap();
         sqlx::query("INSERT INTO thin_delivery_refs VALUES ('m255','synthetic',42,'ThroughMerge')").execute(&pool).await.unwrap();
-        let result = store.retire_legacy_objective_on_thin_session(&current, false).await.unwrap().unwrap();
+        let result = store.retire_legacy_objective_on_thin_session(&current, None).await.unwrap().unwrap();
         assert_eq!(result.status, current.status);
         assert_eq!(result.revision, current.revision);
     }
