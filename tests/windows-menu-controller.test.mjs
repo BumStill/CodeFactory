@@ -32,6 +32,30 @@ test('controller requires held stream evidence, rejects stale bindings and clean
   assert.deepEqual(events, ['arm', 'send', 'release', 'arm', 'release']);
 });
 
+test('release applied but ack lost: disconnect cannot replay or confirm the effect', async () => {
+  const scope = { role: 'candidate', runId: 'lost-ack' };
+  const effects = [];
+  const parent = streamController(scope, {
+    arm: async ({ marker }) => marker,
+    ready: async ({ marker }) => marker,
+    release: async ({ marker }) => {
+      effects.push(marker); // Non-idempotent endpoint: mutate before losing the reply.
+      throw Error('ack lost');
+    },
+  });
+  const turn = controlledTurn(scope, parent.handle);
+  let marker;
+  await turn.hold(7, async value => { marker = value; });
+  await assert.rejects(turn.release(), /ack lost/);
+  const [disconnect, repeated] = await Promise.allSettled([parent.close(), parent.close()]);
+  assert.deepEqual(effects, [marker]);
+  for (const result of [disconnect, repeated]) {
+    assert.equal(result.status, 'rejected');
+    assert.equal(result.reason.code, 'RELEASE_UNCONFIRMED');
+    assert.equal(result.reason.marker, marker);
+  }
+});
+
 // Contract tests only. No application, signing credentials or OS input.
 test('warm-up and scoring release exactly once, including failed observation', async () => {
   const events = [];

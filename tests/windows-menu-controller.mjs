@@ -13,15 +13,27 @@ export function streamController({ role, runId }, endpoint) {
   assert.ok(['baseline', 'candidate'].includes(role) && typeof runId === 'string' && runId);
   let active, ready = false, closed = false;
   const used = new Set();
+  let unconfirmed;
   async function release() {
+    if (unconfirmed) throw unconfirmed;
     if (!active) return;
-    const marker = await endpoint.release({ ...active });
-    assert.equal(marker, active.marker, 'wrong released stream marker');
+    // A missing or mismatched ack does not prove the effect failed. Keep the
+    // binding quarantined: serialized retries and disconnects must not replay it.
+    try {
+      const marker = await endpoint.release({ ...active });
+      assert.equal(marker, active.marker, 'wrong released stream marker');
+    } catch (cause) {
+      unconfirmed = Object.assign(new Error(`release unconfirmed: ${cause?.message ?? cause}`, { cause }), {
+        code: 'RELEASE_UNCONFIRMED', marker: active.marker,
+      });
+      throw unconfirmed;
+    }
     active = undefined;
     ready = false;
   }
   async function handle({ role: caller, runId: run, sampleId, marker, phase }) {
     assert.ok(!closed && caller === role && run === runId, 'wrong stream scope');
+    if (unconfirmed) throw unconfirmed;
     assert.ok(sampleId === 'warmup' || (Number.isInteger(sampleId) && sampleId >= 7 && sampleId <= 12));
     assert.match(marker, /^CF033-[0-9a-f-]{36}$/);
     const binding = { role, runId, sampleId, marker };
