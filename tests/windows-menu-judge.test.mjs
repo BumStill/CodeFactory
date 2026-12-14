@@ -14,8 +14,11 @@ function fixture(role) {
     version: base ? '1.199.0.0' : '1.200.0', hash: digest(role) };
   const rows = cases.map(c => ({ ...c, outcome: c.key === 'N' ? 'new' : c.key === 'L' ? 'focus' : c.running ? 'queue' : 'send' }));
   const report = { ...identity, status: 'collected', chrome: { dpi: 120, menu: base, caption: true, system: true, close: true, minimize: true, maximize: true }, rows };
-  const pin = { ...identity, dpi: 120, receiptSha256: digest(JSON.stringify(report)),
-    counts: rows.map(r => ({ ...r, calls: 1, settled: true })) };
+  const windows = cases.map((_, i) => ({ sampleId: i + 1, windowId: `${role}-${i + 1}`,
+    start: i * 100, end: i * 100 + 90 }));
+  const pin = { ...identity, dpi: 120, receiptSha256: digest(JSON.stringify(report)), windows,
+    counts: rows.map((r, i) => ({ ...r, ...windows[i], role, runId: identity.runId, dpi: 120,
+      origin: 'handler', calls: 1, ticks: [windows[i].start + 1], settled: true })) };
   if (base) pin.setupSha256 = 'f858c7afcfb164f2d668ac7691d67fc23d877dcd4fd023f67122f1cee99dc565';
   return { report, pin };
 }
@@ -35,6 +38,26 @@ test('only protected identities and independent settled call counts can corrobor
   assert.equal(match.status, 'matched-not-live');
   assert.equal(match.releaseAllowed, false);
   for (const mutate of [
+    (b,c) => { [b.pin.counts, c.pin.counts] = [c.pin.counts, b.pin.counts]; },
+    (b,c) => { const t = c.pin.counts; [t[0], t[3]] = [t[3], t[0]]; },
+    (b,c) => { c.pin.counts[3].sampleId = 1; },
+    (b,c) => { c.pin.counts[3].windowId = c.pin.windows[0].windowId; },
+    b => { b.pin.counts[0].runId = 'stale'; },
+    b => { b.pin.counts[0].role = 'candidate'; },
+    b => { b.pin.counts[0].dpi = 144; },
+    b => { b.pin.counts[0].end++; },
+    b => { b.pin.counts[0].ticks = [b.pin.windows[0].end]; },
+    b => { b.pin.counts[1].origin = 'sqlite'; },
+    b => { b.pin.counts[1].calls = '1'; },
+    b => { delete b.pin.counts[1].ticks; },
+    b => { delete b.pin.windows; },
+    b => { delete b.pin.counts[2].outcome; },
+    (b,c) => {
+      c.pin.counts[8].settled = false;
+      c.report.rows[8].outcome = 'guide';
+      c.pin.receiptSha256 = digest(JSON.stringify(c.report));
+    },
+    (b,c) => { delete c.report.rows[8].outcome; c.pin.receiptSha256 = digest(JSON.stringify(c.report)); },
     (b,c) => { delete c.pin.counts; c.report.counts = b.pin.counts; c.pin.receiptSha256 = digest(JSON.stringify(c.report)); },
     b => { b.pin.counts[2].settled = false; },
     (b,c) => { c.pin.counts.pop(); },
@@ -44,8 +67,9 @@ test('only protected identities and independent settled call counts can corrobor
     b => { b.pin.setupSha256 = b.pin.hash; },
     (b,c) => { c.pin.source = b.pin.source; },
     (b,c) => { c.pin.runId = b.pin.runId; },
-    (b,c) => { c.pin.counts[4].calls = 2; },
-    (b,c) => { c.pin.counts[0].calls = 0; },
+    (b,c) => { c.pin.counts[4].calls = 2; c.pin.counts[4].ticks.push(402); },
+    (b,c) => { c.pin.counts[0].calls = 0; c.pin.counts[0].ticks = []; delete c.pin.counts[0].outcome; },
+    (b,c) => { c.pin.counts[8].outcome = 'guide'; delete b.pin.counts; },
     (b,c) => { c.report.rows[8].outcome = c.pin.counts[8].outcome = 'guide'; c.pin.receiptSha256 = digest(JSON.stringify(c.report)); },
   ]) assert.equal(run(mutate).status, 'failed');
 });
