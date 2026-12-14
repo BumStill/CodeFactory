@@ -11,7 +11,8 @@ const realGreeting = Boolean(process.env.CODEFACTORY_M326_REAL_APP);
 const webviewUserDataFolder = process.env.WEBVIEW2_USER_DATA_FOLDER;
 const evidenceDir = process.env.EVIDENCE_DIR ?? path.resolve(".codefactory-cache/m296-windows-real-app-gui");
 const scale = process.env.CODEFACTORY_ACCEPTANCE_SCALE ?? "1";
-const maxAttempts = Number(process.env.MAX_ATTEMPTS ?? "2");
+const menuRole = process.env.CF033_ROLE;
+const maxAttempts = menuRole ? 1 : Number(process.env.MAX_ATTEMPTS ?? "2");
 assert(application, "CODEFACTORY_ACCEPTANCE_APP is required");
 assert(webviewUserDataFolder, "WEBVIEW2_USER_DATA_FOLDER is required");
 await mkdir(evidenceDir, { recursive: true });
@@ -126,6 +127,8 @@ async function hoverElement(session, selector) {
 }
 
 async function runAcceptance() {
+  const menu = menuRole && await import('../tests/windows-menu-session.mjs');
+  const config = menu && await menu.preflight({ application, endpoint, webviewUserDataFolder, evidenceDir });
   const created = await command("POST", "/session", {
     capabilities: { alwaysMatch: { browserName: "wry", "tauri:options": { application, webviewOptions: { userDataFolder: webviewUserDataFolder } } } },
   });
@@ -133,6 +136,13 @@ async function runAcceptance() {
   if (!session) throw new DriverFailure(`tauri-driver returned no session id: ${JSON.stringify(created)}`);
   const results = [];
   try {
+    if (menu) {
+      return [await menu.runMenuSession(config, {
+        execute: (script, args) => execute(session, script, args),
+        command: (route, body) => command('POST', `/session/${session}${route}`, body),
+        screenshot: name => screenshot(session, name),
+      })];
+    }
     if (realGreeting && await execute(session, `return !!document.querySelector('main[aria-label="M296 Windows real app GUI"]')`)) {
       throw new AssertionFailure("M326 requires the production chat window, not the synthetic acceptance UI");
     }
