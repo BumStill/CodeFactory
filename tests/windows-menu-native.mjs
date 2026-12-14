@@ -2,7 +2,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
 // Never create a driver session or launch an app. Use the foreground PID of
@@ -35,15 +34,10 @@ export function classify(c, { actions, focused, draft, settled }) {
 
 // The runner owns the isolated project, active run and real delivery observer.
 // Each prepare must reset the fixture; never retry a chord after a timeout.
-export async function capture({ pid, role, prepare, observe, baseline }) {
+export async function capture({ pid, role, prepare, observe }) {
   const report = { role, ...probeWindow(pid), rows: [] };
   checkWindow(report.chrome, role);
-  if (role === 'candidate') {
-    checkReceipt(baseline, 'baseline');
-    assert.notEqual(report.hash, baseline.hash);
-    assert.equal(report.chrome.dpi, baseline.chrome.dpi);
-  } else assert.match(report.version, /^1\.199(?:\.\d+){0,2}$/);
-  // Validate both receipts before sending a chord. A snapshot-only probe has no rows.
+  if (role === 'baseline') assert.match(report.version, /^1\.199\.0(?:\.0)?$/);
   assert.equal(typeof prepare, 'function', 'missing isolated real-session setup');
   assert.equal(typeof observe, 'function', 'missing delivery observer');
   for (const c of cases) {
@@ -53,11 +47,11 @@ export async function capture({ pid, role, prepare, observe, baseline }) {
     assert.equal(state.hasProject, true);
     assert.equal(state.production, true);
     native(pid, c.key);
-    report.rows.push({ ...c, ...classify(c, await observe(c, state)) });
+    // Local effect cardinality is not an independent handler-call count.
+    const { outcome } = classify(c, await observe(c, state));
+    report.rows.push({ ...c, outcome });
   }
   assert.deepEqual(probeWindow(pid), { hash: report.hash, version: report.version, chrome: report.chrome });
-  checkReceipt(report, role);
-  if (role === 'candidate') compare(baseline, report);
   return report;
 }
 
@@ -96,16 +90,11 @@ export function compare(base, candidate) {
   assert.deepEqual(candidate.rows, base.rows, 'shortcut behavior changed since v1.199');
 }
 
-// No session creation: inspect one already running M326 HWND or compare two saved runs.
+// Snapshot only. The legacy in-memory fixture comparator above cannot judge captures.
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [mode, first, second] = process.argv.slice(2);
-  if (mode === 'compare') {
-    const load = async path => JSON.parse(await readFile(path, 'utf8'));
-    compare(await load(first), await load(second));
-    console.log('12 shortcut observations matched');
-  } else {
-    const window = probeWindow(first);
-    checkWindow(window.chrome, mode);
-    console.log(JSON.stringify({ role: mode, ...window }));
-  }
+  const [role, pid] = process.argv.slice(2);
+  assert.ok(['baseline', 'candidate'].includes(role));
+  const window = probeWindow(pid);
+  checkWindow(window.chrome, role);
+  console.log(JSON.stringify({ role, ...window }));
 }

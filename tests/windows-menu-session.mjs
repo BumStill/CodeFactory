@@ -6,7 +6,19 @@ import { readFile, writeFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
-import { capture, checkReceipt, probeWindow } from './windows-menu-native.mjs';
+import { capture, probeWindow } from './windows-menu-native.mjs';
+
+// No baseline path, evidence or control-plane credentials in the candidate sandbox.
+export function captureIdentity(env) {
+  const role = env.CF033_ROLE;
+  assert.ok(['baseline', 'candidate'].includes(role));
+  assert.ok(!Object.keys(env).some(k => /^CF033_BASELINE|^CF033_(?:MANIFEST|COUNTS)|^(?:GH_TOKEN|GITHUB_TOKEN|ACTIONS_ID_TOKEN_REQUEST_TOKEN|ACTIONS_RUNTIME_TOKEN)$/i.test(k)), 'unexpected protected input');
+  if (role === 'candidate') assert.ok(!Object.keys(env).some(k => /^CF033_V1199_/i.test(k)), 'baseline input in candidate');
+  const { CF033_RUN_ID: runId, CF033_BUILD_ID: buildId, CF033_SOURCE_SHA: source } = env;
+  for (const id of [runId, buildId]) assert.match(id, /^[a-zA-Z0-9_.-]{1,128}$/);
+  assert.match(source, /^[a-f0-9]{40}$/);
+  return { runId, buildId, source };
+}
 
 export const official = Object.freeze({
   name: 'CodeFactory_1.199.0_x64-setup.exe',
@@ -34,7 +46,7 @@ export async function preflight({ application, endpoint, webviewUserDataFolder, 
   const role = env.CF033_ROLE;
   assert.equal(process.platform, 'win32');
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
-  assert.ok(['baseline', 'candidate'].includes(role));
+  const identity = captureIdentity(env);
   assert.equal(application, env.CODEFACTORY_M326_REAL_APP);
   const exe = await realpath(application);
   const pinned = role === 'baseline' ? env.CF033_V1199_EXE : env.CF033_BUILD_EXE;
@@ -56,19 +68,11 @@ export async function preflight({ application, endpoint, webviewUserDataFolder, 
     assert.ok(relative && !relative.startsWith('..') && !path.isAbsolute(relative), 'not an isolated CF033 directory');
   }
   assert.equal(findPid(), 0, 'test executable already running');
-  let baseline;
-  if (role === 'candidate') {
-    baseline = JSON.parse(await readFile(env.CF033_BASELINE_JSON, 'utf8'));
-    checkReceipt(baseline, 'baseline');
-    validateIdentity(baseline, env.CF033_V1199_SHA256);
-    assert.deepEqual(baseline.installer, official);
-    assert.notEqual(hash, baseline.hash);
-  }
   assert.ok(env.CF033_MODEL && env.CF033_TEST_DB, 'missing isolated model or DB');
   const db = path.resolve(env.CF033_TEST_DB);
   const appData = await realpath(env.APPDATA);
   assert.ok(db.startsWith(appData + path.sep), 'DB must be inside isolated APPDATA');
-  return { role, hash, project, evidenceDir, baseline, db };
+  return { role, hash, project, evidenceDir, identity, db };
 }
 
 function findPid() {
@@ -152,16 +156,17 @@ export function outcome(c, s) {
   assert.ok(s.menu.length <= 1, 'duplicate menu event');
   const action = { N: 'session.new', L: 'session.focus-input', Enter: 'session.send' }[c.key];
   if (s.menu.length) assert.equal(s.menu[0], action);
+  const effects = s.durableOnly ? s.persisted : s.accepted;
   let actions;
   if (c.key === 'Enter') {
     assert.equal(s.cleared, true);
-    assert.equal(s.accepted.length, 1, 'missing or duplicate submission');
-    assert.ok(c.running ? ['guide', 'queue'].includes(s.accepted[0]) : s.accepted[0] === 'send');
+    assert.equal(effects.length, 1, 'missing or duplicate submission');
+    assert.ok(c.running ? ['guide', 'queue'].includes(effects[0]) : effects[0] === 'send');
     assert.ok(c.running ? s.users <= 1 : s.users === 1);
-    actions = s.accepted;
+    actions = effects;
   } else {
     assert.deepEqual(s.menu, [action]);
-    assert.deepEqual(s.accepted, []);
+    assert.deepEqual(effects, []);
     assert.equal(s.users, 0);
     if (c.key === 'L') assert.equal(s.focused, true);
     else assert.equal(s.draft, true);
@@ -184,13 +189,13 @@ async function until(label, fn, timeout = 15000) {
 // session per chord, created through the application's normal command, then
 // opened through the production sidebar after a refresh.
 export async function runMenuSession(config, { execute, command, screenshot }) {
-  const { role, project, evidenceDir, baseline, hash } = config;
+  const { role, project, evidenceDir, hash } = config;
   const modelId = process.env.CF033_MODEL;
   assert.ok(modelId, 'missing isolated test model');
   const pid = await until('test PID', findPid);
   const identity = probeWindow(pid);
   validateIdentity({ role, ...identity }, hash);
-  const name = `cf033-${role}-${identity.chrome.dpi}`;
+  const name = `cf033-${role}-${config.identity.runId}-${identity.chrome.dpi}`;
   const log = [];
   const ready = () => until('production sidebar', () => execute(`return !!window.__TAURI_INTERNALS__ &&
     !document.querySelector('main[aria-label="M296 Windows real app GUI"]') &&
@@ -250,19 +255,19 @@ export async function runMenuSession(config, { execute, command, screenshot }) {
     const read = async () => {
       const s = await execute(`return (${readEffects})()`);
       s.persisted = admissions(db, state, c.running);
-      if (state.durableOnly) s.accepted = s.persisted;
+      s.durableOnly = state.durableOnly;
       return s;
     };
     const first = await until('shortcut receipt', async () => {
       const s = await read();
-      return (s.failed || (c.key === 'Enter' ? s.accepted.length && s.cleared : s.menu.length && (c.key === 'N' ? s.draft : s.focused))) && s;
+      return (s.failed || (c.key === 'Enter' ? (s.durableOnly ? s.persisted : s.accepted).length && s.cleared : s.menu.length && (c.key === 'N' ? s.draft : s.focused))) && s;
     });
     if (c.running && !first.running) throw new Error('turn ended before observation');
     await sleep(1500);
     const sample = await read();
     log.push({ ...c, before: { running: state.running, inside: state.inside }, first, sample });
     await writeFile(path.join(evidenceDir, `${name}-observations.json`), JSON.stringify(log, null, 2));
-    assert.deepEqual(sample.accepted, sample.persisted, 'IPC and durable receipts disagree');
+    if (!sample.durableOnly) assert.deepEqual(sample.accepted, sample.persisted, 'IPC and durable receipts disagree');
     const result = outcome(c, sample);
     await screenshot(`${name}-${log.length}-${c.key}`);
     // Disarm before normal queue drain/recovery. Never operate on another session.
@@ -270,13 +275,11 @@ export async function runMenuSession(config, { execute, command, screenshot }) {
     await until('fixture turn settled', async () => !(await ipc('is_chat_running', { sessionId: state.id })), 120000);
     return result;
   };
-  const report = await capture({ pid, role, prepare, observe, baseline }).finally(() => db.close());
+  const report = await capture({ pid, role, prepare, observe }).finally(() => db.close());
   validateIdentity(report, hash);
-  report.installer = role === 'baseline' ? official : undefined;
-  report.observations = log;
-  await writeFile(path.join(evidenceDir, `${name}.md`), render(report, baseline));
-  await writeFile(path.join(evidenceDir, `${name}.json`), JSON.stringify(report, null, 2));
-  return { case: 'cf033-windows-native-menu', status: 'pass', ...report };
+  Object.assign(report, config.identity, { status: 'collected', countStatus: 'inconclusive-count', observations: log });
+  await writeFile(path.join(evidenceDir, `${name}.json`), JSON.stringify(report, null, 2), { flag: 'wx' });
+  return { case: 'cf033-windows-native-menu', ...report };
 }
 
 export function render(report, baseline) {

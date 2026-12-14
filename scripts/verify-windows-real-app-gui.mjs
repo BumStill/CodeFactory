@@ -349,7 +349,7 @@ let lastError;
 for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
   try {
     const results = await runAcceptance();
-    const receipt = { status: "pass", scale, attempt, results };
+    const receipt = { status: menuRole ? "collected" : "pass", scale, attempt, results };
     await writeFile(path.join(evidenceDir, `receipt-scale-${scale.replace(".", "_")}.json`), JSON.stringify(receipt, null, 2));
     console.log(JSON.stringify(receipt));
     process.exit(0);
