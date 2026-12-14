@@ -20,7 +20,11 @@ pub struct SessionListItem {
     /// Durable activity survives a WebView/App reload, unlike the frontend's
     /// per-session streaming bucket.
     is_running: bool,
+    #[sqlx(skip)]
+    sidebar_receipt: Option<sidebar::Receipt>,
 }
+
+mod sidebar;
 
 /// M130: structured session switch, never inferred from message text.
 #[tauri::command]
@@ -382,6 +386,7 @@ pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionList
             session.is_running = true;
         }
     }
+    sidebar::attach(&pool, &mut sessions).await?;
     Ok(sessions)
 }
 

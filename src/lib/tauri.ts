@@ -214,8 +214,14 @@ export interface Session {
   delivery_authorized?: boolean;
   /** Per-session reasoning effort override; null/undefined → global default. */
   reasoning_effort?: ReasoningEffort | null;
-  /** SQLite-authoritative activity used to restore sidebar state after reload. */
+  /** Legacy activity flag for dispatch; insufficient evidence for a sidebar spinner. */
   is_running?: boolean;
+  /** Read-only presentation of current turn evidence, never used for admission. */
+  sidebar_receipt?: {
+    root_turn_id: string;
+    state: "running" | "waiting_user" | "interrupted";
+    expires_at: number;
+  } | null;
 }
 
 export interface Message {
