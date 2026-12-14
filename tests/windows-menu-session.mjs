@@ -7,6 +7,7 @@ import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { DatabaseSync } from 'node:sqlite';
 import { capture, probeWindow } from './windows-menu-native.mjs';
+import { controlledTurn, verifySettled } from './windows-menu-flow.mjs';
 
 // No baseline path, evidence or control-plane credentials in the candidate sandbox.
 export function captureIdentity(env) {
@@ -45,6 +46,7 @@ export async function preflight({ application, endpoint, webviewUserDataFolder, 
   const env = process.env;
   const role = env.CF033_ROLE;
   assert.equal(process.platform, 'win32');
+  assert.ok(process.connected && process.send, 'blocked-capability: CF033 requires a dedicated controller channel');
   assert.match(endpoint, /^http:\/\/127\.0\.0\.1:\d+$/);
   const identity = captureIdentity(env);
   assert.equal(application, env.CODEFACTORY_M326_REAL_APP);
@@ -132,6 +134,13 @@ export async function readEffects() {
     menu: sample.menu, pending: sample.pending, failed: sample.failed, accepted: sample.accepted };
 }
 
+// Fresh profiles create this table lazily through normal steering. Never
+// initialize it from the verifier or treat an absent table as an admission.
+export function warmupRow(db, { id, text }) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_steer_messages'").get()) return null;
+  return db.prepare('SELECT id FROM pending_steer_messages WHERE session_id=? AND content=?').get(id, text) ?? null;
+}
+
 // One read transaction per poll. No migrations, writes, or user message export.
 export function admissions(db, { id, text }, running) {
   const rows = db.prepare(`SELECT 'send' AS route, 'sent' AS status FROM messages
@@ -214,7 +223,23 @@ export async function runMenuSession(config, { execute, command, screenshot }) {
   assert.deepEqual(await ipc('list_sessions'), [], 'non-empty application profile');
   assert.equal(await realpath(config.db), config.db, 'unexpected database redirection');
   const db = new DatabaseSync(config.db, { readOnly: true });
-  const prepare = async c => {
+  const turn = controlledTurn({ role, runId: config.identity.runId });
+  const running = id => ipc('is_chat_running', { sessionId: id });
+  const delivery = ({ id, text }) => db.prepare(`SELECT id,status FROM pending_steer_messages WHERE session_id=? AND content=?
+    UNION ALL SELECT id,status FROM queued_dispatch_messages WHERE session_id=? AND content=?`).get(id, text, id, text);
+  const settle = async (state, initial) => {
+    await turn.release();
+    await until('original session and delivery settled', async () => {
+      const row = delivery(state);
+      assert.equal(row?.id, initial?.id, 'delivery identity changed');
+      if (row && row.status !== 'delivered') {
+        assert.ok(['pending','queued','delivering'].includes(row.status), 'delivery failed');
+        return false;
+      }
+      return (await running(state.id)) === false;
+    }, 120000);
+  };
+  const openSession = async () => {
     const session = await ipc('create_session', { cwd: project, title: 'CF033', modelId });
     assert.match(session.id, /^[a-f0-9-]{36}$/i);
     assert.equal(session.cwd, project);
@@ -226,15 +251,36 @@ export async function runMenuSession(config, { execute, command, screenshot }) {
     await until('active session', () => execute(`return document.querySelector(arguments[0])?.ariaCurrent === 'page' &&
       document.querySelector('textarea')?.value === ''`, [selector]));
     assert.equal(await execute(`return (${installObserver})()`), true);
-    const text = `CF033-${randomUUID()} reply OK only. No tools.`;
-    if (c.running) {
-      await type('CF033 running fixture. No tools. Write the integers 1 to 800 in words.');
-      await click('button[aria-label="发送"]');
-      await until('active backend turn', async () => await ipc('is_chat_running', { sessionId: session.id }) &&
-        await execute(`return !!document.querySelector('button[aria-label="停止后续生成"]')`));
-    }
     assert.equal(db.prepare('SELECT cwd FROM sessions WHERE id=?').get(session.id)?.cwd, project, 'wrong database');
-    admissions(db, { id: session.id, text }, c.running);
+    return { id: session.id, selector, text: `CF033-${randomUUID()} reply OK only. No tools.` };
+  };
+  const hold = async (state, sampleId) => {
+    await turn.hold(sampleId, async marker => {
+      await type(`${marker} No tools. Reply OK.`);
+      await click('button[aria-label="发送"]');
+    });
+    await until('active backend turn', async () => await running(state.id) &&
+      await execute(`return !!document.querySelector('button[aria-label="停止后续生成"]')`));
+  };
+  const warmup = async () => {
+    const state = await openSession();
+    await hold(state, 'warmup');
+    // Ordinary WebDriver Enter on the real composer, not a scored Ctrl chord.
+    await type(state.text + '\uE007');
+    const row = await until('blocked-schema: normal steering admission', async () => {
+      assert.equal(await running(state.id), true, 'warmup stream ended early');
+      return warmupRow(db, state);
+    });
+    await ipc('list_queued_dispatch_messages', { sessionId: state.id });
+    assert.deepEqual(admissions(db, state, true), ['guide']);
+    await settle(state, row);
+    assert.deepEqual(admissions(db, state, true), ['guide']);
+  };
+  const prepare = async c => {
+    const session = await openSession();
+    const { text, selector } = session;
+    if (c.running) await hold(session, log.length + 1);
+    assert.deepEqual(admissions(db, session, c.running), []);
     await type(text);
     // Focusing a non-editable button must not activate it. Do not fake keydown.
     if (!c.inside) await execute(`document.querySelector('button[aria-label="新建会话"]').focus()`);
@@ -247,8 +293,7 @@ export async function runMenuSession(config, { execute, command, screenshot }) {
       return { inside: document.activeElement === box, production: !!window.__cf033, durableOnly: window.__cf033.durableOnly,
         hasProject: !!document.querySelector(selector) }`,
     [session.id, text, selector]);
-    state.hasProject = state.hasProject && session.cwd === project;
-    state.running = await ipc('is_chat_running', { sessionId: session.id });
+    state.running = await running(session.id);
     return { ...state, id: session.id, text };
   };
   const observe = async (c, state) => {
@@ -263,19 +308,29 @@ export async function runMenuSession(config, { execute, command, screenshot }) {
       return (s.failed || (c.key === 'Enter' ? (s.durableOnly ? s.persisted : s.accepted).length && s.cleared : s.menu.length && (c.key === 'N' ? s.draft : s.focused))) && s;
     });
     if (c.running && !first.running) throw new Error('turn ended before observation');
-    await sleep(1500);
     const sample = await read();
-    log.push({ ...c, before: { running: state.running, inside: state.inside }, first, sample });
-    await writeFile(path.join(evidenceDir, `${name}-observations.json`), JSON.stringify(log, null, 2));
+    if (c.running) assert.equal(sample.running, true, 'lost controlled stream');
     if (!sample.durableOnly) assert.deepEqual(sample.accepted, sample.persisted, 'IPC and durable receipts disagree');
     const result = outcome(c, sample);
+    const initial = delivery(state);
+    await settle(state, initial);
+    const after = await read();
+    const final = delivery(state);
+    log.push({ ...c, before: { running: state.running, inside: state.inside }, first, sample, after, deliveryStatus: final?.status });
+    await writeFile(path.join(evidenceDir, `${name}-observations.json`), JSON.stringify(log, null, 2));
+    assert.equal(final?.id, initial?.id, 'delivery changed after settlement');
+    verifySettled(sample, after, final?.status);
     await screenshot(`${name}-${log.length}-${c.key}`);
-    // Disarm before normal queue drain/recovery. Never operate on another session.
     await execute('window.__cf033.sample = null');
-    await until('fixture turn settled', async () => !(await ipc('is_chat_running', { sessionId: state.id })), 120000);
     return result;
   };
-  const report = await capture({ pid, role, prepare, observe }).finally(() => db.close());
+  let report;
+  try {
+    await warmup();
+    report = await capture({ pid, role, prepare, observe });
+  } finally {
+    try { await turn.release(); } finally { db.close(); }
+  }
   validateIdentity(report, hash);
   Object.assign(report, config.identity, { status: 'collected', countStatus: 'inconclusive-count', observations: log });
   await writeFile(path.join(evidenceDir, `${name}.json`), JSON.stringify(report, null, 2), { flag: 'wx' });
