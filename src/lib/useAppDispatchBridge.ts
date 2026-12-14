@@ -6,6 +6,7 @@ import { useDesktopDispatchBridge } from "./useDesktopDispatchBridge";
 import { getUsageWindows, setUsageWindow, setSessionUsageWindowOverride } from "./modelUsageWindows";
 import { getQuota, setQuotaCap } from "./subscriptionQuota";
 import { dispatchSend, dispatchSetModel, dispatchSetPermission, dispatchStatus, dispatchStop } from "./dispatchActions";
+import type { DurableDispatchReceipt } from "./dispatchActions";
 import type { DispatchApproval } from "./desktopDispatch";
 
 /** M83: app-owned receiver; no composer ref or page lifetime dependency. */
@@ -23,10 +24,22 @@ export function useAppDispatchBridge(showWorkspace: () => void): void {
       let session: Session;
       let rootTurnId: string | undefined;
       if (clientRequestId) {
-        [session, rootTurnId] = await invoke<[Session, string]>("materialize_dispatch_session", {
+        let reused: boolean;
+        [session, rootTurnId, reused] = await invoke<[Session, string, boolean]>("materialize_dispatch_session", {
           clientRequestId, cwd: project, modelId: subscriptionOnly ? "" : (selected?.model ?? store.activeModel), firstMessage: message,
           ...(subscriptionOnly ? { subscriptionOnly: true } : {}),
         });
+        if (reused) {
+          const receipt = await invoke<DurableDispatchReceipt | null>("dispatch_delivery_receipt", {
+            sessionId: session.id, rootTurnId, message,
+          });
+          if (!receipt?.turn_exists || receipt.session_id !== session.id ||
+              receipt.root_turn_id !== rootTurnId || receipt.status !== "started") {
+            throw new Error("DRAFT_MATERIALIZATION_RECEIPT_UNCONFIRMED");
+          }
+          return { session_id: session.id, model: session.model_id, status: receipt.status,
+            next_at: receipt.next_at, delivery: { status: "delivered", into: "new_turn" } };
+        }
         await store.loadSessions();
         await store.selectSession(session.id);
       } else {

@@ -37,6 +37,20 @@ it("passes the subscription flag and stable key to native materialization withou
   expect(m.store.activeModel).toBe("paid-global-default");
 });
 
+it.each([true, false])("checks an existing keyed root without sending again (confirmed=%s)", async (confirmed) => {
+  m.invoke.mockResolvedValueOnce([{ id: "pinned", model_id: "fixture" }, "original", true]);
+  m.invoke.mockResolvedValueOnce(confirmed ? {
+    session_id: "pinned", root_turn_id: "original", turn_exists: true, status: "started", next_at: null,
+  } : null);
+  const response = await dispatch(request);
+  expect(m.send).not.toHaveBeenCalled();
+  expect(m.invoke).toHaveBeenLastCalledWith("dispatch_delivery_receipt", {
+    sessionId: "pinned", rootTurnId: "original", message: "fixture",
+  });
+  expect(response.ok).toBe(confirmed);
+  expect(m.setModel).not.toHaveBeenCalled();
+});
+
 it("does not fall back to ordinary session creation when subscription materialization fails", async () => {
   m.invoke.mockRejectedValueOnce(new Error("subscription unavailable"));
   expect(await dispatch(request)).toMatchObject({ ok: false });

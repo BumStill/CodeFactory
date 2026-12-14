@@ -393,6 +393,20 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
     }) {
         return Ok(state);
     }
+    // Legacy dispatch route refusals are deterministic, not transient model
+    // failures. Never replay them or let an unanswered user row reopen them.
+    if super::dispatch_subscription_policy::is_pinned(session_id)
+        && ["CF-DOT-001: invalid subscription route", "CF-DOT-001: route changed",
+            "CF-DOT-001: durable provider ownership required"]
+            .iter().any(|marker| error_text.ends_with(marker))
+    {
+        let state = ThinState {
+            failure_signature: Some("route_rejected".into()),
+            ..ThinState::ended(&first_line(error_text), "本会话路由失败记录")
+        };
+        persist_model_failure(db, session_id, root_turn_id, &state).await?;
+        return Ok(state);
+    }
     if let Some(unavailable) = super::failover::ModelUnavailable::parse(error_text).filter(|wait| wait.notice.starts_with("m329:")) {
         let at = now();
         let notice = super::failover::plain_model_wait(&unavailable.notice);
@@ -515,8 +529,22 @@ async fn persist_model_failure(db: &SqlitePool, session: &str, root: &str, state
     // that intentionally unanswered input as an active executor.
     let detail = state.reason.as_deref().unwrap_or("当前没有可用模型");
     let mut tx = crate::storage::db::begin_write(db).await?;
-    let changed = sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,outcome_location,updated_at) VALUES (?,'ended',?,?,?) ON CONFLICT(session_id) DO UPDATE SET state='ended',reason=excluded.reason,outcome_location=excluded.outcome_location,updated_at=excluded.updated_at,question=NULL,waiting_for=NULL,wake_source=NULL WHERE thin_session_state.reason IS NULL OR thin_session_state.reason NOT LIKE 'cancelled%'")
-        .bind(session).bind(detail).bind(&state.outcome_location).bind(state.updated_at).execute(&mut *tx).await?.rows_affected();
+    if state.failure_signature.as_deref() == Some("route_rejected") {
+        let current: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chat_turn_state t
+             JOIN chat_run_controls c ON c.session_id=t.session_id AND c.root_turn_id=t.root_turn_id
+                AND c.objective_id=t.objective_id AND c.status='active'
+             JOIN objectives o ON o.id=c.objective_id AND o.revision=c.objective_revision
+                AND o.session_id=c.session_id AND o.status='active'
+             WHERE t.session_id=? AND t.root_turn_id=? AND t.completed_at IS NULL
+               AND COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)=t.root_turn_id
+               AND NOT EXISTS (SELECT 1 FROM chat_turn_state newer
+                    WHERE newer.session_id=t.session_id AND newer.rowid>t.rowid)",
+        ).bind(session).bind(root).fetch_one(&mut *tx).await?;
+        if current != 1 { return Err(sqlx::Error::RowNotFound); }
+    }
+    let changed = sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,outcome_location,updated_at,failure_signature) VALUES (?,'ended',?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET state='ended',reason=excluded.reason,outcome_location=excluded.outcome_location,updated_at=excluded.updated_at,failure_signature=excluded.failure_signature,question=NULL,waiting_for=NULL,wake_source=NULL WHERE thin_session_state.reason IS NULL OR thin_session_state.reason NOT LIKE 'cancelled%'")
+        .bind(session).bind(detail).bind(&state.outcome_location).bind(state.updated_at).bind(&state.failure_signature).execute(&mut *tx).await?.rows_affected();
     if changed > 0 {
         sqlx::query("INSERT OR IGNORE INTO messages(id,session_id,role,content,created_at) SELECT ?,?,'assistant',?,? WHERE EXISTS (SELECT 1 FROM messages WHERE id=? AND session_id=? AND role='user')")
             .bind(format!("{root}:model-unavailable")).bind(session).bind(detail).bind(state.updated_at).bind(root).bind(session).execute(&mut *tx).await?;

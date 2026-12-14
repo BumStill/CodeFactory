@@ -293,6 +293,35 @@ describe("CF-HDE-R0 · 带 session_id 的操作只作用于该会话", () => {
 });
 
 describe("CF-HDE-R7 · 送达如实回报", () => {
+  it.each(["later-root", "denied", "finished"])("dispatch runtime receipt: %s", async (kind) => {
+    seed({});
+    const send = useChatStore.getState().sendMessage;
+    const root = crypto.randomUUID();
+    useChatStore.setState({ sendMessage: async (content) => {
+      const original = assistantMessage("original-answer", root, kind === "finished" ? "verified" : "denied", {
+        startupAcknowledged: true, turnSettledAt: Date.now(),
+        turnActivity: { objectiveStatus: kind === "finished" ? "completed" : "failed" } as never,
+      });
+      useChatStore.setState((state) => ({ runtime: { ...state.runtime, A: {
+        ...state.runtime.A, streaming: false, messages: [
+          { ...userMessage(root, content), createdAt: Date.now() }, original,
+          ...(kind === "later-root" ? [userMessage("other", "later"),
+            assistantMessage("other-answer", "other", "ok", { startupAcknowledged: true })] : []),
+        ],
+      } } }));
+    } });
+    try {
+      const result = dispatchSend({ sessionId: "A", message: "fixture", mode: "steer", rootTurnId: root });
+      if (kind === "finished") {
+        expect((await result).delivery).toEqual({ status: "delivered", into: "new_turn" });
+      } else {
+        await expect(result).rejects.toMatchObject({ code: "delivery_failed" });
+      }
+    } finally {
+      useChatStore.setState({ sendMessage: send });
+    }
+  });
+
   it("M173 optimistic bubbles without backend acknowledgement never claim delivered", async () => {
     seed({});
     const send = useChatStore.getState().sendMessage;

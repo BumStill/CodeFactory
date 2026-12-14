@@ -1284,10 +1284,18 @@ impl DesktopModelTransport {
         let finalization_response = tool_defs.is_empty();
         let reasoning_effort = normalize_chatgpt_reasoning_effort(reasoning_effort);
 
-        let (mut access_token, mut account_id) = crate::codex_auth::valid_access_token().await?;
+        #[cfg(test)]
+        let fixture = LOCAL_RESPONSES.try_with(Clone::clone).ok();
+        #[cfg(not(test))]
+        let fixture: Option<String> = None;
+        let (mut access_token, mut account_id) = if fixture.is_some() {
+            (String::from("fixture"), None)
+        } else {
+            crate::codex_auth::valid_access_token().await?
+        };
         // The ChatGPT backend URL is fixed — use the canonical constant rather
         // than the endpoint's base_url so the request always lands correctly.
-        let url = format!("{}/responses", crate::codex_auth::CHATGPT_BASE_URL);
+        let url = format!("{}/responses", fixture.as_deref().unwrap_or(crate::codex_auth::CHATGPT_BASE_URL));
 
         let (instructions, input) = build_openai_responses_input(messages);
 
@@ -2408,9 +2416,8 @@ impl ModelTransport for RoutedDesktopModelTransport {
             let provider_attempt = self
                 .prepare_provider_attempt(&route, messages, tools, opts)
                 .await?;
-            if pinned && provider_attempt.is_none() {
-                return Err(TransportError::Fatal("CF-DOT-001: durable provider ownership required".into()));
-            }
+            // Thin and durable sessions share prepare_provider_attempt's ownership
+            // contract. An explicit legacy route constraint is not an owner type.
             let transport = match self
                 .transport_for(
                     &route,
@@ -2773,7 +2780,10 @@ fn parse_data_url(url: &str) -> Option<(String, String)> {
 }
 
 #[cfg(test)]
-mod tests {
+tokio::task_local! { static LOCAL_RESPONSES: String; }
+
+#[cfg(test)]
+pub(crate) mod tests {
     //! `DesktopModelTransport` owns no `AppHandle`, so it constructs from bare
     //! handles in a test (#166-safe). We prove the `ModelTransport` trait is
     //! satisfied and object-safe (`Arc<dyn ModelTransport>`); `complete` itself
@@ -4728,6 +4738,35 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
             "the continued turn's tool call must leave a real side effect on disk"
         );
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    pub(crate) async fn fixture_dispatch_round(pool: SqlitePool, session: &str, root: &str, reject: bool) -> std::result::Result<String, String> {
+        const SSE: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"verified-local-answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+        let (url, hits) = serve_responses(vec![("200 OK", "text/event-stream", SSE); 2]);
+        let mut route = openai_candidate(if reject { "invalid" } else { "chatgpt" }, "fixture", crate::codex_auth::CHATGPT_BASE_URL.into());
+        route.api_style = ApiStyle::Chatgpt;
+        route.legacy_inline_api_key = None;
+        let transport = RoutedDesktopModelTransport {
+            http: test_client(),
+            events: Arc::new(super::super::events::CollectingEventSink::new()),
+            session_id: session.into(),
+            route_state: ActiveRouteState::from_plan_with_health(
+                super::super::failover::RouteCandidatePlan::new(route),
+                super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120)),
+            ),
+            cancel: None,
+            turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
+            db: pool, root_turn_id: Some(root.into()), mutation_permit: None,
+            context_authorization: None, anonymous: false, durable_provider_required: true,
+        };
+        let response = LOCAL_RESPONSES.scope(url, transport.complete(&[], &[], &RoundOptions::default())).await;
+        assert_eq!(hits.load(Ordering::SeqCst), usize::from(!reject), "{response:?}");
+        response.map(|reply| {
+            assert!(reply.tool_calls.is_empty());
+            assert!(reply.effective_route.unwrap().is_chatgpt);
+            reply.text
+        }).map_err(|error| error.to_string())
     }
 
     #[tokio::test]

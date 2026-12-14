@@ -2122,6 +2122,31 @@ async fn apply_chat_objective_outcome(
             )
             .await
             .map_err(|error| AppError::Other(error.to_string()))?;
+            // A fast turn can already be settled by the time dispatch polls.
+            // Only the loop's successful, persisted final answer is its receipt.
+            if thin.state == crate::agent::thin_state::SessionState::Ended
+                && thin.failure_signature.is_none()
+                && outcome.stop_reason == codefactory_agent_loop::run::StopReason::Finished
+                && current.revision == expected_revision
+            {
+                if let Some(answer) = outcome.final_message_id.as_deref() {
+                    sqlx::query(
+                        "UPDATE chat_turn_state SET visible_final_message_id=?
+                         WHERE session_id=? AND root_turn_id=? AND objective_id=?
+                           AND completed_at IS NOT NULL AND status='finalizing'
+                           AND visible_final_message_id IS NULL
+                           AND EXISTS (SELECT 1 FROM messages WHERE id=? AND session_id=?
+                               AND role='assistant' AND length(trim(content))>0)
+                           AND EXISTS (SELECT 1 FROM chat_run_controls c JOIN objectives o
+                               ON o.id=c.objective_id AND o.revision=c.objective_revision
+                               WHERE c.session_id=? AND c.root_turn_id=? AND c.objective_id=?
+                               AND c.objective_revision=? AND c.status='active'
+                               AND COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)=c.root_turn_id)",
+                    ).bind(answer).bind(session).bind(root_turn_id).bind(objective_id)
+                        .bind(answer).bind(session).bind(session).bind(root_turn_id)
+                        .bind(objective_id).bind(expected_revision).execute(db).await?;
+                }
+            }
             crate::agent::thin_state::close_objective(db, objective_id, &thin)
                 .await.map_err(|error| AppError::Other(error.to_string()))?;
             return Ok(current);
@@ -5441,6 +5466,85 @@ fn select_chat_mode(
 mod tests {
     use super::*;
     use crate::agent::failover::{ActiveRouteState, EndpointHealthRegistry};
+
+    async fn dispatch_rounds(legacy: bool, reject: bool) {
+        use crate::agent::{thin_state, model_transport::tests::fixture_dispatch_round};
+        use crate::commands::session::{dispatch_identity, materialize_session_and_first_message};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::storage::db::connect(&format!("sqlite://{}?mode=rwc", dir.path().join("rounds.db").display())).await.unwrap();
+        let (id, first) = dispatch_identity("first-request");
+        let session = if legacy { format!("{}{id}", crate::agent::dispatch_subscription_policy::SESSION_PREFIX) } else { id };
+        let cwd = dir.path().to_str().unwrap();
+        for text in ["test", "test", "conflict"] {
+            let result = materialize_session_and_first_message(&pool, &session, "project", cwd, "chatgpt", "fixture", "fixed", &first, text, 1).await;
+            assert_eq!(result.is_ok(), text == "test");
+        }
+        for (root, text) in [(first.as_str(), "test"), ("next-root", "continue")] {
+            let control = crate::ChatRunControl::pending();
+            let turn = admit_persisted_chat_turn_with_origin(&pool, &control, &session, Some(root), text, crate::agent::objective::TurnOrigin::User).await.unwrap();
+            assert_eq!(turn.root_turn_id, root);
+            let receipt = crate::agent::dispatch::load_delivery_receipt;
+            assert!(receipt(&pool, &session, root, text).await.unwrap().is_some());
+            let result = fixture_dispatch_round(pool.clone(), &session, root, reject).await;
+            if reject {
+                let reason = result.unwrap_err();
+                assert!(reason.contains("invalid subscription route"));
+                let failure = thin_state::settle_error(&pool, &session, root, &reason).await.unwrap();
+                assert!(receipt(&pool, &session, root, text).await.unwrap().is_none());
+                thin_state::close_objective(&pool, &turn.objective.id, &failure).await.unwrap();
+            } else {
+                let reply = result.unwrap();
+                assert_eq!(reply, "verified-local-answer");
+                sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES (?,?,'assistant',?,?)")
+                    .bind(format!("answer-{root}")).bind(&session).bind(&reply).bind(Utc::now().timestamp_millis()).execute(&pool).await.unwrap();
+                let outcome = codefactory_agent_loop::run::RunOutcome {
+                    final_message_id: Some(format!("answer-{root}")), final_text: reply,
+                    completion_evidence: Default::default(), input_tokens: 0, output_tokens: 0,
+                    stop_reason: codefactory_agent_loop::run::StopReason::Finished,
+                };
+                apply_chat_objective_outcome(&pool, &turn.objective.id, turn.objective.revision, root, &outcome, None).await.unwrap();
+            }
+            settle_chat_run_control(&pool, &control.run_instance_id).await.unwrap();
+            assert_eq!(receipt(&pool, &session, root, text).await.unwrap().is_some(), !reject);
+            assert_eq!(receipt(&pool, &session, &first, "test").await.unwrap().is_some(), !reject);
+            assert!(receipt(&pool, &session, root, "wrong").await.unwrap().is_none());
+            let state = thin_state::load(&pool, &session).await.unwrap().unwrap();
+            assert_eq!(state.state.as_str(), "ended");
+            assert_eq!(state.failure_signature.is_some(), reject);
+            let active: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_run_controls WHERE session_id=? AND status='active'").bind(&session).fetch_one(&pool).await.unwrap();
+            assert_eq!(active, 0);
+            if reject { break; }
+        }
+    }
+
+    #[tokio::test]
+    async fn subscription_dispatch_manual_and_followup() { dispatch_rounds(false, false).await; }
+
+    #[tokio::test]
+    async fn subscription_dispatch_legacy_and_followup() { dispatch_rounds(true, false).await; }
+
+    #[tokio::test]
+    async fn subscription_dispatch_invalid_route_settles() { dispatch_rounds(true, true).await; }
+
+    #[tokio::test]
+    async fn subscription_dispatch_denial_is_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::storage::db::connect(&format!("sqlite://{}?mode=rwc", dir.path().join("dispatch.db").display())).await.unwrap();
+        let session = format!("{}{}", crate::agent::dispatch_subscription_policy::SESSION_PREFIX, uuid::Uuid::new_v4());
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES (?,'synthetic',?,'fixture','chatgpt','fixed',1,1,'thin')")
+            .bind(&session).bind(dir.path().to_string_lossy().as_ref()).execute(&pool).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let turn = admit_persisted_chat_turn_with_origin(&pool, &control, &session, Some("denied-root"), "test", crate::agent::objective::TurnOrigin::User).await.unwrap();
+        let failure = crate::agent::thin_state::settle_error(&pool, &session, &turn.root_turn_id, "CF-DOT-001: durable provider ownership required").await.unwrap();
+        crate::agent::thin_state::close_objective(&pool, &turn.objective.id, &failure).await.unwrap();
+        settle_chat_run_control(&pool, &control.run_instance_id).await.unwrap();
+        let saved = crate::agent::thin_state::load(&pool, &session).await.unwrap().unwrap();
+        assert_eq!(saved.state.as_str(), "ended");
+        assert!(saved.failure_signature.is_some());
+        assert!(saved.wake_source.is_none());
+        let open: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_turn_state WHERE session_id=? AND completed_at IS NULL").bind(&session).fetch_one(&pool).await.unwrap();
+        assert_eq!(open, 0);
+    }
 
     #[tokio::test]
     async fn m304b_real_background_task_uses_millisecond_deadline_and_expires() {

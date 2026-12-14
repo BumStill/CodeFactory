@@ -111,7 +111,16 @@ fn resolve_new_session_model(
     settings.resolve_model_for_endpoint(&settings.default_endpoint, requested_model)
 }
 
-async fn materialize_session_and_first_message(
+#[cfg(test)]
+pub(super) async fn materialize_session_and_first_message(
+    pool: &sqlx::SqlitePool, draft_id: &str, mode: &str, cwd: &str, endpoint_id: &str,
+    model_id: &str, model_policy: &str, first_message_id: &str, first_message: &str, now: i64,
+) -> Result<Session, AppError> {
+    materialize_with_reuse(pool, draft_id, mode, cwd, endpoint_id, model_id, model_policy,
+        first_message_id, first_message, now).await.map(|(session, _)| session)
+}
+
+async fn materialize_with_reuse(
     pool: &sqlx::SqlitePool,
     draft_id: &str,
     mode: &str,
@@ -122,7 +131,7 @@ async fn materialize_session_and_first_message(
     first_message_id: &str,
     first_message: &str,
     now: i64,
-) -> Result<Session, AppError> {
+) -> Result<(Session, bool), AppError> {
     if let Some(existing) = sqlx::query_as::<_, Session>("SELECT * FROM sessions WHERE id = ?")
         .bind(draft_id)
         .fetch_optional(pool)
@@ -142,7 +151,7 @@ async fn materialize_session_and_first_message(
                 first_message.to_string(),
             ))
         {
-            return Ok(existing);
+            return Ok((existing, true));
         }
         return Err(AppError::Other(
             "DRAFT_MATERIALIZATION_IDENTITY_MISMATCH: existing session does not contain the exact first user message"
@@ -184,7 +193,7 @@ async fn materialize_session_and_first_message(
         .bind(draft_id)
         .fetch_one(pool)
         .await?;
-    Ok(session)
+    Ok((session, false))
 }
 
 #[cfg(test)]
@@ -216,7 +225,7 @@ async fn m312_structured_dispatch_authorization_clears_previous_revocation() {
     assert!(!ceiling.starts_with("revoked:"));
 }
 
-fn dispatch_identity(client_request_id: &str) -> (String, String) {
+pub(super) fn dispatch_identity(client_request_id: &str) -> (String, String) {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("codefactory-dispatch:{client_request_id}").as_bytes());
     let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -237,7 +246,7 @@ pub async fn materialize_dispatch_session(
     first_message: String,
     subscription_only: Option<bool>,
     state: State<'_, AppState>,
-) -> Result<(Session, String), AppError> {
+) -> Result<(Session, String, bool), AppError> {
     if client_request_id.trim().is_empty() || first_message.trim().is_empty() {
         return Err(AppError::Other("client_request_id and first message must not be empty".into()));
     }
@@ -257,14 +266,14 @@ pub async fn materialize_dispatch_session(
         drop(settings);
         let pool = state.db.read().await;
         let id = format!("{}{draft_id}", crate::agent::dispatch_subscription_policy::SESSION_PREFIX);
-        let session = materialize_session_and_first_message(&pool, &id, "project", &cwd, "chatgpt", &model, "fixed", &first_message_id, &first_message, Utc::now().timestamp_millis()).await?;
+        let (session, reused) = materialize_with_reuse(&pool, &id, "project", &cwd, "chatgpt", &model, "fixed", &first_message_id, &first_message, Utc::now().timestamp_millis()).await?;
         if session.cwd != cwd || session.endpoint_id.as_deref() != Some("chatgpt") || session.model_policy != "fixed" {
             return Err(AppError::Other("CF-DOT-001: existing request does not match the pinned session".into()));
         }
-        return Ok((session, first_message_id));
+        return Ok((session, first_message_id, reused));
     }
-    let session = materialize_draft_session(draft_id, cwd, model_id, first_message_id.clone(), first_message, state).await?;
-    Ok((session, first_message_id))
+    let (session, reused) = materialize_draft_with_reuse(draft_id, cwd, model_id, first_message_id.clone(), first_message, state).await?;
+    Ok((session, first_message_id, reused))
 }
 
 /// Turn a frontend draft into a real session on its first message.
@@ -283,6 +292,14 @@ pub async fn materialize_draft_session(
     first_message: String,
     state: State<'_, AppState>,
 ) -> Result<Session, AppError> {
+    materialize_draft_with_reuse(draft_id, cwd, model_id, first_message_id, first_message, state)
+        .await.map(|(session, _)| session)
+}
+
+async fn materialize_draft_with_reuse(
+    draft_id: String, cwd: Option<String>, model_id: String, first_message_id: String,
+    first_message: String, state: State<'_, AppState>,
+) -> Result<(Session, bool), AppError> {
     if crate::agent::dispatch_subscription_policy::is_pinned(&draft_id) {
         return Err(AppError::Other("Reserved dispatch session identity".into()));
     }
@@ -323,7 +340,7 @@ pub async fn materialize_draft_session(
     };
 
     let pool = state.db.read().await;
-    materialize_session_and_first_message(
+    materialize_with_reuse(
         &pool,
         &draft_id,
         kind,

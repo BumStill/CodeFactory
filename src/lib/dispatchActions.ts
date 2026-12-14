@@ -173,14 +173,14 @@ function classifyDelivery(input: {
   // 后端明确拒绝过这一轮：气泡还在，但带着失败证据。`presentChatInvocationError`
   // 是界面唯一的那份失败呈现，它要么写 `runtimeError`/`failureEvidence`，要么把
   // 内容写成 `Error: …`——哪一种是哪种都算"这一轮没起来"，不能报 ok。
-  const assistant = after.messages.find(
+  const replies = after.messages.filter(
     (message) => message.role === "assistant" && message.rootTurnId === user.id,
   );
-  if (!assistant?.startupAcknowledged) return null;
-  if (
-    assistant &&
-    (assistant.runtimeError || assistant.failureEvidence || /^\s*Error:/i.test(assistant.content))
-  ) {
+  if (!replies.some((reply) => reply.startupAcknowledged)) return null;
+  // A command acknowledgement can precede a rejection on another bubble of this root.
+  if (replies.some((reply) => reply.runtimeError || reply.failureEvidence ||
+    ["failed", "cancelled"].includes(reply.turnActivity?.objectiveStatus ?? "") ||
+    /^\s*Error:/i.test(reply.content))) {
     return null;
   }
   return { status: "delivered", into: "new_turn" };
