@@ -82,18 +82,25 @@ async function main() {
       for (const theme of themes) {
         const pmPage = await browser.newPage({viewport, colorScheme: theme});
         await gotoScenario(pmPage, baseUrl, {landmark:pmPage.getByRole("main",{name:"Sidebar expansion acceptance"}),label:"project PM sidebar"});
-        const entry=pmPage.getByRole("button",{name:"打开当前项目 PM Bot"});
-        const panel=pmPage.getByRole("region",{name:"当前项目 PM Bot"});
-        assert(await entry.count()===0 && await panel.count()===0,"unavailable PM runtime must expose no entry or panel");
+        const entry=pmPage.getByRole("button",{name:"项目数字人",exact:true});
+        const initial=await entry.boundingBox();
+        assert(initial && await entry.count()===1,"one local entry above the list");
+        await entry.click();
+        await pmPage.getByRole("alert").waitFor();
+        const probe=pmPage.getByLabel("Sidebar expansion probe");
+        assert(await probe.getAttribute("data-current-session")==="q1" && await probe.getAttribute("data-new-conversations")==="0","unavailable router must not navigate or create");
+        await entry.press("Escape");
         await pmPage.getByRole("button", { name: "按项目查看会话" }).click();
         await pmPage.getByText("CodeFactory",{exact:true}).click();
         await pmPage.getByText("CodeFactory 主线",{exact:true}).click();
-        assert(await entry.count()===0 && await panel.count()===0,"project context must not bypass PM runtime capability gate");
+        await pmPage.getByText("CodeFactory",{exact:true}).click();
+        const after=await entry.boundingBox();
+        assert(await entry.count()===1 && after?.y===initial.y && after?.x===initial.x,"switch and collapse must preserve the entry");
         assert(!await pmPage.evaluate(()=>document.documentElement.scrollWidth>innerWidth),"horizontal overflow");
         const sidebarTop=await pmPage.getByRole("main",{name:"Sidebar expansion acceptance"}).evaluate((element)=>element.getBoundingClientRect().top);
         const firstNavigationTop=await pmPage.getByRole("searchbox",{name:"搜索会话"}).evaluate((element)=>element.getBoundingClientRect().top);
-        assert(firstNavigationTop-sidebarTop<96,"hidden PM entry left a blank sidebar placeholder");
-        await pmPage.screenshot({path:path.join(artifactDir,`pm-hidden-${theme}-${viewport.width}x${viewport.height}.png`),fullPage:true});
+        assert(initial.y>=sidebarTop && initial.y+initial.height<=firstNavigationTop && firstNavigationTop-sidebarTop<144,"entry must sit immediately above sidebar navigation");
+        await pmPage.screenshot({path:path.join(artifactDir,`pm-fixed-${theme}-${viewport.width}x${viewport.height}.png`),fullPage:true});
         await pmPage.close();
       }
     }
@@ -103,16 +110,20 @@ async function main() {
       const rows = await dense.locator("[data-session-row]").evaluateAll((items) => items.map((item) => {
         const rect = item.getBoundingClientRect();
         const rail = item.closest(".scrollbar-auto-hide").getBoundingClientRect();
-        return { height: rect.height, visible: rect.top >= rail.top && rect.bottom <= rail.bottom, fits: rect.right <= rail.right };
+        const title = item.querySelector("[data-session-title]");
+        const meta = item.querySelector("[data-session-meta]");
+        const style = getComputedStyle(title);
+        const typography = style.fontSize === "15px" && style.lineHeight === "22px" && getComputedStyle(meta).fontSize === "12px";
+        return { typography, titleFirst: title.clientWidth > meta.clientWidth, height: rect.height, visible: rect.top >= rail.top && rect.bottom <= rail.bottom, fits: rect.right <= rail.right };
       }));
-      assert(rows.length === 22 && rows.every((row) => row.height === 32 && row.fits), "expected one 32px row per session without overflow");
-      assert(rows.filter((row) => row.visible).length >= 20, "expected 20 fully visible rows at 900px");
+      assert(rows.length === 22 && rows.every((row) => row.height === 40 && row.fits && row.typography && row.titleFirst), "expected 40px rows with 15/22px title taking priority over 12px status");
+      assert(rows.filter((row) => row.visible).length >= 16, "expected at least 16 fully visible rows below the fixed entry at 900px");
       for (const name of ["需要你", "进行中", "今天", "昨天", "更早"]) await dense.getByRole("region", { name, exact: true }).waitFor();
       assertSidebarContrast(await dense.evaluate(inspectSidebarContrast), theme);
       await dense.screenshot({ path: path.join(artifactDir, `grouped-sidebar-${theme}-1366x900.png`) });
       await dense.close();
     }
-    const receipt={status:"pass",target:"pnpm:test:sidebar-expansion:headless",artifactDir,syntheticSessions:true,native:false,provider:false,permissionProof:false,chromiumSandbox:true,viewports,themes,checks:{expandedProjectSurvivesSessionSwitch:true,projectPmHiddenWhileRuntimeUnavailable:true,noBlankPlaceholder:true,noHorizontalOverflow:true}};
+    const receipt={status:"pass",target:"pnpm:test:sidebar-expansion:headless",artifactDir,syntheticSessions:true,native:false,provider:false,permissionProof:false,chromiumSandbox:true,viewports,themes,checks:{expandedProjectSurvivesSessionSwitch:true,fixedLocalEntry:true,unavailableStaysInPlace:true,titlePriority:true,noHorizontalOverflow:true}};
     await writeFile(path.join(artifactDir,"receipt.json"),JSON.stringify(receipt,null,2));
     console.log(JSON.stringify(receipt,null,2));
   } finally {
