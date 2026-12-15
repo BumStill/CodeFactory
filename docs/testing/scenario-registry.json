@@ -236,8 +236,9 @@
       "category": "workspace_session",
       "priority": "P1",
       "source_kind": "product_contract",
-      "change_patterns": ["src/App.tsx", "src/stores/chat.ts", "src/pages/Workspace/*.tsx", ".github/workflows/release.yml", ".github/workflows/auto-release.yml"],
-      "automated_by": ["pnpm:test:startup-session:headless"],
+      "change_patterns": ["src/App.tsx", "src/stores/chat.ts", "src-tauri/src/commands/session/sidebar.rs", "src/pages/Workspace/*.tsx", ".github/workflows/release.yml", ".github/workflows/auto-release.yml"],
+      "automated_by": ["pnpm:test:startup-session:headless", "rust:sidebar_receipts_are_bound_to_turn_and_owner", "path:src/components/SessionSidebar.test.tsx", "path:src/stores/chat.sidebarReceipts.test.ts"],
+      "oracles": {"ui": ["恢复历史会话时，一真四假仅本轮有效执行转圈；执行者退出、跨轮或过期回执不进入进行中；有效审批归需要你，明确中断回到时间分组，迟到的旧快照不覆盖新状态。"]},
       "required_evidence": ["L1", "L3", "L4"],
       "gates": ["pull_request", "manual_canary"]
     },
