@@ -81,6 +81,9 @@ export interface UIMessage {
    *  but undelivered, because until a round boundary drains it the model has
    *  genuinely not seen it. Cleared by `steer_applied`. */
   steerPending?: boolean;
+  /** Local save transcript, never a new model turn or history seed. */
+  loginSaveReply?: boolean;
+  loginSavePromptId?: string;
   /** Turn timeline: narration and tool calls in arrival order. Only built
    *  during live streaming — hydrated history is already interleaved as
    *  separate rows. */
@@ -396,6 +399,18 @@ export function reduceChatStreamEvent(
       };
     }
 
+    case "login_save_message": {
+      const index = state.messages.findIndex((m) => m.id === msgId);
+      if (index < 0 || state.messages.some((m) => m.id === event.id)) return state;
+      const messages = [...state.messages];
+      messages.splice(index, 0, {
+        id: event.id, role: event.content === "重试" ? "user" : "assistant",
+        loginSaveReply: true,
+        loginSavePromptId: event.is_prompt ? event.id : undefined,
+        content: event.content, createdAt: Date.now(), rootTurnId: messages[index].rootTurnId,
+      });
+      return { ...state, messages };
+    }
     case "text_delta":
       return {
         ...state,

@@ -240,6 +240,10 @@ export function WorkspacePage({
   const steerActive = turnView?.status === "running";
   const turnInFlight = turnView != null && turnView.status !== "ended";
   const guidanceActive = turnInFlight;
+  const replyRoot = messages[messages.length - 1]?.rootTurnId;
+  const saveReply = replyRoot?.trim()
+    ? messages.slice().reverse().find((m) => m.loginSaveReply && m.rootTurnId === replyRoot)
+    : undefined;
   const liveSteerPending = turnInFlight && messages.some((message) => message.steerPending);
   const guideNextStep = async (message: string) => {
     const trimmed = message.trim();
@@ -985,7 +989,9 @@ export function WorkspacePage({
               <MessageInput
                 ref={composerRef}
                 key={activeSession?.id ?? activeDraft?.id ?? sessionId}
-                initialHistory={messages.filter((m) => m.role === "user").map((m) => m.content)}
+                loginSaveReply={!!saveReply}
+                loginSavePromptId={saveReply?.loginSavePromptId}
+                initialHistory={messages.filter((m) => m.role === "user" && !m.loginSaveReply).map((m) => m.content)}
                 onSend={(text) => {
                   if (activeDraft || !activeSession) void sendOrQueue(text);
                   else void dispatchSend({ sessionId: activeSession.id, message: text, mode: "queue" })
