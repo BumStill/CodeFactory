@@ -346,6 +346,19 @@ pub async fn materialize_draft_session(
 ///
 /// Subagent-spawned children stay excluded — those are machinery, not sessions
 /// the user opened.
+pub(super) const LIST_SESSIONS_SQL: &str = "SELECT session.*,
+                CASE WHEN running.session_id IS NULL THEN 0 ELSE 1 END AS is_running
+         FROM sessions session
+         LEFT JOIN (
+             SELECT DISTINCT objective.session_id
+             FROM objectives objective
+             WHERE objective.root_turn_id IS NOT NULL
+               AND objective.status='active'
+         ) running ON running.session_id=session.id
+         WHERE (session.parent_session_id IS NULL OR session.kind='pm_worker')
+           AND session.kind NOT IN ('project_pm','project_pm_archived')
+         ORDER BY session.updated_at DESC LIMIT 200";
+
 #[tauri::command]
 pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionListItem>, AppError> {
     // Match `is_chat_running`: a foreground run may exist briefly before (or
@@ -359,19 +372,7 @@ pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionList
         .cloned()
         .collect::<HashSet<_>>();
     let pool = state.db.read().await;
-    let mut sessions = sqlx::query_as::<_, SessionListItem>(
-        "SELECT session.*,
-                CASE WHEN running.session_id IS NULL THEN 0 ELSE 1 END AS is_running
-         FROM sessions session
-         LEFT JOIN (
-             SELECT DISTINCT objective.session_id
-             FROM objectives objective
-             WHERE objective.root_turn_id IS NOT NULL
-               AND objective.status='active'
-         ) running ON running.session_id=session.id
-         WHERE session.parent_session_id IS NULL
-         ORDER BY session.updated_at DESC LIMIT 200",
-    )
+    let mut sessions = sqlx::query_as::<_, SessionListItem>(LIST_SESSIONS_SQL)
     .fetch_all(&*pool)
     .await?;
     for session in &mut sessions {

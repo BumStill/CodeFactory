@@ -427,9 +427,28 @@ pub async fn snapshot(db: &SqlitePool, pm: &str) -> Result<PmSnapshot, AppError>
     Ok(PmSnapshot{pm,items,decisions,events})
 }
 
-#[command] pub async fn pm_ensure(project:String, model:String, permission_mode:String, concurrency_limit:Option<i64>, state:State<'_,AppState>)->Result<ProjectPm,AppError>{ let db=state.db.read().await.clone(); let mut pm=ensure_project_pm(&db,&project,&model,&permission_mode,concurrency_limit.unwrap_or(2)).await?; // The legacy project-scoped UI is not ready for the machine-local Router (PDH-2).
-    pm.runtime_available = false;
-    Ok(pm)
+// Only the first explicit open needs a project. Never rebind an existing Router.
+async fn ensure_sidebar_pm(
+    db: &SqlitePool, project: &str, model: &str, permission: &str, limit: i64,
+) -> Result<ProjectPm, AppError> {
+    if let Some(pm) = local_router(db).await? {
+        return Ok(pm);
+    }
+    let path = std::path::Path::new(project);
+    if model.trim().is_empty() || !path.is_absolute() || !path.is_dir() {
+        return Err(AppError::Other("A local project and selected model are required".into()));
+    }
+    let mode = if permission == "safe" { "safe" } else { "standard" };
+    ensure_project_pm(db, project, model, mode, limit).await
+}
+
+#[command]
+pub async fn pm_ensure(
+    project: String, model: String, permission_mode: String, concurrency_limit: Option<i64>,
+    state: State<'_, AppState>,
+) -> Result<ProjectPm, AppError> {
+    let db = state.db.read().await.clone();
+    ensure_sidebar_pm(&db, &project, &model, &permission_mode, concurrency_limit.unwrap_or(2)).await
 }
 #[command] pub async fn pm_status(project:Option<String>,state:State<'_,AppState>)->Result<PmSnapshot,AppError>{ let _ = project; let db=state.db.read().await.clone(); let pm=local_router(&db).await?.ok_or_else(|| AppError::Other("Router has not been initialized".into()))?; snapshot(&db,&pm.session_id).await }
 #[command] pub async fn pm_send(project:Option<String>,request_id:String,message:String,state:State<'_,AppState>)->Result<String,AppError>{ let _ = project; let db=state.db.read().await.clone(); Ok(enqueue_orchestrator_message(&db, &request_id, &message).await?.id) }
@@ -451,6 +470,25 @@ mod tests {
         let db=crate::storage::db::connect_startup(path.to_str().unwrap()).await.unwrap();
         (dir,db)
     }
+    #[tokio::test]
+    async fn dot032_first_open_validates_context_and_preserves_one_local_history() {
+        let (dir, db) = real_db().await;
+        let path = dir.path().to_str().unwrap();
+        assert!(ensure_sidebar_pm(&db, "relative", "chosen", "trusted", 2).await.is_err());
+        assert!(ensure_sidebar_pm(&db, path, " ", "trusted", 2).await.is_err());
+        assert!(local_router(&db).await.unwrap().is_none());
+        let first = ensure_sidebar_pm(&db, path, "chosen", "trusted", 2).await.unwrap();
+        assert!(first.runtime_available);
+        assert_eq!(first.permission_mode, "standard");
+        let other = tempfile::tempdir().unwrap();
+        let again = ensure_sidebar_pm(&db, other.path().to_str().unwrap(), "other", "safe", 2).await.unwrap();
+        assert_eq!(first.session_id, again.session_id);
+        assert_eq!(snapshot(&db, &first.session_id).await.unwrap().pm.session_id, first.session_id);
+        let rows: Vec<(String, String)> = sqlx::query_as("SELECT model_id, permission_mode FROM sessions WHERE kind='project_pm'")
+            .fetch_all(&db).await.unwrap();
+        assert_eq!(rows, vec![("chosen".to_string(), "standard".to_string())]);
+    }
+
     #[test]
     fn pm1g_pm_runtime_never_owns_the_sessions_schema() {
         let source = include_str!("pm_runtime.rs");

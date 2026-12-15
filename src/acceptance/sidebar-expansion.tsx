@@ -61,7 +61,7 @@ function SidebarExpansionAcceptance() {
   const select = (id: string) => { useChatStore.setState({ draftSession: null }); setCurrent(id); };
   return (
     <main className={`flex h-screen ${dense ? "w-[272px]" : "w-[360px]"} max-w-full flex-col bg-surface-0 text-gray-200`} aria-label="Sidebar expansion acceptance">
-      <ProjectPmEntry sessionId={current} />
+      <ProjectPmEntry sessionId={current} onOpen={select} />
       <SessionSidebar
         currentSessionId={current}
         onOpenSession={select}

@@ -209,7 +209,7 @@ export interface Session {
    *  ephemeral chat launched from Quick Task, "anonymous" for a private/no-trace
    *  chat that is NEVER persisted (frontend-memory only — see sendMessageAnonymous).
    *  Optional for backward compat — old code paths default to "project". */
-  kind?: "project" | "quick" | "anonymous";
+  kind?: "project" | "quick" | "anonymous" | "project_pm" | "project_pm_archived" | "pm_worker";
   /** Per-session tool permission preset. Missing legacy rows behave as standard. */
   permission_mode?: PermissionMode;
   delivery_authorized?: boolean;
