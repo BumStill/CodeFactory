@@ -893,7 +893,10 @@ export function WorkspacePage({
                 : "w-[272px] shrink-0"
             }`}
           >
-            <ProjectPmEntry sessionId={sessionId} />
+            <ProjectPmEntry sessionId={sessionId} onOpen={async (id) => {
+              await useChatStore.getState().selectSession(id, "project_pm");
+              if (narrowViewport && useChatStore.getState().activeSession?.id === id) setNarrowSidebarOpen(false);
+            }} />
             <SessionSidebar
               currentSessionId={sessionId}
               onOpenSession={(id) => {

@@ -101,6 +101,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dot032_lists_workers_not_router_or_subagents() {
+        let pool = fresh_pool().await;
+        insert_session(&pool, "pm", "project_pm", None, 500).await;
+        insert_session(&pool, "old", "project_pm_archived", None, 450).await;
+        insert_session(&pool, "worker", "pm_worker", Some("pm"), 400).await;
+        insert_session(&pool, "child", "project", Some("worker"), 350).await;
+        insert_session(&pool, "p", "project", None, 300).await;
+        let ids: Vec<String> = sqlx::query_scalar(crate::commands::session::LIST_SESSIONS_SQL)
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(ids, ["worker", "p"]);
+    }
+
+    #[tokio::test]
     async fn list_sessions_returns_project_and_standalone_in_one_recency_order() {
         // The split lists were what made "quick task" feel like a different
         // species. One list, ordered purely by recency; the sidebar decides
