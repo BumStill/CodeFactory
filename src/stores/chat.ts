@@ -296,6 +296,10 @@ export function openSessionId(s: ChatStore): string | null {
   return s.draftSession?.id ?? s.activeSession?.id ?? null;
 }
 
+// List reads also overlap when the WebView resumes. Do not roll back a newer snapshot.
+let sessionListRequest = 0;
+let sessionListApplied = 0;
+
 export const useChatStore = create<ChatStore>((set, get) => ({
   sessions: [],
   activeSession: null,
@@ -356,7 +360,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
   discardDraft: () => set({ draftSession: null }),
 
   loadSessions: async () => {
+    const ticket = ++sessionListRequest;
     const sessions = await invoke<Session[]>("list_sessions");
+    if (ticket < sessionListApplied) return get().sessions;
+    sessionListApplied = ticket;
     set({ sessions });
     return sessions;
   },
