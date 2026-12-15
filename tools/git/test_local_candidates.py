@@ -47,7 +47,7 @@ class LocalCandidates(unittest.TestCase):
 
     def git(self, *args, reject=False, env=None, data=None):
         result = subprocess.run(['git', *args], cwd=self.repo, env=self.env | (env or {}),
-                                input=data, capture_output=True, text=True, timeout=90)
+                                input=data, capture_output=True, text=True, encoding="utf-8", timeout=90)
         self.assertEqual(result.returncode != 0, reject, f'{args}: {result.stderr[:700]}')
         return result.stderr if reject else result.stdout.strip()
 

@@ -11,7 +11,7 @@ RUNNER = 'tools/governance/run_scenario_harness_gate.py'
 
 
 def git(*args, cwd=None, env=None):
-    return subprocess.check_output(['git', *args], cwd=cwd, env=env, text=True).rstrip('\n')
+    return subprocess.check_output(['git', *args], cwd=cwd, env=env, text=True, encoding="utf-8").rstrip('\n')
 
 
 def resolve(name):
