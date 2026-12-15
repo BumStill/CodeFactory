@@ -17,6 +17,7 @@
 //      re-opens an old one.
 //   2. Entering an existing conversation happens ONE way: clicking its row.
 //      Clicking a folder expands it, nothing more.
+import { useTurnView } from "../lib/turnView";
 import { currentTurnOwnership } from "../lib/turnOwnership";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sessionAccessibleName } from "../lib/sessionLabel";
@@ -27,7 +28,6 @@ import {
   MessageSquare,
   Loader2,
   Pause,
-  Square,
   Pencil,
   Trash2,
   MoreHorizontal,
@@ -266,13 +266,13 @@ export function SessionSidebar({
           <div
             aria-current="page"
             data-draft-row
-            className="relative mb-1 flex h-8 w-full items-center gap-2 rounded-[var(--r-s)] bg-[color:var(--sel)] px-2 text-left"
+            className="relative mb-1 flex h-10 w-full items-center gap-2 rounded-[var(--r-s)] bg-[color:var(--sel)] px-2 text-left"
           >
             <MessageSquare size={14} className="shrink-0 text-accent" />
-            <span className="min-w-0 flex-1 truncate text-note font-medium text-[color:var(--ink)]">
+            <span className="min-w-0 flex-1 truncate text-reading leading-[22px] font-medium text-[color:var(--ink)]">
               新会话
             </span>
-            <span className="text-caption text-[color:var(--ink2)]">{draftSession.anonymous ? "匿名草稿" : "草稿"}</span>
+            <span className="max-w-[35%] truncate text-label text-[color:var(--ink2)]">{draftSession.anonymous ? "匿名草稿" : "草稿"}</span>
           </div>
         )}
 
@@ -482,24 +482,38 @@ function SessionRow({
     if (t && t !== session.title) onRename(t);
   };
   const title = sidebarTitle(session, runtime?.messages ?? []);
+  const view = useTurnView(session.id);
+  const ownership = currentTurnOwnership(runtime?.messages ?? []);
+  const root = ownership.messages.find(message => message.role === "user" && message.id === ownership.rootTurnId);
+  const waitingModel = !status.text && !session.sidebar_receipt && !ownership.released
+    && view?.status === "waiting" && view.kind === "model" && !!view.on.trim()
+    && view.started_at > 0 && view.started_at <= Date.now()
+    && (view.until === null || view.until > Date.now())
+    && (!ownership.rootTurnId || (root != null && root.createdAt <= view.started_at));
   const statusIndicator = running ? (
     <Loader2 size={14} className="shrink-0 animate-spin text-[var(--acc)] motion-reduce:animate-none" aria-label="运行中" />
   ) : status.needsYou ? (
     <Pause size={14} fill="currentColor" className="shrink-0 text-[var(--warn)]" aria-label="等待确认" />
   ) : status.text === "已中断" ? (
-    <Square size={12} fill="currentColor" className="shrink-0 text-[var(--bad)]" aria-label="已中断" />
+    <span role="img" aria-label="已中断" className="grid size-3 shrink-0 place-items-center">
+      <span aria-hidden="true" className="size-[10px] rounded-[1.5px] bg-[var(--bad)]" />
+    </span>
+  ) : waitingModel ? (
+    <span aria-label="等模型" className="flex w-3 shrink-0 justify-center">
+      <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--warn)]" />
+    </span>
   ) : (
     <span aria-hidden="true" className="flex w-3 shrink-0 justify-center">
       <span className="size-1.5 rounded-full bg-[var(--ok)]" />
     </span>
   );
-  const statusText = status.text ?? formatRelativeTime(session.updated_at);
+  const statusText = waitingModel ? "等模型" : status.text ?? formatRelativeTime(session.updated_at);
 
   return (
     <li>
       <div
         data-session-row={session.id}
-        className={`group relative flex h-8 w-full items-center rounded-[var(--r-s)] px-2 text-left ${
+        className={`group relative flex h-10 w-full items-center rounded-[var(--r-s)] px-2 text-left ${
           active ? "bg-[color:var(--sel)]" : "hover:bg-[color:var(--hover)]"
         }`}
       >
@@ -517,7 +531,7 @@ function SessionRow({
                   if (e.key === "Escape") setEditing(false);
                 }}
                 onBlur={commitRename}
-                className="min-w-0 flex-1 rounded-lg border border-accent/50 bg-surface-3 px-1.5 py-0.5 text-note text-gray-100 outline-none"
+                className="min-w-0 flex-1 rounded-lg border border-accent/50 bg-surface-3 px-1.5 py-0.5 text-reading leading-[22px] text-gray-100 outline-none"
               />
             </div>
           </div>
@@ -539,11 +553,11 @@ function SessionRow({
                   startRename();
                 }}
                 data-session-title
-                className={`min-w-0 flex-1 truncate text-note text-[color:var(--ink)] ${active ? "font-medium" : ""}`}
+                className={`min-w-0 flex-1 truncate text-reading leading-[22px] text-[color:var(--ink)] ${active ? "font-medium" : ""}`}
               >
                 {title}
               </span>
-              <span data-session-meta className={`shrink-0 text-caption ${status.needsYou ? "text-[var(--warn)]" : status.text === "已中断" ? "text-[var(--bad)]" : active ? "text-[color:var(--ink)]" : "text-[color:var(--ink2)]"}`}>{statusText}</span>
+              <span data-session-meta className={`max-w-[35%] truncate text-label ${status.needsYou ? "text-[var(--warn)]" : status.text === "已中断" ? "text-[var(--bad)]" : active ? "text-[color:var(--ink)]" : "text-[color:var(--ink2)]"}`}>{statusText}</span>
             </div>
           </button>
         )}

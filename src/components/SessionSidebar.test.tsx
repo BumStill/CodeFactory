@@ -71,6 +71,34 @@ describe("SessionSidebar", () => {
     mocks.loadSessions.mockResolvedValue(undefined);
   });
 
+  it("keeps only the current model wait static, never treating it as approval or execution", async () => {
+    const previous = fakeChatState.sessions;
+    const ipc = await import("../lib/tauri");
+    const now = Date.now();
+    const ids = ["current", "no-reset", "expired", "old", "orphan"];
+    const before = fakeChatState.runtime;
+    const invoke = vi.spyOn(ipc, "invoke").mockImplementation(async (_, args) => {
+      const id = (args as {sessionId: string}).sessionId;
+      return { status: "waiting", kind: "model", actor: id === "no-reset" ? "user" : "system",
+        on: "模型不可用", until: id === "no-reset" ? null : id === "expired" ? now - 1 : now + 60000,
+        started_at: id === "old" ? now - 30000 : now - 1000 };
+    });
+    fakeChatState.sessions = ids.map(id => mk({ id, title: id, updated_at: now }));
+    fakeChatState.runtime = Object.fromEntries(ids.map(id => [id, { messages: [
+      { id: "root", role: "user", content: "", createdAt: now - 5000 },
+      { id: "answer", role: "assistant", rootTurnId: "root", content: "", createdAt: now - 4000,
+        turnActivity: { rootTurnId: "root", objectiveStatus: id === "orphan" ? "legacy_orphan" : "waiting_system" } },
+    ] }]));
+    try {
+      const { container } = render(<SessionSidebar currentSessionId="current" onOpenSession={noop} onNewConversation={noop} />);
+      await act(async () => { fireEvent.focus(window); });
+      expect(screen.queryAllByText("等模型").map(el => el.closest("[data-session-row]")?.getAttribute("data-session-row"))).toEqual(["current", "no-reset"]);
+      expect(container.querySelector(".animate-spin")).toBeNull();
+      expect(screen.queryByText("需要你")).toBeNull();
+      expect(screen.queryByText("进行中")).toBeNull();
+    } finally { invoke.mockRestore(); fakeChatState.runtime = before; fakeChatState.sessions = previous; }
+  });
+
   it("requires current receipts for one real run among four false positives", () => {
     const previous = fakeChatState.sessions;
     const runtime = fakeChatState.runtime;
@@ -325,6 +353,11 @@ describe("SessionSidebar", () => {
     const button = () => screen.getByRole("button", { name: /^打开会话 改图脚本/ });
     try {
       button().focus();
+      const row = button().closest("[data-session-row]")!;
+      expect(row).toHaveAttribute("data-session-row", "q1");
+      expect(row).toHaveClass("h-10");
+      expect(row.querySelector("[data-session-title]")).toHaveClass("text-reading", "leading-[22px]");
+      expect(row.querySelector("[data-session-meta]")).toHaveClass("text-label", "max-w-[35%]", "truncate");
       expect(within(button()).getByText("运行中")).toBeVisible();
       update("waiting_user");
       rerender(view());
@@ -337,7 +370,10 @@ describe("SessionSidebar", () => {
       update("interrupted");
       rerender(view());
       expect(button()).toHaveFocus();
-      expect(button().querySelector(".lucide-square")).toBeTruthy();
+      const interrupted = within(button()).getByRole("img", { name: "已中断" });
+      expect(interrupted).toHaveClass("size-3", "shrink-0");
+      expect(interrupted.firstElementChild).toHaveClass("size-[10px]", "rounded-[1.5px]", "bg-[var(--bad)]");
+      expect(interrupted).not.toHaveAttribute("tabindex");
       expect(within(screen.getByRole("region", { name: "更早" })).getByText("已中断")).toBeVisible();
       expect(screen.getByRole("button", { name: /^打开会话 CodeFactory 主线/ })).toHaveAttribute("aria-current", "page");
       update("running");

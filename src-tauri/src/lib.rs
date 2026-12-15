@@ -2566,6 +2566,13 @@ pub fn run() {
             if let Err(error) = crate::menu::install(app.handle()) {
                 tracing::warn!("session menu unavailable: {error}");
             }
+            // 仅隐藏 Windows 主窗口的菜单行，保留已安装的加速键和会话同步句柄。
+            #[cfg(target_os = "windows")]
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(error) = window.hide_menu() {
+                    tracing::warn!("failed to hide main window menu: {error}");
+                }
+            }
             // U34: publish the local dispatch bridge only after startup migration.
             #[cfg(unix)]
             match crate::headless_dispatch::bridge::start(app.handle()) {

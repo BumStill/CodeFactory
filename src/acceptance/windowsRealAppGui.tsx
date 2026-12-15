@@ -16,7 +16,13 @@ const sidebarSessions: Session[] = Array.from({ length: 22 }, (_, i) => ({
   id: `ui2-${i}`, title: `检查交付记录 ${i + 1}`, title_source: "generated",
   kind: "project", cwd: "C:\\synthetic\\m296", model_id: "synthetic",
   created_at: 0, updated_at: new Date(now.getFullYear(), now.getMonth(), now.getDate() - Math.floor(i / 8)).getTime() + i,
-  total_input_tokens: 0, total_output_tokens: 0, is_running: i === 1,
+  total_input_tokens: 0, total_output_tokens: 0, is_running: i === 1 || i === 2,
+  // Mirror the list IPC boundary, not a live user's permissions. Row 2 is
+  // deliberately stale: a legacy running bit without a receipt must stay idle.
+  sidebar_receipt: i < 2 ? {
+    root_turn_id: `ui2-root-${i}`, state: i === 0 ? "waiting_user" : "running",
+    expires_at: now.getTime() + 300_000,
+  } : null,
 }));
 import { WorkspacePage } from "../pages/Workspace/WorkspacePage";
 import { useUpdaterStore } from "../stores/updater";

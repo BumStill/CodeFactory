@@ -185,7 +185,7 @@ interface ChatStore {
 
   loadSessions: () => Promise<Session[]>;
   createSession: (cwd: string, model: string) => Promise<Session>;
-  selectSession: (id: string) => Promise<void>;
+  selectSession: (id: string, expectedKind?: "project_pm") => Promise<void>;
   loadOlderMessages: () => Promise<void>;
   deleteSession: (id: string) => Promise<void>;
   renameSession: (id: string, title: string) => Promise<void>;
@@ -381,11 +381,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     return session;
   },
 
-  selectSession: async (id) => {
+  selectSession: async (id, expectedKind) => {
     // Re-selecting the active anonymous session: it lives only in memory, so
     // never hit get_session/get_messages (that would error and wipe history).
     const cur = get().activeSession;
-    if (cur?.id === id && cur.kind === "anonymous") return;
+    if (!expectedKind && cur?.id === id && cur.kind === "anonymous") return;
 
     const requestId = get()._selectionRequestId + 1;
     set({ _selectionRequestId: requestId });
@@ -398,11 +398,17 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       // session that isn't there — the previous behaviour was an unhandled
       // rejection that silently kept the *old* conversation on screen.
       if (get()._selectionRequestId !== requestId) return;
+      // A missing Router is not a request to leave the current conversation.
+      if (expectedKind) throw error;
       console.error(`selectSession: ${id} could not be opened`, error);
       get().beginDraft();
       return;
     }
     if (get()._selectionRequestId !== requestId) return;
+
+    if (expectedKind && (session.id !== id || session.kind !== expectedKind)) {
+      throw new Error("Local Router identity mismatch");
+    }
 
     // A frontend bucket can remain stuck at streaming=true after the backend
     // has already persisted its final reply. Ask the runtime authority before
@@ -416,7 +422,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       });
       if (get()._selectionRequestId !== requestId) return;
       if (backendRunning) {
-        set({ activeSession: session, activeModel: session.model_id });
+        set({ activeSession: session, activeModel: session.model_id, ...(expectedKind ? { draftSession: null } : {}) });
         return;
       }
       staleStreamingRevision = selectedRuntime.revision;
