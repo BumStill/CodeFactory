@@ -104,11 +104,19 @@ pub struct PermissionDenial {
 pub enum PermissionOutcome {
     /// Run the tool.
     Allow,
+    /// Only a native bash dispatch inside a fresh enforced sandbox at this root.
+    /// Never serialize this constraint into model-provided tool arguments.
+    RequireSandbox(std::path::PathBuf),
     /// Skip the tool; feed this content back to the model as the tool result.
     Deny(PermissionDenial),
     /// The user cancelled while a prompt was pending: the loop finishes the
     /// remaining tool batch as cancelled and stops.
     Cancelled,
+}
+
+tokio::task_local! {
+    /// Bound only while the authorized backend future is being polled.
+    pub static REQUIRED_SANDBOX_ROOT: Option<std::path::PathBuf>;
 }
 
 /// Decides whether a tool call may run, prompting the user when the policy
