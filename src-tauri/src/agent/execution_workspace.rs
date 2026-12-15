@@ -4300,10 +4300,25 @@ pub(crate) async fn review_current_workspace(
                     SELECT 1 FROM chat_turn_state t
                     JOIN thin_restart_interruptions i
                       ON i.root_turn_id=t.root_turn_id AND i.session_id=t.session_id
-                    WHERE t.session_id=? AND t.objective_id=? AND t.completed_at IS NULL
-                      AND t.terminal_reason IS NULL
-                      AND EXISTS (SELECT 1 FROM execution_workspaces w
-                                  WHERE w.session_id=t.session_id AND w.state<>'closed')
+                    WHERE t.session_id=?1 AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                      AND EXISTS (
+                        SELECT 1 FROM execution_workspaces w
+                        WHERE w.session_id=t.session_id AND w.state<>'closed'
+                          AND (t.objective_id=?2 OR (
+                            w.objective_id=t.objective_id AND EXISTS (
+                              SELECT 1 FROM objectives prior
+                              JOIN objectives current ON current.session_id=prior.session_id
+                              JOIN chat_turn_state c ON c.objective_id=current.id AND c.session_id=current.session_id
+                              JOIN chat_task_segments cs ON cs.id=c.task_segment_id AND cs.session_id=c.session_id
+                              JOIN chat_task_segments ps ON ps.id=t.task_segment_id AND ps.session_id=t.session_id
+                              WHERE prior.id=t.objective_id AND prior.session_id=t.session_id
+                                AND prior.kind='local_mutation' AND prior.status='legacy_orphan'
+                                AND current.id=?2 AND current.kind='informational'
+                                AND c.completed_at IS NULL AND c.terminal_reason IS NULL
+                                AND ps.ordinal<cs.ordinal
+                            )
+                          ))
+                      )
                 )",
             )
             .bind(session_id)

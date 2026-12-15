@@ -6676,6 +6676,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn review_cross_turn_orphan_interruption_is_not_a_source_checkout() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES ('s','fixture','/synthetic/unrelated','model',1,1,'thin');
+            CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY,session_id TEXT NOT NULL,process_instance TEXT NOT NULL);
+            INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at,completed_at,evidence_ref,reached_acceptance)
+            VALUES ('a','local_mutation','s','ra','legacy_orphan','continue','chat','validated_change',1,1,NULL,NULL,NULL),
+                   ('b','local_mutation','s','rb','completed','complete','chat','validated_change',2,2,2,'fixture','validated_change');
+            INSERT INTO chat_task_segments(id,session_id,ordinal,title,status,goal_root_turn_id,created_at,updated_at)
+            VALUES ('sa','s',1,'a','active','ra',1,1),('sb','s',2,'b','completed','rb',2,2);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,task_segment_id,revision,phase,status,started_at,updated_at,completed_at,terminal_reason)
+            VALUES ('ra','s','a','sa',1,'working','active',1,1,NULL,NULL),
+                   ('rb','s','b','sb',1,'finalizing','completed',2,2,2,'completed');
+            INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,state,created_at,updated_at)
+            SELECT id,id,'s','repo','/synthetic','/synthetic/.git','/synthetic/'||id,id,id,'HEAD','base','cleanup_pending',1,1 FROM objectives;
+            INSERT INTO task_runs(id,session_id,title,description,status,cwd,sub_session_id,created_at,read_only)
+            VALUES ('review','parent','fixture','fixture','running','/synthetic/unrelated','s','1',1);
+            INSERT INTO thin_restart_interruptions VALUES ('ra','s','old-process');")
+            .execute(&pool).await.unwrap();
+        let turn = admit_persisted_chat_turn(&pool, &crate::ChatRunControl::pending(), "s", Some("rc"), "hello").await.unwrap();
+        assert_eq!(turn.objective.kind, crate::agent::objective::ObjectiveKind::Informational);
+        let read = || resolve_chat_execution_cwd(
+            || panic!("no attach"), &pool, &turn.objective.id, "s", "/synthetic/unrelated", turn.contract.capability,
+        );
+        let error = read().await.expect_err("unsettled A must prevent silent fallback for C");
+        assert_eq!(setup_failure_reason(&error), REVIEW_UNVERIFIED);
+        sqlx::query("UPDATE chat_turn_state SET completed_at=4,terminal_reason='completed' WHERE root_turn_id='ra'")
+            .execute(&pool).await.unwrap();
+        assert_eq!(read().await.unwrap(), std::path::Path::new("/synthetic/unrelated"));
+    }
+
+    #[tokio::test]
     async fn review_restart_unbound_must_not_launch_in_another_checkout() {
         let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('restart','fixture','/synthetic/unrelated','model',1,1,'thin')")
