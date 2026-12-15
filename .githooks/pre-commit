@@ -27,5 +27,5 @@ run_python() {
 }
 
 run_python tools/git/ensure_branch_current.py
-run_python tools/governance/run_scenario_harness_gate.py \
-  --stage local --repo . --policy-repo .
+run_python -I -B tools/git/local_candidates.py commit \
+  tools/governance/run_scenario_harness_gate.py --stage local
