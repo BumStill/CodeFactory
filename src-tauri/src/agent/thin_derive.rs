@@ -537,9 +537,17 @@ async fn continue_state_after(_db: &SqlitePool, _session: &str, _at: i64, why: &
     Ok(Some(ThinState::stopped(&why, "本会话记录与工作区改动")))
 }
 
-/// M278/R1：本会话里真实发生过的「审批被拒」——`permission_intents` 的 denied 行
-/// 是用户当场给出的权限答复，属于结构化事实；助手在回合末尾写了什么词一律不参与。
-/// 返回该行时间戳（只用于生成唯一的续接唤醒 id）。
+async fn latest_user_input_at(db: &SqlitePool, session: &str) -> sqlx::Result<Option<i64>> {
+    if !has_table(db, "messages").await? { return Ok(None); }
+    let query = if has_table(db, "thin_system_wake_roots").await? {
+        "SELECT MAX(created_at) FROM messages m WHERE session_id=? AND role='user' AND NOT EXISTS (SELECT 1 FROM thin_system_wake_roots w WHERE w.root_turn_id=m.id)"
+    } else {
+        "SELECT MAX(created_at) FROM messages WHERE session_id=? AND role='user'"
+    };
+    sqlx::query_scalar(query).bind(session).fetch_one(db).await
+}
+
+/// 拒绝记录按会话保存，不能用上一条用户请求的拒绝解释当前回合。
 async fn denied_intent_at(db: &SqlitePool, session: &str) -> sqlx::Result<Option<i64>> {
     if !has_table(db, "permission_intents").await? {
         return Ok(None);
@@ -551,6 +559,11 @@ async fn denied_intent_at(db: &SqlitePool, session: &str) -> sqlx::Result<Option
     .fetch_optional(db)
     .await?
     .flatten();
+    if let Some(at) = denied {
+        if latest_user_input_at(db, session).await?.is_some_and(|start| at < start) {
+            return Ok(None);
+        }
+    }
     Ok(denied)
 }
 
@@ -1501,14 +1514,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
     if stale_scope && pending_question_at == 0 {
         return Ok(ThinState::running());
     }
-    let latest_user: Option<i64> = if has_table(db, "messages").await? {
-        let query = if has_table(db, "thin_system_wake_roots").await? {
-            "SELECT MAX(created_at) FROM messages m WHERE session_id=? AND role='user' AND NOT EXISTS (SELECT 1 FROM thin_system_wake_roots w WHERE w.root_turn_id=m.id)"
-        } else {
-            "SELECT MAX(created_at) FROM messages WHERE session_id=? AND role='user'"
-        };
-        sqlx::query_scalar(query).bind(session).fetch_one(db).await?
-    } else { None };
+    let latest_user = latest_user_input_at(db, session).await?;
     let cutoff = terminal.as_ref().map_or(0, |end| end.0);
     if latest_user.is_some_and(|time| time > cutoff) && terminal.is_some() {
         return Ok(ThinState::running());
@@ -1609,6 +1615,23 @@ mod tests {
         assert!(closeout_report(&db, "derive").await.unwrap().is_some());
         sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at) VALUES ('new-work','local_mutation','derive','new-root','active','continue','chat','validated_change',300000,300000)").execute(&db).await.unwrap();
         assert!(merged_closeout_fact(&db, "derive").await.unwrap().is_none(), "old merge cannot end a newer objective");
+    }
+
+    #[tokio::test]
+    async fn denial_from_an_earlier_request_cannot_label_a_finished_turn() {
+        let db = fixture().await;
+        sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at) VALUES
+            ('first','derive','user','first',100),('second','derive','user','second',200),
+            ('final','derive','assistant','done',300);
+            DROP TABLE permission_intents;
+            CREATE TABLE permission_intents(session_id TEXT, status TEXT, created_at INTEGER, expires_at INTEGER, tool_name TEXT, prompt_args_json TEXT);
+            INSERT INTO permission_intents VALUES ('derive','denied',150,1000,'bash','{}');")
+            .execute(&db).await.unwrap();
+        assert!(denial_continuation(&db, "derive").await.unwrap().is_none());
+        let state = refresh(&db, "derive").await.unwrap();
+        assert_eq!(state.state, SessionState::Ended);
+        assert!(state.wake_source.is_none());
+        assert!(!state.reason.unwrap_or_default().contains("审批被拒"));
     }
 
     /// M269/R3: an undelivered task whose turn ends with a blocked summary must
