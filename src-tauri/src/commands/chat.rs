@@ -5467,6 +5467,20 @@ mod tests {
     use super::*;
     use crate::agent::failover::{ActiveRouteState, EndpointHealthRegistry};
 
+    #[tokio::test]
+    async fn subscription_dispatch_failed_post_never_wakes() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let id = format!("{}post-failure", crate::agent::dispatch_subscription_policy::SESSION_PREFIX);
+        crate::commands::session::materialize_session_and_first_message(&pool,&id,"project","/synthetic","chatgpt","fixture","fixed","failed-post","test",1).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let turn = admit_persisted_chat_turn_with_origin(&pool,&control,&id,Some("failed-post"),"test",crate::agent::objective::TurnOrigin::User).await.unwrap();
+        let reason = crate::agent::model_transport::tests::fixture_dispatch_round(pool.clone(),&id,&turn.root_turn_id,false,true).await.unwrap_err();
+        let state = crate::agent::thin_state::settle_error(&pool,&id,&turn.root_turn_id,&reason).await.unwrap();
+        assert_eq!(state.state.as_str(),"ended");
+        assert!(state.wake_source.is_none());
+        assert!(crate::agent::dispatch::load_delivery_receipt(&pool,&id,"failed-post","test").await.unwrap().is_none());
+    }
+
     async fn dispatch_rounds(legacy: bool, reject: bool) {
         use crate::agent::{thin_state, model_transport::tests::fixture_dispatch_round};
         use crate::commands::session::{dispatch_identity, materialize_session_and_first_message};
@@ -5485,7 +5499,7 @@ mod tests {
             assert_eq!(turn.root_turn_id, root);
             let receipt = crate::agent::dispatch::load_delivery_receipt;
             assert!(receipt(&pool, &session, root, text).await.unwrap().is_some());
-            let result = fixture_dispatch_round(pool.clone(), &session, root, reject).await;
+            let result = fixture_dispatch_round(pool.clone(), &session, root, reject, false).await;
             if reject {
                 let reason = result.unwrap_err();
                 assert!(reason.contains("invalid subscription route"));

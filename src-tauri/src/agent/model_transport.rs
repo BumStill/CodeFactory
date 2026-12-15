@@ -775,11 +775,11 @@ impl RoutedDesktopModelTransport {
     async fn resolve_provider_owner(
         &self,
     ) -> std::result::Result<Option<ProviderOwnerPermit>, TransportError> {
-        if self.anonymous || super::thin::is_thin(&self.db, &self.session_id).await {
+        if self.anonymous && self.mutation_permit.is_none() {
             return Ok(None);
         }
-        let Some(root_turn_id) = self.root_turn_id.as_deref() else {
-            if self.durable_provider_required {
+        let Some(root_turn_id) = self.root_turn_id.as_deref().filter(|id| !id.trim().is_empty()) else {
+            if self.durable_provider_required || self.mutation_permit.is_some() {
                 return Err(TransportError::Fatal(
                     "PROVIDER_DURABLE_IDENTITY_MISSING: chat has no root turn".into(),
                 ));
@@ -870,6 +870,12 @@ impl RoutedDesktopModelTransport {
                 &permit.owner,
                 permit.claim_epoch,
             )));
+        }
+
+        // Only ordinary thin turns omit the provider ledger. Explicit recovery
+        // claims must pass the binding and generation checks above.
+        if super::thin::is_thin(&self.db, &self.session_id).await {
+            return Ok(None);
         }
 
         let row = sqlx::query(
@@ -1177,7 +1183,7 @@ impl DesktopModelTransport {
     }
 
     fn provider_http_attempt_budget(&self) -> usize {
-        if self.provider_attempt.is_some() {
+        if self.provider_attempt.is_some() || super::dispatch_subscription_policy::is_pinned(&self.session_id) {
             1
         } else {
             3
@@ -1245,7 +1251,7 @@ impl DesktopModelTransport {
         let required_choice_unsupported = first.as_ref().err().is_some_and(|error| {
             require_tool && provider_rejects_required_tool_choice(&error.to_string())
         });
-        if !required_choice_unsupported {
+        if !required_choice_unsupported || super::dispatch_subscription_policy::is_pinned(&self.session_id) {
             return first;
         }
         if self.provider_attempt.is_some() {
@@ -1345,7 +1351,7 @@ impl DesktopModelTransport {
             self.provider_http_attempt_budget(),
         )
         .await?;
-        if response.status().as_u16() == 401 && self.provider_attempt.is_some() {
+        if response.status().as_u16() == 401 && self.provider_http_attempt_budget() == 1 {
             crate::codex_auth::mark_auth_expired();
             return Err(crate::errors::AppError::Other(
                 "AUTH_EXPIRED: ChatGPT 授权已过期；当前 POST 已入账，刷新后由 Auth/Provider 对账续接"
@@ -2416,8 +2422,19 @@ impl ModelTransport for RoutedDesktopModelTransport {
             let provider_attempt = self
                 .prepare_provider_attempt(&route, messages, tools, opts)
                 .await?;
-            // Thin and durable sessions share prepare_provider_attempt's ownership
-            // contract. An explicit legacy route constraint is not an owner type.
+            if pinned && provider_attempt.is_none() {
+                // A missing ledger is valid only for a non-anonymous, fixed
+                // subscription thin turn, never for a recovery claim.
+                let fixed = sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM sessions WHERE id=? AND delivery_mode='thin'
+                     AND model_policy='fixed' AND endpoint_id='chatgpt' AND model_id=?",
+                ).bind(&self.session_id).bind(&route.model_id).fetch_one(&self.db).await
+                    .map_err(|e| provider_transport_error("verify fixed dispatch", e))?;
+                if fixed != 1 || self.anonymous || self.mutation_permit.is_some()
+                    || self.root_turn_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+                    return Err(TransportError::Fatal("CF-DOT-001: invalid subscription route".into()));
+                }
+            }
             let transport = match self
                 .transport_for(
                     &route,
@@ -2491,6 +2508,12 @@ impl ModelTransport for RoutedDesktopModelTransport {
                 self.validate_subscription_dispatch_route(&route)?;
             }
             match Box::pin(transport.complete(messages, tools, opts)).await {
+                // No durable request ledger exists for this ordinary thin turn.
+                // Do not turn an uncertain provider failure into a fresh wake.
+                Err(error) if pinned && is_thin && provider_attempt.is_none() => {
+                    self.route_state.record_current_failure(&error.to_string());
+                    return Err(TransportError::Fatal(format!("{}{}", super::dispatch_subscription_policy::NO_REPLAY, error)));
+                }
                 Ok(mut response) => {
                     self.turn_uncommitted_output.store(false, Ordering::SeqCst);
                     self.turn_uncommitted_side_effect.store(false, Ordering::SeqCst);
@@ -4740,9 +4763,11 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
-    pub(crate) async fn fixture_dispatch_round(pool: SqlitePool, session: &str, root: &str, reject: bool) -> std::result::Result<String, String> {
+    pub(crate) async fn fixture_dispatch_round(pool: SqlitePool, session: &str, root: &str, reject: bool, unavailable: bool) -> std::result::Result<String, String> {
         const SSE: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"verified-local-answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
-        let (url, hits) = serve_responses(vec![("200 OK", "text/event-stream", SSE); 2]);
+        let response = if unavailable { ("503 Service Unavailable", "application/json", "{}") }
+            else { ("200 OK", "text/event-stream", SSE) };
+        let (url, hits) = serve_responses(vec![response; 3]);
         let mut route = openai_candidate(if reject { "invalid" } else { "chatgpt" }, "fixture", crate::codex_auth::CHATGPT_BASE_URL.into());
         route.api_style = ApiStyle::Chatgpt;
         route.legacy_inline_api_key = None;
@@ -4767,6 +4792,70 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
             assert!(reply.effective_route.unwrap().is_chatgpt);
             reply.text
         }).map_err(|error| error.to_string())
+    }
+
+    #[tokio::test]
+    async fn subscription_dispatch_thin_boundaries() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = format!("{}boundary", super::super::dispatch_subscription_policy::SESSION_PREFIX);
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES (?,'fixture','/synthetic','fixture','chatgpt','fixed',1,1,'thin')")
+            .bind(&session).execute(&pool).await.unwrap();
+        let mut route = openai_candidate("chatgpt", "fixture", crate::codex_auth::CHATGPT_BASE_URL.into());
+        route.api_style = ApiStyle::Chatgpt;
+        let mut t = RoutedDesktopModelTransport {
+            http: test_client(), events: Arc::new(super::super::events::CollectingEventSink::new()),
+            session_id: session.clone(), db: pool.clone(), root_turn_id: Some("root".into()),
+            route_state: ActiveRouteState::from_plan_with_health(
+                super::super::failover::RouteCandidatePlan::new(route.clone()),
+                super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120))),
+            cancel: None, turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
+            mutation_permit: None, context_authorization: None, anonymous: false, durable_provider_required: true,
+        };
+        let (url,hits) = serve_responses(vec![("503 Service Unavailable", "application/json", "{}"); 3]);
+        let result = LOCAL_RESPONSES.scope(url,t.complete(&[],&[],&RoundOptions::default())).await;
+        assert!(result.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst),1,"never replay failed pinned POST");
+        for policy in ["auto", "prefer"] {
+            sqlx::query("UPDATE sessions SET model_policy=? WHERE id=?").bind(policy).bind(&session).execute(&pool).await.unwrap();
+            let (url,hits) = serve_request_probe();
+            let result = LOCAL_RESPONSES.scope(url,t.complete(&[],&[],&RoundOptions::default())).await;
+            assert!(matches!(result,Err(TransportError::Fatal(s)) if s.contains("invalid subscription route")));
+            assert_eq!(hits.load(Ordering::SeqCst),0);
+        }
+        sqlx::query("UPDATE sessions SET model_policy='fixed' WHERE id=?").bind(&session).execute(&pool).await.unwrap();
+        let mut plan = super::super::failover::RouteCandidatePlan::new(route);
+        let (paid_url,paid) = serve_request_probe();
+        plan.push_fallback(openai_candidate("other","other",paid_url));
+        t.route_state = ActiveRouteState::from_plan_with_health(plan,
+            super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120)));
+        let (url,hits) = serve_request_probe();
+        assert!(LOCAL_RESPONSES.scope(url,t.complete(&[],&[],&RoundOptions::default())).await.is_err());
+        assert_eq!(hits.load(Ordering::SeqCst)+paid.load(Ordering::SeqCst),0);
+    }
+
+    #[tokio::test]
+    async fn subscription_dispatch_thin_does_not_mask_durable_claim() {
+        let (pool,_,permit,_) = durable_context_transport_fixture().await;
+        sqlx::query("CREATE TABLE sessions(id TEXT PRIMARY KEY, delivery_mode TEXT)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions VALUES ('context-transport-session','thin')").execute(&pool).await.unwrap();
+        let mut t = RoutedDesktopModelTransport {
+            http:test_client(), events:Arc::new(super::super::events::CollectingEventSink::new()),
+            session_id:"context-transport-session".into(), db:pool, root_turn_id:Some("context-transport-current".into()),
+            route_state:ActiveRouteState::from_plan_with_health(super::super::failover::RouteCandidatePlan::new(
+                openai_candidate("fixture","fixture","http://127.0.0.1:1".into())),
+                super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120))),
+            cancel:None, turn_uncommitted_output:Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect:Arc::new(AtomicBool::new(false)),
+            mutation_permit:Some(permit), context_authorization:None, anonymous:false, durable_provider_required:true,
+        };
+        t.mutation_permit.as_mut().unwrap().resource_generation=Some(999);
+        assert!(t.resolve_provider_owner().await.is_err(),"stale generation");
+        t.mutation_permit.as_mut().unwrap().binding_id=None;
+        assert!(t.resolve_provider_owner().await.is_err(),"missing binding");
+        t.mutation_permit=None;
+        t.root_turn_id=None;
+        assert!(t.resolve_provider_owner().await.is_err(),"missing interactive root");
     }
 
     #[tokio::test]

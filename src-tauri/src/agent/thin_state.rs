@@ -393,16 +393,20 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
     }) {
         return Ok(state);
     }
-    // Legacy dispatch route refusals are deterministic, not transient model
-    // failures. Never replay them or let an unanswered user row reopen them.
+    // Never let a pinned provider failure reopen an unanswered user row.
+    let no_replay = error_text.split_once(super::dispatch_subscription_policy::NO_REPLAY);
     if super::dispatch_subscription_policy::is_pinned(session_id)
-        && ["CF-DOT-001: invalid subscription route", "CF-DOT-001: route changed",
+        && (no_replay.is_some() || ["CF-DOT-001: invalid subscription route", "CF-DOT-001: route changed",
             "CF-DOT-001: durable provider ownership required"]
-            .iter().any(|marker| error_text.ends_with(marker))
+            .iter().any(|marker| error_text.ends_with(marker)))
     {
+        let (signature, detail) = match no_replay {
+            Some((_, reason)) => ("provider_failed", reason),
+            None => ("route_rejected", error_text),
+        };
         let state = ThinState {
-            failure_signature: Some("route_rejected".into()),
-            ..ThinState::ended(&first_line(error_text), "本会话路由失败记录")
+            failure_signature: Some(signature.into()),
+            ..ThinState::ended(&first_line(detail), "本会话路由失败记录")
         };
         persist_model_failure(db, session_id, root_turn_id, &state).await?;
         return Ok(state);
@@ -529,7 +533,7 @@ async fn persist_model_failure(db: &SqlitePool, session: &str, root: &str, state
     // that intentionally unanswered input as an active executor.
     let detail = state.reason.as_deref().unwrap_or("当前没有可用模型");
     let mut tx = crate::storage::db::begin_write(db).await?;
-    if state.failure_signature.as_deref() == Some("route_rejected") {
+    if matches!(state.failure_signature.as_deref(), Some("route_rejected" | "provider_failed")) {
         let current: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM chat_turn_state t
              JOIN chat_run_controls c ON c.session_id=t.session_id AND c.root_turn_id=t.root_turn_id
