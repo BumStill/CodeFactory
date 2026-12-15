@@ -3897,6 +3897,27 @@ fn rescue_snapshot(row: &WorkspaceRow) -> Result<String> {
     Ok(snapshot)
 }
 
+// Repo allocation does not serialize chat admission. Fence the whole session:
+// a replacement can be registered before its root and objective are bound.
+async fn begin_split_write(
+    pool: &SqlitePool,
+    session: &str,
+) -> Result<Option<sqlx::Transaction<'static, sqlx::Sqlite>>> {
+    let mut tx = crate::storage::db::begin_write(pool).await?;
+    let busy: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_run_controls
+         WHERE session_id=? AND status IN ('active','cancel_requested'))",
+    )
+    .bind(session)
+    .fetch_one(&mut *tx)
+    .await?;
+    if busy {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    Ok(Some(tx))
+}
+
 /// M163/R2: startup and allocation share this recovery path. No directories or
 /// branches are removed; conflicts leave all originals and rescue refs intact.
 async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result<()> {
@@ -3913,6 +3934,11 @@ async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result
     if rows.len() < 2 {
         return Ok(());
     }
+    // Even rebuilding a missing tree mutates the repository. Release this
+    // short fence before the read-only selection and dirty-work probes.
+    let Some(mut tx) = begin_split_write(pool, session).await? else {
+        return Ok(());
+    };
     for row in &rows {
         let path = Path::new(&row.worktree_path);
         if !path.exists() {
@@ -3921,10 +3947,11 @@ async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result
             sqlx::query("UPDATE execution_workspaces SET worktree_identity=? WHERE id=?")
                 .bind(identity)
                 .bind(&row.id)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
         }
     }
+    tx.commit().await?;
     // Reload identities after rebuilding stale worktree registrations.
     for row in &mut rows {
         row.worktree_identity =
@@ -3979,6 +4006,19 @@ async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result
         }
     };
     let keeper = rows.remove(keep);
+    // Only the keeper is checked out. Probe donors before taking the final
+    // writer so unfinished_work_reason never needs a nested pool checkout.
+    let mut protected = Vec::with_capacity(rows.len());
+    for row in &rows {
+        protected.push(
+            crate::commands::liveness_store::unfinished_work_reason(pool, &row.objective_id).await?,
+        );
+    }
+    // Recheck after all awaits, before publishing rescue refs. Keep the
+    // writer through checkout and rebinding so a new run cannot slip in.
+    let Some(mut tx) = begin_split_write(pool, session).await? else {
+        return Ok(());
+    };
     let mut snapshot = rescue_snapshot(&keeper)?;
     // Capture all branches before changing any files or durable state.
     let mut snapshots = Vec::new();
@@ -4021,14 +4061,6 @@ async fn repair_session_split_locked(pool: &SqlitePool, session: &str) -> Result
     git(path, &["read-tree", "--reset", "-u", &snapshot])?;
     // Leave recovered edits unstaged, preserving the original branch identity.
     git(path, &["reset", "--mixed", "HEAD"])?;
-    let protected = {
-        let mut reasons = Vec::with_capacity(rows.len());
-        for row in &rows {
-            reasons.push(crate::commands::liveness_store::unfinished_work_reason(pool, &row.objective_id).await?);
-        }
-        reasons
-    };
-    let mut tx = crate::storage::db::begin_write(pool).await?;
     for (row, reason) in rows.iter().zip(protected) {
         let now = Utc::now().timestamp_millis();
         if let Some(reason) = reason {
@@ -6676,6 +6708,89 @@ mod tests {
                 assert_eq!((status.as_str(), events, wakes), ("active", 0, 0), "{mode}: preserve ownership without scheduling a timer");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn split_repair_defers_until_session_control_exits() {
+        let (temp, root, _remote, container) = init_repo();
+        let pool = split_repair_database(temp.path(), &["split-prior-objective", "current"]).await;
+        let prior = allocate_or_attach(
+            &pool,
+            request_for_session(&root, &container, "split-prior-objective", "split", "old"),
+        )
+        .await
+        .unwrap();
+        let current = allocate_or_attach(
+            &pool,
+            request_for_session(&root, &container, "current", "other", "new"),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE execution_workspaces SET session_id='split', created_at=CASE objective_id WHEN 'split-prior-objective' THEN 1 ELSE 2 END")
+            .execute(&pool).await.unwrap();
+        sqlx::query("UPDATE objectives SET session_id='split', revision=1, root_turn_id=id")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,objective_id,objective_revision,status,created_process_instance,created_at,updated_at) VALUES ('run','split','current','current',1,'active','new',1,1)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('split','Synthetic','.','fixture',1,1)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,phase,status,started_at,updated_at) VALUES ('current','split','current','running','running',1,1)")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,resource_generation,identity_digest,created_at,updated_at)
+            SELECT CASE objective_id WHEN 'split-prior-objective' THEN 'old-binding' ELSE 'current-binding' END,
+                   objective_id,'chat','execution_workspace',id,1,'sha256:' || id,1,1
+            FROM execution_workspaces")
+            .execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO permission_intents(intent_id,objective_id,objective_revision,binding_id,resource_generation,session_id,provider_tool_call_id,tool_name,prompt_args_json,action_signature,prompt_generation,status,expires_at,created_process_instance,created_at,updated_at) VALUES ('old-ask','split-prior-objective',1,'old-binding',1,'split','old-call','bash','{}',lower(hex(zeroblob(32))),1,'pending',100,'old',1,1)")
+            .execute(&pool).await.unwrap();
+        let rescue = format!("refs/codefactory/rescue/{}", current.id);
+        for phase in ["active", "cancel_requested", "replacement"] {
+            if phase == "cancel_requested" {
+                sqlx::query("UPDATE chat_run_controls SET status='cancel_requested', cancel_requested_at=2")
+                    .execute(&pool).await.unwrap();
+            } else if phase == "replacement" {
+                sqlx::query("UPDATE chat_run_controls SET status='cancelled', settled_at=3")
+                    .execute(&pool).await.unwrap();
+                sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,status,created_process_instance,created_at,updated_at) VALUES ('replacement','split','active','next',4,4)")
+                    .execute(&pool).await.unwrap();
+            }
+            super::repair_session_split_under_repo_lock(&pool, "split", "supervisor")
+                .await.unwrap();
+            super::repair_session_split(&pool, "split", "admission")
+                .await.unwrap();
+            let state: (String, i64) = sqlx::query_as("SELECT status,revision FROM objectives WHERE id='current'")
+                .fetch_one(&pool).await.unwrap();
+            assert_eq!(state, ("active".to_owned(), 1), "{phase}");
+            for id in ["split-prior-objective", "current"] {
+                assert_eq!(workspace_state_of(&pool, id).await.as_deref(), Some("active"));
+            }
+            assert!(git(&root, &["for-each-ref", &rescue]).is_empty());
+            let unchanged: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id='current'
+                    AND objective_id='current' AND session_id='split')
+                 AND EXISTS(SELECT 1 FROM permission_intents WHERE intent_id='old-ask'
+                    AND objective_id='split-prior-objective' AND objective_revision=1 AND binding_id='old-binding'
+                    AND status='pending' AND expires_at=100 AND updated_at=1)",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert!(unchanged, "{phase}");
+            assert!(prior.worktree_path.exists() && current.worktree_path.exists());
+        }
+        sqlx::query("UPDATE chat_run_controls SET status='completed', settled_at=5 WHERE run_instance_id='replacement'")
+            .execute(&pool).await.unwrap();
+        super::repair_session_split(&pool, "split", "after-exit").await.unwrap();
+        assert_eq!(workspace_state_of(&pool, "current").await.as_deref(), Some("closed"));
+        let folded: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM objectives WHERE id='current' AND status='legacy_orphan' AND revision=2)
+             AND EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id='current' AND objective_id='split-prior-objective')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(folded);
+        assert!(!git(&root, &["for-each-ref", &rescue]).is_empty());
     }
 
     #[tokio::test]
