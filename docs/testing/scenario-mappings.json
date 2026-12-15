@@ -164,6 +164,7 @@
     { "pattern": "src-tauri/src/agent/merged_pr_reconcile/tests.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/agent/dispatch_subscription_policy.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/dispatch_subscription_policy_test.rs", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/src/session_title.rs", "scenario_id": "HLT-001" }
+    { "pattern": "src-tauri/src/session_title.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/commands/session_quick_tests.rs", "scenario_id": "HLT-005" }
   ]
 }
