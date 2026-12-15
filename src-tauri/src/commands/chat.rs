@@ -6734,11 +6734,12 @@ mod tests {
     #[tokio::test]
     async fn review_only_admitted_workspace_observes_without_claiming() {
         use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
+        use crate::util::no_window::NoWindow;
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("repo");
         std::fs::create_dir(&root).unwrap();
         for args in [vec!["init", "-b", "main"], vec!["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base"]] {
-            assert!(std::process::Command::new("git").current_dir(&root).args(args).output().unwrap().status.success());
+            assert!(std::process::Command::new("git").no_window().current_dir(&root).args(args).output().unwrap().status.success());
         }
         let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('observe','fixture',?,'model',1,1,'thin')")
