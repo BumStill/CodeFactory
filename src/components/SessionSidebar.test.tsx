@@ -48,6 +48,7 @@ vi.mock("../stores/chat", () => ({
 vi.mock("../lib/tauri", async (orig) => ({ ...((await orig()) as Record<string, unknown>) }));
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
+import { readFileSync } from "node:fs";
 import { SessionSidebar } from "./SessionSidebar";
 
 const receiptFor = (state = "running") => ({ root_turn_id: "root", state, expires_at: Date.now() + 5000 });
@@ -69,6 +70,36 @@ describe("SessionSidebar", () => {
   beforeEach(() => {
     Object.values(mocks).forEach((m) => m.mockReset());
     mocks.loadSessions.mockResolvedValue(undefined);
+  });
+
+  it.each(["light", "dark"])("keeps status metadata above 4.5:1 in %s", theme => {
+    const previous = fakeChatState.sessions;
+    const tokens = readFileSync("src/styles/design-tokens.css", "utf8");
+    const luminance = (key: string) => {
+      const hex = [...tokens.matchAll(new RegExp(`--${key}:\\s*#([0-9a-f]{6})`, "gi"))][theme === "light" ? 0 : 1][1];
+      return [0.2126, 0.7152, 0.0722].reduce((sum, weight, i) => {
+        const c = parseInt(hex.slice(i * 2, i * 2 + 2), 16) / 255;
+        return sum + weight * (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+      }, 0);
+    };
+    try {
+      const states = ["waiting_user", "interrupted", "running"];
+      fakeChatState.sessions = states.map(id => mk({ id, title: id, sidebar_receipt: receiptFor(id) }));
+      const { rerender, container } = render(<></>);
+      for (const selected of states) {
+        rerender(<SessionSidebar currentSessionId={selected} onOpenSession={noop} onNewConversation={noop} />);
+        const rows = container.querySelectorAll<HTMLElement>("[data-session-row]");
+        expect(rows).toHaveLength(3);
+        rows.forEach(row => {
+          const meta = row.querySelector("[data-session-meta]")!;
+          const fg = luminance(meta.className.match(/var\(--(\w+)\)/)![1]);
+          for (const key of row.dataset.sessionRow === selected ? ["sel"] : ["side", "hover"]) {
+            const bg = luminance(key);
+            expect((Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05), `${meta.textContent} on ${key}`).toBeGreaterThanOrEqual(4.5);
+          }
+        });
+      }
+    } finally { fakeChatState.sessions = previous; }
   });
 
   it("keeps only the current model wait static, never treating it as approval or execution", async () => {

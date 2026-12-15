@@ -557,7 +557,7 @@ function SessionRow({
               >
                 {title}
               </span>
-              <span data-session-meta className={`max-w-[35%] truncate text-label ${status.needsYou ? "text-[var(--warn)]" : status.text === "已中断" ? "text-[var(--bad)]" : active ? "text-[color:var(--ink)]" : "text-[color:var(--ink2)]"}`}>{statusText}</span>
+              <span data-session-meta className={`max-w-[35%] truncate text-label ${active ? "text-[color:var(--ink)]" : "text-[color:var(--ink2)]"}`}>{statusText}</span>
             </div>
           </button>
         )}
