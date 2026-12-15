@@ -18,8 +18,8 @@ def resolve(name):
     return git('rev-parse', '--verify', '--end-of-options', name)
 
 
-def push_tips(stream, base):
-    zero = '0' * len(base)
+def push_tips(stream):
+    zero = '0' * {'sha1': 40, 'sha256': 64}[git('rev-parse', '--show-object-format')]
     seen = set()
     updates = []
     for line in stream:
@@ -30,7 +30,7 @@ def push_tips(stream, base):
             raise ValueError('invalid or duplicate destination')
         git('check-ref-format', dst)
         seen.add(dst)
-        if not all(len(oid) == len(base) and re.fullmatch('[0-9a-f]+', oid) for oid in (new, old)):
+        if not all(len(oid) == len(zero) and re.fullmatch('[0-9a-f]+', oid) for oid in (new, old)):
             raise ValueError('invalid push OID')
         if new == zero:
             if src != '(delete)' or old == zero:
@@ -39,7 +39,7 @@ def push_tips(stream, base):
         if not src or src == '(delete)' or resolve(src + '^{object}') != new:
             raise ValueError(f'stale push source: {src}')
         tip = resolve(new + '^{commit}')
-        exclude = [base]
+        exclude = []
         if old != zero:
             exclude.append(resolve(old + '^{commit}'))
         updates.append((src, new, tip, exclude))
@@ -124,7 +124,13 @@ def main():
     if gate != [RUNNER, '--stage', 'local'] or mode not in ('commit', 'push'):
         raise ValueError('invalid local gate invocation')
     os.environ['GIT_NO_REPLACE_OBJECTS'] = '1'
+    if mode == 'push':
+        updates = push_tips(sys.stdin.buffer)
+        if not updates:
+            return  # Only a fully validated deletion-only stream needs no policy.
     base = resolve(MAIN + '^{commit}')
+    if os.environ.get('SCENARIO_TEST_BASE_SHA', base) != base:
+        raise ValueError('SCENARIO_TEST_BASE_SHA must match the trusted origin/main SHA')
     with tempfile.TemporaryDirectory(prefix='local-gate-') as tmp:
         if mode == 'commit':
             head = head_state()
@@ -134,13 +140,10 @@ def main():
             if head_state() != head or index_state(path) != snapshot:
                 raise ValueError('commit target or index changed during validation')
         else:
-            updates = push_tips(sys.stdin.buffer, base)
-            if not updates:
-                return
             views = Views(Path(tmp), base)
             checked = set()
             for src, new, tip, exclude in updates:
-                commits = git('rev-list', '--reverse', tip, '--not', *exclude).splitlines()
+                commits = git('rev-list', '--reverse', tip, '--not', base, *exclude).splitlines()
                 for commit in [*commits, tip]:
                     if commit not in checked:
                         views.check(commit=commit)
@@ -155,4 +158,4 @@ if __name__ == '__main__':
     try:
         main()
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        sys.exit(f'local scenario gate: {exc}')
+        sys.exit(f'scenario gate failed closed: {exc}')

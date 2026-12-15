@@ -88,6 +88,35 @@ class LocalCandidates(unittest.TestCase):
         self.assertIn(RUNNER, self.git('commit', '-m', 'untrusted', reject=True))
         self.assertFalse(marker.exists())
 
+    def test_pre_push_baseline(self):
+        zero = '0' * len(self.base)
+        delete = f'(delete) {zero} refs/heads/gone {self.base}\n'
+        update = f'refs/heads/topic {self.base} refs/heads/new {zero}\n'
+
+        def check(data, explicit=None, *, allowed=False):
+            env = self.env.copy()
+            if explicit is not None:
+                env['SCENARIO_TEST_BASE_SHA'] = explicit
+            result = subprocess.run([str(self.repo / '.githooks/pre-push')], cwd=self.repo,
+                                    input=data, capture_output=True, text=True, encoding="utf-8",
+                                    env=env, timeout=90)
+            if allowed:
+                self.assertEqual(result.returncode, 0, result.stderr)
+            else:
+                self.assertNotEqual(result.returncode, 0, data)
+                self.assertIn('scenario gate failed closed', result.stderr)
+
+        other = self.git('commit-tree', 'HEAD^{tree}', '-p', self.base, '-m', 'other')
+        self.git('update-ref', '-d', 'refs/remotes/origin/main')
+        check(delete, 'invalid', allowed=True)
+        check(delete.replace(zero, zero + '0'))
+        check(delete + update)
+        check(update, self.base)
+        self.git('update-ref', 'refs/remotes/origin/main', self.base)
+        check(update, 'invalid')
+        check(update, other)
+        check(update, self.base, allowed=True)
+
     def test_destinations(self):
         self.stage(BAD)
         bad = self.git('commit-tree', self.git('write-tree'), '-p', self.base, '-m', 'bad')
