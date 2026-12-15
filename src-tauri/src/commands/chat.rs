@@ -51,7 +51,11 @@ async fn stage_chat_documents(
     mut history: Vec<crate::storage::Message>,
     source_cwd: &str,
     execution_cwd: &std::path::Path,
+    capability: crate::agent::TurnCapability,
 ) -> Result<Vec<crate::storage::Message>, AppError> {
+    if capability == crate::agent::TurnCapability::ReviewOnly {
+        return Ok(history);
+    }
     let source = PathBuf::from(source_cwd);
     if source == execution_cwd || !history.iter().any(|message| {
         message.role == "user" && attachment_staging::has_document_records(&message.content)
@@ -78,8 +82,10 @@ async fn stage_chat_documents(
     .map_err(|error| AppError::Other(format!("附件准备任务中断：{error}")))
 }
 
-async fn resolve_chat_execution_cwd(
-    app: &AppHandle,
+const REVIEW_UNVERIFIED: &str = "复查目标不可验证，未改用主目录。";
+
+async fn resolve_chat_execution_cwd<'a>(
+    app: impl FnOnce() -> &'a AppHandle,
     db: &sqlx::SqlitePool,
     objective_id: &str,
     session_id: &str,
@@ -87,6 +93,13 @@ async fn resolve_chat_execution_cwd(
     capability: crate::agent::TurnCapability,
 ) -> Result<PathBuf, AppError> {
     let source = PathBuf::from(source_cwd);
+    if capability == crate::agent::TurnCapability::ReviewOnly {
+        return crate::agent::execution_workspace::review_current_workspace(
+            db, objective_id, session_id, &source,
+        )
+        .await
+        .map_err(|_| AppError::Other(REVIEW_UNVERIFIED.into()));
+    }
     let process_instance = crate::agent::objective::current_process_instance();
     if let Some(workspace) =
         crate::agent::execution_workspace::attach_existing(db, objective_id, &process_instance)
@@ -97,14 +110,13 @@ async fn resolve_chat_execution_cwd(
         ))
             })?
     {
-        emit_execution_workspace(app, session_id, &workspace);
+        emit_execution_workspace(app(), session_id, &workspace);
         return Ok(workspace.worktree_path);
     }
-    if capability == crate::agent::TurnCapability::ReviewOnly
-        || !crate::agent::execution_workspace::is_git_repository(&source)
-    {
+    if !crate::agent::execution_workspace::is_git_repository(&source) {
         return Ok(source);
     }
+    let app = app();
     let workspace_container = app
         .path()
         .app_data_dir()
@@ -2485,6 +2497,9 @@ async fn settle_chat_objective_from_error(
 /// The text lands in the conversation/objective diagnostics, so it must not
 /// contain paths, error chains or internal codes.
 fn setup_failure_reason(error: &AppError) -> String {
+    if matches!(error, AppError::Other(reason) if reason == REVIEW_UNVERIFIED) {
+        return REVIEW_UNVERIFIED.to_owned();
+    }
     let text = error.to_string();
     if text.contains("repository workspace allocation is owned by another live process") {
         return text;
@@ -3912,7 +3927,7 @@ async fn send_message_with_origin(
     let session = setup_or_recover!(session);
     let effective_cwd = setup_or_recover!(
         resolve_chat_execution_cwd(
-            &app,
+            || &app,
             &db,
             &objective.id,
             &session_id,
@@ -3947,7 +3962,7 @@ async fn send_message_with_origin(
     // Best-effort: failures (non-git cwd, missing git binary, locked refs)
     // log and continue — we don't want to block the chat over a missing
     // safety net.
-    {
+    if contract.capability != crate::agent::TurnCapability::ReviewOnly {
         let label: String = content.chars().take(80).collect();
         match crate::agent::checkpoint::create(&effective_cwd, &label) {
             Ok(Some(sha)) => {
@@ -4130,7 +4145,7 @@ async fn send_message_with_origin(
         let db_for_error = db.clone();
         let session_for_error = session_id_clone.clone();
         let loop_result = supervise_chat_task(async move {
-            let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd).await?;
+            let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, contract.capability).await?;
             let mut agent = AgentLoop::new_with_mode(
                 app,
                 db,
@@ -4564,7 +4579,7 @@ pub(crate) async fn resume_thin_running_session(
         crate::agent::fetch_session_delivery_authorized(&db, &session_id).await,
     );
     let effective_cwd = match resolve_chat_execution_cwd(
-        &app,
+        || &app,
         &db,
         &objective_id,
         &session_id,
@@ -4600,7 +4615,7 @@ pub(crate) async fn resume_thin_running_session(
     let session_for_error = session_id.clone();
     let interjections_cleanup = interjections.clone();
     let loop_result = supervise_chat_task(async move {
-        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd).await?;
+        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, contract.capability).await?;
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
             db_for_run,
@@ -5055,7 +5070,7 @@ async fn resume_chat_objective_inner(
         }
     };
     let effective_cwd = match resolve_chat_execution_cwd(
-        &app,
+        || &app,
         &db,
         &objective.id,
         &session_id,
@@ -5095,7 +5110,7 @@ async fn resume_chat_objective_inner(
     let session_for_run = session_id.clone();
     let permit_for_run = mutation_permit.clone();
     let loop_result = supervise_chat_task(async move {
-        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd).await?;
+        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, capability).await?;
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
             db_for_run,
@@ -6658,6 +6673,85 @@ mod tests {
         assert_eq!(wake.contract.capability, crate::agent::TurnCapability::Deliver);
         assert!(crate::agent::fetch_session_delivery_authorized(&pool, &session).await);
         crate::agent::permission_gateway::DesktopPermissionGateway::m310b_ready_permission(pool, &session, &wake.root_turn_id).await;
+    }
+
+    #[tokio::test]
+    async fn review_restart_unbound_must_not_launch_in_another_checkout() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('restart','fixture','/synthetic/unrelated','model',1,1,'thin')")
+            .execute(&pool).await.unwrap();
+        for prior in ["a", "b"] {
+            sqlx::query("INSERT INTO objectives(id,kind,session_id,status,decision_type,domain,requested_acceptance,created_at,updated_at,evidence_ref,reached_acceptance,completed_at) VALUES (?,'local_mutation','restart','completed','complete','chat','validated_change',1,1,'fixture','validated_change',1)")
+                .bind(prior).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,state,created_at,updated_at) VALUES (?,?,'restart','fixture','/synthetic','/synthetic/.git',?,?,?,'HEAD','base','cleanup_pending',1,1)")
+                .bind(prior).bind(prior).bind(format!("/synthetic/{prior}")).bind(prior).bind(prior).execute(&pool).await.unwrap();
+        }
+        let turn = admit_persisted_chat_turn(&pool, &crate::ChatRunControl::pending(), "restart", None, "hello").await.unwrap();
+        let resolve = || resolve_chat_execution_cwd(
+            || panic!("no attach"), &pool, &turn.objective.id, "restart",
+            "/synthetic/unrelated", crate::agent::TurnCapability::ReviewOnly,
+        );
+        assert_eq!(resolve().await.unwrap(), std::path::Path::new("/synthetic/unrelated"));
+        sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, process_instance TEXT NOT NULL)").execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO thin_restart_interruptions VALUES (?,'restart','previous')")
+            .bind(&turn.root_turn_id).execute(&pool).await.unwrap();
+        let error = resolve().await.expect_err("restart must stop before shell launch");
+        assert!(setup_failure_reason(&error).contains("复查目标不可验证"));
+    }
+
+    #[tokio::test]
+    async fn review_only_admitted_workspace_observes_without_claiming() {
+        use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        std::fs::create_dir(&root).unwrap();
+        for args in [vec!["init", "-b", "main"], vec!["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-m", "base"]] {
+            assert!(std::process::Command::new("git").current_dir(&root).args(args).output().unwrap().status.success());
+        }
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('observe','fixture',?,'model',1,1,'thin')")
+            .bind(root.to_str().unwrap()).execute(&pool).await.unwrap();
+        let admitted = admit_persisted_chat_turn(&pool, &crate::ChatRunControl::pending(), "observe", None, "fixture").await.unwrap();
+        let id = &admitted.objective.id;
+        let workspace = allocate_or_attach(&pool, ExecutionWorkspaceRequest {
+            objective_id: id.clone(), session_id: Some("observe".into()), source_cwd: root.clone(),
+            workspace_container: tmp.path().join("managed"), process_instance: "fixture-owner".into(),
+        }).await.unwrap();
+        std::fs::write(workspace.worktree_path.join("draft"), "pending").unwrap();
+        let read = || resolve_chat_execution_cwd(
+            || panic!("must not attach"), &pool, id, "observe", root.to_str().unwrap(),
+            crate::agent::TurnCapability::ReviewOnly,
+        );
+        let observed = read().await.unwrap();
+        assert_eq!(observed, workspace.worktree_path);
+        assert_eq!(std::fs::read_to_string(observed.join("draft")).unwrap(), "pending");
+        sqlx::query("UPDATE execution_workspaces SET branch_name='stale' WHERE objective_id=?")
+            .bind(id).execute(&pool).await.unwrap();
+        assert!(read().await.is_err());
+        let owner: String = sqlx::query_scalar("SELECT lease_owner FROM execution_workspaces WHERE objective_id=?")
+            .bind(id).fetch_one(&pool).await.unwrap();
+        assert_eq!(owner, "fixture-owner");
+    }
+
+    #[tokio::test]
+    async fn review_only_admitted_workspace_must_not_fall_back_after_identity_loss() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('review','fixture','/synthetic','model',1,1,'thin')")
+            .execute(&pool).await.unwrap();
+        let admitted = admit_persisted_chat_turn(
+            &pool, &crate::ChatRunControl::pending(), "review", Some("review-root"), "hello",
+        ).await.unwrap();
+        let id = &admitted.objective.id;
+        let resolve = || resolve_chat_execution_cwd(
+            || panic!("review must not use the application workspace allocator"),
+            &pool, id, "review", "/synthetic", crate::agent::TurnCapability::ReviewOnly,
+        );
+        assert_eq!(resolve().await.unwrap(), std::path::Path::new("/synthetic"));
+        // The admitted task still remembers its worktree, but its registration is gone.
+        let changed = sqlx::query("UPDATE objectives SET repo_identity='fake-repo',worktree_identity='fake-tree' WHERE id=?")
+            .bind(id).execute(&pool).await.unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert!(resolve().await.is_err(), "lost registration silently selected source");
     }
 
     #[tokio::test]
