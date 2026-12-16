@@ -94,6 +94,7 @@ pub(crate) async fn generate_bounded_text(
             // truncated by) hidden reasoning is what made every title request
             // through a thinking route return an empty answer.
             thinking_disabled: true,
+            interactive_save: false,
             retry_response_body: crate::http_util::RetryResponseBody::Redact,
             provider_attempt: None,
             // U33: metadata sidecars never fall back on an endpoint, so the

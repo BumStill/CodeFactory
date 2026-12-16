@@ -167,6 +167,8 @@ pub(super) struct DesktopModelTransport {
     /// DeepSeek thinking route was rejected. When set, the DeepSeek thinking
     /// patch is omitted so the request answers directly instead of thinking.
     pub(super) thinking_disabled: bool,
+    /// Only a live user turn may consume a local login-save reply.
+    pub(super) interactive_save: bool,
     /// Metadata prompts must not be echoed from transient Provider bodies into
     /// logs or retry events. Interactive requests retain their diagnostics.
     pub(super) retry_response_body: crate::http_util::RetryResponseBody,
@@ -1166,6 +1168,7 @@ impl RoutedDesktopModelTransport {
             max_output_tokens: None,
             billing,
             thinking_disabled: false,
+            interactive_save: !self.anonymous && self.durable_provider_required && self.root_turn_id.is_some(),
             retry_response_body: crate::http_util::RetryResponseBody::Include,
             provider_attempt,
             round_side_effect_started,
@@ -1296,8 +1299,15 @@ impl DesktopModelTransport {
         let fixture: Option<String> = None;
         let (mut access_token, mut account_id) = if fixture.is_some() {
             (String::from("fixture"), None)
-        } else {
+        } else if !self.interactive_save || self.is_cancelled() {
             crate::codex_auth::valid_access_token().await?
+        } else {
+            Box::pin(crate::codex_auth::save_retry::for_chat(
+                &self.session_id, self.cancel.as_deref(), |message, prompt_id| {
+                    let id = prompt_id.map(str::to_owned).unwrap_or_else(|| Uuid::new_v4().to_string());
+                    self.events.emit(StreamEvent::LoginSaveMessage { id, content: message.into(), is_prompt: prompt_id.is_some() });
+                },
+            )).await?
         };
         // The ChatGPT backend URL is fixed — use the canonical constant rather
         // than the endpoint's base_url so the request always lands correctly.
@@ -3531,6 +3541,7 @@ pub(crate) mod tests {
             max_output_tokens: None,
             billing: None,
             thinking_disabled: false,
+            interactive_save: false,
             retry_response_body: crate::http_util::RetryResponseBody::Include,
             provider_attempt: None,
             round_side_effect_started: Arc::new(AtomicBool::new(false)),
