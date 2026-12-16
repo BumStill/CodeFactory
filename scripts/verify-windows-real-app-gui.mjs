@@ -11,7 +11,8 @@ const realGreeting = Boolean(process.env.CODEFACTORY_M326_REAL_APP);
 const webviewUserDataFolder = process.env.WEBVIEW2_USER_DATA_FOLDER;
 const evidenceDir = process.env.EVIDENCE_DIR ?? path.resolve(".codefactory-cache/m296-windows-real-app-gui");
 const scale = process.env.CODEFACTORY_ACCEPTANCE_SCALE ?? "1";
-const maxAttempts = Number(process.env.MAX_ATTEMPTS ?? "2");
+const menuRole = process.env.CF033_ROLE;
+const maxAttempts = menuRole ? 1 : Number(process.env.MAX_ATTEMPTS ?? "2");
 assert(application, "CODEFACTORY_ACCEPTANCE_APP is required");
 assert(webviewUserDataFolder, "WEBVIEW2_USER_DATA_FOLDER is required");
 await mkdir(evidenceDir, { recursive: true });
@@ -126,6 +127,8 @@ async function hoverElement(session, selector) {
 }
 
 async function runAcceptance() {
+  const menu = menuRole && await import('../tests/windows-menu-session.mjs');
+  const config = menu && await menu.preflight({ application, endpoint, webviewUserDataFolder, evidenceDir });
   const created = await command("POST", "/session", {
     capabilities: { alwaysMatch: { browserName: "wry", "tauri:options": { application, webviewOptions: { userDataFolder: webviewUserDataFolder } } } },
   });
@@ -133,6 +136,13 @@ async function runAcceptance() {
   if (!session) throw new DriverFailure(`tauri-driver returned no session id: ${JSON.stringify(created)}`);
   const results = [];
   try {
+    if (menu) {
+      return [await menu.runMenuSession(config, {
+        execute: (script, args) => execute(session, script, args),
+        command: (route, body) => command('POST', `/session/${session}${route}`, body),
+        screenshot: name => screenshot(session, name),
+      })];
+    }
     if (realGreeting && await execute(session, `return !!document.querySelector('main[aria-label="M296 Windows real app GUI"]')`)) {
       throw new AssertionFailure("M326 requires the production chat window, not the synthetic acceptance UI");
     }
@@ -261,12 +271,21 @@ async function runAcceptance() {
         if (!rail) return null;
         const bounds = rail.getBoundingClientRect();
         return { count: rows.length, height: innerHeight, groups: [...rail.querySelectorAll('section')].map(el => el.getAttribute('aria-label')),
-          fits: rows.every(el => el.getBoundingClientRect().height === 32 && el.scrollWidth <= el.clientWidth + 1),
+          fits: rows.every(el => {
+            const title = el.querySelector('[data-session-title]');
+            const meta = el.querySelector('[data-session-meta]');
+            if (!title || !meta) return false;
+            const style = getComputedStyle(title);
+            return el.getBoundingClientRect().height === 40 && el.scrollWidth <= el.clientWidth + 1 &&
+              style.fontSize === '15px' && style.lineHeight === '22px' && getComputedStyle(meta).fontSize === '12px' &&
+              title.clientWidth > meta.clientWidth && [title, meta].every(node =>
+                getComputedStyle(node).whiteSpace === 'nowrap' && node.scrollHeight <= node.clientHeight + 1);
+          }),
           visible: rows.filter(el => {const box=el.getBoundingClientRect(); return box.top>=bounds.top && box.bottom<=bounds.bottom;}).length,
           bg: getComputedStyle(rail.parentElement).backgroundColor };
       `, [theme]);
-      assert(metrics && metrics.count === 22 && metrics.fits, "UI-R8: expected one 32px row per session");
-      assert(metrics.height >= 900 && metrics.visible >= 20, `UI-R8: sidebar density ${JSON.stringify(metrics)}`);
+      assert(metrics && metrics.count === 22 && metrics.fits, "UI-R8: expected 22 single-line 40px rows with 15/22px titles taking priority over 12px status");
+      assert(metrics.height >= 900 && metrics.visible >= 16, `UI-R8: sidebar density ${JSON.stringify(metrics)}`);
       assert.deepEqual(metrics.groups, ["需要你", "进行中", "今天", "昨天", "更早"]);
       assert.equal(metrics.bg, theme === "light" ? "rgb(243, 243, 241)" : "rgb(20, 20, 22)");
       const measured = await execute(session, `return (${inspectSidebarContrast})()`);
@@ -339,7 +358,7 @@ let lastError;
 for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
   try {
     const results = await runAcceptance();
-    const receipt = { status: "pass", scale, attempt, results };
+    const receipt = { status: menuRole ? "collected" : "pass", scale, attempt, results };
     await writeFile(path.join(evidenceDir, `receipt-scale-${scale.replace(".", "_")}.json`), JSON.stringify(receipt, null, 2));
     console.log(JSON.stringify(receipt));
     process.exit(0);

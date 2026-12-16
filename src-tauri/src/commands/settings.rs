@@ -101,6 +101,29 @@ pub async fn get_settings(state: State<'_, AppState>) -> Result<Settings, AppErr
     Ok(state.settings.read().await.clone())
 }
 
+fn reconcile_settings_save(current: &Settings, incoming: &mut Settings) {
+    // The UI omits this policy. Its serde default must not replace a legacy choice.
+    incoming.plaintext_key_fallback = current.plaintext_key_fallback;
+    crate::codex_auth::reconcile_chatgpt_settings(current, incoming);
+}
+
+#[test]
+fn settings_save_preserves_backend_credential_policy() {
+    for value in [false, true] {
+        let current = Settings { plaintext_key_fallback: value, ..Settings::default() };
+        let mut payload = serde_json::to_value(&current).unwrap();
+        payload.as_object_mut().unwrap().remove("plaintext_key_fallback");
+        let mut incoming: Settings = serde_json::from_value(payload).unwrap();
+        assert!(!incoming.plaintext_key_fallback);
+        reconcile_settings_save(&current, &mut incoming);
+        assert_eq!(incoming.plaintext_key_fallback, value);
+
+        incoming.plaintext_key_fallback = !value;
+        reconcile_settings_save(&current, &mut incoming);
+        assert_eq!(incoming.plaintext_key_fallback, value);
+    }
+}
+
 #[tauri::command]
 pub async fn save_settings(
     app: tauri::AppHandle,
@@ -108,7 +131,7 @@ pub async fn save_settings(
     state: State<'_, AppState>,
 ) -> Result<Settings, AppError> {
     let mut current = state.settings.write().await;
-    crate::codex_auth::reconcile_chatgpt_settings(&current, &mut new_settings);
+    reconcile_settings_save(&current, &mut new_settings);
     if new_settings.delivery_ceiling != current.delivery_ceiling
         || !current.delivery_ceiling_explicit
     {

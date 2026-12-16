@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useTurnView } from "../lib/turnView";
 //
 // The default rail groups individual sessions by action and recency.
 // Project navigation remains available through the toolbar toggle.
@@ -18,8 +17,9 @@ import { useTurnView } from "../lib/turnView";
 //      re-opens an old one.
 //   2. Entering an existing conversation happens ONE way: clicking its row.
 //      Clicking a folder expands it, nothing more.
-import { sessionTurnState } from "../lib/sessionTurnState";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useTurnView } from "../lib/turnView";
+import { currentTurnOwnership } from "../lib/turnOwnership";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sessionAccessibleName } from "../lib/sessionLabel";
 import {
   Plus,
@@ -27,6 +27,7 @@ import {
   FolderOpen,
   MessageSquare,
   Loader2,
+  Pause,
   Pencil,
   Trash2,
   MoreHorizontal,
@@ -37,7 +38,6 @@ import {
 import { useChatStore } from "../stores/chat";
 import { formatRelativeTime } from "../lib/time";
 import { buildSessionRail, folderName, isProjectSession } from "../lib/projects";
-import { deliveryReferenceFromMessages } from "../lib/deliveryReference";
 import type { UIMessage } from "../stores/chatEvents";
 import type { Session } from "../lib/tauri";
 
@@ -45,25 +45,18 @@ const SECTION_LABELS = ["需要你", "进行中", "今天", "昨天", "更早"] 
 
 function sidebarStatus(session: Session, runtime?: { messages?: UIMessage[]; streaming?: boolean; pendingPermission?: unknown }) {
   const messages = runtime?.messages ?? [];
-  const state = sessionTurnState({
-    streaming: runtime?.streaming === true,
-    sessionIsRunning: session.is_running === true,
-    messages,
-    waitingPermission: runtime?.pendingPermission != null,
-  });
-  const recent = [...messages].reverse();
-  const activity = recent.find((message) => message.turnActivity)?.turnActivity;
-  const parked = !state.running && activity?.objectiveStatus === "waiting_system" && activity.nextObservationAt == null;
-  const needsYou = state.waitingPermission || parked || ["waiting_authorization", "waiting_core_input", "waiting_business_decision"].includes(state.objectiveState);
-  const ci = state.objectiveState === "waiting_system" && activity?.waitingReason === "delivered_awaiting_ci" && activity.nextObservationAt != null;
-  const inProgress = !needsYou && (state.running || state.objectiveState === "waiting_system");
-  const plan = recent.find((message) => message.plan)?.plan;
-  const step = plan?.rootTurnId === activity?.rootTurnId ? plan?.steps.find((item) => item.status === "in_progress") : undefined;
-  const stepLabel = step && ({ analysis: "分析中", implementation: "修改中", verification: "验证中", delivery: "交付中", external_job: "等待结果", other: "处理中" })[step.kind];
-  const pr = deliveryReferenceFromMessages(messages)?.prNumber;
-  const text = needsYou ? (state.waitingPermission || parked ? "待确认" : "待回复")
-    : ci ? "等待 CI" : state.running ? stepLabel ?? "运行中" : inProgress ? "等待中" : pr ? `#${pr}` : null;
-  return { ...state, activity, parked, needsYou, inProgress, text };
+  const turn = currentTurnOwnership(messages);
+  const activity = [...turn.messages].reverse().find(message => message.turnActivity)?.turnActivity;
+  const receipt = session.sidebar_receipt;
+  const valid = receipt?.root_turn_id && Number.isFinite(receipt.expires_at) && receipt.expires_at > Date.now()
+    && (!turn.rootTurnId || turn.rootTurnId === receipt.root_turn_id);
+  const state = valid && (!turn.released || receipt.state === "interrupted") ? receipt.state : null;
+  const running = state === "running";
+  const needsYou = state === "waiting_user";
+  // Preserve the existing close-out menu independently of the status indicator.
+  const parked = !running && activity?.objectiveStatus === "waiting_system" && activity.nextObservationAt == null;
+  const text = needsYou ? "等待确认" : running ? "运行中" : state === "interrupted" ? "已中断" : null;
+  return { running, parked, activity, needsYou, inProgress: running, text };
 }
 
 function sidebarTitle(session: Session, messages: UIMessage[]) {
@@ -104,14 +97,49 @@ export function SessionSidebar({
   const deleteSession = useChatStore((s) => s.deleteSession);
   const renameSession = useChatStore((s) => s.renameSession);
 
-  // Load the (single, unified) session list when the sidebar first mounts.
+  const [, setClock] = useState(0);
+  const list = useRef<HTMLDivElement>(null);
+  const focused = useRef<HTMLElement | null>(null);
+  // Regrouping remounts the row in a different section. Restore the same
+  // control only if removal itself dropped focus, never over another control.
+  useLayoutEffect(() => {
+    const old = focused.current;
+    if (!old || old.isConnected) return;
+    focused.current = null;
+    if (document.activeElement !== document.body) return;
+    const id = old.closest<HTMLElement>("[data-session-row]")?.dataset.sessionRow;
+    const rows = list.current?.querySelectorAll<HTMLElement>("[data-session-row]");
+    const row = Array.from(rows ?? []).find(node => node.dataset.sessionRow === id);
+    const selector = old.getAttribute("aria-label") === "更多操作" ? "button[title='更多操作']" : "button";
+    row?.querySelector<HTMLElement>(selector)?.focus({ preventScroll: true });
+  });
+
+  const now = Date.now();
+  const nextExpiry = sessions.reduce((next, session) => {
+    const end = session.sidebar_receipt?.expires_at;
+    return end && end > now ? Math.min(next, end) : next;
+  }, Infinity);
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = window.setTimeout(() => setClock(Date.now()), Math.max(0, nextExpiry - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [nextExpiry]);
+
   useEffect(() => {
     const refresh = () => {
-      if (document.visibilityState !== "hidden") void loadSessions();
+      if (document.visibilityState === "hidden") return;
+      setClock(Date.now());
+      void loadSessions();
     };
     refresh();
     const timer = window.setInterval(refresh, SESSION_ACTIVITY_REFRESH_MS);
-    return () => window.clearInterval(timer);
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("pageshow", refresh);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("pageshow", refresh);
+    };
   }, [loadSessions]);
 
   const [query, setQuery] = useState("");
@@ -143,7 +171,7 @@ export function SessionSidebar({
       buckets[index].push(session);
     }
     return buckets;
-  }, [calendarDay, filteredSessions, runtime]);
+  }, [calendarDay, filteredSessions, runtime, now]);
   const rail = useMemo(() => buildSessionRail(filteredSessions), [filteredSessions]);
   const draftActive = draftSession?.id === currentSessionId;
   const draftProject = draftActive ? draftSession?.cwd ?? null : null;
@@ -231,18 +259,20 @@ export function SessionSidebar({
         </label>
       </div>
 
-      <div className="flex-1 overflow-y-auto scrollbar-auto-hide px-1.5 py-2.5">
+      <div ref={list} onFocusCapture={event => { focused.current = event.target; }}
+        onBlurCapture={() => { focused.current = null; }}
+        className="flex-1 overflow-y-auto scrollbar-auto-hide px-1.5 py-2.5">
         {draftActive && draftSession && (
           <div
             aria-current="page"
             data-draft-row
-            className="relative mb-1 flex h-8 w-full items-center gap-2 rounded-[var(--r-s)] bg-[color:var(--sel)] px-2 text-left"
+            className="relative mb-1 flex h-10 w-full items-center gap-2 rounded-[var(--r-s)] bg-[color:var(--sel)] px-2 text-left"
           >
             <MessageSquare size={14} className="shrink-0 text-accent" />
-            <span className="min-w-0 flex-1 truncate text-note font-medium text-[color:var(--ink)]">
+            <span className="min-w-0 flex-1 truncate text-reading leading-[22px] font-medium text-[color:var(--ink)]">
               新会话
             </span>
-            <span className="text-caption text-[color:var(--ink2)]">{draftSession.anonymous ? "匿名草稿" : "草稿"}</span>
+            <span className="max-w-[35%] truncate text-label text-[color:var(--ink2)]">{draftSession.anonymous ? "匿名草稿" : "草稿"}</span>
           </div>
         )}
 
@@ -284,15 +314,10 @@ export function SessionSidebar({
                   count={entry.project.sessions.length}
                   expanded={isExpanded(entry.project.cwd)}
                   running={entry.project.sessions.some(
-                    (session) =>
-                      sessionTurnState({
-                        streaming: runtime?.[session.id]?.streaming === true,
-                        sessionIsRunning: session.is_running === true,
-                        messages: runtime?.[session.id]?.messages ?? [],
-                      }).running,
+                    (session) => sidebarStatus(session, runtime?.[session.id]).running,
                   )}
                   waitingPermission={entry.project.sessions.some(
-                    (session) => runtime?.[session.id]?.pendingPermission != null,
+                    (session) => sidebarStatus(session, runtime?.[session.id]).needsYou,
                   )}
                   onToggle={() => toggleProject(entry.project.cwd)}
                   onNewConversation={() => {
@@ -427,7 +452,7 @@ function SessionRow({
   // `streaming` flag must not keep the row spinning forever.
   const runtime = useChatStore((s) => s.runtime?.[session.id]);
   const status = sidebarStatus(session, runtime);
-  const { running, parked: parkedWaiting, activity: waitingActivity, waitingPermission } = status;
+  const { running, parked: parkedWaiting, activity: waitingActivity } = status;
   const [closeError, setCloseError] = useState<string | null>(null);
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState("");
@@ -457,26 +482,38 @@ function SessionRow({
     if (t && t !== session.title) onRename(t);
   };
   const title = sidebarTitle(session, runtime?.messages ?? []);
-  const turn = useTurnView(session.id);
-  const waitingModel = turn?.status === "waiting" && turn.kind === "model";
-  const statusLabel = waitingPermission ? "等待批准" : parkedWaiting ? "等待确认验收" : waitingModel ? "等模型" : running ? "运行中" : undefined;
-  const dotColor = status.needsYou || waitingModel ? "bg-[var(--warn)]"
-    : status.objectiveState === "failed" ? "bg-[var(--bad)]"
-    : status.inProgress ? "bg-[var(--warn)]" : "bg-[var(--ok)]";
-  const statusIndicator = running && !status.needsYou && !waitingModel ? (
-    <Loader2 size={14} className="shrink-0 animate-spin text-[var(--acc)] motion-reduce:animate-none" aria-label={statusLabel} />
+  const view = useTurnView(session.id);
+  const ownership = currentTurnOwnership(runtime?.messages ?? []);
+  const root = ownership.messages.find(message => message.role === "user" && message.id === ownership.rootTurnId);
+  const waitingModel = !status.text && !session.sidebar_receipt && !ownership.released
+    && view?.status === "waiting" && view.kind === "model" && !!view.on.trim()
+    && view.started_at > 0 && view.started_at <= Date.now()
+    && (view.until === null || view.until > Date.now())
+    && (!ownership.rootTurnId || (root != null && root.createdAt <= view.started_at));
+  const statusIndicator = running ? (
+    <Loader2 size={14} className="shrink-0 animate-spin text-[var(--acc)] motion-reduce:animate-none" aria-label="运行中" />
+  ) : status.needsYou ? (
+    <Pause size={14} fill="currentColor" className="shrink-0 text-[var(--warn)]" aria-label="等待确认" />
+  ) : status.text === "已中断" ? (
+    <span role="img" aria-label="已中断" className="grid size-3 shrink-0 place-items-center">
+      <span aria-hidden="true" className="size-[10px] rounded-[1.5px] bg-[var(--bad)]" />
+    </span>
+  ) : waitingModel ? (
+    <span aria-label="等模型" className="flex w-3 shrink-0 justify-center">
+      <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--warn)]" />
+    </span>
   ) : (
-    <span className="flex w-3 shrink-0 justify-center" aria-label={statusLabel}>
-      <span aria-hidden="true" className={`size-1.5 rounded-full ${dotColor}`} />
+    <span aria-hidden="true" className="flex w-3 shrink-0 justify-center">
+      <span className="size-1.5 rounded-full bg-[var(--ok)]" />
     </span>
   );
-  const statusText = (status.needsYou ? status.text : waitingModel ? "等模型" : status.text) ?? formatRelativeTime(session.updated_at);
+  const statusText = waitingModel ? "等模型" : status.text ?? formatRelativeTime(session.updated_at);
 
   return (
     <li>
       <div
-        data-session-row
-        className={`group relative flex h-8 w-full items-center rounded-[var(--r-s)] px-2 text-left ${
+        data-session-row={session.id}
+        className={`group relative flex h-10 w-full items-center rounded-[var(--r-s)] px-2 text-left ${
           active ? "bg-[color:var(--sel)]" : "hover:bg-[color:var(--hover)]"
         }`}
       >
@@ -494,7 +531,7 @@ function SessionRow({
                   if (e.key === "Escape") setEditing(false);
                 }}
                 onBlur={commitRename}
-                className="min-w-0 flex-1 rounded-lg border border-accent/50 bg-surface-3 px-1.5 py-0.5 text-note text-gray-100 outline-none"
+                className="min-w-0 flex-1 rounded-lg border border-accent/50 bg-surface-3 px-1.5 py-0.5 text-reading leading-[22px] text-gray-100 outline-none"
               />
             </div>
           </div>
@@ -516,11 +553,11 @@ function SessionRow({
                   startRename();
                 }}
                 data-session-title
-                className={`min-w-0 flex-1 truncate text-note text-[color:var(--ink)] ${active ? "font-medium" : ""}`}
+                className={`min-w-0 flex-1 truncate text-reading leading-[22px] text-[color:var(--ink)] ${active ? "font-medium" : ""}`}
               >
                 {title}
               </span>
-              <span data-session-meta className={`shrink-0 text-caption ${active ? "text-[color:var(--ink)]" : "text-[color:var(--ink2)]"}`}>{statusText}</span>
+              <span data-session-meta className={`max-w-[35%] truncate text-label ${active ? "text-[color:var(--ink)]" : "text-[color:var(--ink2)]"}`}>{statusText}</span>
             </div>
           </button>
         )}

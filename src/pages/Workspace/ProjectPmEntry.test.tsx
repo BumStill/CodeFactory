@@ -1,109 +1,112 @@
 // SPDX-License-Identifier: Apache-2.0
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
-import type { Session } from "../../lib/tauri";
-import type { DraftSession } from "../../stores/chat";
-const state = vi.hoisted(() => ({ sessions: [] as Session[], activeSession: null as Session | null,
-  draftSession: null as DraftSession | null, sendMessage: vi.fn(), createSession: vi.fn() }));
-vi.mock("../../stores/chat", () => ({ useChatStore: (selector: (s: typeof state) => unknown) => selector(state) }));
-import { ProjectPmEntry, type ProjectPmRuntimeCapabilities } from "./ProjectPmEntry";
-const availableRuntime: ProjectPmRuntimeCapabilities = { canChat: true, canScheduleWork: true };
-const project = (id: string, cwd: string, kind: Session["kind"] = "project"): Session => ({ id, cwd, kind, title: "fixture", model_id: "none", created_at: 1, updated_at: 1, total_input_tokens: 0, total_output_tokens: 0 });
-const draft = (id: string, cwd: string | null, anonymous = false): DraftSession => ({ id, cwd, anonymous, modelId: "none", text: "" });
-const renderAvailable = (sessionId: string) => render(<ProjectPmEntry sessionId={sessionId} runtimeCapabilities={availableRuntime} />);
-const rerenderAvailable = (view: ReturnType<typeof render>, sessionId: string) => view.rerender(<ProjectPmEntry sessionId={sessionId} runtimeCapabilities={availableRuntime} />);
-const open = () => fireEvent.click(screen.getByRole("button", { name: "打开当前项目 PM Bot" }));
-beforeEach(() => { state.sessions = []; state.activeSession = null; state.draftSession = null; vi.clearAllMocks(); });
-describe("Workspace-owned ProjectPmEntry", () => {
-  it("hides the entry until the runtime can both chat and schedule work", () => {
-    state.sessions = [project("a", "/project/A")];
-    const view = render(<ProjectPmEntry sessionId="a" />);
-    expect(screen.queryByRole("button", { name: "打开当前项目 PM Bot" })).not.toBeInTheDocument();
-    view.rerender(<ProjectPmEntry sessionId="a" runtimeCapabilities={{ canChat: true, canScheduleWork: false }} />);
-    expect(screen.queryByRole("button", { name: "打开当前项目 PM Bot" })).not.toBeInTheDocument();
-    rerenderAvailable(view, "a");
-    expect(screen.getByRole("button", { name: "打开当前项目 PM Bot" })).toBeInTheDocument();
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { ProjectPmEntry } from "./ProjectPmEntry";
+
+const context = vi.hoisted(() => ({ activeSession: null as Record<string, unknown> | null,
+  draftSession: null as Record<string, unknown> | null, sessions: [] as Record<string, unknown>[] }));
+vi.mock("../../stores/chat", () => ({ useChatStore: { getState: () => context } }));
+const invoke = vi.hoisted(() => vi.fn());
+vi.mock("../../lib/tauri", () => ({ invoke }));
+const open = vi.fn();
+const entry = () => screen.getByRole("button", { name: "项目数字人" });
+const ready = { pm: { sessionId: "local-router", runtimeAvailable: true } };
+const view = (sessionId: string) => <ProjectPmEntry sessionId={sessionId} onOpen={open} />;
+
+beforeEach(() => {
+  context.activeSession = context.draftSession = null;
+  context.sessions = [];
+  invoke.mockReset().mockResolvedValue(ready);
+  open.mockReset().mockResolvedValue(undefined);
+});
+
+describe("machine-local digital human", () => {
+  it("keeps one entry and opens the same history without sending project, draft or model", async () => {
+    const ui = render(view("a"));
+    const original = entry();
+    expect(invoke).not.toHaveBeenCalled();
+    for (const id of ["a", "b", "anonymous", "quick", "draft"]) {
+      ui.rerender(view(id));
+      expect(entry()).toBe(original);
+      await act(async () => { fireEvent.click(original); });
+    }
+    expect(invoke.mock.calls).toEqual(Array(5).fill(["pm_status"]));
+    expect(open.mock.calls).toEqual(Array(5).fill(["local-router"]));
+    expect(screen.queryByRole("textbox")).toBeNull();
   });
-  it("shows the current project conversation without creating work just by opening", () => {
-    state.sessions = [project("a", "/project/A")];
-    renderAvailable("a"); open();
-    expect(screen.getByRole("region", { name: "当前项目 PM Bot" })).toHaveTextContent("/project/A");
-    expect(screen.getByRole("textbox", { name: "与项目 PM 对话" })).toBeInTheDocument();
-    expect(state.sendMessage).not.toHaveBeenCalled(); expect(state.createSession).not.toHaveBeenCalled();
+
+  it.each([null, {}, { pm: { runtimeAvailable: false, sessionId: "x" } },
+    { pm: { runtimeAvailable: true, sessionId: " " } }, { pm: { runtimeAvailable: true, sessionId: 4 } }])(
+    "explains unavailable state in place and allows retry: %j", async (snapshot) => {
+      invoke.mockResolvedValueOnce(snapshot);
+      render(view("draft"));
+      const button = entry();
+      fireEvent.click(button);
+      expect(await screen.findByRole("alert")).toHaveTextContent(/未就绪|不可用/);
+      expect(open).not.toHaveBeenCalled();
+      expect(entry()).toBe(button);
+      fireEvent.keyDown(button, { key: "Escape" });
+      expect(screen.queryByRole("alert")).toBeNull();
+      fireEvent.click(button);
+      await waitFor(() => expect(open).toHaveBeenCalledWith("local-router"));
+    });
+
+  it("never exposes raw project paths or creates a fallback on lookup/open failure", async () => {
+    invoke.mockRejectedValueOnce(new Error("/private/project"));
+    open.mockRejectedValueOnce(new Error("C:\\private\\data"));
+    render(view("a"));
+    for (let i = 0; i < 2; i++) {
+      await act(async () => { fireEvent.click(entry()); });
+      expect(screen.getByRole("alert")).not.toHaveTextContent("private");
+    }
+    expect(invoke.mock.calls).toEqual([["pm_status"], ["pm_status"]]);
+    expect(open).toHaveBeenCalledTimes(1);
   });
-  it("ignores a stale active session and unrelated draft when selecting the current session", () => {
-    state.sessions = [project("a", "/project/A"), project("b", "/project/B")];
-    state.activeSession = state.sessions[0]; state.draftSession = draft("other-draft", "/private-draft");
-    renderAvailable("b"); open();
-    expect(screen.getByText("/project/B")).toBeInTheDocument();
-    expect(screen.queryByText("/project/A")).not.toBeInTheDocument(); expect(screen.queryByText("/private-draft")).not.toBeInTheDocument();
+
+  it.each(["/code/A", "C:\\code\\A", "\\\\server\\share\\A"])("uses only the selected project/model on first use: %s", async (cwd) => {
+    context.activeSession = { id: "a", cwd, kind: "project", model_id: "chosen", permission_mode: "trusted" };
+    invoke.mockResolvedValue(ready.pm);
+    const ui = render(view("a"));
+    expect(invoke).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(entry()); fireEvent.click(entry()); });
+    expect(invoke.mock.calls).toEqual([["pm_ensure", { project: cwd, model: "chosen", permissionMode: "standard", concurrencyLimit: 2 }]]);
+    context.activeSession = { id: "b", cwd: "/code/B", kind: "project", model_id: "other", permission_mode: "safe" };
+    ui.rerender(view("b"));
+    await act(async () => { fireEvent.click(entry()); });
+    expect(invoke).toHaveBeenLastCalledWith("pm_ensure", expect.objectContaining({ permissionMode: "safe" }));
+    expect(open.mock.calls).toEqual([["local-router"], ["local-router"]]);
   });
-  it("uses only the matching nonanonymous project draft", () => {
-    state.sessions = [project("a", "/project/A")]; state.activeSession = state.sessions[0];
-    state.draftSession = draft("draft-b", "/project/B");
-    renderAvailable("draft-b"); open();
-    expect(screen.getByText("/project/B")).toBeInTheDocument(); expect(screen.queryByText("/project/A")).not.toBeInTheDocument();
+
+  it("uses the selected project draft without its text or the previous model", async () => {
+    context.draftSession = { id: "d", cwd: "/code/A", modelId: "chosen", anonymous: false, text: "private" };
+    invoke.mockResolvedValueOnce(ready.pm);
+    render(view("d"));
+    await act(async () => { fireEvent.click(entry()); });
+    expect(invoke.mock.calls).toEqual([["pm_ensure", { project: "/code/A", model: "chosen", permissionMode: "standard", concurrencyLimit: 2 }]]);
   });
-  it.each(["anonymous", "quick"] as const)("hides %s sessions even with a cwd", (kind) => {
-    state.sessions = [project("private", "/secret", kind)]; state.activeSession = project("stale", "/other");
-    render(<ProjectPmEntry sessionId="private" runtimeCapabilities={availableRuntime} />);
-    expect(screen.queryByRole("button", { name: "打开当前项目 PM Bot" })).not.toBeInTheDocument(); expect(screen.queryByText("/secret")).not.toBeInTheDocument();
-  });
-  it("hides anonymous draft, empty scope and unknown id instead of falling back", () => {
-    state.activeSession = project("stale", "/private"); state.draftSession = draft("draft", "/secret", true);
-    const view = renderAvailable("draft");
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    state.draftSession = draft("draft", null); rerenderAvailable(view, "draft");
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    rerenderAvailable(view, "missing"); expect(screen.queryByRole("button")).not.toBeInTheDocument();
-  });
-  it("does not let a stale project list expose an active anonymous session with the same id", () => {
-    state.sessions = [project("a", "/secret")]; state.activeSession = project("a", "/secret", "anonymous");
-    render(<ProjectPmEntry sessionId="a" runtimeCapabilities={availableRuntime} />); expect(screen.queryByRole("button")).not.toBeInTheDocument();
-  });
-  it("hides conflicting snapshots and unsupported kinds instead of choosing a project", () => {
-    state.sessions = [project("a", "/project/A")]; state.activeSession = project("a", "/project/B");
-    const view = renderAvailable("a");
-    expect(screen.queryByRole("button")).not.toBeInTheDocument();
-    state.activeSession = null; state.sessions = [project("a", "/project/A", "future-kind" as Session["kind"])];
-    rerenderAvailable(view, "a"); expect(screen.queryByRole("button")).not.toBeInTheDocument();
-  });
-  it("preserves legacy project kind and accepts an exactly matching newly opened session", () => {
-    state.activeSession = { ...project("a", "/project/A"), kind: undefined };
-    renderAvailable("a"); open(); expect(screen.getByText("/project/A")).toBeInTheDocument();
-  });
-  it.each([
-    "C:\\Users\\Leo\\project",
-    "c:\\Users\\Leo\\project",
-    "\\\\server\\share\\project",
-    "\\\\?\\C:\\Users\\Leo\\project",
-    "\\\\?\\UNC\\server\\share\\project",
-  ])("recognizes a valid project session regardless of Windows path shape: %s", (cwd) => {
-    state.sessions = [project("windows-project", cwd)];
-    renderAvailable("windows-project"); open();
-    expect(screen.getByText(cwd)).toBeInTheDocument();
-  });
-  it("treats equivalent Windows snapshot path forms as the same current project", () => {
-    state.sessions = [project("windows-project", "C:\\Users\\Leo\\project")];
-    state.activeSession = project("windows-project", "\\\\?\\c:\\Users\\Leo\\project");
-    renderAvailable("windows-project"); open();
-    expect(screen.getByText("C:\\Users\\Leo\\project")).toBeInTheDocument();
-  });
-  it("clears an expanded panel when scope becomes anonymous", () => {
-    state.sessions = [project("a", "/project/A")];
-    const view = renderAvailable("a"); open();
-    state.draftSession = draft("private", "/private", true); rerenderAvailable(view, "private");
-    expect(screen.queryByRole("region")).not.toBeInTheDocument(); expect(screen.queryByText("/project/A")).not.toBeInTheDocument();
-    rerenderAvailable(view, "a"); expect(screen.queryByRole("region")).not.toBeInTheDocument();
-  });
-  it("resets expanded scope on project changes and returns focus on Escape", () => {
-    state.sessions = [project("a", "/project/A"), project("b", "/project/B")];
-    const view = renderAvailable("a"); open();
-    expect(screen.getByRole("heading", { name: "当前项目 PM Bot" })).toHaveFocus();
-    fireEvent.keyDown(screen.getByRole("region"), { key: "Escape" });
-    expect(screen.getByRole("button", { name: "打开当前项目 PM Bot" })).toHaveFocus(); expect(screen.queryByRole("region")).not.toBeInTheDocument();
-    open(); rerenderAvailable(view, "b");
-    expect(screen.queryByRole("region")).not.toBeInTheDocument(); open(); expect(screen.getByText("/project/B")).toBeInTheDocument();
-    rerenderAvailable(view, "a"); expect(screen.queryByRole("region")).not.toBeInTheDocument();
+
+  it.each([{ kind: "anonymous" }, { kind: "quick" }, { kind: "pm_worker" }, { id: "unrelated" }, { cwd: " " }, { model_id: "" }])(
+    "never initializes from invalid active context %j", async (override) => {
+      context.activeSession = { id: "a", cwd: "/code/A", model_id: "chosen", kind: "project", ...override };
+      context.sessions = [{ id: "a", cwd: "/other", kind: "project", model_id: "other" }];
+      invoke.mockRejectedValue(new Error("Router has not been initialized"));
+      render(view("a"));
+      await act(async () => { fireEvent.click(entry()); });
+      expect(invoke.mock.calls).toEqual([["pm_status"]]);
+      expect(open).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toHaveTextContent(/项目.*模型/);
+    });
+
+  it("coalesces clicks and discards a late lookup after project change", async () => {
+    let resolve!: (value: typeof ready) => void;
+    invoke.mockReturnValueOnce(new Promise((done) => { resolve = done; }));
+    const ui = render(view("a"));
+    fireEvent.click(entry()); fireEvent.click(entry());
+    expect(invoke).toHaveBeenCalledTimes(1);
+    ui.rerender(view("b"));
+    await act(async () => { resolve(ready); });
+    expect(open).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.click(entry()); });
+    expect(open).toHaveBeenCalledOnce();
   });
 });

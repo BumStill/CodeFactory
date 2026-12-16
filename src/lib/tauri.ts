@@ -208,14 +208,20 @@ export interface Session {
    *  ephemeral chat launched from Quick Task, "anonymous" for a private/no-trace
    *  chat that is NEVER persisted (frontend-memory only — see sendMessageAnonymous).
    *  Optional for backward compat — old code paths default to "project". */
-  kind?: "project" | "quick" | "anonymous";
+  kind?: "project" | "quick" | "anonymous" | "project_pm" | "project_pm_archived" | "pm_worker";
   /** Per-session tool permission preset. Missing legacy rows behave as standard. */
   permission_mode?: PermissionMode;
   delivery_authorized?: boolean;
   /** Per-session reasoning effort override; null/undefined → global default. */
   reasoning_effort?: ReasoningEffort | null;
-  /** SQLite-authoritative activity used to restore sidebar state after reload. */
+  /** Legacy activity flag for dispatch; insufficient evidence for a sidebar spinner. */
   is_running?: boolean;
+  /** Read-only presentation of current turn evidence, never used for admission. */
+  sidebar_receipt?: {
+    root_turn_id: string;
+    state: "running" | "waiting_user" | "interrupted";
+    expires_at: number;
+  } | null;
 }
 
 export interface Message {

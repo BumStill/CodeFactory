@@ -40,7 +40,11 @@ const denseSessions = Array.from({ length: 22 }, (_, i) => mk({
   title: ["审批配置调整", "验证新版启动", "检查交付结果", "更新使用说明", "整理测试记录"][i % 5] + ` ${i + 1}`,
   title_source: "generated",
   cwd: "/code/Example",
-  is_running: i === 1,
+  is_running: i === 1 || i === 2,
+  sidebar_receipt: i < 2 ? {
+    root_turn_id: `dense-root-${i}`, state: i === 0 ? "waiting_user" : "running",
+    expires_at: now.getTime() + 300_000,
+  } : null,
   updated_at: new Date(now.getFullYear(), now.getMonth(), now.getDate() - (i < 10 ? 0 : i < 16 ? 1 : 3)).getTime() + i,
 }));
 if (dense) document.documentElement.dataset.theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
@@ -61,7 +65,7 @@ function SidebarExpansionAcceptance() {
   const select = (id: string) => { useChatStore.setState({ draftSession: null }); setCurrent(id); };
   return (
     <main className={`flex h-screen ${dense ? "w-[272px]" : "w-[360px]"} max-w-full flex-col bg-surface-0 text-gray-200`} aria-label="Sidebar expansion acceptance">
-      <ProjectPmEntry sessionId={current} />
+      <ProjectPmEntry sessionId={current} onOpen={select} />
       <SessionSidebar
         currentSessionId={current}
         onOpenSession={select}

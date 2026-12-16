@@ -195,6 +195,12 @@ pub(super) fn unproved_git_reason(entry: super::trusted_git::GitEntry) -> (&'sta
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    // Admission-only fixture. The actual process launcher always requires a real sandbox.
+    static TEST_NODE_GATE: bool;
+}
+
 #[async_trait::async_trait]
 impl PermissionGateway for DesktopPermissionGateway {
     async fn authorize(
@@ -284,6 +290,14 @@ impl PermissionGateway for DesktopPermissionGateway {
                     ShellCommandPolicy::Ask { reason: INLINE_APPROVAL_REASON, .. }
                         if !super::trusted_git::has_unquoted_heredoc(command) =>
                     {
+                        if policy.full_access && !remote && command.starts_with("node --test ")
+                            && args.get("command").and_then(|v| v.as_str()) == Some(command)
+                        {
+                            if let Some(root) = self.sandboxed_node_test(command, &policy, args).await {
+                                self.record_gate_basis("sandbox", "allow", bash_command).await;
+                                return PermissionOutcome::RequireSandbox(root);
+                            }
+                        }
                         self.record_gate_basis("interpreter-proof", "ask", bash_command).await;
                         return self.request_permission_with_reason(
                             tool_call, args.clone(), bash_command,
@@ -1193,6 +1207,38 @@ impl DesktopPermissionGateway {
             }
         };
         }
+    }
+
+    /// A test runner is not an inline payload only under the same enforced
+    /// sandbox as the equivalent script. No fallback or inherited sandbox.
+    async fn sandboxed_node_test(
+        &self,
+        command: &str,
+        policy: &crate::config::settings::PermissionPolicy,
+        args: &serde_json::Value,
+    ) -> Option<std::path::PathBuf> {
+        use crate::tools::shell_policy::{classify_command, classify_legacy_command, ShellCommandPolicy};
+        let root = self.managed_workspace_root().await?;
+        let path = super::trusted_sandbox::explicit_node_test(&root, command)?;
+        super::trusted_sandbox::node_runtime(&root)?;
+        let direct = format!("node {path}");
+        let settings = self.settings.read().await;
+        // The ordinary script would have taken the existing sandbox Allow branch.
+        // No expansion of script permissions or of the global interpreter proof.
+        let enforced = super::trusted_sandbox::is_enforced(&root, Some(&settings));
+        #[cfg(test)]
+        let enforced = TEST_NODE_GATE.try_with(|v| *v).unwrap_or(enforced);
+        if !matches!(settings.sandbox_mode, crate::config::settings::SandboxMode::Off)
+            || !settings.trusted_command_sandbox || !enforced
+            || !matches!(classify_legacy_command(command), ShellCommandPolicy::Allow { .. })
+            || !matches!(classify_command(&direct), ShellCommandPolicy::Allow { .. })
+            || crate::command_sandbox::gate_bypass(&direct).is_some()
+            || user_policy_denial(policy, "bash", args, Some(&direct)).is_some()
+            || codefactory_agent_loop::policy::is_delivery_command(&direct)
+        {
+            return None;
+        }
+        Some(root)
     }
 
     /// The session's own managed workspace root, when one is recorded. `None`
@@ -4977,6 +5023,44 @@ mod tests {
             fact_checker: Arc::new(NoOpFactChecker), steer: Arc::new(NoSteering),
         };
         run_agent_loop(inputs, config, services).await.expect("synthetic loop")
+    }
+
+    #[tokio::test]
+    async fn dot007_node_explicit_route() {
+        TEST_NODE_GATE.scope(true, dot007_count_routes(true)).await;
+        TEST_NODE_GATE.scope(false, dot007_count_routes(false)).await;
+    }
+
+    async fn dot007_count_routes(enforced: bool) {
+        use codefactory_agent_loop::run::TurnCapability;
+        use std::sync::atomic::Ordering;
+        let mut asks = 0;
+        let mut executed = 0;
+        for command in ["node tests/sample.test.mjs", "node --test tests/sample.test.mjs", "node --test scripts/check.test.mjs", "node --test", "python3 -B -m unittest -q -f tools.git.test_local_candidates"] {
+            let (gateway, _temp, root) = m159_registered_gateway().await;
+            for path in ["tests/sample.test.mjs", "scripts/check.test.mjs"] {
+                let file = root.join(path);
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "// synthetic").unwrap();
+            }
+            let tools = Arc::new(M267RecordingTools::default());
+            let run = m267_run_fixture(gateway.clone(), tools.clone(), command, TurnCapability::Implement);
+            tokio::pin!(run);
+            tokio::select! {
+                _ = &mut run => {},
+                intent = wait_for_durable_intent(&gateway) => {
+                    PermissionIntentStore::new(gateway.db.clone()).record_user_response(
+                        &intent.prompt_key(), PermissionPromptResponse::Deny, chrono::Utc::now().timestamp_millis(),
+                    ).await.unwrap();
+                    take_pending_sender(&gateway).await.send(deny()).unwrap();
+                    run.await;
+                }
+            }
+            asks += sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents").fetch_one(&gateway.db).await.unwrap();
+            executed += tools.0.load(Ordering::SeqCst);
+        }
+        let clean = std::env::var_os("NODE_OPTIONS").is_none() && std::env::var_os("NODE_PATH").is_none();
+        assert_eq!((asks, executed), if enforced && clean { (2, 3) } else { (4, 1) });
     }
 
     #[tokio::test]

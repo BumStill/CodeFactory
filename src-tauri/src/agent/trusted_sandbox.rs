@@ -278,6 +278,66 @@ pub fn resolve(workspace: &Path, settings: Option<&Settings>) -> SandboxGate {
     }
 }
 
+pub(crate) fn node_runtime(root: &Path) -> Option<String> {
+    let candidate = crate::util::command_env::resolve_developer_command("node");
+    if !candidate.is_absolute() {
+        return None;
+    }
+    let node = candidate.canonicalize().ok()?;
+    if !node.is_file() || node.starts_with(root.canonicalize().ok()?) {
+        return None;
+    }
+    Some(node.to_str()?.to_owned())
+}
+
+/// One literal test file, never discovery, switches, shell syntax or symlinks.
+/// Check again at dispatch; a directory would trigger Node's recursive discovery.
+pub(crate) fn explicit_node_test<'a>(root: &Path, command: &'a str) -> Option<&'a str> {
+    let path = command.strip_prefix("node --test ")?;
+    if path.len() > 240 || !path.ends_with(".test.mjs")
+        || !(path.starts_with("tests/") || path.starts_with("scripts/"))
+        || std::env::var_os("NODE_OPTIONS").is_some()
+        || std::env::var_os("NODE_PATH").is_some()
+    {
+        return None;
+    }
+    let mut file = root.to_owned();
+    for part in path.split('/') {
+        if !part.as_bytes().first()?.is_ascii_alphanumeric()
+            || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            || part == "node_modules"
+        {
+            return None;
+        }
+        file.push(part);
+        if file.symlink_metadata().ok()?.is_symlink() {
+            return None;
+        }
+    }
+    (file.is_file() && file.canonicalize().ok()? == root.canonicalize().ok()?.join(path)).then_some(path)
+}
+
+#[cfg(test)]
+#[test]
+fn dot007_explicit_file_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("tests/dir.test.mjs")).unwrap();
+    std::fs::write(root.join("tests/a.test.mjs"), "// fixture").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root.join("tests/a.test.mjs"), root.join("tests/link.test.mjs")).unwrap();
+    for input in [
+        "node --test", "node --test tests/dir.test.mjs", "node --test tests/link.test.mjs",
+        "node --test tests/../tests/a.test.mjs", "node --test /tests/a.test.mjs",
+        "node --test tests/*.test.mjs", "node --test --import=x tests/a.test.mjs",
+        "node --test tests/a.test.mjs; id", "node --test tests/a.test.mjs > out",
+        "node --test tests/a.test.mjs tests/a.test.mjs", "node --test tests/$(id).test.mjs",
+        "NODE_OPTIONS=x node --test tests/a.test.mjs", "node -e '1'", "python -m unittest",
+    ] {
+        assert_eq!(explicit_node_test(root, input), None, "{input}");
+    }
+}
+
 /// R5：权限网关用的廉价判定——沙箱此刻是否真的会约束命令。
 pub fn is_enforced(workspace: &Path, settings: Option<&Settings>) -> bool {
     // Inherited 不算"已强制"：外层策略不是我们生成的，无法据此免审批，
