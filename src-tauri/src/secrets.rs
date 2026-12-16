@@ -178,6 +178,8 @@ fn delete_os_key(account: &str) -> crate::errors::Result<()> {
 
 #[cfg(target_os = "macos")]
 mod quiet;
+#[cfg(target_os = "macos")]
+mod device_cache;
 
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) mod quiet_fixture {
@@ -230,21 +232,76 @@ pub(crate) fn passive_key(account: &str) -> crate::errors::Result<Option<String>
     })
 }
 
-pub fn get_key(account: &str) -> crate::errors::Result<Option<String>> {
-    crate::desktop_context::read_secret(|| get_key_normal(account))
+// Keep cached bearer values out of token rotation and all unbound endpoints.
+#[cfg(target_os = "macos")]
+pub(crate) fn cached_access(account: &str) -> Option<String> {
+    crate::desktop_context::read_secret(|| {
+        #[cfg(test)]
+        if quiet_fixture::INPUT.with(|input| input.borrow().is_some()) {
+            return Ok(None);
+        }
+        let Ok(_guard) = FALLBACK_FILE_LOCK.try_lock() else { return Ok(None); };
+        Ok(device_cache::lookup(account))
+    }).ok().flatten()
 }
 
-fn get_key_normal(account: &str) -> crate::errors::Result<Option<String>> {
+pub(crate) fn is_official_openai(endpoint: &str, base: &str, account: &str) -> bool {
+    cfg!(target_os = "macos") && endpoint == "openai" && base.trim_end_matches('/') == "https://api.openai.com/v1"
+        && account == "codefactory.endpoint.openai"
+}
+
+#[cfg(all(test,target_os="macos"))]
+#[test]
+fn encrypted_key_only_binds_to_the_official_preset() {
+    let key = device_cache::API;
+    assert!(is_official_openai("openai", "https://api.openai.com/v1", key));
+    assert!(!is_official_openai("openai", "https://example.invalid/v1", key));
+    assert!(!is_official_openai("openai", "https://api.openai.com.example.invalid/v1", key));
+    assert!(!is_official_openai("other", "https://api.openai.com/v1", key));
+    assert!(!is_official_openai("openai", "https://api.openai.com/v1", "other"));
+    assert!(!allow_plaintext(key) && !allow_plaintext(crate::codex_auth::SECRET_REF));
+}
+
+pub(crate) fn cached_openai(endpoint: &str, base: &str, account: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    if is_official_openai(endpoint, base, account) {
+        return cached_access(account);
+    }
+    let _ = (endpoint, base, account);
+    None
+}
+
+fn allow_plaintext(account: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    if matches!(account, device_cache::API | crate::codex_auth::SECRET_REF) { return false; }
+    let _ = account;
+    crate::config::settings::plaintext_key_fallback_enabled()
+}
+
+pub fn get_key(account: &str) -> crate::errors::Result<Option<String>> {
+    get_scoped_key(account, false)
+}
+
+pub(crate) fn get_scoped_key(account: &str, official: bool) -> crate::errors::Result<Option<String>> {
+    crate::desktop_context::read_secret(|| get_key_normal(account, official))
+}
+
+fn get_key_normal(account: &str, _official: bool) -> crate::errors::Result<Option<String>> {
     #[cfg(all(test, target_os = "macos"))]
     quiet_fixture::assert_no_real_io();
     let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(value) = import_key(
         &fallback_keys_path(), &legacy_keys_path(), account,
-        crate::config::settings::plaintext_key_fallback_enabled(), write_verified,
+        allow_plaintext(account), write_verified,
     )? {
         return Ok(Some(value));
     }
-    get_os_key(account)
+    let value = get_os_key(account)?;
+    #[cfg(target_os = "macos")]
+    if account == crate::codex_auth::SECRET_REF || (_official && account == device_cache::API) {
+        if let Some(secret) = &value { device_cache::remember(account, secret); }
+    }
+    Ok(value)
 }
 
 pub fn set_key(account: &str, value: &str) -> crate::errors::Result<()> {
@@ -257,11 +314,13 @@ fn set_key_normal(account: &str, value: &str) -> crate::errors::Result<()> {
     let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     store_key(
         &fallback_keys_path(), &legacy_keys_path(), account, value,
-        crate::config::settings::plaintext_key_fallback_enabled(), write_verified,
+        allow_plaintext(account), write_verified,
     )
 }
 
 fn write_verified(account: &str, value: &str) -> crate::errors::Result<()> {
+    #[cfg(target_os = "macos")]
+    device_cache::invalidate(account)?;
     set_os_key(account, value)?;
     if get_os_key(account)?.as_deref() != Some(value) {
         return Err(crate::errors::AppError::Other(format!(
@@ -296,7 +355,11 @@ pub(crate) fn save_login(account: &str, value: &str) -> LoginSave {
     let mut outcome = LoginSave::Unknown;
     let result = crate::desktop_context::write_secret(|| {
         let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(target_os = "macos")]
+        device_cache::invalidate(account)?;
         outcome = save_login_with(&fallback_keys_path(), &legacy_keys_path(), account, value, set_os_key, get_os_key);
+        #[cfg(target_os = "macos")]
+        if outcome == LoginSave::Verified { device_cache::remember(account, value); }
         Ok(())
     });
     if result.is_err() { LoginSave::Unknown } else { outcome }
@@ -330,6 +393,8 @@ pub fn delete_key(account: &str) -> crate::errors::Result<()> {
 
 fn delete_key_normal(account: &str) -> crate::errors::Result<()> {
     let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "macos")]
+    device_cache::invalidate(account)?;
     delete_os_key(account)?;
     remove_from_map(&legacy_keys_path(), account)?;
     remove_from_map(&fallback_keys_path(), account)

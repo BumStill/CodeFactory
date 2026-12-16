@@ -660,6 +660,7 @@ dependencies = [
  "chrono-tz",
  "codefactory-agent-core",
  "codefactory-agent-loop",
+ "codefactory-device-cache",
  "dashmap",
  "dirs 5.0.1",
  "encoding_rs",
@@ -766,6 +767,10 @@ dependencies = [
  "tokio",
  "url",
 ]
+
+[[package]]
+name = "codefactory-device-cache"
+version = "0.1.0"
 
 [[package]]
 name = "codepage"

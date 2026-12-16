@@ -126,3 +126,22 @@ async fn passive_success_keeps_a_valid_grant() {
     assert_eq!(token, "synthetic");
     assert_eq!(fixture.reads(), 1);
 }
+
+#[test]
+fn device_cache_never_keeps_refresh_tokens() {
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(format!(r#"{{"exp":{}}}"#, now_secs() + 3600));
+    let mut t = CodexTokens {
+        access_token: format!("fake.{payload}.fake"),
+        id_token: "synthetic-id".into(),
+        refresh_token: "synthetic-refresh".into(),
+        ..Default::default()
+    };
+    let cache = cacheable_access(&serde_json::to_string(&t).unwrap()).unwrap();
+    assert!(!cache.contains("synthetic-refresh") && !cache.contains("synthetic-id"));
+    t.access_token = "unknown-expiry".into();
+    assert!(cacheable_access(&serde_json::to_string(&t).unwrap()).is_none());
+    let past = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"exp":1}"#);
+    t.access_token = format!("fake.{past}.fake");
+    assert!(cacheable_access(&serde_json::to_string(&t).unwrap()).is_none());
+}

@@ -99,6 +99,10 @@ impl Drop for RestoreInteraction {
 }
 
 pub(super) fn read(service: &str, account: &str) -> Result<Option<String>, ()> {
+    without_ui(|| read_scoped(service, account))
+}
+
+pub(super) fn without_ui<T>(operation: impl FnOnce() -> Result<T, ()>) -> Result<T, ()> {
     let original = interaction()?;
     if original && unsafe { SecKeychainSetUserInteractionAllowed(0) } != 0 {
         return Err(());
@@ -107,7 +111,7 @@ pub(super) fn read(service: &str, account: &str) -> Result<Option<String>, ()> {
     if interaction()? {
         return Err(());
     }
-    let result = read_scoped(service, account);
+    let result = operation();
     restore.restore()?;
     result
 }
