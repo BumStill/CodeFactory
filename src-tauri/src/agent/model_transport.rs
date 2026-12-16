@@ -456,6 +456,17 @@ fn should_use_openai_responses(base_url: &str, model_id: &str) -> bool {
 const STREAM_INTERRUPTION_RETRY_LIMIT: u32 = 2;
 const STREAM_INTERRUPTION_RETRY_BASE_MS: u64 = 250;
 
+pub(super) fn chatgpt_timeout_detail(error: &str) -> Option<(&str, &'static str)> {
+    let (_, detail) = error.split_once("provider_stream_interrupted_no_side_effect: ")?;
+    if detail.starts_with("模型 ") && detail.ends_with(" 首次回复超时") {
+        Some((detail, "ChatGPT 首次回复超时，本轮已结束。"))
+    } else if detail == "ChatGPT Responses SSE idle deadline exceeded; retry the same turn" {
+        Some((detail, "ChatGPT 回复中断，等待后续内容超时，本轮已结束。"))
+    } else {
+        None
+    }
+}
+
 fn is_replay_safe_stream_interruption(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("provider_stream_interrupted_no_side_effect")
@@ -668,6 +679,22 @@ impl ProviderAttemptRuntime {
 }
 
 impl RoutedDesktopModelTransport {
+    async fn wait_for_stream_retry(&self, retries: &mut usize) {
+        *retries += 1;
+        let delay = stream_interruption_retry_delay(*retries);
+        self.events.emit(StreamEvent::TransportRetry {
+            label: "流式连接中断".into(),
+            attempt: *retries as u32,
+            max_attempts: STREAM_INTERRUPTION_RETRY_LIMIT,
+            delay_ms: delay.as_millis() as u64,
+            reason: format!(
+                "模型连接中断，系统自动重试/自愈（第 {} 次）",
+                *retries
+            ),
+        });
+        tokio::time::sleep(delay).await;
+    }
+
     fn overload_wait(&self, route: &RouteCandidate) -> String {
         let unavailable = super::failover::ModelUnavailable {
             resume_at_ms: Some(chrono::Utc::now().timestamp_millis().saturating_add(60_000)),
@@ -1452,17 +1479,20 @@ impl DesktopModelTransport {
         ) {
             super::turn_view::progress(&self.session_id, view);
         }
-        let first_reply_deadline = tokio::time::Instant::now() + super::MODEL_STREAM_IDLE_TIMEOUT;
+        let idle = super::MODEL_STREAM_IDLE_TIMEOUT;
+        #[cfg(test)]
+        let idle = LOCAL_IDLE.try_with(|d| *d).unwrap_or(idle);
+        let first_reply_deadline = tokio::time::Instant::now() + idle;
         let mut received_reply = false;
         'sse: loop {
-            let timeout = if received_reply { super::MODEL_STREAM_IDLE_TIMEOUT } else {
+            let timeout = if received_reply { idle } else {
                 first_reply_deadline.saturating_duration_since(tokio::time::Instant::now())
             };
             let chunk = match super::next_stream_item_with_timeout(&mut byte_stream, self.cancel.as_ref(), timeout).await {
                 StreamPoll::Item(Some(chunk)) => chunk,
                 StreamPoll::Item(None) | StreamPoll::Cancelled => break,
                 StreamPoll::TimedOut => {
-                    if !received_reply {
+                    if !received_reply && tool_calls.is_empty() {
                         return Err(crate::errors::AppError::Other(format!("provider_stream_interrupted_no_side_effect: 模型 {} 首次回复超时", self.model_id)));
                     }
                     return Err(crate::errors::AppError::Other("provider_stream_interrupted_no_side_effect: ChatGPT Responses SSE idle deadline exceeded; retry the same turn".into()));
@@ -2571,6 +2601,26 @@ impl ModelTransport for RoutedDesktopModelTransport {
                     }
                     return Ok(response);
                 }
+                // Retry only this model request, with its original history. A thin
+                // tool result in that history must never be dispatched a second time.
+                Err(error @ TransportError::Fatal(_))
+                    if !pinned && is_thin && !self.anonymous
+                        && route.api_style == ApiStyle::Chatgpt
+                        && provider_attempt.is_none() && self.mutation_permit.is_none()
+                        && !transport.is_cancelled()
+                        && !output_started.load(Ordering::SeqCst)
+                        && !self.turn_uncommitted_output.load(Ordering::SeqCst)
+                        && !side_effect_before_round && !round_side_effect_started.load(Ordering::SeqCst)
+                        && stream_interruption_retries < STREAM_INTERRUPTION_RETRY_LIMIT as usize
+                        && error.message().starts_with("provider_stream_interrupted_no_side_effect: ")
+                        && chatgpt_timeout_detail(error.message()).is_some() =>
+                {
+                    self.wait_for_stream_retry(&mut stream_interruption_retries).await;
+                    if transport.is_cancelled() {
+                        return Err(error);
+                    }
+                    continue;
+                }
                 Err(error @ TransportError::Fatal(_)) => {
                     if let Some(attempt) = provider_attempt.as_ref() {
                         let _ = attempt.settle_failure(&error).await?;
@@ -2608,19 +2658,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                                 )
                                 .await?;
                         }
-                        stream_interruption_retries += 1;
-                        let delay = stream_interruption_retry_delay(stream_interruption_retries);
-                        self.events.emit(StreamEvent::TransportRetry {
-                            label: "流式连接中断".into(),
-                            attempt: stream_interruption_retries as u32,
-                            max_attempts: STREAM_INTERRUPTION_RETRY_LIMIT,
-                            delay_ms: delay.as_millis() as u64,
-                            reason: format!(
-                                "模型连接中断，系统自动重试/自愈（第 {} 次）",
-                                stream_interruption_retries
-                            ),
-                        });
-                        tokio::time::sleep(delay).await;
+                        self.wait_for_stream_retry(&mut stream_interruption_retries).await;
                         continue;
                     }
                     let action = match provider_attempt.as_ref() {
@@ -2814,6 +2852,9 @@ fn parse_data_url(url: &str) -> Option<(String, String)> {
 
 #[cfg(test)]
 tokio::task_local! { static LOCAL_RESPONSES: String; }
+
+#[cfg(test)]
+tokio::task_local! { static LOCAL_IDLE: std::time::Duration; }
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -3653,6 +3694,15 @@ pub(crate) mod tests {
                     if expected_len.is_some_and(|length| request.len() >= length) {
                         break;
                     }
+                }
+                if status == "hold-stream" {
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{body}").unwrap();
+                    // Keep this response unfinished until the parser times out.
+                    std::thread::spawn(move || {
+                        stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                        let _ = stream.read(&mut [0]);
+                    });
+                    continue;
                 }
                 let response = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -4774,15 +4824,20 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         let _ = std::fs::remove_dir_all(&workspace);
     }
 
-    pub(crate) async fn fixture_dispatch_round(pool: SqlitePool, session: &str, root: &str, reject: bool, unavailable: bool) -> std::result::Result<String, String> {
-        const SSE: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"verified-local-answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
-        let response = if unavailable { ("503 Service Unavailable", "application/json", "{}") }
-            else { ("200 OK", "text/event-stream", SSE) };
-        let (url, hits) = serve_responses(vec![response; 3]);
-        let mut route = openai_candidate(if reject { "invalid" } else { "chatgpt" }, "fixture", crate::codex_auth::CHATGPT_BASE_URL.into());
+    fn fixture_chatgpt_transport(
+        pool: SqlitePool,
+        session: &str,
+        root: &str,
+        reject: bool,
+    ) -> RoutedDesktopModelTransport {
+        let mut route = openai_candidate(
+            if reject { "invalid" } else { "chatgpt" },
+            "fixture",
+            crate::codex_auth::CHATGPT_BASE_URL.into(),
+        );
         route.api_style = ApiStyle::Chatgpt;
         route.legacy_inline_api_key = None;
-        let transport = RoutedDesktopModelTransport {
+        RoutedDesktopModelTransport {
             http: test_client(),
             events: Arc::new(super::super::events::CollectingEventSink::new()),
             session_id: session.into(),
@@ -4793,9 +4848,110 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
             cancel: None,
             turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
             turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
-            db: pool, root_turn_id: Some(root.into()), mutation_permit: None,
-            context_authorization: None, anonymous: false, durable_provider_required: true,
-        };
+            db: pool,
+            root_turn_id: Some(root.into()),
+            mutation_permit: None,
+            context_authorization: None,
+            anonymous: false,
+            durable_provider_required: true,
+        }
+    }
+
+    pub(crate) async fn exhausted_chatgpt_fixture(pool: &SqlitePool, session: &str, root: &str) -> String {
+        let (url, hits) = serve_responses(vec![("hold-stream", "", ""); 3]);
+        let transport = fixture_chatgpt_transport(pool.clone(), session, root, false);
+        let error = LOCAL_IDLE
+            .scope(
+                std::time::Duration::from_millis(150),
+                LOCAL_RESPONSES.scope(url, transport.complete(&[], &[], &RoundOptions::default())),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        super::super::persistence::persist_model_route_attempts(
+            pool,
+            session,
+            root,
+            "prefer",
+            &transport.route_state.attempt_snapshots(false),
+            transport.turn_uncommitted_output.load(Ordering::SeqCst),
+            transport.turn_uncommitted_side_effect.load(Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+        error.to_string()
+    }
+
+    #[tokio::test]
+    async fn ordinary_thin_timeout_retries_only_the_model_request() {
+        let stalled = ("hold-stream", "", "");
+        let idle =
+            ("hold-stream", "", "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"x\"}\n\n");
+        let ok = ("200 OK", "text/event-stream", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n");
+        for (name, replies, expected) in [
+            ("recover", vec![stalled, idle, ok], 3),
+            ("exhaust", vec![stalled; 3], 3),
+            ("partial", vec![("hold-stream", "", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n")], 1),
+            ("tool", vec![("hold-stream", "", "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"t\",\"name\":\"bash\",\"arguments\":\"{}\"}}\n\n")], 1),
+            ("cancel", vec![stalled], 1),
+            ("output", vec![stalled], 1),
+            ("effect", vec![stalled], 1),
+            ("subscription-dispatch:pinned", vec![stalled], 1),
+        ] {
+            let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES (?,'fixture','/synthetic','fixture','chatgpt','fixed',1,1,'thin')")
+                .bind(name).execute(&pool).await.unwrap();
+            let (url, hits) = serve_responses(replies);
+            let mut transport = fixture_chatgpt_transport(pool.clone(), name, "r", false);
+            let events = Arc::new(super::super::events::CollectingEventSink::new());
+            transport.events = events.clone();
+            let cancel = Arc::new(AtomicBool::new(false));
+            transport.cancel = Some(cancel.clone());
+            if name == "cancel" {
+                let events = events.clone();
+                tokio::spawn(async move {
+                    for _ in 0..200 {
+                        if events.events().iter().any(|e| matches!(e, StreamEvent::TransportRetry { .. })) {
+                            cancel.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                });
+            }
+            transport.turn_uncommitted_output.store(name == "output", Ordering::SeqCst);
+            transport.turn_uncommitted_side_effect.store(name == "effect", Ordering::SeqCst);
+            let response = LOCAL_IDLE.scope(std::time::Duration::from_millis(150),
+                LOCAL_RESPONSES.scope(url, transport.complete(&[], &[deepseek_tool()], &RoundOptions::default()))).await;
+            assert_eq!(hits.load(Ordering::SeqCst), expected, "{name} {response:?}");
+            let retries: Vec<_> = events.events().into_iter().filter_map(|e| match e {
+                StreamEvent::TransportRetry { attempt, delay_ms, .. } => Some((attempt, delay_ms)),
+                _ => None,
+            }).collect();
+            match name {
+                "recover" | "exhaust" => assert_eq!(retries, [(1, 250), (2, 500)]),
+                "cancel" => assert_eq!(retries, [(1, 250)]),
+                _ => assert!(retries.is_empty(), "{name}"),
+            }
+            if name == "recover" {
+                let answer = response.unwrap();
+                assert_eq!(answer.text, "ok");
+                assert!(answer.tool_calls.is_empty());
+                assert!(answer.route_change.is_none());
+            } else if matches!(name, "partial" | "tool") {
+                assert!(matches!(response, Err(TransportError::Fatal(ref detail)) if detail.contains("SSE idle deadline")), "{name} {response:?}");
+            } else {
+                assert!(matches!(response, Err(TransportError::Fatal(ref detail)) if detail.contains("首次回复超时")), "{name} {response:?}");
+            }
+        }
+    }
+
+    pub(crate) async fn fixture_dispatch_round(pool: SqlitePool, session: &str, root: &str, reject: bool, unavailable: bool) -> std::result::Result<String, String> {
+        const SSE: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"verified-local-answer\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+        let response = if unavailable { ("503 Service Unavailable", "application/json", "{}") }
+            else { ("200 OK", "text/event-stream", SSE) };
+        let (url, hits) = serve_responses(vec![response; 3]);
+        let transport = fixture_chatgpt_transport(pool, session, root, reject);
         let response = LOCAL_RESPONSES.scope(url, transport.complete(&[], &[], &RoundOptions::default())).await;
         assert_eq!(hits.load(Ordering::SeqCst), usize::from(!reject), "{response:?}");
         response.map(|reply| {
