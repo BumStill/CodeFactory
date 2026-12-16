@@ -61,6 +61,11 @@ async function verifyPmJourney(browser, viewport, theme, journey) {
     if (!legacy) {
       await fits(dialog);
       assert(await field.inputValue() === '小贝' && await dialog.getByText('认识你的项目数字人').isVisible(), `${label}: first setup`);
+      assert(await dialog.locator('button[aria-pressed] > svg[viewBox="0 0 48 48"]').evaluateAll(images =>
+        images.length === 4 && images.every(image => {
+          const box = image.getBoundingClientRect();
+          return box.width === 34 && box.height === 34;
+        })), `${label}: picker illustration dimensions`);
       await button('选用珍珠').click();
       await field.fill('海蓝');
       await page.getByLabel('怎么称呼你', {exact:true}).fill('老师');
@@ -73,6 +78,8 @@ async function verifyPmJourney(browser, viewport, theme, journey) {
     await entry.focus();
     await page.keyboard.press('Tab');
     assert(await gear.evaluate(el => document.activeElement === el && getComputedStyle(el).opacity === '1'), `${label}: keyboard gear`);
+    const gearBox = await gear.locator('svg').boundingBox();
+    assert(gearBox?.width === 16 && gearBox.height === 16, `${label}: gear dimensions`);
     await gear.click({trial:true});
     await page.keyboard.press('Enter');
     await fits(dialog);

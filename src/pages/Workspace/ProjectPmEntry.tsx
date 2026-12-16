@@ -115,7 +115,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
             setError("");
           }
         }}
-        className="flex h-full min-w-0 flex-1 items-center gap-[9px] px-[10px] text-[15px] font-[550]">
+        className="flex h-full min-w-0 flex-1 items-center gap-[9px] px-[10px] text-reading font-[550]">
         <Avatar index={profile?.avatar ?? 0}/><span className="truncate">{name}</span>
       </button>
       <button type="button" ref={gear} aria-label="编辑数字人" title="编辑数字人" disabled={busy}
@@ -124,7 +124,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
           setError('');
           if (!legacy && !profile && !created.current) { void open(undefined, true); return; }
           setMode('edit');
-        }}><Settings size={17}/></button>
+        }}><Settings size={16}/></button>
       </div>
       {mode && <ProfileDialog first={mode === 'first'} busy={busy} error={error}
         value={profile ?? (legacy ? {...initialProfile,name} : initialProfile)}
