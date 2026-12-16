@@ -340,6 +340,21 @@ async fn dot007_native_launch_never_falls_back() {
     let out = REQUIRED_SANDBOX_ROOT.scope(Some(root.clone()), execute(args, &ctx)).await.unwrap();
     assert_eq!(out.is_error, !enforceable);
     assert_eq!(root.join("ran").exists(), enforceable);
+
+    std::fs::create_dir(root.join("scripts")).unwrap();
+    let script = root.join("scripts/merge-queue.test.mjs");
+    std::fs::write(&script, "import {writeFileSync} from 'node:fs'; writeFileSync('dot-ran', 'yes');").unwrap();
+    let dot = json!({"command":"node --test --test-reporter=dot scripts/merge-queue.test.mjs", "description":"synthetic", "timeout_sec":15});
+    let out = REQUIRED_SANDBOX_ROOT.scope(Some(root.clone()), execute(dot.clone(), &ctx)).await.unwrap();
+    assert_eq!(out.is_error, !enforceable);
+    assert_eq!(root.join("dot-ran").exists(), enforceable);
+    if enforceable {
+        assert!(out.content.lines().any(|line| line.trim() == "."), "{}", out.content);
+    }
+    std::fs::remove_file(&script).unwrap();
+    std::fs::create_dir(&script).unwrap();
+    let out = REQUIRED_SANDBOX_ROOT.scope(Some(root.clone()), execute(dot, &ctx)).await.unwrap();
+    assert!(out.is_error);
 }
 
 pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
@@ -483,7 +498,12 @@ async fn execute_inner(
                 let Some(node) = crate::agent::trusted_sandbox::node_runtime(root) else {
                     return Ok(ToolOutput::err("无法确认 Node 运行时，未启动测试。"));
                 };
-                (node, vec!["--test".to_owned(), path.to_owned()])
+                let mut argv = vec!["--test".to_owned()];
+                if a.command.starts_with(crate::agent::trusted_sandbox::DOT_TEST_PREFIX) {
+                    argv.push("--test-reporter=dot".to_owned());
+                }
+                argv.push(path.to_owned());
+                (node, argv)
             } else {
                 let shell = command_env::shell_invocation(&a.command);
                 (shell.program.to_owned(), shell.args)
