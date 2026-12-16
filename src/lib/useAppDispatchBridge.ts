@@ -7,6 +7,7 @@ import { getUsageWindows, setUsageWindow, setSessionUsageWindowOverride } from "
 import { getQuota, setQuotaCap } from "./subscriptionQuota";
 import { dispatchSend, dispatchSetModel, dispatchSetPermission, dispatchStatus, dispatchStop } from "./dispatchActions";
 import type { DurableDispatchReceipt } from "./dispatchActions";
+import { markPermissionResponse } from "../stores/chatEvents";
 import type { DispatchApproval } from "./desktopDispatch";
 
 /** M83: app-owned receiver; no composer ref or page lifetime dependency. */
@@ -68,11 +69,28 @@ export function useAppDispatchBridge(showWorkspace: () => void): void {
     pmStatus: async ({ project }) => invoke("pm_status", { project }),
     pmListDecisions: async ({ project }) => invoke("pm_list_decisions", { project }),
     resolveApproval: async ({ approvalId, approve, note }) => {
+      // Snapshot the original request, never the currently selected session.
+      const matches = Object.entries(useChatStore.getState().runtime)
+        .filter(([, runtime]) => runtime.pendingPermission?.intentId === approvalId);
+      const [sessionId, original] = matches.length === 1 ? matches[0] : [];
+      const pending = original?.pendingPermission;
       // M265: 判定和说明走同一次调用 —— 拒绝的理由不需要再另发一条消息。
       await invoke(
         "respond_to_permission",
         note ? { intentId: approvalId, allow: approve, note } : { intentId: approvalId, allow: approve },
       );
+      if (sessionId && pending) {
+        useChatStore.setState((state) => {
+          const current = state.runtime[sessionId];
+          // A result, replacement prompt or session removal may have won the race.
+          if (current?.pendingPermission !== pending || pending.intentId !== approvalId) return state;
+          return { runtime: { ...state.runtime, [sessionId]: {
+            ...current,
+            ...markPermissionResponse(current, pending.toolCallId, approve),
+            revision: current.revision + 1,
+          } } };
+        });
+      }
       return { approval_id: approvalId, approved: approve, note: note ?? null };
     },
     closeObjective: async ({ sessionId, outcome, objectiveId }) => {

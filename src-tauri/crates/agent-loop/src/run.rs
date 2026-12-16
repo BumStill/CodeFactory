@@ -2081,6 +2081,7 @@ pub async fn run_agent_loop(
                     tool_backend.admission_denial(tc, &args, &admission_ctx).await
                 };
 
+                let mut required_sandbox = None;
                 let mut permission_denial_duration_ms = 0_u64;
                 let mut permission_denial_stops_chain = false;
                 let mut permission_denial_terminal_reason: Option<&'static str> = None;
@@ -2109,6 +2110,10 @@ pub async fn run_agent_loop(
                 } else {
                     match permission.authorize(tc, &args, bash_cmd.as_deref()).await {
                         PermissionOutcome::Allow => None,
+                        PermissionOutcome::RequireSandbox(root) => {
+                            required_sandbox = Some(root);
+                            None
+                        }
                         PermissionOutcome::Deny(denial) => {
                             permission_denial_duration_ms = denial.duration_ms;
                             permission_denial_stops_chain = denial.reason.stops_tool_chain();
@@ -2260,7 +2265,10 @@ pub async fn run_agent_loop(
                     .tool_execution_started_at_ms(tc, crate::command_activity::now_ms())
                     .await?;
                 let activity_timer = crate::command_activity::CommandActivityTimer::new(execution_started_at_ms);
-                let mut execution = Box::pin(tool_backend.execute(tc, &args, &tool_ctx));
+                let mut execution = Box::pin(crate::services::REQUIRED_SANDBOX_ROOT.scope(
+                    required_sandbox,
+                    tool_backend.execute(tc, &args, &tool_ctx),
+                ));
                 let mut heartbeat_emitted = false;
                 let exec_result = if let Some(interval) =
                     tool_heartbeat_interval.filter(|interval| !interval.is_zero())

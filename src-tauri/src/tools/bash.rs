@@ -316,6 +316,32 @@ fn should_auto_background(command: &str, has_db: bool, has_session: bool) -> boo
         && crate::build_cache::HeavyBuildLimiter::is_heavy_build_command(command)
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn dot007_native_launch_never_falls_back() {
+    use codefactory_agent_loop::services::REQUIRED_SANDBOX_ROOT;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().to_path_buf();
+    std::fs::create_dir(root.join("tests")).unwrap();
+    std::fs::write(root.join("tests/sample.test.mjs"),
+        "import {writeFileSync} from 'node:fs'; writeFileSync('ran', 'yes');").unwrap();
+    let mut ctx = ExecCtx::new(root.clone(), None);
+    let mut settings = crate::config::settings::Settings::default();
+    settings.trusted_command_sandbox = false;
+    ctx.settings = Some(settings);
+    let args = json!({"command":"node --test tests/sample.test.mjs", "description":"synthetic", "timeout_sec":15});
+    let out = REQUIRED_SANDBOX_ROOT.scope(Some(root.clone()), execute(args.clone(), &ctx)).await.unwrap();
+    assert!(out.is_error && !root.join("ran").exists());
+    ctx.settings.as_mut().unwrap().trusted_command_sandbox = true;
+    let out = REQUIRED_SANDBOX_ROOT.scope(Some(root.join("tests")), execute(args.clone(), &ctx)).await.unwrap();
+    assert!(out.is_error && !root.join("ran").exists());
+    let enforceable = crate::agent::trusted_sandbox::is_enforced(&root, ctx.settings.as_ref())
+        && crate::agent::trusted_sandbox::explicit_node_test(&root, args["command"].as_str().unwrap()).is_some();
+    let out = REQUIRED_SANDBOX_ROOT.scope(Some(root.clone()), execute(args, &ctx)).await.unwrap();
+    assert_eq!(out.is_error, !enforceable);
+    assert_eq!(root.join("ran").exists(), enforceable);
+}
+
 pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     execute_inner(args, ctx, None).await
 }
@@ -356,9 +382,19 @@ async fn execute_inner(
     }
     let risk = policy.risk();
 
+    let required_root = codefactory_agent_loop::services::REQUIRED_SANDBOX_ROOT
+        .try_with(Clone::clone).ok().flatten();
+    if let Some(root) = required_root.as_ref() {
+        if root != &ctx.cwd || !ctx.settings.as_ref().is_some_and(|s| {
+            matches!(s.sandbox_mode, crate::config::settings::SandboxMode::Off)
+                && s.trusted_command_sandbox
+        }) || crate::agent::trusted_sandbox::explicit_node_test(root, &a.command).is_none() {
+            return Ok(ToolOutput::err("测试文件或强制沙箱条件已变化，未执行。".to_string()));
+        }
+    }
     // M287 R6: safety classification always runs before automatic backgrounding.
     // The durable task route then owns PID/log/deadline and wakes this session.
-    if timeout_override.is_none()
+    if required_root.is_none() && timeout_override.is_none()
         && should_auto_background(&a.command, ctx.db.is_some(), ctx.session_id.is_some())
     {
         return super::background_task::execute_start(
@@ -438,16 +474,32 @@ async fn execute_inner(
             cmd
         }
         crate::config::settings::SandboxMode::Off => {
-            let shell = command_env::shell_invocation(&a.command);
+            // No login shell or shell startup files on the constrained route.
+            // Recheck the file after hooks and build admission, just before wrap.
+            let (executable, argv) = if let Some(root) = &required_root {
+                let Some(path) = crate::agent::trusted_sandbox::explicit_node_test(root, &a.command) else {
+                    return Ok(ToolOutput::err("测试路径已变化，未启动测试。"));
+                };
+                let Some(node) = crate::agent::trusted_sandbox::node_runtime(root) else {
+                    return Ok(ToolOutput::err("无法确认 Node 运行时，未启动测试。"));
+                };
+                (node, vec!["--test".to_owned(), path.to_owned()])
+            } else {
+                let shell = command_env::shell_invocation(&a.command);
+                (shell.program.to_owned(), shell.args)
+            };
             // M224/R1+R5：信任模式的本地命令走系统沙箱；沙箱不可用时
             // `wrap_command` 返回 None，命令保持原样，由权限网关退回审批（R7）。
             let (program, program_args, sandbox) = crate::agent::trusted_sandbox::wrap_command(
                 &ctx.cwd,
                 ctx.settings.as_ref(),
-                &shell.program,
-                &shell.args,
+                &executable,
+                &argv,
             );
             trusted_sandbox = sandbox;
+            if required_root.is_some() && trusted_sandbox.is_none() {
+                return Ok(ToolOutput::err("强制沙箱不可用，未启动测试。".to_string()));
+            }
             if trusted_sandbox.is_none() {
                 sandbox_notice = crate::agent::trusted_sandbox::fallback_notice(
                     &ctx.cwd,
@@ -456,6 +508,9 @@ async fn execute_inner(
             }
             launched_program = program.clone();
             let mut cmd = Command::new(program).no_window();
+            if required_root.is_some() {
+                cmd.env_remove("NODE_OPTIONS").env_remove("NODE_PATH");
+            }
             cmd.args(program_args)
                 .current_dir(&ctx.cwd)
                 .stdout(Stdio::piped())
