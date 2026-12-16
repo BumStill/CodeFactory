@@ -12,6 +12,11 @@ import { MessageInput } from "./MessageInput";
 
 vi.mock("../lib/tauri", () => ({ invoke: vi.fn() }));
 
+function usingPlatform(platform: string, run: () => void) {
+  const spy = vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+  try { run(); } finally { spy.mockRestore(); }
+}
+
 function setup(onGuide = vi.fn()) {
   const onSend = vi.fn();
   render(
@@ -29,6 +34,34 @@ function setup(onGuide = vi.fn()) {
 }
 
 describe("MessageInput guidance mode", () => {
+  it("Windows: only the submit action discloses inline help; macOS keeps desktop help", () => {
+    usingPlatform("Win32", () => {
+      const { onSend, onGuide } = setup();
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: "草稿" } });
+      const hint = screen.getByTestId("composer-shortcut-hint");
+      expect(hint).toHaveClass("hidden", "peer-hover:block", "peer-focus-visible:block");
+      expect(hint.className).not.toMatch(/absolute|group-focus-within/);
+      expect(hint).toHaveTextContent("Enter 引导当前执行 · Ctrl+Enter 这轮结束后再发 · Shift+Enter 换行");
+      const action = screen.getByRole("button", { name: "引导当前执行" });
+      expect(action).toHaveAttribute("aria-describedby", hint.id);
+      expect(action).not.toHaveAttribute("title");
+      expect(onSend).not.toHaveBeenCalled();
+      expect(onGuide).not.toHaveBeenCalled();
+    });
+  });
+
+  it("Windows: pending steer and queue share help without changing stop", () => {
+    usingPlatform("Win32", () => {
+      render(<MessageInput onSend={vi.fn()} onGuide={vi.fn()} onCancel={vi.fn()} streaming guidanceActive hasPendingSteer disabled={false} cwd="/proj" />);
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "补充" } });
+      const hint = screen.getByTestId("composer-shortcut-hint");
+      expect(hint).toHaveTextContent("Enter 继续引导当前执行 · 上一条等当前步骤结束后读取 · Ctrl+Enter 这轮结束后再发 · Shift+Enter 换行");
+      expect(screen.getByRole("button", { name: "排到当前执行之后" })).toHaveAttribute("aria-describedby", hint.id);
+      expect(screen.getByRole("button", { name: "停止后续生成" })).not.toHaveClass("peer");
+    });
+  });
+
   it("M2-R1 reports waiting rather than delivery before a safe point", async () => {
     setup();
     const textarea = screen.getByRole("textbox");
