@@ -1094,7 +1094,7 @@ impl RoutedDesktopModelTransport {
             api_key.clone()
         } else if let Some(key_ref) = route.credential_ref.as_deref() {
             match crate::credential_broker::CredentialBroker::global()
-                .get(key_ref)
+                .for_endpoint(&route.endpoint_name, &route.base_url, key_ref)
                 .await
             {
                 Ok(Some(secret)) if !secret.trim().is_empty() => secret,

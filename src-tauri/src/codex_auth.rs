@@ -429,12 +429,32 @@ pub fn logout() -> Result<()> {
 #[cfg(all(test, target_os = "macos"))]
 mod passive_tests;
 
+#[cfg(target_os = "macos")]
+pub(crate) fn cacheable_access(value: &str) -> Option<String> {
+    let grant: CodexTokens = serde_json::from_str(value).ok()?;
+    if grant.access_token.trim().is_empty() || jwt_exp(&grant.access_token)? <= now_secs() + REFRESH_SKEW_SECS {
+        return None;
+    }
+    // Explicit allow-list. Never store a refresh or identity token in this cache.
+    serde_json::to_string(&CodexTokens {
+        access_token: grant.access_token, last_refresh: grant.last_refresh,
+        account_id: grant.account_id, email: grant.email, plan: grant.plan, ..Default::default()
+    }).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn cached_grant() -> Option<CodexTokens> {
+    let cached = crate::secrets::cached_access(SECRET_REF)?;
+    serde_json::from_str(&cacheable_access(&cached)?).ok()
+}
+
 fn probe_tokens() -> Result<Option<CodexTokens>> {
     #[cfg(not(target_os = "macos"))]
     { load_tokens() }
     #[cfg(target_os = "macos")]
     {
         save_retry::check_pending_passive()?;
+        if let Some(grant) = cached_grant() { return Ok(Some(grant)); }
         let tokens: Option<CodexTokens> = crate::secrets::passive_key(SECRET_REF).map_err(|_| probe_unknown())?
             .map(|json| serde_json::from_str(&json).map_err(|_| probe_unknown()))
             .transpose()?;
@@ -616,6 +636,8 @@ pub(crate) async fn observe_chatgpt_auth_on_startup(
 /// request layer when an endpoint is backed by ChatGPT login.
 async fn valid_tokens_locked() -> Result<CodexTokens> {
     save_retry::check_pending()?;
+    #[cfg(target_os = "macos")]
+    if let Some(grant) = cached_grant() { return Ok(grant); }
     let tokens = load_tokens()?.ok_or_else(|| AppError::Other("尚未登录 ChatGPT".into()))?;
     let needs_refresh = match jwt_exp(&tokens.access_token) {
         Some(exp) => now_secs() + REFRESH_SKEW_SECS >= exp,

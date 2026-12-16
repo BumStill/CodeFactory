@@ -205,7 +205,12 @@ pub async fn list_models(
         &family,
         cache.as_deref(),
         cached_only.unwrap_or(false),
-        catalog_key,
+        |key| async {
+            if let Some(value) = crate::secrets::cached_openai(&endpoint_name, &endpoint.base_url, &key) {
+                return Ok(Some(value));
+            }
+            catalog_key(key).await
+        },
     )
     .await;
     // Existing desktop dispatch clients consume a plain array.

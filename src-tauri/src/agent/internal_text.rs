@@ -46,7 +46,7 @@ async fn credential_for_route(route: &RouteCandidate) -> Result<String, String> 
         ));
     };
     match crate::credential_broker::CredentialBroker::global()
-        .get(key_ref)
+        .for_endpoint(&route.endpoint_name, &route.base_url, key_ref)
         .await
     {
         Ok(Some(secret)) if !secret.trim().is_empty() => Ok(secret),

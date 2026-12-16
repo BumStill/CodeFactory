@@ -7,7 +7,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [workspace]
-members = [".", "crates/agent-core", "crates/agent-loop", "crates/agent-headless", "crates/cloud-node"]
+members = [".", "crates/agent-core", "crates/agent-loop", "crates/agent-headless", "crates/cloud-node", "crates/device-cache"]
 resolver = "2"
 
 [lib]
@@ -92,6 +92,9 @@ tokio-tungstenite = { version = "0.30.0", default-features = false, features = [
 [dev-dependencies]
 proc-macro2 = "1"
 syn = { version = "2", features = ["full", "visit"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+codefactory-device-cache = { path = "crates/device-cache" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
