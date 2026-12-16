@@ -3350,7 +3350,8 @@ async fn admit_persisted_chat_turn_with_origin(
                 ChatContinuationResolution::Unique { objective_id, .. } => {
                     // This specific legacy wait has no owner or action. Preserve its
                     // history without treating it as completed or replaying it.
-                    sqlx::query("UPDATE objectives SET status='legacy_orphan', revision=revision+1, updated_at=?
+                    use crate::agent::objective::{transition_objective_in_tx, settle_superseded_chat_turns_in_tx, ObjectiveStatus};
+                    let eligible = sqlx::query_scalar::<_, i64>("SELECT revision FROM objectives
                         WHERE id=? AND session_id=? AND status='waiting_system' AND kind='local_mutation'
                         AND failure_code='completion_blocker_not_recorded' AND autonomous_completion=1
                         AND task_id IS NULL AND delivery_run_id IS NULL AND next_observation_at IS NULL
@@ -3359,8 +3360,26 @@ async fn admit_persisted_chat_turn_with_origin(
                         AND output_started=1 AND side_effect_started=0
                         AND NOT EXISTS(SELECT 1 FROM side_effect_receipts WHERE objective_id=objectives.id)
                         AND EXISTS(SELECT 1 FROM sessions WHERE id=objectives.session_id AND delivery_mode='legacy')
+                        AND NOT EXISTS(SELECT 1 FROM delivery_stop_fences WHERE session_id=objectives.session_id)
+                        AND NOT EXISTS(SELECT 1 FROM chat_turn_state WHERE objective_id=objectives.id AND objective_revision>objectives.revision)
                         AND EXISTS(SELECT 1 FROM chat_run_controls WHERE objective_id=objectives.id AND status='completed' AND settled_at IS NOT NULL)")
-                        .bind(now).bind(objective_id).bind(session_id).bind(now).execute(&mut *tx).await?.rows_affected()==1
+                        .bind(objective_id).bind(session_id).bind(now).fetch_optional(&mut *tx).await?;
+                    if let Some(revision) = eligible {
+                        let changed = transition_objective_in_tx(
+                            &mut tx, objective_id, "local_router", "unowned_legacy_chat_wait", now,
+                            sqlx::query("UPDATE objectives SET status=?, revision=revision+1, updated_at=?, completed_at=?
+                                WHERE id=? AND session_id=? AND revision=? AND status='waiting_system'
+                                AND side_effect_started=0 AND NOT EXISTS(SELECT 1 FROM side_effect_receipts WHERE objective_id=objectives.id)")
+                                .bind(ObjectiveStatus::LegacyOrphan.as_str()).bind(now).bind(now)
+                                .bind(objective_id).bind(session_id).bind(revision),
+                        ).await?;
+                        if changed != 1 {
+                            return Err(AppError::Other("local router objective revision conflict".into()));
+                        }
+                        settle_superseded_chat_turns_in_tx(&mut tx, objective_id, Some(&root_turn_id),
+                            "superseded_by_user_reprompt", now).await.map_err(|e| AppError::Other(e.to_string()))?;
+                        true
+                    } else { false }
                 }
                 _ => false,
             };
@@ -5749,7 +5768,7 @@ mod tests {
     #[tokio::test]
     async fn dot032b_wait_with_allocated_workspace() {
         use crate::commands::pm_runtime as pm;
-        for case in ["clean", "dirty", "lease", "effect", "task", "approval", "background"] {
+        for case in ["clean", "dirty", "lease", "effect", "task", "approval", "background", "revoked", "conflict"] {
             let repo = tempfile::tempdir().unwrap();
             let git = |args: &[&str]| {
                 let out = std::process::Command::new("git").current_dir(repo.path()).args(args).output().unwrap();
@@ -5773,6 +5792,8 @@ mod tests {
             let item = pm::create_work_item(&pool,&id,path,"history","fixture",Some("fixture"),None,1).await.unwrap();
             if case!="task" { sqlx::query("UPDATE pm_work_items SET status='failed' WHERE id=?").bind(item.id).execute(&pool).await.unwrap(); }
             match case {
+                "revoked" => { sqlx::query("INSERT INTO delivery_stop_fences(session_id,reason,stopped_at_ms) VALUES (?,'revoked',1)").bind(&id).execute(&pool).await.unwrap(); },
+                "conflict" => { sqlx::raw_sql("CREATE TRIGGER stale_router BEFORE UPDATE OF status ON objectives WHEN NEW.status='legacy_orphan' BEGIN SELECT RAISE(IGNORE); END").execute(&pool).await.unwrap(); },
                 "dirty" => std::fs::write(repo.path().join("untracked"),"change").unwrap(),
                 "approval" => { sqlx::query("UPDATE objectives SET status='waiting_authorization',decision_type='authorization_required',request_key='fixture',requires_user_action=1").execute(&pool).await.unwrap(); },
                 "background" => { sqlx::raw_sql("CREATE TABLE IF NOT EXISTS background_tasks(session_id TEXT,status TEXT); INSERT INTO background_tasks(session_id,status) SELECT id,'running' FROM sessions").execute(&pool).await.unwrap(); },
@@ -5782,8 +5803,32 @@ mod tests {
                 let facts: (String,String,String,i64,i64,i64) = sqlx::query_as("SELECT s.delivery_mode,p.project_identity,c.status,c.settled_at IS NOT NULL,(SELECT count(*) FROM pm_decisions WHERE status='pending'),(SELECT count(*) FROM side_effect_receipts) FROM sessions s JOIN project_pm_sessions p ON s.id=p.session_id JOIN chat_run_controls c ON c.session_id=s.id").fetch_one(&pool).await.unwrap();
                 assert_eq!(facts,("legacy".into(),"local-router".into(),"completed".into(),1,0,0));
             }
-            let new = admit_persisted_chat_turn(&pool,&crate::ChatRunControl::pending(),&id,None,"咨询").await.unwrap();
+            let fresh = crate::ChatRunControl::pending();
+            let result = admit_persisted_chat_turn(&pool,&fresh,&id,None,"咨询").await;
+            if case == "conflict" {
+                assert!(result.err().unwrap().to_string().contains("revision conflict"));
+                assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM chat_turn_state").fetch_one(&pool).await.unwrap(),1);
+                assert_eq!(sqlx::query_scalar::<_,String>("SELECT status FROM objectives").fetch_one(&pool).await.unwrap(),"waiting_system");
+                continue;
+            }
+            let new = result.unwrap();
             assert_eq!(old.objective.id != new.objective.id, case=="clean", "{case}");
+            if case == "clean" {
+                let reason: String = sqlx::query_scalar("SELECT terminal_reason FROM chat_turn_state WHERE root_turn_id=? AND objective_revision=(SELECT revision FROM objectives WHERE id=?)")
+                    .bind(&old.root_turn_id).bind(&old.objective.id).fetch_one(&pool).await.unwrap();
+                assert_eq!(reason, "superseded_by_user_reprompt");
+                use codefactory_agent_loop::run::{RunOutcome, StopReason};
+                let answer = RunOutcome { final_text:"fixture".into(), final_message_id:None, completion_evidence:Default::default(), input_tokens:0, output_tokens:0, stop_reason:StopReason::Finished };
+                sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('reply',?,'assistant','fixture',?)").bind(&id).bind(Utc::now().timestamp_millis()).execute(&pool).await.unwrap();
+                apply_chat_objective_outcome(&pool,&new.objective.id,new.objective.revision,&new.root_turn_id,&answer,None).await.unwrap();
+                settle_chat_run_control(&pool,&fresh.run_instance_id).await.unwrap();
+                let next = admit_persisted_chat_turn(&pool,&crate::ChatRunControl::pending(),&id,None,"下一条").await.unwrap();
+                assert_ne!(next.objective.id,old.objective.id);
+                assert_ne!(next.objective.id,new.objective.id);
+                assert_eq!(next.objective.kind,crate::agent::objective::ObjectiveKind::Informational);
+                assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM objective_events WHERE objective_id=? AND event_type='status_transition' AND status='legacy_orphan' AND json_extract(detail_json,'$.previous_status')='waiting_system'").bind(&old.objective.id).fetch_one(&pool).await.unwrap(),1);
+                assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM chat_run_controls WHERE objective_id=?").bind(&old.objective.id).fetch_one(&pool).await.unwrap(),1);
+            }
             assert_eq!(sqlx::query_scalar::<_,String>("SELECT objective_id FROM execution_workspaces").fetch_one(&pool).await.unwrap(),old.objective.id);
         }
     }
