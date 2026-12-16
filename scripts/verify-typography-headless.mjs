@@ -13,7 +13,7 @@
 // See docs/specs/ui-typography-and-spacing.md.
 // SPDX-License-Identifier: Apache-2.0
 
-import { chromium } from 'playwright-core';
+import { chromium } from './managed-headless.mjs';
 import http from 'http';
 
 // Configurable because 1420 is `strictPort` and parallel worktrees compete for

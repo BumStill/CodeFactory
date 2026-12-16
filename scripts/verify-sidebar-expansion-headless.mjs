@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
 import { gotoScenario } from "./headless-acceptance-support.mjs";
 
@@ -102,6 +102,7 @@ async function verifyPmJourney(browser, viewport, theme, journey) {
 }
 
 async function firstBrowser() {
+  if (managedShell) return managedShell;
   const candidates = process.platform === "darwin"
     ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Chromium.app/Contents/MacOS/Chromium"]
     : process.platform === "win32"
