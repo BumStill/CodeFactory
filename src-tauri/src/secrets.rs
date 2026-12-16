@@ -136,6 +136,8 @@ fn store_key(
 }
 
 fn entry(account: &str) -> crate::errors::Result<keyring::Entry> {
+    #[cfg(all(test, target_os = "macos"))]
+    quiet_fixture::assert_no_real_io();
     keyring::Entry::new(KEYRING_SERVICE, account).map_err(|e| {
         crate::errors::AppError::Other(format!(
             "Could not open OS credential entry for key_ref '{}': {}",
@@ -174,11 +176,63 @@ fn delete_os_key(account: &str) -> crate::errors::Result<()> {
     }
 }
 
+#[cfg(target_os = "macos")]
+mod quiet;
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) mod quiet_fixture {
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        pub(super) static INPUT: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+        pub(super) static READS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    // Scope to a current-thread async test; never affect other tests or production.
+    pub(crate) struct Guard(std::marker::PhantomData<std::rc::Rc<()>>);
+    impl Guard {
+        pub(crate) fn new(json: Option<String>) -> Self {
+            INPUT.with(|input| assert!(input.replace(Some(json)).is_none()));
+            READS.set(0);
+            Self(std::marker::PhantomData)
+        }
+        pub(crate) fn reads(&self) -> usize { READS.get() }
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) { INPUT.with(|input| input.replace(None)); }
+    }
+    pub(crate) fn assert_no_real_io() {
+        INPUT.with(|input| assert!(input.borrow().is_none(), "unexpected real I/O in credential fixture"));
+    }
+}
+
+/// Background lookups must never migrate credentials or share a cached denial
+/// with the interactive sender. Non-Apple backends keep their existing path.
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn passive_key(account: &str) -> crate::errors::Result<Option<String>> {
+    get_key(account)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn passive_key(account: &str) -> crate::errors::Result<Option<String>> {
+    #[cfg(test)]
+    if let Some(json) = quiet_fixture::INPUT.with(|input| input.borrow().clone()) {
+        quiet_fixture::READS.with(|reads| reads.set(reads.get() + 1));
+        return json.map(Some).ok_or_else(|| crate::errors::AppError::Other("CREDENTIAL_PROBE_UNKNOWN".into()));
+    }
+    crate::desktop_context::read_secret(|| {
+        quiet::read(KEYRING_SERVICE, account)
+            .map_err(|_| crate::errors::AppError::Other("CREDENTIAL_PROBE_UNKNOWN".into()))
+    })
+}
+
 pub fn get_key(account: &str) -> crate::errors::Result<Option<String>> {
     crate::desktop_context::read_secret(|| get_key_normal(account))
 }
 
 fn get_key_normal(account: &str) -> crate::errors::Result<Option<String>> {
+    #[cfg(all(test, target_os = "macos"))]
+    quiet_fixture::assert_no_real_io();
     let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(value) = import_key(
         &fallback_keys_path(), &legacy_keys_path(), account,
@@ -194,6 +248,8 @@ pub fn set_key(account: &str, value: &str) -> crate::errors::Result<()> {
 }
 
 fn set_key_normal(account: &str, value: &str) -> crate::errors::Result<()> {
+    #[cfg(all(test, target_os = "macos"))]
+    quiet_fixture::assert_no_real_io();
     let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     store_key(
         &fallback_keys_path(), &legacy_keys_path(), account, value,
@@ -231,6 +287,8 @@ fn save_login_with(
 }
 
 pub(crate) fn save_login(account: &str, value: &str) -> LoginSave {
+    #[cfg(all(test, target_os = "macos"))]
+    quiet_fixture::assert_no_real_io();
     let mut outcome = LoginSave::Unknown;
     let result = crate::desktop_context::write_secret(|| {
         let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

@@ -163,6 +163,21 @@ pub struct ModelCatalog {
     warning: Option<&'static str>,
 }
 
+// The desktop refreshes even after a cached hit. A background catalog
+// denial must not poison the interactive credential broker for later sends.
+pub(crate) async fn catalog_key(key_ref: String) -> Result<Option<String>, crate::credential_broker::CredentialError> {
+    #[cfg(not(target_os = "macos"))]
+    { crate::credential_broker::CredentialBroker::global().get(&key_ref).await }
+    #[cfg(target_os = "macos")]
+    {
+        use crate::credential_broker::{CredentialError, CredentialErrorKind};
+        crate::secrets::passive_key(&key_ref).map_err(|_| CredentialError {
+            kind: CredentialErrorKind::Unavailable,
+            message: "CREDENTIAL_PROBE_UNKNOWN".into(),
+        })
+    }
+}
+
 #[tauri::command]
 pub async fn list_models(
     endpoint_name: String,
@@ -190,11 +205,7 @@ pub async fn list_models(
         &family,
         cache.as_deref(),
         cached_only.unwrap_or(false),
-        |key_ref| async move {
-            crate::credential_broker::CredentialBroker::global()
-                .get(&key_ref)
-                .await
-        },
+        catalog_key,
     )
     .await;
     // Existing desktop dispatch clients consume a plain array.
