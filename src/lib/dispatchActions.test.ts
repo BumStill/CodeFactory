@@ -293,6 +293,35 @@ describe("CF-HDE-R0 · 带 session_id 的操作只作用于该会话", () => {
 });
 
 describe("CF-HDE-R7 · 送达如实回报", () => {
+  it.each(["later-root", "denied", "finished"])("dispatch runtime receipt: %s", async (kind) => {
+    seed({});
+    const send = useChatStore.getState().sendMessage;
+    const root = crypto.randomUUID();
+    useChatStore.setState({ sendMessage: async (content) => {
+      const original = assistantMessage("original-answer", root, kind === "finished" ? "verified" : "denied", {
+        startupAcknowledged: true, turnSettledAt: Date.now(),
+        turnActivity: { objectiveStatus: kind === "finished" ? "completed" : "failed" } as never,
+      });
+      useChatStore.setState((state) => ({ runtime: { ...state.runtime, A: {
+        ...state.runtime.A, streaming: false, messages: [
+          { ...userMessage(root, content), createdAt: Date.now() }, original,
+          ...(kind === "later-root" ? [userMessage("other", "later"),
+            assistantMessage("other-answer", "other", "ok", { startupAcknowledged: true })] : []),
+        ],
+      } } }));
+    } });
+    try {
+      const result = dispatchSend({ sessionId: "A", message: "fixture", mode: "steer", rootTurnId: root });
+      if (kind === "finished") {
+        expect((await result).delivery).toEqual({ status: "delivered", into: "new_turn" });
+      } else {
+        await expect(result).rejects.toMatchObject({ code: "delivery_failed" });
+      }
+    } finally {
+      useChatStore.setState({ sendMessage: send });
+    }
+  });
+
   it("M173 optimistic bubbles without backend acknowledgement never claim delivered", async () => {
     seed({});
     const send = useChatStore.getState().sendMessage;
@@ -594,6 +623,30 @@ describe("CF-HDE-R9 · 状态可信且够用", () => {
     expect(status.latest_reply).toBe("最后一条回复的摘要");
     expect(status.pr_number).toBe(604);
     expect(status.context_tokens).toBe(12_345);
+  });
+
+  it("does not report an earlier answer after steer, but accepts identical text in a new row", async () => {
+    const messages = [userMessage("root", "first"), assistantMessage("old", "root", "same"),
+      userMessage("steer", "next"), assistantMessage("empty", "root", "")];
+    seed({ a: { streaming: true, messages } });
+    expect((await dispatchStatus({ sessionId: "A" })).latest_reply).toBeNull();
+    seed({ a: { streaming: false, messages: [...messages, assistantMessage("new", "root", "same")] } });
+    expect((await dispatchStatus({ sessionId: "A" })).latest_reply).toBe("same");
+  });
+
+  it.each([
+    { name: 'no reply yet', tail: [], expected: null },
+    { name: 'late previous root after empty current bubble', tail: [assistantMessage('open', 'current', ''), assistantMessage('late', 'previous', 'late')], expected: null },
+    { name: 'late previous root after current answer', tail: [assistantMessage('ok', 'current', 'fresh'), assistantMessage('late', 'previous', 'late')], expected: 'fresh' },
+    { name: 'multiple replies and blank tail', tail: [assistantMessage('one', 'current', 'one'), assistantMessage('two', 'current', 'two'), assistantMessage('blank', 'current', '  ')], expected: 'two' },
+    { name: 'late response after a settled root', tail: [assistantMessage('late', 'previous', 'late')], expected: null },
+    { name: 'another steer without a reply', tail: [assistantMessage('one', 'current', 'one'), userMessage('more', 'more')], expected: null },
+  ])('latest_reply: $name', async ({ tail, expected }) => {
+    seed({ a: { streaming: true, messages: [
+      userMessage('previous', 'before'), assistantMessage('old', 'previous', 'old', { turnSettledAt: 3 }),
+      userMessage('current', 'after'), ...tail,
+    ] } });
+    expect((await dispatchStatus({ sessionId: 'A' })).latest_reply).toBe(expected);
   });
 
   it("已结束的会话如实汇报终态", async () => {
