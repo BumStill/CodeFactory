@@ -2371,29 +2371,33 @@ pub(crate) async fn load_delivery_receipt(
     root: &str,
     message: &str,
 ) -> Result<Option<DurableDispatchReceipt>, crate::errors::AppError> {
-    let persisted: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM messages WHERE id=? AND session_id=? AND role='user' AND content=?",
-    )
-    .bind(root)
-    .bind(session)
-    .bind(message)
-    .fetch_one(db)
-    .await?;
-    if persisted == 0 {
-        return Ok(None);
-    }
-    let turn_exists: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM chat_turn_state WHERE root_turn_id=? AND session_id=?")
-            .bind(root)
-            .bind(session)
-            .fetch_one(db)
-            .await?;
-    if turn_exists == 0 { return Ok(None); }
-    let started: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE root_turn_id=? AND session_id=? AND status='active' AND created_process_instance=?")
-        .bind(root).bind(session).bind(crate::agent::objective::current_process_instance()).fetch_one(db).await?;
-    let answered: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages answer JOIN messages user ON user.id=? WHERE answer.session_id=user.session_id AND answer.role='assistant' AND answer.created_at>=user.created_at")
-        .bind(root).fetch_one(db).await?;
-    if started == 0 && answered == 0 { return Ok(None); }
+    // A settled control is not proof of success: refusals settle controls too.
+    // Read both paths in one snapshot so a fast finish cannot fall between polls.
+    let accepted: i64 = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM messages user
+            JOIN chat_turn_state t ON t.root_turn_id=user.id AND t.session_id=user.session_id
+            JOIN chat_run_controls c ON c.root_turn_id=t.root_turn_id AND c.session_id=t.session_id
+                AND c.objective_id=t.objective_id
+            LEFT JOIN messages answer ON answer.id=t.visible_final_message_id
+                AND answer.session_id=t.session_id AND answer.role='assistant'
+            WHERE user.id=? AND user.session_id=? AND user.role='user' AND user.content=?
+              AND ((c.status='active' AND c.created_process_instance=?
+                    AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                    AND t.status IN ('active','running','working')
+                    AND EXISTS (SELECT 1 FROM objectives o WHERE o.id=c.objective_id
+                       AND o.session_id=c.session_id AND o.status='active'
+                       AND o.revision=c.objective_revision
+                       AND COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)=c.root_turn_id))
+                OR (c.status IN ('active','completed') AND t.completed_at IS NOT NULL
+                    AND t.status IN ('completed','finalizing')
+                    AND length(trim(answer.content))>0
+                    AND COALESCE(answer.completion_state,'') IN ('','final','completed')
+                    AND answer.id<>t.root_turn_id||':model-unavailable'))
+        )",
+    ).bind(root).bind(session).bind(message)
+        .bind(crate::agent::objective::current_process_instance()).fetch_one(db).await?;
+    if accepted == 0 { return Ok(None); }
     Ok(Some(DurableDispatchReceipt {
         session_id: session.into(),
         root_turn_id: root.into(),
@@ -2417,6 +2421,24 @@ pub async fn dispatch_delivery_receipt(
 #[cfg(test)]
 mod m200_receipt_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn subscription_dispatch_receipt_rejects_unrelated_or_failed_answer() {
+        for later_root in [true, false] {
+            let db = crate::storage::db::connect_startup("sqlite::memory:").await.unwrap();
+            sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('s','fixture','/synthetic','fixture',1,1,'thin');
+                INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('r','s','user','task',2);
+                INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at,completed_at,terminal_reason) VALUES ('r','s','finalizing','finalizing',2,3,3,'denied');")
+                .execute(&db).await.unwrap();
+            if later_root {
+                sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('other','s','user','next',4),('reply','s','assistant','success',5);
+                    INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at,completed_at,visible_final_message_id) VALUES ('other','s','finalizing','finalizing',4,5,5,'reply');").execute(&db).await.unwrap();
+            } else {
+                sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('r:model-unavailable','s','assistant','denied',3)").execute(&db).await.unwrap();
+            }
+            assert!(load_delivery_receipt(&db,"s","r","task").await.unwrap().is_none(), "later_root={later_root}");
+        }
+    }
 
     #[tokio::test]
     async fn m206_receipt_rejects_persisted_message_without_started_turn() {
