@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Session identity for fixed ChatGPT login dispatch. Scheduling reserves are external.
 
+pub(crate) use codefactory_agent_loop::transport::NO_REPLAY;
 pub(crate) const SESSION_PREFIX: &str = "subscription-dispatch:";
 
 pub(crate) fn is_pinned(session_id: &str) -> bool {
