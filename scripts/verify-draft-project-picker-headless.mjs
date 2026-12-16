@@ -221,6 +221,8 @@ async function main() {
       const shortcut = document.querySelector('[data-testid="composer-shortcut-hint"]');
       if (!control || !shortcut) throw new Error("missing wide composer controls");
       return {
+        windows: /^Win/i.test(navigator.platform),
+        focused: control.querySelector('textarea') === document.activeElement,
         pageScrollWidth: document.documentElement.scrollWidth,
         viewportWidth: document.documentElement.clientWidth,
         controlHeight: control.getBoundingClientRect().height,
@@ -229,7 +231,29 @@ async function main() {
     });
     assert(wideGeometry.pageScrollWidth <= wideGeometry.viewportWidth, `wide page overflow: ${JSON.stringify(wideGeometry)}`);
     assert(wideGeometry.controlHeight <= 140, `wide composer must remain compact: ${JSON.stringify(wideGeometry)}`);
-    assert(wideGeometry.shortcutDisplay !== "none", `focused wide composer should progressively disclose shortcuts: ${JSON.stringify(wideGeometry)}`);
+    assert(wideGeometry.focused && (wideGeometry.shortcutDisplay === "none") === wideGeometry.windows, `unexpected focused shortcut visibility: ${JSON.stringify(wideGeometry)}`);
+    if (wideGeometry.windows) {
+      const input = page.getByPlaceholder("描述任务或继续对话…");
+      const send = page.getByTestId("composer-utility-toolbar").getByRole("button", { name: "发送", exact: true });
+      const help = page.getByTestId("composer-shortcut-hint");
+      await input.fill("草稿");
+      for (const width of [1366, 375]) {
+        await input.focus();
+        await page.setViewportSize({ width, height: 768 });
+        assert(await input.evaluate(el => el === document.activeElement) && await help.isHidden(), `${width}: typing must hide shortcuts`);
+        await send.hover();
+        assert(await help.isVisible(), `${width}: hover must reveal shortcuts`);
+        await page.mouse.move(1, 1);
+        await help.waitFor({ state: "hidden", timeout: 3000 });
+        await page.keyboard.press("Tab");
+        await page.keyboard.press("End");
+        assert(await send.evaluate(el => el.matches(":focus-visible")) && await help.isVisible(), `${width}: keyboard focus must reveal shortcuts`);
+        await page.keyboard.press("Home");
+        assert(await help.isHidden() && await input.inputValue() === "草稿", `${width}: leaving send must hide help and preserve draft`);
+      }
+      await input.fill("");
+      await page.setViewportSize({ width: 1366, height: 768 });
+    }
     await page.screenshot({ path: path.join(artifactDir, "composer-1366-focused.png"), fullPage: true });
 
     const receipt = {
