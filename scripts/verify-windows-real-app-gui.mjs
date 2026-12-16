@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
+import { sidebarGeometry, inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
 
 const endpoint = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
 const application = process.env.CODEFACTORY_M326_REAL_APP ?? process.env.CODEFACTORY_ACCEPTANCE_APP;
@@ -270,22 +270,27 @@ async function runAcceptance() {
         const rail = rows[0]?.closest('.scrollbar-auto-hide');
         if (!rail) return null;
         const bounds = rail.getBoundingClientRect();
-        return { count: rows.length, height: innerHeight, groups: [...rail.querySelectorAll('section')].map(el => el.getAttribute('aria-label')),
+        const failures = [];
+        const measure = ${sidebarGeometry};
+        return { count: rows.length, failures, height: innerHeight, groups: [...rail.querySelectorAll('section')].map(el => el.getAttribute('aria-label')),
           fits: rows.every(el => {
             const title = el.querySelector('[data-session-title]');
             const slot = el.querySelector('[data-session-slot]')?.getBoundingClientRect();
-            if (!title || !slot || el.textContent !== title.textContent) return false;
+            if (!title || !slot) { failures.push({id: el.dataset.sessionRow, missing: !title ? 'title' : 'slot'}); return false; }
             const style = getComputedStyle(title);
-            return el.getBoundingClientRect().height === 40 && el.scrollWidth <= el.clientWidth + 1 &&
-              style.fontSize === '15px' && style.lineHeight === '22px' && slot.width === 16 && slot.height === 16 &&
-              slot.top - el.getBoundingClientRect().top === 12 && title.getBoundingClientRect().left - bounds.left === 16 &&
-              bounds.right - slot.right === 16 && style.textOverflow === 'ellipsis' && [title].every(node =>
-                getComputedStyle(node).whiteSpace === 'nowrap' && node.scrollHeight <= node.clientHeight + 1);
+            const geometry = measure(rail, el.getBoundingClientRect(), title.getBoundingClientRect(), slot);
+            const fits = geometry.fits && el.textContent === title.textContent && el.scrollWidth <= el.clientWidth + 1 &&
+              style.fontSize === '15px' && style.lineHeight === '22px' && style.textOverflow === 'ellipsis' &&
+              style.whiteSpace === 'nowrap' && title.scrollHeight <= title.clientHeight + 1;
+            if (!fits) failures.push({id: el.dataset.sessionRow, ...geometry, font: style.fontSize, line: style.lineHeight,
+              overflow: style.textOverflow, whitespace: style.whiteSpace, titleOnly: el.textContent === title.textContent,
+              width: [el.clientWidth, el.scrollWidth], titleHeight: [title.clientHeight, title.scrollHeight]});
+            return fits;
           }),
           visible: rows.filter(el => {const box=el.getBoundingClientRect(); return box.top>=bounds.top && box.bottom<=bounds.bottom;}).length,
           bg: getComputedStyle(rail.parentElement).backgroundColor };
       `, [theme]);
-      assert(metrics && metrics.count === 22 && metrics.fits, "UI-R8: expected 22 single-line 40px rows with 15/22px titles and centered 16px receipt slots");
+      assert(metrics && metrics.count === 22 && metrics.fits, `UI-R8: expected 22 single-line 40px rows with 15/22px titles and centered 16px receipt slots: ${JSON.stringify(metrics)}`);
       assert(metrics.height >= 900 && metrics.visible >= 16, `UI-R8: sidebar density ${JSON.stringify(metrics)}`);
       assert.deepEqual(metrics.groups, []);
       assert.equal(metrics.bg, theme === "light" ? "rgb(243, 243, 241)" : "rgb(20, 20, 22)");

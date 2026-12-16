@@ -46,11 +46,14 @@ try {
         await slot.waitFor({ state: 'visible' });
         assert((await row.innerText()).trim() === '模型等待合成会话', 'sidebar must show only the session title');
         assert(await row.locator('.animate-spin, [aria-label="运行中"]').count() === 0, 'model wait falsely indicates execution');
-        assert(await slot.evaluate(el => {
+        const metrics = await slot.evaluate(el => {
           const box = el.getBoundingClientRect();
-          const rail = el.closest('.scrollbar-auto-hide').getBoundingClientRect();
-          return box.width === 16 && box.height === 16 && rail.right - box.right === 16 && !el.childElementCount;
-        }), 'ordinary model wait must leave the right slot empty, without an action dot');
+          const rail = el.closest('.scrollbar-auto-hide');
+          const right = rail.getBoundingClientRect().left + rail.clientLeft + rail.clientWidth;
+          return {width: box.width, height: box.height, rightInset: right - box.right, children: el.childElementCount};
+        });
+        assert(metrics.width === 16 && metrics.height === 16 && metrics.rightInset === 16 && !metrics.children,
+          `ordinary model wait must leave the right slot empty, without an action dot: ${JSON.stringify(metrics)}`);
         const content = await status.innerText();
         const phrases = ["充值后自动继续", "OpenRouter 缺少可用凭据"];
         if (scenario === "model") phrases.push("ChatGPT 订阅用量已达上限", "OpenAI 今日预算已用完", "自动尝试继续");

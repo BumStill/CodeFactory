@@ -1,5 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-// Serialized into Chromium and WebView2; keep this function self-contained.
+// Serialized into Chromium and WebView2; keep these functions self-contained.
+export function sidebarGeometry(rail, row, title, slot) {
+  const bounds = rail.getBoundingClientRect();
+  const left = bounds.left + rail.clientLeft;
+  const leftInset = title.left - left;
+  const rightInset = left + rail.clientWidth - slot.right;
+  const centerOffset = slot.top + slot.height / 2 - row.top - row.height / 2;
+  return { leftInset, rightInset, centerOffset, clientWidth: rail.clientWidth, outerWidth: bounds.width,
+    height: row.height, slotWidth: slot.width, slotHeight: slot.height,
+    fits: leftInset === 16 && rightInset === 16 && centerOffset === 0 && row.height === 40 && slot.width === 16 && slot.height === 16 };
+}
+
 export function inspectSidebarContrast() {
   const rows = [...document.querySelectorAll('[data-session-row]')];
   const search = document.querySelector('input[aria-label="搜索会话"]');
