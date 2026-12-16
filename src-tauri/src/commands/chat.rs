@@ -5767,11 +5767,12 @@ mod tests {
 
     #[tokio::test]
     async fn dot032b_wait_with_allocated_workspace() {
+        use crate::util::no_window::NoWindow;
         use crate::commands::pm_runtime as pm;
         for case in ["clean", "dirty", "lease", "effect", "task", "approval", "background", "revoked", "conflict"] {
             let repo = tempfile::tempdir().unwrap();
             let git = |args: &[&str]| {
-                let out = std::process::Command::new("git").current_dir(repo.path()).args(args).output().unwrap();
+                let out = std::process::Command::new("git").no_window().current_dir(repo.path()).args(args).output().unwrap();
                 assert!(out.status.success(), "{:?}", out.stderr);
                 String::from_utf8(out.stdout).unwrap().trim().to_owned()
             };
