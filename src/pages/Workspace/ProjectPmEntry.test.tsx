@@ -154,6 +154,50 @@ describe("machine-local digital human", () => {
     expect(open.mock.calls).toEqual([['local-router'],['local-router']]);
   });
 
+  it('tracks actual selection, not matching titles or click intent', async () => {
+    context.activeSession = {id:'a', kind:'project', title:'项目数字人'};
+    const ui = render(view('a'));
+    await act(async()=> { fireEvent.click(entry()); });
+    expect(entry()).not.toHaveAttribute('aria-current','true');
+    context.activeSession = {id:'local-router',kind:'project_pm',title:'改过名'};
+    ui.rerender(view('local-router'));
+    const renamed = screen.getByRole('button', {name:'改过名'});
+    expect(renamed).toHaveAttribute('aria-current','true');
+    expect(renamed.parentElement).toHaveClass('h-10','rounded-[10px]','border','bg-[#e2edff]');
+    expect(renamed.querySelector('svg')).toHaveAttribute('width','22');
+    context.activeSession = {id:'a',kind:'project',title:'项目数字人'};
+    ui.rerender(view('a'));
+    expect(entry()).not.toHaveAttribute('aria-current','true');
+    expect(entry().parentElement).toHaveClass('bg-[color:var(--panel)]');
+  });
+
+  it('keeps first setup after creation failure and retries without leaking the raw message', async()=>{
+    context.activeSession={id:'a',cwd:'/A',model_id:'m'};
+    invoke.mockRejectedValueOnce('Router has not been initialized').mockRejectedValueOnce('/private/error').mockResolvedValueOnce(ready.pm);
+    render(view('a'));
+    await act(async()=>{fireEvent.click(entry());});
+    const save=screen.getByText('保存并开始对话');
+    await act(async()=>{fireEvent.click(save);});
+    expect(screen.getByRole('alert')).not.toHaveTextContent('private');
+    expect(open).not.toHaveBeenCalled();
+    expect(localStorage.setItem).not.toHaveBeenCalled();
+    await act(async()=>{fireEvent.click(save);});
+    expect(open).toHaveBeenCalledWith('local-router');
+  });
+
+  it.each(['Router has not been initialized','Router has not been initialized: /private/x'])('does not onboard a known legacy user on raw status failure: %s', async err=>{
+    context.activeSession={id:'a',cwd:'/A',model_id:'m'};
+    context.sessions=[{id:'local-router',kind:'project_pm',title:'项目数字人'}];
+    invoke.mockRejectedValueOnce(err);
+    render(view('a'));
+    await act(async()=>{fireEvent.click(entry());});
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(screen.getByRole('alert')).not.toHaveTextContent('private');
+    await act(async()=>{fireEvent.click(entry());});
+    expect(open).toHaveBeenCalledWith('local-router');
+    expect(invoke.mock.calls).toEqual([['pm_status'],['pm_status']]);
+  });
+
   it("coalesces clicks and discards a late lookup after project change", async () => {
     let resolve!: (value: typeof ready) => void;
     invoke.mockReturnValueOnce(new Promise((done) => { resolve = done; }));

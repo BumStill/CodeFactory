@@ -40,7 +40,9 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
   const [busy, setBusy] = useState(false);
   const gear = useRef<HTMLButtonElement>(null);
   const entry = useRef<HTMLButtonElement>(null);
-  const legacy = useChatStore.getState().sessions.find(s => s.kind === 'project_pm');
+  const { activeSession, draftSession, sessions } = useChatStore.getState();
+  const selected = !draftSession && activeSession?.id === sessionId && activeSession.kind === 'project_pm';
+  const legacy = activeSession?.kind === 'project_pm' ? activeSession : sessions.find(s => s.kind === 'project_pm');
   const name = profile?.name || legacy?.title?.trim() || '项目数字人';
   const [error, setError] = useState("");
   const created = useRef<LocalPm | null>(null);
@@ -52,7 +54,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
     return () => { pending.current = null; };
   }, [sessionId]);
 
-  const open = async (choice?: Profile | null) => {
+  const open = async (choice?: Profile | null, edit = false) => {
     if (pending.current) return;
     const request = Symbol();
     pending.current = request;
@@ -73,7 +75,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
           pm = (await invoke<{ pm: LocalPm }>('pm_status'))?.pm;
         } catch (err) {
           if (!current()) return;
-          if (!context || (err instanceof Error ? err.message : err) !== 'Router has not been initialized') throw err;
+          if (!context || legacy || profile || (err instanceof Error ? err.message : err) !== 'Router has not been initialized') throw err;
           setMode('first');
           return;
         }
@@ -83,6 +85,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
         setError("本机数字人服务尚未就绪。");
         return;
       }
+      if (edit) { setMode('edit'); return; }
       if (choice) {
         created.current = pm;
         reason = '无法保存资料，请重试。';
@@ -101,21 +104,27 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
   };
 
   return (
-    <div className="shrink-0 border-b border-border/80 px-2 py-1">
-      <div className="group flex items-center rounded-lg hover:bg-[color:var(--hover)]">
-      <button ref={entry} type="button" onClick={() => void open()}
+    <div className="shrink-0 p-3">
+      <div className={`group flex h-10 items-center rounded-[10px] border ${selected
+        ? 'border-[#dae7ff] bg-[#e2edff] text-[#194caa] [[data-theme=dark]_&]:border-[#355282] [[data-theme=dark]_&]:bg-[#203653] [[data-theme=dark]_&]:text-[#adceff]'
+        : 'border-[color:var(--line)] bg-[color:var(--panel)] text-[color:var(--ink)] hover:bg-[color:var(--hover)]'}`}>
+      <button ref={entry} aria-current={selected ? 'true' : undefined} type="button" onClick={() => void open()}
         onKeyDown={(event) => {
           if (event.key === "Escape" && error) {
             event.stopPropagation();
             setError("");
           }
         }}
-        className="flex h-10 min-w-0 flex-1 items-center gap-2 px-2 text-reading font-medium text-[color:var(--ink)]">
+        className="flex h-full min-w-0 flex-1 items-center gap-[9px] px-[10px] text-[15px] font-[550]">
         <Avatar index={profile?.avatar ?? 0}/><span className="truncate">{name}</span>
       </button>
       <button type="button" ref={gear} aria-label="编辑数字人" title="编辑数字人" disabled={busy}
         className="rounded-lg p-2 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
-        onClick={() => { setError(''); setMode('edit'); }}><Settings size={17}/></button>
+        onClick={() => {
+          setError('');
+          if (!legacy && !profile && !created.current) { void open(undefined, true); return; }
+          setMode('edit');
+        }}><Settings size={17}/></button>
       </div>
       {mode && <ProfileDialog first={mode === 'first'} busy={busy} error={error}
         value={profile ?? (legacy ? {...initialProfile,name} : initialProfile)}
