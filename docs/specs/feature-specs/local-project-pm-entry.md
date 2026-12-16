@@ -1,5 +1,7 @@
 # 项目工作区 PM 入口
 
+后续已批：[CF-DOT-032C 每机数字人及首次设置](project-digital-human/README.md) · [原型](project-digital-human/pm-entry-journey.html)。
+
 ## 范围与来源
 
 沿用已审本机入口提交 `cafcba35163955f008b6117914281704812004f7` 的产品范围，工作区实际拥有项目导航，入口与通用 SessionSidebar 相邻。SessionSidebar 保持基线字节不变。此切片没有持久 PM 身份、聊天、模型、工具派发、外部连接或权限变更，打开后明确展示运行时尚未接入。不是可执行 PM Bot 交付。
