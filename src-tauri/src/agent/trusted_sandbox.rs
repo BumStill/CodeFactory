@@ -290,10 +290,15 @@ pub(crate) fn node_runtime(root: &Path) -> Option<String> {
     Some(node.to_str()?.to_owned())
 }
 
-/// One literal test file, never discovery, switches, shell syntax or symlinks.
+pub(crate) const DOT_TEST_PREFIX: &str = "node --test --test-reporter=dot ";
+
+/// One literal test file, never discovery, extra switches, shell syntax or symlinks.
 /// Check again at dispatch; a directory would trigger Node's recursive discovery.
 pub(crate) fn explicit_node_test<'a>(root: &Path, command: &'a str) -> Option<&'a str> {
-    let path = command.strip_prefix("node --test ")?;
+    let path = match command.strip_prefix(DOT_TEST_PREFIX) {
+        Some(script) if script.starts_with("scripts/") => script,
+        _ => command.strip_prefix("node --test ")?,
+    };
     if path.len() > 240 || !path.ends_with(".test.mjs")
         || !(path.starts_with("tests/") || path.starts_with("scripts/"))
         || std::env::var_os("NODE_OPTIONS").is_some()
@@ -315,6 +320,37 @@ pub(crate) fn explicit_node_test<'a>(root: &Path, command: &'a str) -> Option<&'
         }
     }
     (file.is_file() && file.canonicalize().ok()? == root.canonicalize().ok()?.join(path)).then_some(path)
+}
+
+#[cfg(test)]
+#[test]
+fn dot007c_same_script() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let path = "scripts/merge-queue.test.mjs";
+    std::fs::create_dir(root.join("scripts")).unwrap();
+    std::fs::write(root.join(path), "").unwrap();
+    assert_eq!(explicit_node_test(root, &format!("node --test {path}")), Some(path));
+    let dot = format!("node --test --test-reporter=dot {path}");
+    assert_eq!(explicit_node_test(root, &dot), Some(path));
+    for invalid in [
+        dot.replace("=dot", "=spec"), dot.replace("=dot", " dot"),
+        dot.replace("=dot", "=dot --test-reporter-destination=out"),
+        dot.replace("=dot", "=dot --import=x"), format!("{dot} {path}"),
+        format!("NODE_OPTIONS=x {dot}"), format!("{dot} && id"), format!("{dot} > out"),
+        format!("{DOT_TEST_PREFIX}scripts/*.test.mjs"), DOT_TEST_PREFIX.to_owned(),
+    ] {
+        assert_eq!(explicit_node_test(root, &invalid), None, "{invalid}");
+    }
+    std::fs::remove_file(root.join(path)).unwrap();
+    std::fs::create_dir(root.join(path)).unwrap();
+    assert_eq!(explicit_node_test(root, &dot), None);
+    #[cfg(unix)]
+    {
+        std::fs::write(root.join("scripts/source"), "").unwrap();
+        std::os::unix::fs::symlink("source", root.join("scripts/link.test.mjs")).unwrap();
+        assert_eq!(explicit_node_test(root, &format!("{DOT_TEST_PREFIX}scripts/link.test.mjs")), None);
+    }
 }
 
 #[cfg(test)]
