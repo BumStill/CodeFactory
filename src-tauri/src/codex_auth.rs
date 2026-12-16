@@ -16,6 +16,7 @@
 //!     subscription.
 
 mod catalog_refresh;
+pub(crate) mod save_retry;
 pub(crate) use catalog_refresh::{refresh_catalog, signal_model_error, start_catalog_refresh};
 
 use base64::Engine;
@@ -359,8 +360,7 @@ async fn refresh(mut tokens: CodexTokens) -> Result<CodexTokens> {
         }
     }
     tokens.last_refresh = now_secs();
-    store_tokens(&tokens)?;
-    Ok(tokens)
+    save_retry::persist(tokens)
 }
 
 fn is_terminal_refresh_error(error: &AppError) -> bool {
@@ -374,6 +374,7 @@ fn is_terminal_refresh_error(error: &AppError) -> bool {
 }
 
 fn expire_stored_auth() {
+    save_retry::clear();
     if let Err(error) = crate::secrets::delete_key(SECRET_REF) {
         tracing::warn!("failed to clear expired ChatGPT auth: {error}");
     }
@@ -402,7 +403,11 @@ fn now_secs() -> i64 {
 // ── Storage (OS keychain via `secrets`) ──────────────────────────────────────
 fn store_tokens(tokens: &CodexTokens) -> Result<()> {
     let json = serde_json::to_string(tokens)?;
-    crate::secrets::set_key(SECRET_REF, &json)
+    if crate::secrets::save_login(SECRET_REF, &json) != crate::secrets::LoginSave::Verified {
+        return Err(AppError::Other(save_retry::UNKNOWN.into()));
+    }
+    save_retry::clear();
+    Ok(())
 }
 
 pub fn load_tokens() -> Result<Option<CodexTokens>> {
@@ -413,6 +418,7 @@ pub fn load_tokens() -> Result<Option<CodexTokens>> {
 }
 
 pub fn logout() -> Result<()> {
+    save_retry::clear();
     crate::secrets::delete_key(SECRET_REF)?;
     AUTH_REVISION.fetch_add(1, Ordering::SeqCst);
     Ok(())
@@ -578,6 +584,7 @@ pub(crate) async fn observe_chatgpt_auth_on_startup(
 /// ChatGPT account id to send as the `chatgpt-account-id` header. Used by the
 /// request layer when an endpoint is backed by ChatGPT login.
 async fn valid_tokens_locked() -> Result<CodexTokens> {
+    save_retry::check_pending()?;
     let tokens = load_tokens()?.ok_or_else(|| AppError::Other("尚未登录 ChatGPT".into()))?;
     let needs_refresh = match jwt_exp(&tokens.access_token) {
         Some(exp) => now_secs() + REFRESH_SKEW_SECS >= exp,
@@ -603,6 +610,7 @@ pub async fn valid_access_token() -> Result<(String, Option<String>)> {
 /// resend exactly once.
 pub async fn force_refresh_access_token() -> Result<(String, Option<String>)> {
     let _auth_guard = AUTH_MUTATION_LOCK.lock().await;
+    save_retry::check_pending()?;
     let tokens = load_tokens()?.ok_or_else(auth_expired_error)?;
     let tokens = refresh_or_classify(tokens).await?;
     Ok((tokens.access_token, tokens.account_id))

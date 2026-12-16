@@ -40,6 +40,9 @@ It runs locally — your conversations and settings stay on your machine
 (`%APPDATA%\com.codefactory.app\` on Windows, `~/Library/Application
 Support/com.codefactory.app/` on macOS) — and there's no telemetry. Bring
 your own API key, or sign in with ChatGPT for the Codex-backed provider.
+ChatGPT login updates are written to the OS credential store. If an update
+cannot be saved during a chat, follow the prompt in that conversation and
+reply `重试` to retry the save without submitting the task again.
 
 ## Features
 
