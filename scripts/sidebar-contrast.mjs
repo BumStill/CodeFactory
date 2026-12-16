@@ -6,9 +6,10 @@ export function sidebarGeometry(rail, row, title, slot) {
   const leftInset = title.left - left;
   const rightInset = left + rail.clientWidth - slot.right;
   const centerOffset = slot.top + slot.height / 2 - row.top - row.height / 2;
-  return { leftInset, rightInset, centerOffset, clientWidth: rail.clientWidth, outerWidth: bounds.width,
+  const roundoff = Number.EPSILON * Math.max(Math.abs(slot.top), Math.abs(row.top), row.height);
+  return { leftInset, rightInset, centerOffset, roundoff, clientWidth: rail.clientWidth, outerWidth: bounds.width,
     height: row.height, slotWidth: slot.width, slotHeight: slot.height,
-    fits: leftInset === 16 && rightInset === 16 && centerOffset === 0 && row.height === 40 && slot.width === 16 && slot.height === 16 };
+    fits: leftInset === 16 && rightInset === 16 && Math.abs(centerOffset) <= roundoff && row.height === 40 && slot.width === 16 && slot.height === 16 };
 }
 
 export function inspectSidebarContrast() {

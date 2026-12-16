@@ -3,6 +3,19 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sidebarGeometry } from './sidebar-contrast.mjs';
 
+for (const scale of [1, 1.25, 1.5]) {
+  test(`center at scale ${scale} rejects one physical pixel in either direction`, () => {
+    const rail = {clientLeft: 0, clientWidth: 266, getBoundingClientRect: () => ({left: 0, width: 272})};
+    const row = {top: 40 / scale, height: 40};
+    const measure = pixels => sidebarGeometry(rail, row, {left: 16}, {
+      right: 250, width: 16, height: 16, top: row.top + 12 + pixels / scale,
+    });
+    const aligned = measure(0);
+    assert.equal(aligned.fits, true, JSON.stringify(aligned));
+    for (const delta of [-1, 1, 0.000001]) assert.equal(measure(delta).fits, false);
+  });
+}
+
 for (const [mode, width] of [['overlay',272], ['classic',266], ['wide gutter',255]]) {
   test(mode, () => {
     const rail = { clientLeft: 0, clientWidth: width, getBoundingClientRect: () => ({left: 8, right: 280}) };
