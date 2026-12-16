@@ -4259,6 +4259,100 @@ pub async fn allocate_or_attach(
     result
 }
 
+/// Only the admitted Objective itself is authoritative here. Never infer a
+/// different review target from the session, or repair/lease a tree on read.
+pub(crate) async fn review_current_workspace(
+    pool: &SqlitePool,
+    objective_id: &str,
+    session_id: &str,
+    source: &Path,
+) -> Result<PathBuf> {
+    let _guard = ALLOCATION_LOCK.lock().await;
+    let rows = sqlx::query(
+        "SELECT o.repo_identity, o.worktree_identity, w.id, w.worktree_path,
+                w.branch_name, w.state, w.session_id, w.repo_identity AS registered_repo,
+                w.worktree_identity AS registered_tree
+         FROM objectives o LEFT JOIN execution_workspaces w ON w.objective_id=o.id
+         WHERE o.id=? AND o.session_id=? LIMIT 2",
+    )
+    .bind(objective_id)
+    .bind(session_id)
+    .fetch_all(pool)
+    .await?;
+    let [row] = rows.as_slice() else { bail!("missing or ambiguous review identity") };
+    let repo: Option<String> = row.try_get("repo_identity")?;
+    let tree: Option<String> = row.try_get("worktree_identity")?;
+    if row.try_get::<Option<String>, _>("id")?.is_none() {
+        if repo.is_some() || tree.is_some() {
+            bail!("review workspace registration missing");
+        }
+        // A captured, unfinished turn with managed work in its session cannot
+        // establish that the source checkout was its observation target. Other
+        // registrations are negative evidence only, never directory candidates.
+        let captured: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_restart_interruptions')",
+        )
+        .fetch_one(pool)
+        .await?;
+        if captured {
+            let unresolved: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM chat_turn_state t
+                    JOIN thin_restart_interruptions i
+                      ON i.root_turn_id=t.root_turn_id AND i.session_id=t.session_id
+                    WHERE t.session_id=?1 AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                      AND EXISTS (
+                        SELECT 1 FROM execution_workspaces w
+                        WHERE w.session_id=t.session_id AND w.state<>'closed'
+                          AND (t.objective_id=?2 OR (
+                            w.objective_id=t.objective_id AND EXISTS (
+                              SELECT 1 FROM objectives prior
+                              JOIN objectives current ON current.session_id=prior.session_id
+                              JOIN chat_turn_state c ON c.objective_id=current.id AND c.session_id=current.session_id
+                              JOIN chat_task_segments cs ON cs.id=c.task_segment_id AND cs.session_id=c.session_id
+                              JOIN chat_task_segments ps ON ps.id=t.task_segment_id AND ps.session_id=t.session_id
+                              WHERE prior.id=t.objective_id AND prior.session_id=t.session_id
+                                AND prior.kind='local_mutation' AND prior.status='legacy_orphan'
+                                AND current.id=?2 AND current.kind='informational'
+                                AND c.completed_at IS NULL AND c.terminal_reason IS NULL
+                                AND ps.ordinal<cs.ordinal
+                            )
+                          ))
+                      )
+                )",
+            )
+            .bind(session_id)
+            .bind(objective_id)
+            .fetch_one(pool)
+            .await?;
+            if unresolved {
+                bail!("interrupted review has no verified workspace");
+            }
+        }
+        return Ok(source.to_owned());
+    }
+    let (Some(repo), Some(tree)) = (repo, tree) else { bail!("incomplete review identity") };
+    if row.try_get::<String, _>("session_id")? != session_id
+        || row.try_get::<String, _>("registered_repo")? != repo
+        || row.try_get::<String, _>("registered_tree")? != tree
+        || !matches!(row.try_get::<&str, _>("state")?, "active" | "delivering")
+        || workspace_identity(source)?.0 != repo
+    {
+        bail!("review workspace registration conflict");
+    }
+    let path = PathBuf::from(row.try_get::<String, _>("worktree_path")?);
+    if !path.is_absolute() || path.canonicalize()? != path || !worktree_is_registered(source, &path)? {
+        bail!("review worktree unavailable");
+    }
+    let (actual_repo, actual_tree, _) = workspace_identity(&path)?;
+    if actual_repo != repo || actual_tree != tree
+        || git(&path, &["branch", "--show-current"])? != row.try_get::<String, _>("branch_name")?
+    {
+        bail!("review worktree changed");
+    }
+    Ok(path)
+}
+
 pub async fn attach_existing(
     pool: &SqlitePool,
     objective_id: &str,
