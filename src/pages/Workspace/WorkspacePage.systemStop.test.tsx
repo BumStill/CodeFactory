@@ -14,6 +14,7 @@ type RuntimeMessage = {
   content: string;
   createdAt: number;
   rootTurnId?: string;
+  loginSaveReply?: boolean;
   turnSettledAt?: number;
   turnActivity?: TurnActivity;
 };
@@ -131,8 +132,8 @@ vi.mock("../../components/MessageList", () => ({
 }));
 vi.mock("../../components/MessageInput", () => ({
   // Surface the prop that decides whether the composer offers stop or send.
-  MessageInput: ({ streaming, onCancel }: { streaming: boolean; onCancel: () => void }) => (
-    <button data-testid="composer-mode" onClick={onCancel}>
+  MessageInput: ({ streaming, onCancel, loginSaveReply }: { streaming: boolean; onCancel: () => void; loginSaveReply?: boolean }) => (
+    <button data-testid="composer-mode" data-save-reply={!!loginSaveReply} onClick={onCancel}>
       {streaming ? "停止后续生成" : "发送"}
     </button>
   ),
@@ -166,6 +167,19 @@ function assistantMessage(objectiveStatus?: string): RuntimeMessage {
 
 describe("authoritative turns stay stoppable", () => {
   beforeEach(() => backend());
+  it.each([
+    [undefined, undefined, false], ["", "", false], ["old", undefined, false],
+    [undefined, "next", false], ["old", "next", false], ["same", "same", true],
+  ] as const)("scopes save replies to a known turn: %s → %s", (saved, current, expected) => {
+    runtime.streaming = false;
+    runtime.messages = [
+      { ...assistantMessage(), id: "save", loginSaveReply: true, rootTurnId: saved },
+      { ...assistantMessage(), rootTurnId: current, turnSettledAt: 2 },
+    ];
+    renderWorkspace();
+    expect(screen.getByTestId("composer-mode")).toHaveAttribute("data-save-reply", String(expected));
+  });
+
   it("M8 hides Stop for a parked merged delivery", () => {
     runtime.streaming = true;
     runtime.messages = [{ ...assistantMessage("waiting_system"), turnActivity: { objectiveStatus: "waiting_system", terminalReason: "delivery_awaiting_acceptance" } }];
