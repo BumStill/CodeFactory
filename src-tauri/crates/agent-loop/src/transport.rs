@@ -83,7 +83,14 @@ pub enum TransportError {
     Fatal(String),
 }
 
+/// Explicit transport veto takes precedence over transient provider wording.
+pub const NO_REPLAY: &str = "CF-DOT-027: no replay: ";
+
 impl TransportError {
+    pub fn forbids_replay(&self) -> bool {
+        self.message().starts_with(NO_REPLAY)
+    }
+
     /// The raw provider/error message, without any decoration.
     pub fn message(&self) -> &str {
         match self {

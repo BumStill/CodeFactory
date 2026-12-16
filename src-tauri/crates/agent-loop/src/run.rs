@@ -1363,6 +1363,7 @@ pub async fn run_agent_loop(
                 // limit): keep the authorized root turn alive with bounded
                 // backoff. Technical retry-budget exhaustion is not a user
                 // decision; only explicit cancellation exits this remediation.
+                Err(e) if e.forbids_replay() => return Err(e.into()),
                 Err(e)
                     if overload_backoff
                         && crate::context::is_provider_overloaded(&e.to_string())
@@ -1413,6 +1414,7 @@ pub async fn run_agent_loop(
                             Ok(ok) => {
                                 break ok;
                             }
+                            Err(next) if next.forbids_replay() => return Err(next.into()),
                             Err(next)
                                 if crate::context::is_provider_overloaded(&next.to_string()) =>
                             {
@@ -5118,6 +5120,49 @@ mod tests {
                 .all(|(_, content, _)| !content.contains("仍在运行")),
             "heartbeats must not create transcript messages"
         );
+    }
+
+    async fn assert_no_replay_503(during_backoff: bool) {
+        let reason = format!("{}ChatGPT 后端请求失败（503 Service Unavailable）：overloaded", crate::transport::NO_REPLAY);
+        let mut results = Vec::new();
+        if during_backoff {
+            results.push(Err(TransportError::Retryable("HTTP 503 overloaded".into())));
+        }
+        results.push(Err(TransportError::Fatal(reason.clone())));
+        results.push(Ok(response(
+            "unsafe replay",
+            vec![call("must-not-run", "write_file", serde_json::json!({}))],
+            0,
+        )));
+        let transport = Arc::new(ScriptedTransport::from_results(results));
+        let persistence = Arc::new(RecordingPersistence::default());
+        let mut cfg = config();
+        cfg.overload_backoff = true;
+        cfg.overload_retry_delays = [std::time::Duration::ZERO; 2];
+        let tools = Arc::new(CountingTools::default());
+        let mut svc = services(
+            transport.clone(),
+            persistence.clone(),
+            Arc::new(CollectingEventSink::new()),
+        );
+        svc.tools = tools.clone();
+        let result = run_agent_loop(inputs(), cfg, svc).await;
+        assert!(tools.executed().is_empty());
+        assert_eq!(persistence.tool_call_count.load(Ordering::SeqCst), 0);
+        let retries = usize::from(during_backoff);
+        assert_eq!(transport.advertised_tool_counts().len(), 1 + retries);
+        assert_eq!(persistence.recovery_attempts.lock().unwrap().len(), retries);
+        assert!(result.expect_err("no replay").to_string().contains(&reason));
+    }
+
+    #[tokio::test]
+    async fn no_replay_503_first_request() {
+        assert_no_replay_503(false).await;
+    }
+
+    #[tokio::test]
+    async fn no_replay_503_during_backoff() {
+        assert_no_replay_503(true).await;
     }
 
     #[tokio::test]
