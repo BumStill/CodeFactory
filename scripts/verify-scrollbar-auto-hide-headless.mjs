@@ -2,7 +2,7 @@
 // Run this against an already-running Vite dev server on port 1420 (pnpm dev).
 // SPDX-License-Identifier: Apache-2.0
 
-import { chromium } from 'playwright-core';
+import { chromium } from './managed-headless.mjs';
 import http from 'http';
 
 const VITE_URL = 'http://localhost:1420';

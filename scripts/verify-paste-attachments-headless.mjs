@@ -4,7 +4,7 @@ import { access, mkdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { gotoScenario } from "./headless-acceptance-support.mjs";
 const dir = path.join(os.tmpdir(), "codefactory-m190-headless");
 await mkdir(dir, { recursive: true });
@@ -22,8 +22,8 @@ try {
   }
   assert(ready);
   const candidates = process.platform === "darwin" ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"] : process.platform === "win32" ? [path.join(process.env.PROGRAMFILES ?? "C:\\Program Files", "Google/Chrome/Application/chrome.exe"), path.join(process.env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "Microsoft/Edge/Application/msedge.exe")] : ["/usr/bin/chromium", "/usr/bin/google-chrome"];
-  let executablePath;
-  for (const candidate of candidates) { try { await access(candidate); executablePath = candidate; break; } catch {} }
+  let executablePath = managedShell;
+  if (!managedShell) for (const candidate of candidates) { try { await access(candidate); executablePath = candidate; break; } catch {} }
   assert(executablePath); browser = await chromium.launch({ executablePath, headless: true });
   for (const theme of ["light", "dark"]) for (const width of [1366, 480]) {
     const page = await browser.newPage({ viewport: { width, height: 768 } });
