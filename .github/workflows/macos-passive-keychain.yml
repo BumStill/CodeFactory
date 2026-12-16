@@ -10,6 +10,9 @@ on:
       - 'src-tauri/src/codex_auth/**'
       - 'src-tauri/src/commands/models.rs'
       - 'src-tauri/src/agent/*_live.rs'
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
 permissions:
   contents: read
 jobs:

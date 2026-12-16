@@ -1,4 +1,4 @@
-//! Legacy macOS generic passwords. Never change the process interaction policy.
+//! Legacy macOS generic passwords. Serialize all queries with interactive access.
 use std::ffi::c_void;
 use std::ptr::null;
 
@@ -59,7 +59,60 @@ fn string(s: &str) -> Result<Owned, ()> {
     }
 }
 
+// SecItem's UI flag alone does not prevent a legacy login-keychain ACL
+// dialog on macOS. Scope the older API to the same synchronous operation.
+// The caller holds the shared lock used by every interactive secret accessor.
+#[link(name = "Security", kind = "framework")]
+extern "C" {
+    fn SecKeychainGetUserInteractionAllowed(current: *mut u8) -> i32;
+    fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
+}
+
+fn interaction() -> Result<bool, ()> {
+    let mut allowed = 0;
+    match unsafe { SecKeychainGetUserInteractionAllowed(&mut allowed) } {
+        0 => Ok(allowed != 0),
+        _ => Err(()),
+    }
+}
+
+struct RestoreInteraction(bool);
+
+impl RestoreInteraction {
+    fn restore(&mut self) -> Result<(), ()> {
+        if self.0 {
+            if unsafe { SecKeychainSetUserInteractionAllowed(1) } != 0 || !interaction()? {
+                return Err(());
+            }
+            self.0 = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RestoreInteraction {
+    fn drop(&mut self) {
+        // Also restore on early return or panic. Never enable an existing
+        // noninteractive context.
+        let _ = self.restore();
+    }
+}
+
 pub(super) fn read(service: &str, account: &str) -> Result<Option<String>, ()> {
+    let original = interaction()?;
+    if original && unsafe { SecKeychainSetUserInteractionAllowed(0) } != 0 {
+        return Err(());
+    }
+    let mut restore = RestoreInteraction(original);
+    if interaction()? {
+        return Err(());
+    }
+    let result = read_scoped(service, account);
+    restore.restore()?;
+    result
+}
+
+fn read_scoped(service: &str, account: &str) -> Result<Option<String>, ()> {
     // keyring 3.x uses the default User-domain keychain. Do not widen the
     // search to other keychains with a matching service and account.
     let mut user = null();

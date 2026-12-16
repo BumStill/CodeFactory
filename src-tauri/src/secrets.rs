@@ -221,6 +221,10 @@ pub(crate) fn passive_key(account: &str) -> crate::errors::Result<Option<String>
         return json.map(Some).ok_or_else(|| crate::errors::AppError::Other("CREDENTIAL_PROBE_UNKNOWN".into()));
     }
     crate::desktop_context::read_secret(|| {
+        // Never wait behind an active login/keychain dialog. Interactive reads,
+        // mutations and passive reads must not overlap the legacy UI policy.
+        let _guard = FALLBACK_FILE_LOCK.try_lock()
+            .map_err(|_| crate::errors::AppError::Other("CREDENTIAL_PROBE_UNKNOWN".into()))?;
         quiet::read(KEYRING_SERVICE, account)
             .map_err(|_| crate::errors::AppError::Other("CREDENTIAL_PROBE_UNKNOWN".into()))
     })
