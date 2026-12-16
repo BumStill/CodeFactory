@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { gotoScenario } from "./headless-acceptance-support.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -23,6 +23,7 @@ function assert(condition, message) {
 }
 
 async function firstBrowser() {
+  if (managedShell) return managedShell;
   const candidates = process.platform === "darwin"
     ? [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",

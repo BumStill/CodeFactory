@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { spawn } from "node:child_process";
 import { mkdir, access, writeFile } from "node:fs/promises";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { allocateLoopbackPort, waitForAcceptanceDocument } from "./headless-acceptance-support.mjs";
 const assert = (value, message) => { if (!value) throw new Error(message); };
 const artifacts = "artifacts/m297/headless";
@@ -14,8 +14,8 @@ let browser;
 try {
   const url = `http://127.0.0.1:${port}/release-urgency-acceptance.html`;
   await waitForAcceptanceDocument(server, url, "Release Urgency Acceptance");
-  let executablePath;
-  for (const candidate of [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/usr/bin/chromium"].filter(Boolean)) {
+  let executablePath = managedShell;
+  if (!managedShell) for (const candidate of [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/usr/bin/chromium"].filter(Boolean)) {
     try { await access(candidate); executablePath = candidate; break; } catch { /* next */ }
   }
   assert(executablePath, "Chromium required");

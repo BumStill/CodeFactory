@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const viteCli = path.join(root, "node_modules", "vite", "bin", "vite.js");
@@ -20,6 +20,7 @@ let activeServer;
 let signalShutdownStarted = false;
 
 function browserCandidates() {
+  if (managedShell) return [managedShell];
   if (process.env.CODEFACTORY_HEADLESS_BROWSER) return [process.env.CODEFACTORY_HEADLESS_BROWSER];
   if (process.platform === "darwin") {
     return [

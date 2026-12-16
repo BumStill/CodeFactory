@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useLayoutEffect, useRef, useState } from "react";
+import { Settings } from 'lucide-react';
+import { Avatar, initialProfile, ProfileDialog, readProfile, saveProfile, type Profile } from './PmProfile';
 import { invoke } from "../../lib/tauri";
 import { useChatStore } from "../../stores/chat";
 
@@ -33,14 +35,26 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
   sessionId: string;
   onOpen: (id: string) => void | Promise<void>;
 }) {
+  const [profile, setProfile] = useState(readProfile);
+  const [mode, setMode] = useState<'first' | 'edit' | null>(null);
+  const [busy, setBusy] = useState(false);
+  const gear = useRef<HTMLButtonElement>(null);
+  const entry = useRef<HTMLButtonElement>(null);
+  const { activeSession, draftSession, sessions } = useChatStore.getState();
+  const selected = !draftSession && activeSession?.id === sessionId && activeSession.kind === 'project_pm';
+  const legacy = activeSession?.kind === 'project_pm' ? activeSession : sessions.find(s => s.kind === 'project_pm');
+  const name = profile?.name || legacy?.title?.trim() || '项目数字人';
   const [error, setError] = useState("");
+  const created = useRef<LocalPm | null>(null);
   const pending = useRef<symbol | null>(null);
   useLayoutEffect(() => {
     setError("");
+    setMode(null);
+    setBusy(false);
     return () => { pending.current = null; };
   }, [sessionId]);
 
-  const open = async () => {
+  const open = async (choice?: Profile | null, edit = false) => {
     if (pending.current) return;
     const request = Symbol();
     pending.current = request;
@@ -48,37 +62,84 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
     const context = initialContext(sessionId);
     const selection = useChatStore.getState()._selectionRequestId;
     let reason = context ? "无法读取本机数字人，请检查项目目录和模型。" : "首次使用需要有效的项目和模型。";
+    setBusy(true);
+    const current = () => pending.current === request && selection === useChatStore.getState()._selectionRequestId;
     try {
-      const pm = context
-        ? await invoke<LocalPm>("pm_ensure", { ...context, concurrencyLimit: 2 })
-        : (await invoke<{ pm: LocalPm }>("pm_status"))?.pm;
+      let pm: LocalPm;
+      if (choice !== undefined && created.current) {
+        pm = created.current;
+      } else if (choice !== undefined && context) {
+        pm = await invoke<LocalPm>('pm_ensure', {...context, concurrencyLimit: 2});
+      } else {
+        try {
+          pm = (await invoke<{ pm: LocalPm }>('pm_status'))?.pm;
+        } catch (err) {
+          if (!current()) return;
+          if (!context || legacy || profile || (err instanceof Error ? err.message : err) !== 'Router has not been initialized') throw err;
+          setMode('first');
+          return;
+        }
+      }
       if (pending.current !== request || selection !== useChatStore.getState()._selectionRequestId) return;
       if (pm?.runtimeAvailable !== true || typeof pm.sessionId !== "string" || !pm.sessionId.trim()) {
         setError("本机数字人服务尚未就绪。");
         return;
       }
+      if (edit) { setMode('edit'); return; }
+      if (choice) {
+        created.current = pm;
+        reason = '无法保存资料，请重试。';
+        saveProfile(choice);
+        setProfile(choice);
+      }
+      created.current = null;
+      setMode(null);
       reason = "无法读取本机数字人会话。";
       await onOpen(pm.sessionId);
     } catch {
-      if (pending.current === request) setError(reason);
+      if (current()) setError(reason);
     } finally {
-      if (pending.current === request) pending.current = null;
+      if (pending.current === request) { pending.current = null; setBusy(false); }
     }
   };
 
   return (
-    <div className="shrink-0 border-b border-border/80 px-2 py-1">
-      <button type="button" onClick={() => void open()}
+    <div className="shrink-0 p-3">
+      <div className={`group flex h-10 items-center rounded-[10px] border ${selected
+        ? 'border-[#dae7ff] bg-[#e2edff] text-[#194caa] [[data-theme=dark]_&]:border-[#355282] [[data-theme=dark]_&]:bg-[#203653] [[data-theme=dark]_&]:text-[#adceff]'
+        : 'border-[color:var(--line)] bg-[color:var(--panel)] text-[color:var(--ink)] hover:bg-[color:var(--hover)]'}`}>
+      <button ref={entry} aria-current={selected ? 'true' : undefined} type="button" onClick={() => void open()}
         onKeyDown={(event) => {
           if (event.key === "Escape" && error) {
             event.stopPropagation();
             setError("");
           }
         }}
-        className="h-10 w-full truncate rounded-[var(--r-s)] px-2 text-left text-reading font-medium leading-[22px] text-[color:var(--ink)] hover:bg-[color:var(--hover)]">
-        项目数字人
+        className="flex h-full min-w-0 flex-1 items-center gap-[9px] px-[10px] text-reading font-[550]">
+        <Avatar index={profile?.avatar ?? 0}/><span className="truncate">{name}</span>
       </button>
-      {error && <p role="alert" className="px-2 text-label text-[color:var(--ink2)]">{error}</p>}
+      <button type="button" ref={gear} aria-label="编辑数字人" title="编辑数字人" disabled={busy}
+        className="rounded-lg p-2 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
+        onClick={() => {
+          setError('');
+          if (!legacy && !profile && !created.current) { void open(undefined, true); return; }
+          setMode('edit');
+        }}><Settings size={16}/></button>
+      </div>
+      {mode && <ProfileDialog first={mode === 'first'} busy={busy} error={error}
+        value={profile ?? (legacy ? {...initialProfile,name} : initialProfile)}
+        cancel={() => {
+          if (pending.current) return;
+          setMode(null); setError(''); (mode === 'edit' ? gear : entry).current?.focus();
+        }}
+        submit={value => {
+          if (mode === 'first') { void open(value); return; }
+          if (!value) return;
+          try {
+            saveProfile(value); setProfile(value); setMode(null); setError(''); gear.current?.focus();
+          } catch { setError('无法保存资料，请重试。'); }
+        }}/>}
+      {!mode && error && <p role="alert" className="px-2 text-label text-[color:var(--ink2)]">{error}</p>}
     </div>
   );
 }

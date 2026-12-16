@@ -126,6 +126,96 @@ async function hoverElement(session, selector) {
   await command('POST', `/session/${session}/actions`, { actions: [{ type: 'pointer', id: 'mouse', parameters: { pointerType: 'mouse' }, actions: [{ type: 'pointerMove', duration: 0, origin, x: 0, y: 0 }] }] });
 }
 
+// Exercise the production composer and ring together, not the isolated M296 controls.
+async function verifyComposerRing(session, url, theme) {
+  const route = `/session/${session}`;
+  const shell = '[data-testid="workspace-composer-shell"]';
+  const ring = `${shell} [data-testid="context-usage-ring"]`;
+  const input = `${shell} textarea`;
+  const detail = '[data-testid="context-usage-detail-portal"]';
+  const draft = '保留草稿';
+  const actions = (source) => command('POST', `${route}/actions`, { actions: [source] });
+  const keys = (...values) => actions({ type: 'key', id: 'cf031-keys', actions: [
+    ...values.map(value => ({ type: 'keyDown', value })),
+    ...values.reverse().map(value => ({ type: 'keyUp', value })),
+  ] });
+  const clickPoint = async (selector, fraction = 0.5) => {
+    const point = await execute(session, `
+      const el = document.querySelector(arguments[0]);
+      const r = el.getBoundingClientRect();
+      const x = Math.floor(r.left + r.width * arguments[1]), y = Math.floor(r.top + r.height / 2);
+      return { x, y, hit: el.contains(document.elementFromPoint(x, y)) };
+    `, [selector, fraction]);
+    assert(point.hit, `${selector} obscured at ${point.x},${point.y}`);
+    await actions({ type: 'pointer', id: 'cf031-mouse', parameters: { pointerType: 'mouse' }, actions: [
+      { type: 'pointerMove', origin: 'viewport', duration: 0, x: point.x, y: point.y },
+      { type: 'pointerDown', button: 0 }, { type: 'pointerUp', button: 0 },
+    ] });
+    return point;
+  };
+  const checkFocus = async (selector) => waitFor(session,
+    `return document.activeElement === document.querySelector('${selector}')`, `focus on ${selector}`);
+  const openAndDismiss = async (label) => {
+    await waitFor(session, `
+      const panel = document.querySelector('${detail}');
+      return document.querySelector('${ring}')?.getAttribute('aria-expanded') === 'true' &&
+        panel?.getBoundingClientRect().width > 0 && panel.contains(document.activeElement);
+    `, `cf031 ${label} opens and focuses usage detail`);
+    await screenshot(session, `cf031-${theme}-${label}`);
+    await keys('\uE00C'); // Escape
+    await waitFor(session, `return !document.querySelector('${detail}') &&
+      document.querySelector('${ring}')?.getAttribute('aria-expanded') === 'false'`, 'detail closed');
+    await checkFocus(ring);
+    assert(await execute(session, `return document.querySelector('${input}').value === arguments[0] &&
+      !document.querySelector('[data-message-role="user"], ${shell} button[aria-label="停止后续生成"]')`, [draft]),
+      'ring interaction must preserve the draft without submitting');
+  };
+  await command('POST', `${route}/window/rect`, { width: 1280, height: 800 });
+  await command('POST', `${route}/url`, { url: `${url.split('?')[0]}?cf031&theme=${theme}` });
+  await waitFor(session, `return document.documentElement.dataset.theme === '${theme}' &&
+    document.querySelector('${ring}')?.getAttribute('aria-label')?.includes('42%') &&
+    document.querySelector('${input}:enabled') && window.innerWidth >= 1024`, 'wide active workspace');
+  await clickPoint(input);
+  await checkFocus(input);
+  for (const char of draft) await keys(char);
+  await waitFor(session, `return document.querySelector('${input}').value === '${draft}'`, 'typed draft');
+  const samples = [];
+  for (const width of [1280, 800]) {
+    if (width === 800) {
+      await clickPoint(input);
+      await checkFocus(input);
+      await command('POST', `${route}/window/rect`, { width, height: 700 });
+      await waitFor(session, 'return window.innerWidth < 1024', 'narrow workspace');
+    }
+    await checkFocus(input);
+    const geometry = await execute(session, `
+      const hint = document.querySelector('${shell} [data-testid="composer-shortcut-hint"]');
+      const r = document.querySelector('${ring}').getBoundingClientRect();
+      const card = document.querySelector('${shell} [data-testid="message-input-control-row"]').getBoundingClientRect();
+      return { width: innerWidth, dpr: devicePixelRatio, hidden: getComputedStyle(hint).display === 'none',
+        above: r.bottom <= card.top + 1 && Math.abs(r.right - card.right) <= 2 };
+    `);
+    assert(geometry.hidden && geometry.above, `cf031 ${theme}: ${JSON.stringify(geometry)}`);
+    await screenshot(session, `cf031-${theme}-${width}-focused`);
+    const point = await clickPoint(ring);
+    await openAndDismiss(`${width}-center`);
+    await clickPoint(input);
+    await checkFocus(input);
+    const edge = await clickPoint(ring, 0.85);
+    await openAndDismiss(`${width}-edge`);
+    samples.push({ ...geometry, point, edge });
+  }
+  for (const [label, key] of [['enter', '\uE007'], ['space', '\uE00D']]) {
+    await clickPoint(input);
+    await checkFocus(input);
+    await keys('\uE008', '\uE004'); // Shift+Tab from the textarea
+    await checkFocus(ring);
+    await keys(key);
+    await openAndDismiss(label);
+  }
+  return { case: `cf031-workspace-ring-${theme}`, status: 'pass', samples };
+}
+
 async function runAcceptance() {
   const menu = menuRole && await import('../tests/windows-menu-session.mjs');
   const config = menu && await menu.preflight({ application, endpoint, webviewUserDataFolder, evidenceDir });
@@ -344,6 +434,9 @@ async function runAcceptance() {
       await waitFor(session, `return !document.querySelector('#workspace-session-sidebar > details')`, "UI-5 dismissed notice");
     }
     results.push({ case: "ui-r7-r8-sidebar-update-light-dark", status: "pass", contrast });
+    for (const theme of ["light", "dark"]) {
+      results.push(await verifyComposerRing(session, url, theme));
+    }
     return results;
   } catch (error) {
     await screenshot(session, `failure-${error instanceof DriverFailure ? "driver" : "assertion"}`).catch(() => {});

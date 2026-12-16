@@ -2,7 +2,7 @@
 // M265 Viewport Harness: the reject-with-note input must be visible, typeable and
 // inside the viewport in both themes at desktop and phone widths, and the typed
 // sentence must reach the deny handler (not a separate message path).
-import { chromium } from "playwright-core";
+import { chromium } from "./managed-headless.mjs";
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
