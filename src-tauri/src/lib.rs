@@ -2966,6 +2966,7 @@ pub fn run() {
             codex_auth::codex_login_cancel,
             codex_auth::codex_logout,
             codex_auth::codex_account,
+            codex_auth::save_retry::retry_login_save,
             codex_auth::codex_models,
             codex_auth::apply_codex_models,
             commands::backup::export_user_data,

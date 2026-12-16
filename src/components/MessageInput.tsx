@@ -85,6 +85,8 @@ interface Props {
    *  .codefactory/attachments dir. Without a cwd they land under the app
    *  data dir, scoped by sessionId, so projectless chats can attach too. */
   sessionId?: string | null;
+  loginSaveReply?: boolean;
+  loginSavePromptId?: string;
   cwd?: string | null;
   /** Seed ↑/↓ recall with this session's already-sent user messages (oldest
    *  first). Combined with a per-session `key`, recall is scoped per session. */
@@ -126,7 +128,7 @@ export function readComposerText(
   return stateValue.trim();
 }
 
-export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
+export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
   const [value, setValue] = useState("");
   const stopDescriptionId = useId();
   const shortcutId = useId();
@@ -402,6 +404,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
   ];
   const commandCandidate = parseSlashCommand(value.trim());
 
+  const retryingSave = useRef(false);
   const submit = async ({ forceQueue = false }: { forceQueue?: boolean } = {}) => {
     if (uploading) return;
     // 真实 DOM 值优先:粘贴、无障碍写值、菜单栏剪贴板发送都不经过 React 的
@@ -421,6 +424,28 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
       ref.current!.style.height = "auto";
       void onCommand(command);
       return;
+    }
+    const saveText = text === "重试" && !attachments.length;
+    if (loginSaveReply && saveText) {
+      if (!sessionId || !loginSavePromptId || !(streaming || guidanceActive) || retryingSave.current) return;
+      retryingSave.current = true;
+      try {
+        if (await invoke<boolean>("retry_login_save", { sessionId, text, promptId: loginSavePromptId })) {
+          if (ref.current && readComposerText(ref.current, value) === text) {
+            setValue("");
+            ref.current.style.height = "auto";
+          }
+          setGuidanceState({ kind: "idle" });
+          return;
+        }
+        // A late reply to a save prompt must never start or steer a turn.
+        return;
+      } catch {
+        // Uncertain delivery: leave the draft intact, never send it twice.
+        return;
+      } finally {
+        retryingSave.current = false;
+      }
     }
     if (guidanceActive && !forceQueue && text && onGuide) {
       setGuidanceState({ kind: "pending" });

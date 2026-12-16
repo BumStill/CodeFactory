@@ -95,6 +95,7 @@ export function onChromiumProgress(
 // ── Types mirroring Rust StreamEvent ────────────────────────────────────────
 
 export type StreamEvent = { source_root_turn_id?: string | null } & (
+  | { type: "login_save_message"; id: string; content: string; is_prompt?: boolean }
   | { type: "text_delta"; content: string }
   | {
       type: "plan_updated";
