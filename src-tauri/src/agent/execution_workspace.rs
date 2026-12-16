@@ -936,6 +936,86 @@ pub(crate) fn rescue_removal_subtree(path: &Path) -> Result<()> {
     Ok(())
 }
 
+// No SQLite transaction or checked-out connection spans Git or its hooks.
+async fn restore_detached(pool: &SqlitePool, row: &WorkspaceRow, path: &Path, process: &str) -> Result<()> {
+    let owner = format!("detached:{}", uuid::Uuid::new_v4());
+    acquire_repo_allocation_lock(pool, &row.repo_identity, &owner).await?;
+    let result = async {
+        check_detached_owner(pool, row, path, process, &owner).await?;
+        let target = inspect_detached_git(row, path)?;
+        check_detached_owner(pool, row, path, process, &owner).await?;
+        git(path, &["switch", "--no-guess", &row.branch_name])?;
+        let (registered, tree, sha) = workspace_identity(path)?;
+        if registered != row.repo_identity || Some(&tree) != row.worktree_identity.as_ref()
+            || sha != target || git(path, &["branch", "--show-current"])? != row.branch_name
+            || !git(path, &["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() {
+            bail!("registered workspace changed during detached recovery");
+        }
+        check_detached_owner(pool, row, path, process, &owner).await
+    }.await;
+    release_repo_allocation_lock(pool, &row.repo_identity, &owner).await;
+    result
+}
+
+async fn check_detached_owner(pool: &SqlitePool, row: &WorkspaceRow, path: &Path, process: &str, owner: &str) -> Result<()> {
+    let key = digest("codefactory-objective-workspace-v1", &[&row.objective_id, &row.repo_identity]);
+    if process.trim().is_empty() || row.objective_id.trim().is_empty()
+        || row.id != format!("workspace-{}", &key[..32])
+        || row.branch_name != format!("codefactory/objective-{}", &key[..32])
+        || !path.is_absolute() || path.canonicalize()? != path || path != Path::new(&row.worktree_path) {
+        bail!("unknown managed worktree owner");
+    }
+    let now = Utc::now().timestamp_millis();
+    let authorized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM execution_workspaces
+        WHERE id=? AND objective_id=? AND repo_identity=? AND worktree_identity=? AND worktree_path=?
+        AND branch_name=? AND git_common_dir=? AND repo_root=? AND state=? AND (
+          (state='incident' AND lease_owner IS NULL AND lease_expires_at IS NULL) OR
+          (state='active' AND lease_owner=? AND lease_expires_at>?))
+        AND NOT EXISTS(SELECT 1 FROM execution_workspace_rescues WHERE objective_id=? AND phase NOT IN ('applied','conflict'))
+        AND EXISTS(SELECT 1 FROM objectives WHERE id=execution_workspaces.objective_id)
+        AND EXISTS(SELECT 1 FROM execution_workspace_repo_locks WHERE repo_identity=? AND lease_owner=? AND lease_expires_at>?))")
+        .bind(&row.id).bind(&row.objective_id).bind(&row.repo_identity).bind(&row.worktree_identity)
+        .bind(&row.worktree_path).bind(&row.branch_name).bind(&row.git_common_dir).bind(&row.repo_root)
+        .bind(&row.state).bind(process).bind(Utc::now().timestamp_millis()).bind(&row.objective_id)
+        .bind(&row.repo_identity).bind(owner).bind(now).fetch_one(pool).await?;
+    if !authorized { bail!("detached recovery ownership or rescue conflict"); }
+    Ok(())
+}
+
+fn inspect_detached_git(row: &WorkspaceRow, path: &Path) -> Result<String> {
+    let observed = inspect_source_repo(path)?;
+    let repo = git2::Repository::open(path)?;
+    let admin = repo.path().canonicalize()?;
+    let identity = format!("gitdir-sha256:{:x}", Sha256::digest(admin.to_string_lossy().as_bytes()));
+    if observed.root != path || observed.repo_identity != row.repo_identity
+        || observed.git_common_dir != Path::new(&row.git_common_dir)
+        || row.worktree_identity.as_deref() != Some(identity.as_str())
+        || !repo.is_worktree() || !repo.head_detached()? || !worktree_is_registered(path, path)?
+        || repo.state() != git2::RepositoryState::Clean
+        || ["sequencer", "rebase-apply", "rebase-merge", "BISECT_START", "index.lock", "HEAD.lock", "locked"].iter().any(|name| admin.join(name).try_exists().unwrap_or(true))
+        || !git(path, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])?.is_empty() {
+        bail!("detached workspace identity or state conflict");
+    }
+    let head = repo.head()?.peel_to_commit()?;
+    let branch = repo.find_reference(&format!("refs/heads/{}", row.branch_name))?;
+    let target = branch.peel_to_commit()?;
+    if branch.target() != Some(target.id()) || head.tree_id() != target.tree_id() {
+        bail!("registered branch is not a direct same-tree target");
+    }
+    if head.id() != target.id() {
+        let mut preserved = false;
+        for reference in repo.references()? {
+            let reference = reference?;
+            if (reference.is_remote() || reference.is_branch() || reference.is_tag()) && reference.target() == Some(head.id()) {
+                preserved = true;
+                break;
+            }
+        }
+        if !preserved { bail!("detached commit has no independent durable reference"); }
+    }
+    Ok(target.id().to_string())
+}
+
 /// M161 R1/R2: preserve Git's complete stash object (index + worktree +
 /// untracked parent) under a permanent ref before restoring the registered branch.
 /// The journal also makes an interrupted repair discoverable on the next attach.
@@ -943,7 +1023,11 @@ async fn restore_registered_branch(
     pool: &SqlitePool,
     row: &WorkspaceRow,
     worktree: &Path,
+    process: &str,
 ) -> Result<()> {
+    if git(worktree, &["branch", "--show-current"])?.is_empty() {
+        return restore_detached(pool, row, worktree, process).await;
+    }
     let (repo, identity, _) = workspace_identity(worktree)?;
     if repo != row.repo_identity || row.worktree_identity.as_deref() != Some(identity.as_str()) {
         bail!("managed workspace identity mismatch: repo or gitdir changed before repair");
@@ -3330,7 +3414,10 @@ async fn reattach_inner(
     if row.state == "incident" {
         let path = PathBuf::from(&row.worktree_path);
         if path.exists() {
-            if let Err(error) = restore_registered_branch(pool, &row, &path).await {
+            if git(&path, &["branch", "--show-current"]).is_ok_and(|name| name.is_empty()) {
+                // A failed post-switch fence must not fall through to activation.
+                restore_detached(pool, &row, &path, process_instance).await?;
+            } else if let Err(error) = restore_registered_branch(pool, &row, &path, process_instance).await {
                 tracing::warn!(
                     objective_id = %row.objective_id,
                     %error,
@@ -3407,7 +3494,8 @@ async fn reattach_inner(
     let pending_rescue: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM execution_workspace_rescues WHERE objective_id=? AND phase NOT IN ('applied','conflict')")
         .bind(&row.objective_id).fetch_one(pool).await?;
     if branch != row.branch_name || pending_rescue != 0 {
-        match restore_registered_branch(pool, &row, &canonical_path).await {
+        match restore_registered_branch(pool, &row, &canonical_path, process_instance).await {
+            Err(error) if branch.is_empty() => return Err(error),
             Ok(()) => {
                 tracing::info!(
                     objective_id = %row.objective_id,
@@ -5962,6 +6050,91 @@ mod tests {
             external_path(Path::new("/tmp/plain/work")).to_string_lossy(),
             "/tmp/plain/work"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn detached_slow_hook_allows_independent_writer() {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::io::Write;
+        let (temp, root, _, container) = init_repo();
+        let id = "objective-dirty-root";
+        let db = temp.path().join("test.sqlite");
+        let pool = SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&db).create_if_missing(true)).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE objectives(id TEXT PRIMARY KEY, status TEXT DEFAULT 'active'); INSERT INTO objectives(id) VALUES ('objective-dirty-root');").execute(&pool).await.unwrap();
+        let ws = allocate_or_attach(&pool, request(&root, &container, "process-a")).await.unwrap();
+        git(&ws.worktree_path, &["checkout", "--detach"]);
+        super::mark_identity_incident(&pool, id, "detached").await;
+        sqlx::query("CREATE TABLE independent (saved INTEGER)").execute(&pool).await.unwrap();
+        let hooks = temp.path().join("hooks");
+        std::fs::create_dir(&hooks).unwrap();
+        git(&root, &["config", "--local", "core.hooksPath", hooks.to_str().unwrap()]);
+        let mut hook = std::fs::OpenOptions::new().create_new(true).write(true).mode(0o700)
+            .open(hooks.join("post-checkout")).unwrap();
+        hook.write_all(b"#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\nsleep 1\nsqlite3 -bail ../test.sqlite 'INSERT INTO independent VALUES(1)' 2>error\n").unwrap();
+        drop(hook);
+        attach_existing(&pool, id, "process-b").await.unwrap().unwrap();
+        let saved: i64 = sqlx::query_scalar("SELECT count(*) FROM independent").fetch_one(&pool).await.unwrap();
+        assert_eq!(saved, 1, "{}", std::fs::read_to_string(hooks.join("error")).unwrap());
+        git(&ws.worktree_path, &["checkout", "--detach"]);
+        super::mark_identity_incident(&pool, id, "detached").await;
+        std::fs::write(hooks.join("post-checkout"), b"#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\nsqlite3 ../test.sqlite \"UPDATE execution_workspace_repo_locks SET lease_owner='replacement'\"\n").unwrap();
+        assert!(attach_existing(&pool, id, "process-b").await.is_err());
+        assert_eq!(workspace_state(&pool, id).await, "incident");
+        let owner: String = sqlx::query_scalar("SELECT lease_owner FROM execution_workspace_repo_locks").fetch_one(&pool).await.unwrap();
+        assert_eq!(owner, "replacement");
+    }
+
+    #[tokio::test]
+    async fn detached_registered_recovery() {
+        use super::{mark_identity_incident, workspace_identity};
+        for case in ["pushed", "exact", "unique", "dirty", "operation", "lease", "pending", "different", "occupied", "missing", "identity"] {
+            let (_temp, root, _, container) = init_repo();
+            let id = "objective-dirty-root";
+            let pool = pool_with_objective(id).await;
+            let ws = allocate_or_attach(&pool, request(&root, &container, "process-a")).await.unwrap();
+            let p = &ws.worktree_path;
+            git(p, &["commit", "--allow-empty", "-m", "registered"]);
+            let target = git(p, &["rev-parse", "HEAD"]);
+            git(p, &["checkout", "--detach", "HEAD"]);
+            if matches!(case, "pushed" | "unique" | "different") {
+                git(p, &["checkout", "--detach", "HEAD^"]);
+                if case == "different" {
+                    std::fs::write(p.join("base.txt"), "other").unwrap();
+                    git(p, &["add", "base.txt"]);
+                }
+                git(p, &["commit", "--allow-empty", "-m", "sibling"]);
+                if case != "unique" {
+                    git(p, &["push", "origin", "HEAD:refs/heads/preserved"]);
+                }
+            }
+            mark_identity_incident(&pool, id, "detached").await;
+            let head = git(p, &["rev-parse", "HEAD"]);
+            match case {
+                "dirty" => std::fs::write(p.join("new"), "keep").unwrap(),
+                "operation" => std::fs::write(git2::Repository::open(p).unwrap().path().join("MERGE_HEAD"), &head).unwrap(),
+                "lease" => { sqlx::query("UPDATE execution_workspaces SET lease_owner='foreign', lease_expires_at=9223372036854775807").execute(&pool).await.unwrap(); }
+                "identity" => { sqlx::query("UPDATE execution_workspaces SET worktree_identity='wrong'").execute(&pool).await.unwrap(); }
+                "pending" => { sqlx::query("INSERT INTO execution_workspace_rescues VALUES ('pending',?,'saved',1,1)").bind(id).execute(&pool).await.unwrap(); }
+                "occupied" => { git(&root, &["worktree", "add", "../occupied", &ws.branch_name]); }
+                "missing" => { git(p, &["branch", "-D", &ws.branch_name]); }
+                _ => {}
+            }
+            assert!(workspace_identity(p).is_err());
+            let refs = git(p, &["show-ref"]);
+            let result = attach_existing(&pool, id, "process-b").await;
+            assert_eq!(git(p, &["show-ref"]), refs, "{case}");
+            if matches!(case, "exact" | "pushed") {
+                assert_eq!(result.unwrap().unwrap().worktree_path, *p);
+                assert_eq!(git(p, &["branch", "--show-current"]), ws.branch_name);
+                assert_eq!(workspace_identity(p).unwrap().2, target);
+            } else {
+                assert!(result.is_err(), "{case}");
+                assert_eq!(git(p, &["rev-parse", "HEAD"]), head);
+                assert!(git(p, &["branch", "--show-current"]).is_empty());
+                assert_eq!(workspace_state(&pool, id).await, "incident");
+            }
+        }
     }
 
     #[tokio::test]
