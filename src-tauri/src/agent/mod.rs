@@ -62,6 +62,79 @@ pub mod sse_buffer;
 pub mod stop_fence;
 pub mod subagent;
 mod tool_backend;
+
+#[cfg(test)]
+pub(crate) async fn execute_timeout_probe_tool(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    cwd: &std::path::Path,
+    message: &str,
+    call_id: &str,
+    command: &str,
+) {
+    use codefactory_agent_loop::{
+        services::{PermissionGateway, PermissionOutcome},
+        tool::{ToolBackend, ToolCtx},
+    };
+    let settings = std::sync::Arc::new(tokio::sync::RwLock::new(crate::config::settings::Settings::default()));
+    let backend = tool_backend::DesktopToolBackend {
+        db: db.clone(),
+        mcp_manager: std::sync::Arc::new(crate::mcp::McpManager::new()),
+        settings: settings.clone(),
+        mcp_tool_names: Default::default(),
+    };
+    let gateway = permission_gateway::DesktopPermissionGateway {
+        settings,
+        db: db.clone(),
+        session_id: session.into(),
+        root_turn_id: Some(root.into()),
+        task_id: None,
+        mutation_permit: None,
+        anonymous: false,
+        events: std::sync::Arc::new(codefactory_agent_loop::events::CollectingEventSink::new()),
+        pending_permissions: Default::default(),
+        cancel: None,
+        browser_read_granted: false,
+        browser_act_granted: Default::default(),
+    };
+    let args = serde_json::json!({"command": command});
+    let call = codefactory_agent_loop::types::ToolCall {
+        id: call_id.into(),
+        r#type: "function".into(),
+        function: crate::openrouter::types::FunctionCall { name: "bash".into(), arguments: args.to_string() },
+    };
+    let ctx = ToolCtx {
+        working_directory: cwd.to_owned(),
+        session_id: Some(session.into()),
+        root_turn_id: Some(root.into()),
+        trajectory_session_id: Some(session.into()),
+        ..Default::default()
+    };
+    crate::trajectory::record_tool_call_started(db, session, message, call_id, "bash", &args).await.unwrap();
+    assert!(backend.admission_denial(&call, &args, &ctx).await.is_none());
+    match gateway.authorize(&call, &args, Some(command)).await {
+        PermissionOutcome::Allow => (),
+        PermissionOutcome::Deny(denial) => panic!("product permission denied: {}", denial.content),
+        _ => panic!("product did not authorize unsandboxed dispatch"),
+    }
+    let out = backend.execute(&call, &args, &ctx).await.unwrap();
+    assert_eq!(out.return_code, Some(7), "{}", out.content);
+    assert!(out.is_error);
+    crate::trajectory::record_terminal_tool_outcome(
+        db,
+        session,
+        call_id,
+        "error",
+        None,
+        Some(&out.content),
+        out.duration_ms as _,
+    )
+    .await
+    .unwrap();
+    crate::trajectory::record_tool_call_metadata(db, session, call_id, &out.metadata.unwrap()).await.unwrap();
+}
+
 pub(crate) mod tool_recovery;
 mod trusted_git;
 mod trusted_workspace;

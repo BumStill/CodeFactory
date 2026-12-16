@@ -531,7 +531,6 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
 async fn persist_model_failure(db: &SqlitePool, session: &str, root: &str, state: &ThinState) -> sqlx::Result<()> {
     // Model exhaustion may precede the first assistant message. Do not treat
     // that intentionally unanswered input as an active executor.
-    let detail = state.reason.as_deref().unwrap_or("当前没有可用模型");
     let mut tx = crate::storage::db::begin_write(db).await?;
     if matches!(state.failure_signature.as_deref(), Some("route_rejected" | "provider_failed")) {
         let current: i64 = sqlx::query_scalar(
@@ -547,15 +546,21 @@ async fn persist_model_failure(db: &SqlitePool, session: &str, root: &str, state
         ).bind(session).bind(root).fetch_one(&mut *tx).await?;
         if current != 1 { return Err(sqlx::Error::RowNotFound); }
     }
+    let changed = write_model_failure(&mut tx, session, root, state).await?;
+    tx.commit().await?;
+    if changed > 0 { project_turn(db, root, state).await?; }
+    Ok(())
+}
+
+async fn write_model_failure(tx: &mut sqlx::SqliteConnection, session: &str, root: &str, state: &ThinState) -> sqlx::Result<u64> {
+    let detail = state.reason.as_deref().unwrap_or("当前没有可用模型");
     let changed = sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,outcome_location,updated_at,failure_signature) VALUES (?,'ended',?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET state='ended',reason=excluded.reason,outcome_location=excluded.outcome_location,updated_at=excluded.updated_at,failure_signature=excluded.failure_signature,question=NULL,waiting_for=NULL,wake_source=NULL WHERE thin_session_state.reason IS NULL OR thin_session_state.reason NOT LIKE 'cancelled%'")
         .bind(session).bind(detail).bind(&state.outcome_location).bind(state.updated_at).bind(&state.failure_signature).execute(&mut *tx).await?.rows_affected();
     if changed > 0 {
         sqlx::query("INSERT OR IGNORE INTO messages(id,session_id,role,content,created_at) SELECT ?,?,'assistant',?,? WHERE EXISTS (SELECT 1 FROM messages WHERE id=? AND session_id=? AND role='user')")
             .bind(format!("{root}:model-unavailable")).bind(session).bind(detail).bind(state.updated_at).bind(root).bind(session).execute(&mut *tx).await?;
     }
-    tx.commit().await?;
-    if changed > 0 { project_turn(db, root, state).await?; }
-    Ok(())
+    Ok(changed)
 }
 
 pub fn outcome_settles_final(finished: bool, blocked: bool, final_text: &str) -> bool {
@@ -658,6 +663,10 @@ pub(crate) async fn project_turn(db: &SqlitePool, root_turn_id: &str, state: &Th
             if super::thin_derive::unanswered_user(db, &session).await? { return Ok(()); }
         }
     }
+    write_turn(db, root_turn_id, state).await
+}
+
+async fn write_turn<'a>(db: impl sqlx::Executor<'a, Database=sqlx::Sqlite>, root_turn_id: &str, state: &ThinState) -> sqlx::Result<()> {
     let (phase, kind, label) = match state.state {
         SessionState::Running => ("working", "thin_running", "运行中".to_string()),
         // M197/R4：「等待中」必须写明在等什么、预计何时回来，不允许空原因。
@@ -684,6 +693,155 @@ pub(crate) async fn project_turn(db: &SqlitePool, root_turn_id: &str, state: &Th
     Ok(())
 }
 
+/// A technical failure normally leaves room for recovery. Only retire a finished
+/// foreground request when the exact failed root has no remaining owner or wait.
+pub(crate) async fn finish_unowned_timeout(db: &SqlitePool, run: &str) -> sqlx::Result<Option<(String, String)>> {
+    let Some((session, signature, at)) = sqlx::query_as::<_, (String, String, i64)>(
+        "SELECT c.session_id,s.failure_signature,c.settled_at FROM chat_run_controls c
+         JOIN thin_session_state s ON s.session_id=c.session_id
+         WHERE c.run_instance_id=? AND c.status='completed' AND c.settled_at IS NOT NULL AND s.state='running'
+           AND instr(s.failure_signature,'provider_stream_interrupted_no_side_effect: ')>0",
+    )
+    .bind(run)
+    .fetch_optional(db)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some((detail, reason)) = super::model_transport::chatgpt_timeout_detail(&signature) else {
+        return Ok(None);
+    };
+    if crate::session_executor_alive(&session) != Some(false) {
+        return Ok(None);
+    }
+    if super::thin::external_wait_hint(db, &session).await.is_some()
+        || super::background_tasks::wake_source_cover(db, &session).await.is_covered()
+    {
+        return Ok(None);
+    }
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    // Background task storage is initialized lazily.
+    if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='background_tasks')")
+        .fetch_one(&mut *tx)
+        .await?
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND status='running')",
+        )
+        .bind(&session)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Ok(None);
+    }
+    if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='thin_restart_interruptions')",
+    )
+    .fetch_one(&mut *tx)
+    .await?
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM thin_restart_interruptions i JOIN chat_run_controls c
+             ON c.root_turn_id=i.root_turn_id AND c.session_id=i.session_id WHERE c.run_instance_id=?)",
+        )
+        .bind(run)
+        .fetch_one(&mut *tx)
+        .await?
+    {
+        return Ok(None);
+    }
+    // attempt_snapshots appends skipped candidates after the real request.
+    // A newer success or an unfinished request still fences an older failure.
+    let Some((root, objective)) = sqlx::query_as::<_, (String, String)>(
+        "SELECT t.root_turn_id,o.id FROM chat_run_controls c
+         JOIN sessions s ON s.id=c.session_id
+         JOIN thin_session_state h ON h.session_id=s.id
+         JOIN chat_turn_state t ON t.session_id=s.id AND t.root_turn_id=c.root_turn_id
+         JOIN objectives o ON o.id=c.objective_id AND o.id=t.objective_id AND o.session_id=s.id
+         JOIN messages u ON u.id=t.root_turn_id AND u.session_id=s.id AND u.role='user'
+         JOIN model_route_attempts a ON a.rowid=(SELECT max(rowid) FROM model_route_attempts
+             WHERE session_id=s.id AND root_turn_id=t.root_turn_id AND status IS NOT 'skipped')
+         WHERE c.run_instance_id=?1 AND c.status='completed' AND c.settled_at=?2
+           AND c.cancel_requested_at IS NULL AND s.id=?3 AND h.failure_signature=?4
+           AND s.kind='project' AND s.delivery_mode='thin' AND s.model_policy IN ('fixed','prefer')
+           AND a.policy=s.model_policy AND a.endpoint='chatgpt'
+           AND h.state='running' AND h.question IS NULL AND h.waiting_for IS NULL AND h.wake_source IS NULL
+           AND h.updated_at>=c.created_at AND h.reason IS NULL
+           AND a.status='failed' AND a.failure_code='PROVIDER_FATAL' AND a.completed_at IS NOT NULL
+           AND a.side_effect_started=0 AND instr(a.failure_summary,?5)>0
+           AND t.completed_at IS NULL AND t.terminal_revision IS NULL AND t.terminal_reason IS NULL
+           AND t.visible_final_message_id IS NULL AND t.status IN ('active','working')
+           AND o.status='active' AND o.revision=c.objective_revision AND o.requires_user_action=0
+           AND coalesce(nullif(o.resume_cursor,''),o.root_turn_id)=t.root_turn_id
+           AND o.remediation_id IS NULL AND o.next_observation_at IS NULL
+           AND (o.recovery_owner IS NULL OR o.recovery_owner IN ('objective-supervisor:chat','chat-foreground'))
+           AND NOT EXISTS (SELECT 1 FROM side_effect_receipts WHERE objective_id=o.id AND status NOT IN ('committed','reconciled'))
+           AND (o.lease_expires_at IS NULL OR o.lease_expires_at<=?2)
+           AND NOT EXISTS (SELECT 1 FROM chat_run_controls WHERE session_id=s.id AND (rowid>c.rowid OR status IN ('active','cancel_requested')))
+           AND NOT EXISTS (SELECT 1 FROM chat_turn_state WHERE session_id=s.id AND rowid>t.rowid)
+           AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=s.id AND rowid>u.rowid AND role='user')
+           AND NOT EXISTS (SELECT 1 FROM session_liveness_leases WHERE session_id=s.id AND status='active' AND deadline_at>?2)
+           AND NOT EXISTS (SELECT 1 FROM permission_intents WHERE session_id=s.id AND status='pending')
+           AND NOT EXISTS (SELECT 1 FROM queued_dispatch_messages WHERE session_id=s.id AND status IN ('queued','delivering'))
+           AND NOT EXISTS (SELECT 1 FROM wakeup_schedules WHERE session_id=s.id AND status IN ('pending','claimed','running'))
+           AND NOT EXISTS (SELECT 1 FROM model_availability_waits WHERE session_id=s.id)
+           AND NOT EXISTS (SELECT 1 FROM provider_route_episodes WHERE session_id=s.id AND root_turn_id=t.root_turn_id)
+           AND NOT EXISTS (SELECT 1 FROM objective_remediations WHERE objective_id=o.id AND status IN ('pending','claimed'))
+           AND NOT EXISTS (SELECT 1 FROM delivery_runs WHERE objective_id=o.id AND status NOT IN ('completed','failed','cancelled','rejected','merged'))",
+    ).bind(run).bind(at).bind(&session).bind(&signature).bind(detail).fetch_optional(&mut *tx).await?
+    else { return Ok(None); };
+    // Error text is untrusted and may be truncated. Require native process
+    // metadata bound to the normalized call, never an audit line in stdout.
+    // A normal exit proves termination, never success or permission to replay.
+    // Thin dispatch deliberately issues no mutation receipt. Only accept that
+    // case for this exact native root with no linked effect. Existing receipts
+    // still require reconciliation, and uncertain effects above fence the turn.
+    let uncertain = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM messages m
+         JOIN tool_calls k ON k.message_id=m.id
+         WHERE m.session_id=? AND m.rowid>(SELECT rowid FROM messages WHERE id=?)
+           AND (k.status<>'done' OR k.result IS NULL)
+           AND NOT coalesce(CASE WHEN json_valid(k.metadata) THEN
+             k.status='error' AND k.tool_name='bash' AND k.duration_ms>=0
+             AND json_extract(k.metadata,'$.native_process_exit.trace_id')=k.id
+             AND json_extract(k.metadata,'$.native_process_exit.risk')='low'
+             AND json_type(k.metadata,'$.native_process_exit.code')='integer'
+             AND json_extract(k.metadata,'$.native_process_exit.code') BETWEEN 1 AND 255
+             AND json_type(k.metadata,'$.native_process_exit.duration_ms')='integer'
+             AND json_extract(k.metadata,'$.native_process_exit.duration_ms')>=0
+             AND ((json_extract(k.metadata,'$.native_process_exit.unreceipted_root')=?2
+                   AND NOT EXISTS (SELECT 1 FROM tool_recovery_call_links WHERE tool_call_id=k.id))
+               OR EXISTS (SELECT 1 FROM tool_recovery_call_links l JOIN side_effect_receipts r ON r.id=l.receipt_id
+                 WHERE l.tool_call_id=k.id AND r.objective_id=?3 AND r.status='reconciled')) END,0))",
+    )
+    .bind(&session)
+    .bind(&root)
+    .bind(&objective)
+    .fetch_one(&mut *tx)
+    .await?;
+    if uncertain {
+        return Ok(None);
+    }
+    if crate::session_executor_alive(&session) != Some(false) {
+        return Ok(None);
+    }
+    let state = ThinState {
+        failure_signature: Some("provider_failed".into()),
+        ..ThinState::ended(reason, "本会话路由失败记录")
+    };
+    if write_model_failure(&mut tx, &session, &root, &state).await? == 0 {
+        return Ok(None);
+    }
+    write_turn(&mut *tx, &root, &state).await?;
+    close_in_tx(&mut tx, &objective, &state).await?;
+    tx.commit().await?;
+    super::turn_view::changed(&session);
+    if let Err(error) =
+        crate::commands::pm_runtime::worker_transition(db, &session, "failed", state.reason.as_deref()).await
+    {
+        tracing::warn!("failed to report thin timeout to project manager: {error}");
+    }
+    Ok(Some((root, objective)))
+}
+
 pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinState) -> sqlx::Result<()> {
     if state.state != SessionState::Ended || state.failure_signature.as_deref() == Some("round_stopped") {
         return Ok(());
@@ -706,10 +864,15 @@ pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinSt
             if waiting > 0 { return Ok(()); }
         }
     }
-    let at = now();
     let mut tx = crate::storage::db::begin_write(db).await?;
+    close_in_tx(&mut tx, objective_id, state).await?;
+    tx.commit().await
+}
+
+async fn close_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, objective_id: &str, state: &ThinState) -> sqlx::Result<()> {
+    let at = now();
     super::objective::transition_objective_in_tx(
-        &mut tx, objective_id, "thin_state",
+        tx, objective_id, "thin_state",
         state.reason.as_deref().unwrap_or("thin_session_ended"), at,
         sqlx::query(
             "UPDATE objectives SET status=?, revision=revision+1,
@@ -718,7 +881,6 @@ pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinSt
              WHERE id=? AND status NOT IN ('completed','cancelled','legacy_orphan')",
         ).bind(super::objective::ObjectiveStatus::LegacyOrphan.as_str()).bind(at).bind(at).bind(objective_id),
     ).await?;
-    tx.commit().await?;
     Ok(())
 }
 

@@ -1318,7 +1318,9 @@ async fn settle_finished_turn_provider_episodes(
     else {
         return Ok(());
     };
-    if crate::agent::thin::is_thin(pool, &session_id).await { return Ok(()); }
+    if crate::agent::thin::is_thin(pool, &session_id).await {
+        return Ok(());
+    }
     crate::agent::provider_recovery::ProviderRecoveryStore::new(pool.clone())
         .settle_finished_turn_episodes(&session_id, &root_turn_id, now)
         .await
@@ -2812,6 +2814,18 @@ async fn converge_aborted_chat_setup(
     Ok(Some(ChatSetupConvergence {
         root_turn_id,
         objective,
+    }))
+}
+
+/// Resolve the event after unregistering the executor. The old objective
+/// snapshot can still say "waiting_system" even after a committed timeout.
+async fn released_timeout_event(pool: &sqlx::SqlitePool, run: &str) -> Result<Option<StreamEvent>, AppError> {
+    let closed = crate::agent::thin_state::finish_unowned_timeout(pool, run).await?;
+    Ok(closed.map(|(root, objective)| StreamEvent::TurnSettled {
+        run_instance_id: run.to_owned(),
+        root_turn_id: Some(root),
+        objective_id: Some(objective),
+        status: "system_incident".into(),
     }))
 }
 
@@ -4354,7 +4368,14 @@ async fn send_message_with_origin(
         }
         clear_chat_running_if_current(&chat_cancels, &session_for_error, &tracked_run_control)
             .await;
-        if let Some(settled) = settled_objective.as_ref() {
+        let timeout = released_timeout_event(&db_for_error, &tracked_run_control.run_instance_id)
+            .await.unwrap_or_else(|error| {
+                tracing::error!("failed to close released thin timeout: {error}");
+                None
+            });
+        if let Some(event) = timeout {
+            app_clone.emit(&event_name, event).ok();
+        } else if let Some(settled) = settled_objective.as_ref() {
             emit_chat_turn_settled(
                 &app_clone,
                 &event_name,
@@ -4744,7 +4765,9 @@ pub(crate) async fn resume_thin_running_session(
         settled_objective = Some(cancelled);
     }
     clear_chat_running_if_current(&chat_cancels, &session_id, &tracked_run_control).await;
-    if let Some(settled) = settled_objective.as_ref() {
+    if let Some(event) = released_timeout_event(&db, &tracked_run_control.run_instance_id).await? {
+        app.emit(&event_name, event).ok();
+    } else if let Some(settled) = settled_objective.as_ref() {
         emit_chat_turn_settled(
             &app,
             &event_name,
@@ -5222,7 +5245,9 @@ async fn resume_chat_objective_inner(
     }
 
     clear_chat_running_if_current(&chat_cancels, &session_id, &tracked_run_control).await;
-    if let Some(settled) = settled_objective.as_ref() {
+    if let Some(event) = released_timeout_event(&db, &tracked_run_control.run_instance_id).await? {
+        app.emit(&event_name, event).ok();
+    } else if let Some(settled) = settled_objective.as_ref() {
         emit_chat_turn_settled(
             &app,
             &event_name,
@@ -5493,7 +5518,379 @@ mod tests {
         let state = crate::agent::thin_state::settle_error(&pool,&id,&turn.root_turn_id,&reason).await.unwrap();
         assert_eq!(state.state.as_str(),"ended");
         assert!(state.wake_source.is_none());
+        crate::agent::thin_state::close_objective(&pool, &turn.objective.id, &state).await.unwrap();
+        settle_chat_run_control(&pool, &control.run_instance_id).await.unwrap();
+        let derived = crate::agent::thin_derive::refresh(&pool, &id).await.unwrap();
+        assert_eq!(derived.state.as_str(), "ended");
         assert!(crate::agent::dispatch::load_delivery_receipt(&pool,&id,"failed-post","test").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn subscription_dispatch_timeout_probe() {
+        use crate::agent::{thin_derive, thin_state};
+        for followup in [false, true] {
+            for detail in
+                ["模型 fixture 首次回复超时", "ChatGPT Responses SSE idle deadline exceeded; retry the same turn"]
+            {
+                for guard in [
+                    "prefer",
+                    "partial",
+                    "other_endpoint",
+                    "skipped",
+                    "later_success",
+                    "missing_receipt",
+                    "product_exit",
+                    "no_tools",
+                    "only_exit",
+                    "forged",
+                    "foreground_mixed",
+                    "unobserved_exit",
+                    "not_exited",
+                    "wrong_tool",
+                    "high_risk",
+                    "native_live_lease",
+                    "foreground_alive",
+                    "expired",
+                    "live",
+                    "side_effect",
+                    "new_input",
+                    "recovery",
+                    "waiting",
+                    "pending_tool",
+                    "background",
+                    "wake",
+                    "takeover",
+                    "other_failure",
+                ] {
+                    let live = guard == "live";
+                    let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let first = if followup { "old" } else { "r" };
+                    let product_dir =
+                        matches!(guard, "product_exit" | "only_exit").then(|| tempfile::tempdir().unwrap());
+                    let cwd = product_dir.as_ref().map(|dir| dir.path().to_str().unwrap()).unwrap_or("/synthetic");
+                    crate::commands::session::materialize_session_and_first_message(
+                        &pool, &id, "project", cwd, "chatgpt", "fixture", "fixed", first, "test", 1,
+                    )
+                    .await
+                    .unwrap();
+                    assert!(sqlx::query_scalar::<_,bool>("SELECT kind='project' AND delivery_mode='thin' AND endpoint_id='chatgpt' AND model_policy='fixed' FROM sessions WHERE id=?").bind(&id).fetch_one(&pool).await.unwrap());
+                    if followup {
+                        let prior = crate::ChatRunControl::pending();
+                        let old = admit_persisted_chat_turn_with_origin(
+                            &pool,
+                            &prior,
+                            &id,
+                            Some(first),
+                            "test",
+                            crate::agent::objective::TurnOrigin::User,
+                        )
+                        .await
+                        .unwrap();
+                        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('previous',?,'assistant','old answer',2)").bind(&id).execute(&pool).await.unwrap();
+                        let outcome = codefactory_agent_loop::run::RunOutcome {
+                            final_message_id: Some("previous".into()),
+                            final_text: "old answer".into(),
+                            completion_evidence: Default::default(),
+                            input_tokens: 0,
+                            output_tokens: 0,
+                            stop_reason: codefactory_agent_loop::run::StopReason::Finished,
+                        };
+                        apply_chat_objective_outcome(
+                            &pool,
+                            &old.objective.id,
+                            old.objective.revision,
+                            first,
+                            &outcome,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                        settle_chat_run_control(&pool, &prior.run_instance_id).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    let control = crate::ChatRunControl::pending();
+                    let turn = admit_persisted_chat_turn_with_origin(
+                        &pool,
+                        &control,
+                        &id,
+                        Some("r"),
+                        "test",
+                        crate::agent::objective::TurnOrigin::User,
+                    )
+                    .await
+                    .unwrap();
+                    let now = Utc::now().timestamp_millis();
+                    sqlx::query("INSERT OR REPLACE INTO session_liveness_leases(session_id,objective_id,root_turn_id,owner_kind,owner_id,process_instance,started_at,heartbeat_at,deadline_at,channel_alive,display_kind,display_summary,updated_at) VALUES (?,?,'r','model','fixture',?,?,?,?,1,'model','fixture',?)")
+                    .bind(&id).bind(&turn.objective.id).bind(crate::agent::objective::current_process_instance()).bind(now-60000).bind(now-60000).bind(if live { now+60000 } else { now-1 }).bind(now).execute(&pool).await.unwrap();
+                    assert_eq!(turn.root_turn_id, "r");
+                    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('tool-step',?,'assistant','',?)").bind(&id).bind(now).execute(&pool).await.unwrap();
+                    sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,result,status,created_at) VALUES ('read','tool-step','read_file','{}','verified','done',?)").bind(now).execute(&pool).await.unwrap();
+                    assert_eq!(thin_derive::refresh(&pool, &id).await.unwrap().state.as_str(), "running");
+                    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('receipt',?,'tool','verified',?)").bind(&id).bind(now).execute(&pool).await.unwrap();
+                    if matches!(guard, "no_tools" | "only_exit") {
+                        sqlx::query("DELETE FROM tool_calls WHERE id='read'").execute(&pool).await.unwrap();
+                        sqlx::query("DELETE FROM messages WHERE id='receipt'").execute(&pool).await.unwrap();
+                        if guard == "no_tools" {
+                            sqlx::query("DELETE FROM messages WHERE id='tool-step'").execute(&pool).await.unwrap();
+                        }
+                    }
+                    if let Some(dir) = product_dir.as_ref() {
+                        let command = if cfg!(windows) {
+                            "[Console]::Write('x' * 4096); exit 7"
+                        } else {
+                            "printf '%04096d' 1; exit 7"
+                        };
+                        crate::agent::execute_timeout_probe_tool(
+                            &pool,
+                            &id,
+                            "r",
+                            dir.path(),
+                            "tool-step",
+                            "product-bash",
+                            command,
+                        )
+                        .await;
+                        let trace = crate::trajectory::trace_record_id(&id, "product-bash");
+                        assert!(sqlx::query_scalar::<_, bool>("SELECT status='error' AND json_extract(metadata,'$.native_process_exit.trace_id')=id AND json_extract(metadata,'$.native_process_exit.code')=7 AND json_extract(metadata,'$.native_process_exit.risk')='low' FROM tool_calls WHERE id=?")
+                        .bind(&trace).fetch_one(&pool).await.unwrap());
+                    }
+                    let reason = if guard == "prefer" && detail.starts_with("模型 ") {
+                        sqlx::query("UPDATE sessions SET model_policy='prefer'").execute(&pool).await.unwrap();
+                        crate::agent::model_transport::tests::exhausted_chatgpt_fixture(&pool, &id, "r").await
+                    } else {
+                        let reason = format!("provider_stream_interrupted_no_side_effect: {detail}");
+                        sqlx::query("INSERT INTO model_route_attempts(id,root_turn_id,session_id,endpoint,model,policy,status,failure_code,failure_summary,created_at,completed_at) VALUES ('failed','r',?,'chatgpt','fixture','fixed','failed','PROVIDER_FATAL',?,datetime('now'),datetime('now'))").bind(&id).bind(&reason).execute(&pool).await.unwrap();
+                        reason
+                    };
+                    let state = thin_state::settle_error(&pool, &id, "r", &reason).await.unwrap();
+                    thin_state::close_objective(&pool, &turn.objective.id, &state).await.unwrap();
+                    if matches!(
+                        guard,
+                        "foreground_mixed"
+                            | "forged"
+                            | "unobserved_exit"
+                            | "not_exited"
+                            | "wrong_tool"
+                            | "high_risk"
+                            | "native_live_lease"
+                            | "foreground_alive"
+                    ) {
+                        sqlx::query(
+                            "UPDATE objectives SET recovery_owner='chat-foreground',lease_expires_at=NULL WHERE id=?",
+                        )
+                        .bind(&turn.objective.id)
+                        .execute(&pool)
+                        .await
+                        .unwrap();
+                        for i in 1..=27 {
+                            let failed = i >= 27;
+                            if failed && guard != "forged" {
+                                let call = format!("native-{i}");
+                                let args = if cfg!(windows) {
+                                    serde_json::json!({"command": "[Console]::Write('x' * 4096); exit 7"})
+                                } else {
+                                    serde_json::json!({"command": "printf '%04096d' 1; exit 7"})
+                                };
+                                let dir = tempfile::tempdir().unwrap();
+                                let mut ctx = crate::tools::ExecCtx::new(dir.path().to_owned(), None);
+                                let mut settings = crate::config::settings::Settings::default();
+                                settings.sandbox_mode = crate::config::settings::SandboxMode::Off;
+                                ctx.settings = Some(settings);
+                                let out = if guard == "not_exited" {
+                                    let args = if cfg!(windows) {
+                                        serde_json::json!({"command": "Start-Sleep -Seconds 3"})
+                                    } else {
+                                        serde_json::json!({"command": "sleep 3"})
+                                    };
+                                    crate::tools::bash::execute_with_timeout(
+                                        args,
+                                        &ctx,
+                                        std::time::Duration::from_millis(10),
+                                    )
+                                    .await
+                                    .unwrap()
+                                } else {
+                                    crate::tools::bash::execute(args.clone(), &ctx).await.unwrap()
+                                };
+                                assert_eq!(out.return_code, (guard != "not_exited").then_some(7), "{}", out.content);
+                                let mut metadata = out.metadata.unwrap();
+                                if guard == "not_exited" {
+                                    assert!(metadata.get("native_process_exit").is_none());
+                                } else {
+                                    assert_eq!(metadata["native_process_exit"]["risk"], "low");
+                                }
+                                if guard == "high_risk" {
+                                    metadata["native_process_exit"]["risk"] = "high".into();
+                                }
+                                let tool = if guard == "wrong_tool" { "read_file" } else { "bash" };
+                                crate::trajectory::record_tool_call_started(
+                                    &pool,
+                                    &id,
+                                    "tool-step",
+                                    &call,
+                                    tool,
+                                    &args,
+                                )
+                                .await
+                                .unwrap();
+                                crate::trajectory::record_terminal_tool_outcome(
+                                    &pool,
+                                    &id,
+                                    &call,
+                                    "error",
+                                    None,
+                                    Some(&out.content),
+                                    300,
+                                )
+                                .await
+                                .unwrap();
+                                crate::trajectory::record_tool_call_metadata(&pool, &id, &call, &metadata)
+                                    .await
+                                    .unwrap();
+                                let trace = crate::trajectory::trace_record_id(&id, &call);
+                                let (error, bound): (String, Option<String>) = sqlx::query_as("SELECT error,json_extract(metadata,'$.native_process_exit.trace_id') FROM tool_calls WHERE id=?")
+                                .bind(&trace).fetch_one(&pool).await.unwrap();
+                                if guard != "not_exited" {
+                                    assert!(error.len() < out.content.len() && !error.contains("shell-audit"));
+                                }
+                                assert_eq!(
+                                    bound.as_deref(),
+                                    (!matches!(guard, "wrong_tool" | "not_exited")).then_some(trace.as_str())
+                                );
+                                if guard != "unobserved_exit" {
+                                    // Synthetic observation; the shell exit itself cannot reconcile an effect.
+                                    sqlx::query("INSERT INTO side_effect_receipts(id,objective_id,revision,action_fingerprint,idempotency_key,status,created_at,observed_at) VALUES (?,?,?,?,?,'reconciled',?,?)")
+                                    .bind(&call).bind(&turn.objective.id).bind(turn.objective.revision).bind(&call).bind(&call).bind(now).bind(now).execute(&pool).await.unwrap();
+                                    sqlx::query("INSERT INTO tool_recovery_call_links(receipt_id,tool_call_id,created_at) VALUES (?,?,?)")
+                                    .bind(&call).bind(&trace).bind(now).execute(&pool).await.unwrap();
+                                }
+                                continue;
+                            }
+                            sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,result,status,error,duration_ms,created_at) VALUES (?,'tool-step',?,'{}',?,?,?,?,?)")
+                            .bind(format!("step-{i}")).bind(if failed {"bash"} else {"read_file"})
+                            .bind((!failed).then_some("verified")).bind(if failed {"error"} else {"done"})
+                            .bind(failed.then_some("test failed\n[shell-audit] cwd=/synthetic exit_code=101 risk=low"))
+                            .bind(300).bind(now).execute(&pool).await.unwrap();
+                        }
+                    }
+                    let setup = match guard {
+                        "prefer" => "UPDATE sessions SET model_policy='prefer'; UPDATE model_route_attempts SET policy='prefer'",
+                        "partial" => "UPDATE model_route_attempts SET output_started=1",
+                        "skipped" => "INSERT INTO model_route_attempts(id,root_turn_id,session_id,endpoint,model,policy,status,created_at,completed_at) SELECT 'skip','r',id,'other','fixture','fixed','skipped',datetime('now'),datetime('now') FROM sessions",
+                        "later_success" => "INSERT INTO model_route_attempts(id,root_turn_id,session_id,endpoint,model,policy,status,created_at,completed_at) SELECT 'ok','r',id,'chatgpt','fixture','fixed','succeeded',datetime('now'),datetime('now') FROM sessions",
+                        "other_endpoint" => "UPDATE model_route_attempts SET endpoint='other'",
+                        "missing_receipt" => "INSERT INTO side_effect_receipts(id,objective_id,revision,action_fingerprint,idempotency_key,status,created_at,observed_at) SELECT 'pending',id,revision,'pending','pending','unknown',1,1 FROM objectives WHERE status='active'",
+                        "side_effect" => "UPDATE model_route_attempts SET side_effect_started=1",
+                        "new_input" => "INSERT INTO messages(id,session_id,role,content,created_at) SELECT 'new',id,'user','next',9999999999999 FROM sessions",
+                        "recovery" => "UPDATE objectives SET next_observation_at=9999999999999",
+                        "waiting" => "UPDATE thin_session_state SET state='waiting_user',question='permission'",
+                        "pending_tool" => "UPDATE tool_calls SET status='pending'",
+                        "background" => "CREATE TABLE IF NOT EXISTS background_tasks(session_id TEXT,status TEXT,wake_state TEXT); INSERT INTO background_tasks(session_id,status,wake_state) SELECT id,'running','none' FROM sessions",
+                        "wake" => "INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) SELECT 'wake',id,'r','continue','system',9999999999999,'pending',1 FROM sessions",
+                        "takeover" | "native_live_lease" => "UPDATE objectives SET lease_owner='other',lease_expires_at=9999999999999",
+                        "other_failure" => "UPDATE thin_session_state SET failure_signature='unrelated'",
+                        _ => "SELECT 1",
+                };
+                    sqlx::raw_sql(setup).execute(&pool).await.unwrap();
+                    let registered = matches!(guard, "foreground_mixed" | "foreground_alive" | "product_exit");
+                    if registered {
+                        crate::register_session_executor(&id, &control);
+                    }
+                    settle_chat_run_control(&pool, &control.run_instance_id).await.unwrap();
+                    if registered {
+                        assert_ne!(thin_state::load(&pool, &id).await.unwrap().unwrap().state.as_str(), "ended");
+                        if matches!(guard, "foreground_mixed" | "product_exit") {
+                            crate::unregister_session_executor(&id, &control);
+                        }
+                    }
+                    assert!(sqlx::query_scalar::<_,bool>("SELECT status='completed' AND settled_at IS NOT NULL FROM chat_run_controls WHERE run_instance_id=?").bind(&control.run_instance_id).fetch_one(&pool).await.unwrap());
+                    let closed = matches!(
+                        guard,
+                        "prefer"
+                            | "partial"
+                            | "skipped"
+                            | "product_exit"
+                            | "only_exit"
+                            | "no_tools"
+                            | "expired"
+                            | "foreground_mixed"
+                    );
+                    let event = released_timeout_event(&pool, &control.run_instance_id).await.unwrap();
+                    assert_eq!(event.is_some(), closed, "{guard}");
+                    if let Some(StreamEvent::TurnSettled { run_instance_id, root_turn_id, objective_id, status }) =
+                        event
+                    {
+                        assert_eq!(run_instance_id, control.run_instance_id);
+                        assert_eq!(root_turn_id.as_deref(), Some("r"));
+                        assert_eq!(objective_id.as_ref(), Some(&turn.objective.id));
+                        assert_eq!(status, "system_incident");
+                        assert!(released_timeout_event(&pool, &control.run_instance_id).await.unwrap().is_none());
+                    }
+                    let saved = thin_state::load(&pool, &id).await.unwrap().unwrap();
+                    if product_dir.is_some() {
+                        let receipts: Vec<String> =
+                            sqlx::query_scalar("SELECT status FROM side_effect_receipts WHERE objective_id=?")
+                                .bind(&turn.objective.id)
+                                .fetch_all(&pool)
+                                .await
+                                .unwrap();
+                        let pending: i64 = sqlx::query_scalar(
+                            "SELECT count(*) FROM permission_intents WHERE session_id=? AND status='pending'",
+                        )
+                        .bind(&id)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                        assert_eq!(pending, 0);
+                        assert!(receipts.is_empty(), "unexpected product receipts: {receipts:?}");
+                        use crate::agent::thin_restart::ResumeOrigin;
+                        let after_grace = Utc::now().timestamp_millis() + 24 * 60 * 60 * 1_000;
+                        for origin in [ResumeOrigin::Startup, ResumeOrigin::Heartbeat, ResumeOrigin::ModelAvailability]
+                        {
+                            let candidates = origin.candidates(&pool, after_grace, |_| false).await.unwrap();
+                            assert!(!candidates.contains(&id), "{} admitted a stopped run", origin.label());
+                        }
+                        assert!(crate::agent::thin_restart::claim_restart(&pool, &id, "r").await.unwrap().is_none());
+                        assert!(sqlx::query_scalar::<_, bool>("SELECT o.status='legacy_orphan' AND t.completed_at IS NOT NULL AND t.terminal_reason IS NOT NULL FROM objectives o JOIN chat_turn_state t ON t.objective_id=o.id WHERE o.id=? AND t.root_turn_id='r'")
+                        .bind(&turn.objective.id).fetch_one(&pool).await.unwrap());
+                        let observed = thin_derive::refresh(&pool, &id).await.unwrap();
+                        assert_eq!(
+                            observed.state.as_str(),
+                            "ended",
+                            "public projection must not show a stopped executor as running"
+                        );
+                    }
+                    assert_eq!(saved.state.as_str() == "ended", closed, "{guard}");
+                    assert_eq!(sqlx::query_scalar::<_,bool>("SELECT completed_at IS NOT NULL AND terminal_reason IS NOT NULL FROM chat_turn_state WHERE root_turn_id='r'").fetch_one(&pool).await.unwrap(),closed,"{guard}");
+                    if !closed && !live {
+                        continue;
+                    }
+                    let queried = thin_derive::refresh(&pool, &id).await.unwrap();
+                    assert!(crate::agent::dispatch::load_delivery_receipt(&pool, &id, "r", "test")
+                        .await
+                        .unwrap()
+                        .is_none());
+                    if live {
+                        assert_eq!(saved.state.as_str(), "running");
+                        assert_eq!(queried.state.as_str(), "running");
+                    }
+                    if closed {
+                        assert_eq!(saved.failure_signature.as_deref(), Some("provider_failed"));
+                        assert_eq!(queried.state.as_str(), "ended");
+                        assert!(queried.wake_source.is_none());
+                        assert!(matches!(crate::agent::turn_view::read(&pool, &id).await.unwrap(),
+                        crate::agent::turn_view::TurnView::Ended { reason } if reason.contains("超时")));
+                        assert!(sqlx::query_scalar::<_, bool>(
+                            "SELECT content LIKE '%超时%' FROM messages WHERE id='r:model-unavailable'"
+                        )
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap());
+                    }
+                }
+            }
+        }
     }
 
     async fn dispatch_rounds(legacy: bool, reject: bool) {
