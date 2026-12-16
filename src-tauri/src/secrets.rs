@@ -279,7 +279,7 @@ fn allow_plaintext(account: &str) -> bool {
 }
 
 pub fn get_key(account: &str) -> crate::errors::Result<Option<String>> {
-    get_scoped_key(account, false)
+    crate::desktop_context::read_secret(|| get_key_normal(account, false))
 }
 
 pub(crate) fn get_scoped_key(account: &str, official: bool) -> crate::errors::Result<Option<String>> {
