@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
 import { gotoScenario } from "./headless-acceptance-support.mjs";
 
@@ -19,6 +19,7 @@ const baseUrl = `http://127.0.0.1:${port}/sidebar-expansion-acceptance.html`;
 const artifactDir = process.env.CODEFACTORY_SIDEBAR_EXPANSION_ARTIFACT_DIR ?? path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), "codefactory-sidebar-expansion-headless");
 function assert(condition, message) { if (!condition) throw new Error(message); }
 async function firstBrowser() {
+  if (managedShell) return managedShell;
   const candidates = process.platform === "darwin"
     ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/Applications/Chromium.app/Contents/MacOS/Chromium"]
     : process.platform === "win32"

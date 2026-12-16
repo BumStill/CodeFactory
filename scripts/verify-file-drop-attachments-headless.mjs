@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import { access, mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { gotoScenario } from "./headless-acceptance-support.mjs";
 
 const dir = path.resolve(".codefactory-cache/m289-headless");
@@ -28,9 +28,9 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   assert(ready);
-  const bundledShell = path.join(path.resolve(".codefactory-cache/ms-playwright"), "chromium_headless_shell-1228", "chrome-headless-shell-mac-arm64", "chrome-headless-shell");
+  const bundledShell = managedShell;
   const candidates = process.platform === "darwin"
-    ? [bundledShell, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+    ? [bundledShell]
     : process.platform === "win32"
       ? [path.join(process.env.PROGRAMFILES ?? "C:\\Program Files", "Google/Chrome/Application/chrome.exe"), path.join(process.env["PROGRAMFILES(X86)"] ?? "C:\\Program Files (x86)", "Microsoft/Edge/Application/msedge.exe")]
       : ["/usr/bin/chromium", "/usr/bin/google-chrome"];

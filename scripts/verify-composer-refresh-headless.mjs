@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdir } from "node:fs/promises";
-import { chromium } from "playwright-core";
+import { chromium } from "./managed-headless.mjs";
 import { allocateLoopbackPort, gotoScenario, waitForAcceptanceDocument } from "./headless-acceptance-support.mjs";
 
 const port = await allocateLoopbackPort(1473);

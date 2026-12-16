@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { chromium } from 'playwright-core';
+import { chromium } from './managed-headless.mjs';
 import { spawn } from 'node:child_process';
 import { mkdir, writeFile } from 'node:fs/promises';
 import assert from 'node:assert/strict';
