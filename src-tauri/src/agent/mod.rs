@@ -113,7 +113,11 @@ pub(crate) async fn execute_timeout_probe_tool(
     };
     crate::trajectory::record_tool_call_started(db, session, message, call_id, "bash", &args).await.unwrap();
     assert!(backend.admission_denial(&call, &args, &ctx).await.is_none());
-    match gateway.authorize(&call, &args, Some(command)).await {
+    let permission = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        gateway.authorize(&call, &args, Some(command)),
+    ).await.expect("the synthetic low-risk command must not open an approval prompt");
+    match permission {
         PermissionOutcome::Allow => (),
         PermissionOutcome::Deny(denial) => panic!("product permission denied: {}", denial.content),
         _ => panic!("product did not authorize unsandboxed dispatch"),
@@ -3833,7 +3837,7 @@ mod tests {
             "CREATE TABLE tool_calls (
                 id TEXT PRIMARY KEY, message_id TEXT NOT NULL, tool_name TEXT NOT NULL,
                 arguments TEXT NOT NULL DEFAULT '{}', result TEXT, status TEXT NOT NULL,
-                error TEXT, duration_ms INTEGER, created_at INTEGER NOT NULL
+                error TEXT, duration_ms INTEGER, metadata TEXT, created_at INTEGER NOT NULL
             )",
         )
         .execute(&pool)

@@ -5528,6 +5528,11 @@ mod tests {
     #[tokio::test]
     async fn subscription_dispatch_timeout_probe() {
         use crate::agent::{thin_derive, thin_state};
+        // A literal works in both PowerShell and POSIX shells. Keep it longer
+        // than the stored error limit, without inline interpreter expressions.
+        let command = format!("echo '{}'; exit 7", "x".repeat(4096));
+        assert!(matches!(crate::tools::shell_policy::classify_command(&command),
+            crate::tools::shell_policy::ShellCommandPolicy::Allow { .. }));
         for followup in [false, true] {
             for detail in
                 ["模型 fixture 首次回复超时", "ChatGPT Responses SSE idle deadline exceeded; retry the same turn"]
@@ -5636,11 +5641,6 @@ mod tests {
                         }
                     }
                     if let Some(dir) = product_dir.as_ref() {
-                        let command = if cfg!(windows) {
-                            "[Console]::Write('x' * 4096); exit 7"
-                        } else {
-                            "printf '%04096d' 1; exit 7"
-                        };
                         crate::agent::execute_timeout_probe_tool(
                             &pool,
                             &id,
@@ -5648,7 +5648,7 @@ mod tests {
                             dir.path(),
                             "tool-step",
                             "product-bash",
-                            command,
+                            &command,
                         )
                         .await;
                         let trace = crate::trajectory::trace_record_id(&id, "product-bash");
@@ -5687,11 +5687,7 @@ mod tests {
                             let failed = i >= 27;
                             if failed && guard != "forged" {
                                 let call = format!("native-{i}");
-                                let args = if cfg!(windows) {
-                                    serde_json::json!({"command": "[Console]::Write('x' * 4096); exit 7"})
-                                } else {
-                                    serde_json::json!({"command": "printf '%04096d' 1; exit 7"})
-                                };
+                                let args = serde_json::json!({"command": &command});
                                 let dir = tempfile::tempdir().unwrap();
                                 let mut ctx = crate::tools::ExecCtx::new(dir.path().to_owned(), None);
                                 let mut settings = crate::config::settings::Settings::default();
