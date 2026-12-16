@@ -368,7 +368,10 @@ async function runAcceptance() {
             const slot = el.querySelector('[data-session-slot]')?.getBoundingClientRect();
             if (!title || !slot) { failures.push({id: el.dataset.sessionRow, missing: !title ? 'title' : 'slot'}); return false; }
             const style = getComputedStyle(title);
-            const geometry = measure(rail, el.getBoundingClientRect(), title.getBoundingClientRect(), slot);
+            const list = el.closest('ul').getBoundingClientRect();
+            const inset = getComputedStyle(rail);
+            const scrollport = {left: list.left - parseFloat(inset.paddingLeft), right: list.right + parseFloat(inset.paddingRight)};
+            const geometry = measure(rail, el.getBoundingClientRect(), title.getBoundingClientRect(), slot, scrollport);
             const fits = geometry.fits && el.textContent === title.textContent && el.scrollWidth <= el.clientWidth + 1 &&
               style.fontSize === '15px' && style.lineHeight === '22px' && style.textOverflow === 'ellipsis' &&
               style.whiteSpace === 'nowrap' && title.scrollHeight <= title.clientHeight + 1;

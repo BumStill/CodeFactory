@@ -8,15 +8,14 @@ const port = 1469;
 const url = `http://127.0.0.1:${port}/settled-turn-status-acceptance.html`;
 const assert = (condition, message) => { if (!condition) throw new Error(message); };
 let browser;
-let log = "";
 const server = spawn(process.execPath,["node_modules/vite/bin/vite.js","--host","127.0.0.1","--port",String(port),"--strictPort"],{cwd:root,stdio:["ignore","pipe","pipe"]});
-server.stdout.on("data",data => {log += data;});
-server.stderr.on("data",data => {log += data;});
+server.stdout.resume();
+server.stderr.resume();
 try {
   await mkdir(artifacts,{recursive:true});
   let ready = false;
   for (let i=0;i<100;i++) {
-    if (server.exitCode !== null) throw new Error(`Vite exited: ${log}`);
+    if (server.exitCode !== null) throw new Error(`Vite exited with code ${server.exitCode}`);
     try { if ((await fetch(url)).ok) {ready=true;break;} } catch {}
     await new Promise(resolve => setTimeout(resolve,200));
   }
@@ -33,9 +32,23 @@ try {
   for (const [theme,width] of [["light",1366],["dark",1366],["light",375],["dark",375]]) {
     for (const [scenario,expected] of scenarios) {
       const page = await browser.newPage({viewport:{width,height:768}});
-      await page.goto(`${url}?theme=${theme}&case=${scenario}`);
-      await page.getByText("合成回答").waitFor();
-      const box = await page.getByText("合成回答").boundingBox();
+      // Keep diagnostics for this synthetic fixture bounded and free of URLs,
+      // browser exception text, and server output that could contain secrets.
+      const diagnostics = {pageErrors:0, failedRequests:0, httpErrors:0, navigationStatus:null};
+      page.on("pageerror", () => { diagnostics.pageErrors++; });
+      page.on("requestfailed", () => { diagnostics.failedRequests++; });
+      page.on("response", response => { if (response.status() >= 400) diagnostics.httpErrors++; });
+      const answer = page.getByText("合成回答");
+      let phase = "navigation";
+      try {
+        const response = await page.goto(`${url}?theme=${theme}&case=${scenario}`);
+        diagnostics.navigationStatus = response?.status() ?? null;
+        phase = "answer visibility";
+        await answer.waitFor({state:"visible"});
+      } catch {
+        throw new Error(`Synthetic acceptance failed at ${phase} (${scenario}, ${theme}, ${width}); serverExit=${server.exitCode}; ${JSON.stringify(diagnostics)}`);
+      }
+      const box = await answer.boundingBox();
       assert(box && box.y >= 0 && box.y + box.height <= 768,"answer is not on screen, so the page proves nothing");
       const strip = page.getByTestId("thin-state");
       if (expected === "model") {

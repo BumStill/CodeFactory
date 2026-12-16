@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // Serialized into Chromium and WebView2; keep these functions self-contained.
-export function sidebarGeometry(rail, row, title, slot) {
+export function sidebarGeometry(rail, row, title, slot, scrollport) {
   const bounds = rail.getBoundingClientRect();
-  const left = bounds.left + rail.clientLeft;
+  const left = scrollport?.left ?? bounds.left + rail.clientLeft;
+  const right = scrollport?.right ?? left + rail.clientWidth;
   const leftInset = title.left - left;
-  const rightInset = left + rail.clientWidth - slot.right;
+  const rightInset = right - slot.right;
   const centerOffset = slot.top + slot.height / 2 - row.top - row.height / 2;
-  const roundoff = Number.EPSILON * Math.max(Math.abs(slot.top), Math.abs(row.top), row.height);
-  return { leftInset, rightInset, centerOffset, roundoff, clientWidth: rail.clientWidth, outerWidth: bounds.width,
+  // DOMRect positions may originate in binary32. Budget only the rounding of
+  // the two measured positions, not CSS layout units or physical pixels.
+  const roundoff = (a, b) => {
+    const halfUlp = x => scrollport && Math.fround(x) === x ? 2 ** (Math.floor(Math.log2(Math.abs(x))) - 24) : 0;
+    return halfUlp(a) + halfUlp(b) + Number.EPSILON * Math.max(16, Math.abs(a), Math.abs(b));
+  };
+  const centerRoundoff = roundoff(slot.top, row.top);
+  return { leftInset, rightInset, centerOffset, roundoff: centerRoundoff, scrollportWidth: right - left,
+    clientWidth: rail.clientWidth, outerWidth: bounds.width,
     height: row.height, slotWidth: slot.width, slotHeight: slot.height,
-    fits: leftInset === 16 && rightInset === 16 && Math.abs(centerOffset) <= roundoff && row.height === 40 && slot.width === 16 && slot.height === 16 };
+    fits: Math.abs(leftInset - 16) <= roundoff(title.left, left) && Math.abs(rightInset - 16) <= roundoff(slot.right, right) &&
+      Math.abs(centerOffset) <= centerRoundoff && row.height === 40 && slot.width === 16 && slot.height === 16 };
 }
 
 export function inspectSidebarContrast() {
