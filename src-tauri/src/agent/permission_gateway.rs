@@ -5036,7 +5036,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let mut asks = 0;
         let mut executed = 0;
-        for command in ["node tests/sample.test.mjs", "node --test tests/sample.test.mjs", "node --test scripts/check.test.mjs", "node --test", "python3 -B -m unittest -q -f tools.git.test_local_candidates"] {
+        for command in ["node tests/sample.test.mjs", "node --test tests/sample.test.mjs", "node --test scripts/check.test.mjs", "node --test --test-reporter=dot scripts/check.test.mjs", "node --test", "python3 -B -m unittest -q -f tools.git.test_local_candidates"] {
             let (gateway, _temp, root) = m159_registered_gateway().await;
             for path in ["tests/sample.test.mjs", "scripts/check.test.mjs"] {
                 let file = root.join(path);
@@ -5060,7 +5060,7 @@ mod tests {
             executed += tools.0.load(Ordering::SeqCst);
         }
         let clean = std::env::var_os("NODE_OPTIONS").is_none() && std::env::var_os("NODE_PATH").is_none();
-        assert_eq!((asks, executed), if enforced && clean { (2, 3) } else { (4, 1) });
+        assert_eq!((asks, executed), if enforced && clean { (2, 4) } else { (5, 1) });
     }
 
     #[tokio::test]
