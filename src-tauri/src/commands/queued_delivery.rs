@@ -140,6 +140,21 @@ pub async fn enqueue(
     }
     ensure_schema(db).await?;
     let mut tx = crate::storage::db::begin_write(db).await?;
+    let message = enqueue_in(&mut tx, session_id, trimmed, client_message_id, root_turn_id).await?;
+    tx.commit().await?;
+    Ok(message)
+}
+
+pub(super) async fn enqueue_in(
+    mut tx: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    trimmed: &str,
+    client_message_id: &str,
+    root_turn_id: Option<&str>,
+) -> Result<QueuedDispatchMessage, AppError> {
+    if trimmed.is_empty() || client_message_id.trim().is_empty() {
+        return Err(AppError::Other("queued message or key cannot be empty".into()));
+    }
     if let Some(row) = sqlx::query(
         "SELECT * FROM queued_dispatch_messages WHERE session_id=? AND client_message_id=?",
     )
@@ -154,7 +169,6 @@ pub async fn enqueue(
         if root_turn_id.is_some_and(|root| root != existing.root_turn_id || existing.content != trimmed) {
             return Err(AppError::Other("queued message identity/content mismatch".into()));
         }
-        tx.commit().await?;
         return Ok(existing);
     }
     let pending: i64 = sqlx::query_scalar(
@@ -186,7 +200,6 @@ pub async fn enqueue(
     .bind(at)
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(QueuedDispatchMessage {
         id,
         session_id: session_id.to_string(),
