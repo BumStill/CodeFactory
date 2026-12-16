@@ -2720,6 +2720,14 @@ impl ToolBackend for DesktopToolBackend {
                 .mcp_tool_names
                 .read()
                 .is_ok_and(|names| names.contains(&call.function.name));
+        if codefactory_agent_loop::services::REQUIRED_SANDBOX_ROOT
+            .try_with(|root| root.as_ref().is_some_and(|root| {
+                is_mcp_tool || call.function.name != "bash" || root != &ctx.working_directory
+            }))
+            .unwrap_or(false)
+        {
+            return Err(ToolError { message: "强制沙箱调用的工具或工作区不匹配，未执行。".into() });
+        }
         let (command, native_kind) = desktop_command_and_kind(&call.function.name, args);
         let kind = if is_mcp_tool {
             ToolKind::Mutation
