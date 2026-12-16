@@ -268,6 +268,12 @@ pub async fn ensure_project_pm(db: &SqlitePool, project: &str, model: &str, perm
 }
 
 pub async fn create_work_item(db: &SqlitePool, pm: &str, repo: &str, key: &str, title: &str, spec: Option<&str>, spec_path: Option<&str>, priority: i64) -> Result<WorkItem, AppError> {
+    Ok(create_with_links(db,pm,repo,key,title,spec,spec_path,priority,"").await?.0)
+}
+
+fn conflict() -> AppError { AppError::Other("PM client_key conflict: target or request mismatch".into()) }
+
+pub(crate) async fn create_with_links(db: &SqlitePool, pm: &str, repo: &str, key: &str, title: &str, spec: Option<&str>, spec_path: Option<&str>, priority: i64, links: &str) -> Result<(WorkItem,bool), AppError> {
     let input = std::path::Path::new(repo);
     if !input.is_absolute() || !input.is_dir() {
         return Err(AppError::Other("repo must be an absolute path to an existing local directory".into()));
@@ -278,10 +284,14 @@ pub async fn create_work_item(db: &SqlitePool, pm: &str, repo: &str, key: &str, 
     ensure_schema(db).await?;
     if title.trim().is_empty() || key.trim().is_empty() { return Err(AppError::Other("title and client_key must not be empty".into())); }
     let id = stable_id("work-item", &format!("{pm}:{key}")); let now = now_ms();
-    sqlx::query("INSERT OR IGNORE INTO pm_work_items(id,pm_session_id,repo,client_key,title,specification,specification_path,priority,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,'queued',?,?)")
-        .bind(&id).bind(pm).bind(&repo).bind(key).bind(title).bind(spec).bind(spec_path).bind(priority).bind(now).bind(now).execute(db).await?;
-    let row = sqlx::query("SELECT * FROM pm_work_items WHERE pm_session_id=? AND client_key=?").bind(pm).bind(key).fetch_one(db).await?;
-    Ok(row_item(&row))
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    let inserted = sqlx::query("INSERT INTO pm_work_items(id,pm_session_id,repo,client_key,title,specification,specification_path,priority,status,created_at,updated_at,attachment_links) VALUES(?,?,?,?,?,?,?,?,'queued',?,?,?) ON CONFLICT(pm_session_id,client_key) DO NOTHING")
+        .bind(&id).bind(pm).bind(&repo).bind(key).bind(title).bind(spec).bind(spec_path).bind(priority).bind(now).bind(now).bind(links).execute(&mut *tx).await?.rows_affected() == 1;
+    let row = sqlx::query("SELECT * FROM pm_work_items WHERE pm_session_id=? AND client_key=? AND repo=? AND title=? AND specification IS ? AND specification_path IS ? AND priority=? AND attachment_links=?")
+        .bind(pm).bind(key).bind(repo).bind(title).bind(spec).bind(spec_path).bind(priority).bind(links)
+        .fetch_optional(&mut *tx).await?.ok_or_else(conflict)?;
+    tx.commit().await?;
+    Ok((row_item(&row),inserted))
 }
 
 fn bounded_permission(pm: &str, requested: Option<&str>) -> String {
@@ -296,16 +306,34 @@ pub async fn start_worker(db: &SqlitePool, pm: &str, item_id: &str, key: &str, r
 
 pub async fn start_worker_with_links(db: &SqlitePool, pm: &str, item_id: &str, key: &str, requested_permission: Option<&str>, links: &str) -> Result<WorkerStart, AppError> {
     ensure_schema(db).await?;
-    if let Some(row) = sqlx::query("SELECT worker_session_id FROM pm_work_items WHERE id=? AND pm_session_id=? AND worker_session_id IS NOT NULL").bind(item_id).bind(pm).fetch_optional(db).await? {
-        let worker: String = row.get("worker_session_id");
-        let permission: String = sqlx::query_scalar("SELECT permission_mode FROM sessions WHERE id=?").bind(&worker).fetch_one(db).await?;
+    super::queued_delivery::ensure_schema(db).await?;
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    let signature = stable_id("start-request", &serde_json::json!([item_id,requested_permission,links]).to_string());
+    let receipt: Option<String> = sqlx::query_scalar("SELECT result_id FROM pm_idempotency WHERE pm_session_id=? AND operation='start_worker' AND client_key=?")
+        .bind(pm).bind(key).fetch_optional(&mut *tx).await?;
+    let existing: Option<(String,String)> = sqlx::query_as("SELECT s.id,s.permission_mode FROM pm_work_items i JOIN sessions s ON i.worker_session_id=s.id WHERE i.id=? AND i.pm_session_id=? AND s.parent_session_id=i.pm_session_id AND s.kind='pm_worker' AND s.cwd=i.repo AND i.repo<>''")
+        .bind(item_id).bind(pm).fetch_optional(&mut *tx).await?;
+    if let Some((worker,permission)) = existing {
+        if let Some(id) = receipt {
+            let original: Option<String> = sqlx::query_scalar("SELECT result_id FROM pm_idempotency WHERE pm_session_id=? AND operation='start_request' AND client_key=?")
+                .bind(pm).bind(key).fetch_optional(&mut *tx).await?;
+            if id != worker || match original {
+                Some(value) => value != signature,
+                None => !links.is_empty() || requested_permission.is_some_and(|p| p != permission),
+            } { return Err(conflict()); }
+        } else {
+            sqlx::query("INSERT INTO pm_idempotency VALUES(?,'start_worker',?,?,?),(?,'start_request',?,?,?)")
+                .bind(pm).bind(key).bind(&worker).bind(now_ms()).bind(pm).bind(key).bind(signature).bind(now_ms()).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
         return Ok(WorkerStart { work_item_id: item_id.into(), worker_session_id: worker, permission_mode: permission });
     }
-    let pm_row = sqlx::query("SELECT p.permission_mode,s.model_id FROM project_pm_sessions p JOIN sessions s ON s.id=p.session_id WHERE p.session_id=? AND p.merged_into IS NULL").bind(pm).fetch_one(db).await?;
+    if receipt.is_some() { return Err(conflict()); }
+    let pm_row = sqlx::query("SELECT p.permission_mode,s.model_id FROM project_pm_sessions p JOIN sessions s ON s.id=p.session_id WHERE p.session_id=? AND p.merged_into IS NULL").bind(pm).fetch_one(&mut *tx).await?;
     let pm_permission: String = pm_row.get("permission_mode"); let model: String = pm_row.get("model_id");
-    let item_row = sqlx::query("SELECT repo,title,specification,specification_path,attachment_links FROM pm_work_items WHERE id=? AND pm_session_id=?").bind(item_id).bind(pm).fetch_one(db).await?;
+    let item_row = sqlx::query("SELECT repo,title,specification,specification_path,attachment_links FROM pm_work_items WHERE id=? AND pm_session_id=? AND worker_session_id IS NULL AND status='queued'").bind(item_id).bind(pm).fetch_optional(&mut *tx).await?.ok_or_else(conflict)?;
     let project: String = item_row.get("repo");
-    if !std::path::Path::new(&project).is_dir() {
+    if !std::path::Path::new(&project).is_absolute() || !std::path::Path::new(&project).is_dir() {
         return Err(AppError::Other("work item repo is no longer an existing local directory".into()));
     }
     let title: String = item_row.get("title"); let spec: Option<String> = item_row.get("specification"); let spec_path: Option<String> = item_row.get("specification_path");
@@ -315,15 +343,16 @@ pub async fn start_worker_with_links(db: &SqlitePool, pm: &str, item_id: &str, k
     for link in stored_links.lines().chain(links.lines()) {
         if !first.lines().any(|line| line == link) { first.push('\n'); first.push_str(link); }
     }
-    let mut tx = crate::storage::db::begin_write(db).await?;
-    sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at,parent_session_id,kind,permission_mode,delivery_mode) VALUES(?,?,?,?,?,?,?,'pm_worker',?,'thin')")
+    sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,parent_session_id,kind,permission_mode,delivery_mode) VALUES(?,?,?,?,?,?,?,'pm_worker',?,'thin')")
         .bind(&worker).bind(&title).bind(project).bind(model).bind(now).bind(now).bind(pm).bind(&permission).execute(&mut *tx).await?;
     sqlx::query("UPDATE pm_work_items SET worker_session_id=?,status='running',updated_at=? WHERE id=? AND pm_session_id=? AND worker_session_id IS NULL")
         .bind(&worker).bind(now).bind(item_id).bind(pm).execute(&mut *tx).await?;
-    sqlx::query("INSERT OR IGNORE INTO pm_idempotency VALUES(?, 'start_worker', ?, ?, ?)").bind(pm).bind(key).bind(&worker).bind(now).execute(&mut *tx).await?;
+    sqlx::query("INSERT INTO pm_idempotency VALUES(?,'start_worker',?,?,?),(?,'start_request',?,?,?)")
+        .bind(pm).bind(key).bind(&worker).bind(now).bind(pm).bind(key).bind(signature).bind(now).execute(&mut *tx).await?;
+    super::queued_delivery::enqueue_in(&mut tx,&worker,first.trim(),&format!("pm-start:{key}"),None).await?;
+    sqlx::query("INSERT INTO pm_events VALUES(?,?,?,?,'worker_started','工作会话已开始',?)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(pm).bind(item_id).bind(&worker).bind(now).execute(&mut *tx).await?;
     tx.commit().await?;
-    crate::commands::queued_delivery::enqueue(db, &worker, &first, &format!("pm-start:{key}"), None).await?;
-    record_event(db, pm, Some(item_id), Some(&worker), "worker_started", "工作会话已开始").await?;
     Ok(WorkerStart { work_item_id: item_id.into(), worker_session_id: worker, permission_mode: permission })
 }
 
@@ -352,9 +381,22 @@ pub async fn schedule_next(db: &SqlitePool, pm: &str) -> Result<Vec<WorkerStart>
 }
 
 pub async fn message_worker(db: &SqlitePool, pm: &str, item: &str, key: &str, content: &str) -> Result<String, AppError> {
-    let worker: String = sqlx::query_scalar("SELECT worker_session_id FROM pm_work_items WHERE id=? AND pm_session_id=?").bind(item).bind(pm).fetch_one(db).await?;
-    let message = crate::commands::queued_delivery::enqueue(db, &worker, content, &format!("pm-message:{key}"), None).await?;
-    record_event(db,pm,Some(item),Some(&worker),"worker_message_queued","后续消息已排队").await?;
+    super::queued_delivery::ensure_schema(db).await?;
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    let (worker,status): (String,String) = sqlx::query_as("SELECT s.id,i.status FROM pm_work_items i JOIN sessions s ON i.worker_session_id=s.id WHERE i.id=? AND i.pm_session_id=? AND s.parent_session_id=i.pm_session_id AND s.kind='pm_worker' AND s.cwd=i.repo AND i.repo<>''")
+        .bind(item).bind(pm).fetch_optional(&mut *tx).await?.ok_or_else(conflict)?;
+    let client = format!("pm-message:{key}");
+    let prior: Vec<(String,String,String)> = sqlx::query_as("SELECT q.id,q.session_id,q.content FROM queued_dispatch_messages q JOIN sessions s ON s.id=q.session_id WHERE s.parent_session_id=? AND s.kind='pm_worker' AND q.client_message_id=? LIMIT 2")
+        .bind(pm).bind(&client).fetch_all(&mut *tx).await?;
+    if let [(id,target,body)] = prior.as_slice() {
+        if target == &worker && body == content.trim() { return Ok(id.clone()); }
+    }
+    if !prior.is_empty() { return Err(conflict()); }
+    if status != "running" { return Err(AppError::Other("worker is not running".into())); }
+    let message = super::queued_delivery::enqueue_in(&mut tx,&worker,content.trim(),&client,None).await?;
+    sqlx::query("INSERT INTO pm_events VALUES(?,?,?,?,'worker_message_queued','后续消息已排队',?)")
+        .bind(uuid::Uuid::new_v4().to_string()).bind(pm).bind(item).bind(&worker).bind(now_ms()).execute(&mut *tx).await?;
+    tx.commit().await?;
     Ok(message.id)
 }
 
@@ -463,6 +505,42 @@ async fn enqueue_orchestrator_message(db: &SqlitePool, request_id: &str, message
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn dispatch_key_is_bound_to_request() {
+        let (dir, db) = real_db().await;
+        let other = tempfile::tempdir().unwrap();
+        let a = dir.path().to_str().unwrap();
+        let b = other.path().to_str().unwrap();
+        let pm = ensure_project_pm(&db,a,"model-a","safe",2).await.unwrap().session_id;
+        let create = |repo, key, spec| create_work_item(&db,&pm,repo,key,"same",Some(spec),None,1);
+        let one = create(a,"one","A").await.unwrap();
+        let two = create(b,"two","B").await.unwrap();
+        let cross = create(b,"one","A").await.is_err();
+        let changed = create(a,"one","B").await.is_err();
+        let (x,y) = tokio::join!(start_worker(&db,&pm,&one.id,"start",None),start_worker(&db,&pm,&one.id,"start",None));
+        let worker = x.unwrap().worker_session_id;
+        assert_eq!(worker,y.unwrap().worker_session_id);
+        assert!(start_worker(&db,&pm,&one.id,"start",Some("trusted")).await.is_err());
+        let wrong_start = start_worker(&db,&pm,&two.id,"start",None).await.is_err();
+        start_worker(&db,&pm,&two.id,"second",None).await.unwrap();
+        let send = |id, text| message_worker(&db,&pm,id,"msg",text);
+        let (left,right) = tokio::join!(send(&one.id,"hello"),send(&one.id,"hello"));
+        assert_eq!(left.unwrap(),right.unwrap());
+        let wrong_target = send(&two.id,"hello").await.is_err();
+        let wrong_body = send(&one.id,"bye").await.is_err();
+        let events:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pm_events WHERE kind='worker_message_queued'").fetch_one(&db).await.unwrap();
+        assert_eq!((cross,changed,wrong_start,wrong_target,wrong_body,events),(true,true,true,true,true,1));
+        sqlx::query("DELETE FROM pm_idempotency WHERE operation='start_request'").execute(&db).await.unwrap();
+        worker_transition(&db,&worker,"blocked",Some("stop")).await.unwrap();
+        assert_eq!(start_worker(&db,&pm,&one.id,"start",None).await.unwrap().worker_session_id,worker);
+        assert!(message_worker(&db,&pm,&one.id,"fresh","resume").await.is_err());
+        let retry = create(a,"one","A").await.unwrap();
+        assert_eq!(retry.id,one.id);
+        assert_eq!(retry.status,"blocked");
+        let counts:(i64,i64,i64,i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM pm_work_items),(SELECT COUNT(*) FROM sessions WHERE kind='pm_worker'),(SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id<>?),(SELECT COUNT(*) FROM pm_events WHERE kind='worker_started')").bind(&pm).fetch_one(&db).await.unwrap();
+        assert_eq!(counts,(2,2,3,2));
+    }
+
     use super::*;
     async fn real_db() -> (tempfile::TempDir, SqlitePool) {
         let dir=tempfile::tempdir().unwrap();
