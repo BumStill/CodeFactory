@@ -5,6 +5,11 @@ import { describe, expect, it } from "vitest";
 import { ComposerControlBar } from "./ComposerControlBar";
 
 describe("ComposerControlBar", () => {
+  it("omits the toolbar overlay when the Windows action owns its help", () => {
+    render(<ComposerControlBar><button type="button">发送</button></ComposerControlBar>);
+    expect(screen.queryByTestId("composer-shortcut-hint")).not.toBeInTheDocument();
+  });
+
   it("leaves the row's free space to a single claimant", () => {
     // Two `ml-auto` siblings do not both reach the right edge — flexbox splits
     // the free space between them. The session toolbar already claims it for

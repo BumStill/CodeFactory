@@ -4,7 +4,7 @@ import { mkdir, writeFile, access } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { gotoScenario } from "./headless-acceptance-support.mjs";
 const artifactDir = path.join(os.tmpdir(), "codefactory-m135-headless");
 await mkdir(artifactDir, { recursive: true });
@@ -24,7 +24,8 @@ try {
   }
   assert(ready, "Vite ready within 30 seconds");
   const candidates = process.platform === "darwin" ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"] : process.platform === "win32" ? [path.join(process.env.PROGRAMFILES ?? "C:\\Program Files", "Google/Chrome/Application/chrome.exe")] : ["/usr/bin/chromium", "/usr/bin/google-chrome"];
-  let executablePath;
+  let executablePath = managedShell;
+  if (!managedShell)
   for (const candidate of candidates) { try { await access(candidate); executablePath = candidate; break; } catch {} }
   assert(executablePath, "system browser available");
   browser = await chromium.launch({ executablePath, headless: true });

@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { waitForAppBoot } from "./headless-acceptance-support.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -42,6 +42,7 @@ function assert(condition, message) {
 }
 
 async function firstBrowser() {
+  if (managedShell) return managedShell;
   const candidates =
     process.platform === "darwin"
       ? [
