@@ -200,6 +200,9 @@
     { "pattern": "src-tauri/src/session_title.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/codex_auth/save_retry.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/codex_auth/save_retry/tests.rs", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/src/commands/session_quick_tests.rs", "scenario_id": "HLT-005" }
+    { "pattern": "src-tauri/src/commands/session_quick_tests.rs", "scenario_id": "HLT-005" },
+    { "pattern": "src-tauri/src/secrets/quiet.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/codex_auth/passive_tests.rs", "scenario_id": "UI-015" },
+    { "pattern": "src-tauri/src/codex_auth/passive_tests.rs", "scenario_id": "RTE-005" }
   ]
 }

@@ -386,6 +386,8 @@ fn auth_expired_error() -> AppError {
 }
 
 async fn refresh_or_classify(tokens: CodexTokens) -> Result<CodexTokens> {
+    #[cfg(all(test, target_os = "macos"))]
+    crate::secrets::quiet_fixture::assert_no_real_io();
     match refresh(tokens).await {
         Ok(tokens) => Ok(tokens),
         Err(error) if is_terminal_refresh_error(&error) => {
@@ -424,8 +426,37 @@ pub fn logout() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "macos"))]
+mod passive_tests;
+
+fn probe_tokens() -> Result<Option<CodexTokens>> {
+    #[cfg(not(target_os = "macos"))]
+    { load_tokens() }
+    #[cfg(target_os = "macos")]
+    {
+        save_retry::check_pending_passive()?;
+        let tokens: Option<CodexTokens> = crate::secrets::passive_key(SECRET_REF).map_err(|_| probe_unknown())?
+            .map(|json| serde_json::from_str(&json).map_err(|_| probe_unknown()))
+            .transpose()?;
+        if tokens.as_ref().is_some_and(|tokens| {
+            tokens.access_token.trim().is_empty() || jwt_exp(&tokens.access_token).map_or_else(
+                || now_secs().saturating_sub(tokens.last_refresh) >= 25 * 60,
+                |exp| now_secs() + REFRESH_SKEW_SECS >= exp,
+            )
+        }) {
+            return Err(probe_unknown());
+        }
+        Ok(tokens)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn probe_unknown() -> AppError {
+    AppError::Other("CHATGPT_PROBE_UNKNOWN".into())
+}
+
 pub fn current_account() -> Result<Option<CodexAccount>> {
-    Ok(load_tokens()?.as_ref().map(CodexAccount::from))
+    Ok(probe_tokens()?.as_ref().map(CodexAccount::from))
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -539,7 +570,7 @@ pub(crate) async fn observe_chatgpt_auth_on_startup(
 ) -> Result<AuthCapabilityObservationResult> {
     use crate::agent::auth_recovery::{AuthCapabilityProbe, AuthObservationSource};
 
-    match load_tokens() {
+    match probe_tokens() {
         Ok(Some(tokens)) => {
             let identity_material = if !tokens.access_token.trim().is_empty() {
                 tokens.access_token.as_bytes()
@@ -620,9 +651,27 @@ pub fn mark_auth_expired() {
     expire_stored_auth();
 }
 
+pub(crate) async fn probe_access_token() -> Result<(String, Option<String>)> {
+    let (token, account, _) = passive_access_token_snapshot().await?;
+    Ok((token, account))
+}
+
+// Explicit refresh_models must retain the normal refresh and rotation flow.
 async fn valid_access_token_snapshot() -> Result<(String, Option<String>, u64)> {
     let _auth_guard = AUTH_MUTATION_LOCK.lock().await;
     let tokens = valid_tokens_locked().await?;
+    Ok((tokens.access_token, tokens.account_id, AUTH_REVISION.load(Ordering::SeqCst)))
+}
+
+async fn passive_access_token_snapshot() -> Result<(String, Option<String>, u64)> {
+    let _auth_guard = AUTH_MUTATION_LOCK.lock().await;
+    #[cfg(not(target_os = "macos"))]
+    let tokens = valid_tokens_locked().await?;
+    #[cfg(target_os = "macos")]
+    let tokens = {
+        // Passive callers must never rotate, delete or write back a grant.
+        probe_tokens()?.ok_or_else(probe_unknown)?
+    };
     Ok((
         tokens.access_token,
         tokens.account_id,
@@ -734,6 +783,8 @@ async fn fetch_codex_models(
     access_token: &str,
     account_id: Option<&str>,
 ) -> Result<Vec<CustomModel>> {
+    #[cfg(all(test, target_os = "macos"))]
+    crate::secrets::quiet_fixture::assert_no_real_io();
     let response = build_codex_models_request(client, CHATGPT_BASE_URL, access_token, account_id)
         .send()
         .await?;
@@ -1290,7 +1341,7 @@ pub async fn codex_account() -> Result<Option<CodexAccount>> {
 #[tauri::command]
 pub async fn codex_models() -> Result<Vec<CustomModel>> {
     let _flight = catalog_refresh::CATALOG_FLIGHT.lock().await;
-    let (access_token, account_id, auth_revision) = valid_access_token_snapshot().await?;
+    let (access_token, account_id, auth_revision) = passive_access_token_snapshot().await?;
     let models = fetch_codex_models(
         &reqwest::Client::new(),
         &access_token,

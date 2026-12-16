@@ -31,8 +31,10 @@ pub(crate) fn signal_model_error(message: &str) {
 pub(crate) fn start_catalog_refresh(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
-            if !matches!(current_account(), Ok(None)) {
-                let _ = refresh_catalog(&app).await;
+            // On macOS the passive snapshot itself checks the grant. Avoid a
+            // second Keychain lookup for the same background catalog refresh.
+            if cfg!(target_os = "macos") || !matches!(current_account(), Ok(None)) {
+                let _ = refresh_catalog_for(&app, RefreshOrigin::Background).await;
             }
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_secs(6 * 3600)) => {},
@@ -67,7 +69,13 @@ fn commit_catalog(
     Ok(diff)
 }
 
+enum RefreshOrigin { Background, Explicit }
+
 pub(crate) async fn refresh_catalog(app: &tauri::AppHandle) -> Result<Value> {
+    refresh_catalog_for(app, RefreshOrigin::Explicit).await
+}
+
+async fn refresh_catalog_for(app: &tauri::AppHandle, origin: RefreshOrigin) -> Result<Value> {
     let _flight = CATALOG_FLIGHT
         .try_lock()
         .map_err(|_| AppError::Other("Catalog refresh in progress".into()))?;
@@ -75,7 +83,10 @@ pub(crate) async fn refresh_catalog(app: &tauri::AppHandle) -> Result<Value> {
         let state = app
             .try_state::<AppState>()
             .ok_or_else(|| AppError::Other("App starting".into()))?;
-        let (token, account, revision) = valid_access_token_snapshot().await?;
+        let (token, account, revision) = match origin {
+            RefreshOrigin::Background => passive_access_token_snapshot().await?,
+            RefreshOrigin::Explicit => valid_access_token_snapshot().await?,
+        };
         let models =
             fetch_codex_models(&reqwest::Client::new(), &token, account.as_deref()).await?;
         let _auth = AUTH_MUTATION_LOCK.lock().await;
