@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { mkdir, access } from "node:fs/promises";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import path from "node:path";
 const root = process.cwd();
 const artifacts = path.join(root,".codefactory-cache/window-screenshots");
@@ -21,8 +21,8 @@ try {
     await new Promise(resolve => setTimeout(resolve,200));
   }
   assert(ready,"Vite readiness timeout");
-  let executablePath = process.env.CODEFACTORY_CHROMIUM_PATH;
-  for (const candidate of [chromium.executablePath(),...(process.platform === "win32" ? [path.join(process.env.ProgramFiles ?? "C:/Program Files", "Google/Chrome/Application/chrome.exe"), path.join(process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)", "Microsoft/Edge/Application/msedge.exe")] : []),"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge","/usr/bin/chromium","/usr/bin/google-chrome"]) {
+  let executablePath = managedShell ?? process.env.CODEFACTORY_CHROMIUM_PATH;
+  if (!managedShell) for (const candidate of [chromium.executablePath(),...(process.platform === "win32" ? [path.join(process.env.ProgramFiles ?? "C:/Program Files", "Google/Chrome/Application/chrome.exe"), path.join(process.env["ProgramFiles(x86)"] ?? "C:/Program Files (x86)", "Microsoft/Edge/Application/msedge.exe")] : []),"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome","/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge","/usr/bin/chromium","/usr/bin/google-chrome"]) {
     if (executablePath) break;
     try {await access(candidate); executablePath=candidate;break;} catch {}
   }

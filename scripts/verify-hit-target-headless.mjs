@@ -12,7 +12,7 @@
 // See docs/specs/ui-typography-and-spacing.md 第六节.
 // SPDX-License-Identifier: Apache-2.0
 
-import { chromium } from 'playwright-core';
+import { chromium } from './managed-headless.mjs';
 import http from 'http';
 
 const VITE_URL = process.env.CODEFACTORY_VITE_URL ?? 'http://localhost:1420';

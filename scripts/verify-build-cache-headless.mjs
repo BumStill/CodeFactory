@@ -18,7 +18,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { build } from "vite";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const artifactDir =
@@ -34,6 +34,7 @@ function assert(condition, message) {
 }
 
 async function firstBrowser() {
+  if (managedShell) return managedShell;
   const candidates =
     process.platform === "darwin"
       ? [

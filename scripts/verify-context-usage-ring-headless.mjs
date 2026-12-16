@@ -8,7 +8,7 @@ import { access, mkdir, rm } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const viteCli = path.join(root, "node_modules", "vite", "bin", "vite.js");
@@ -22,6 +22,7 @@ function assert(condition, message) {
 }
 
 async function firstBrowser() {
+  if (managedShell) return managedShell;
   const candidates = process.platform === "darwin"
     ? [
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
