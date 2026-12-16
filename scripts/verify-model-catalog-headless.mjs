@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
-import { chromium } from "playwright-core";
+import { chromium } from "./managed-headless.mjs";
 import { createServer } from "vite";
 
 const artifacts = ".codefactory-cache/m321-model-catalog";

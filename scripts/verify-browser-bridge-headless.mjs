@@ -3,7 +3,7 @@ import { mkdtemp, readFile, readdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { chromium } from 'playwright-core';
+import { chromium } from './managed-headless.mjs';
 const root = process.cwd();
 const artifacts = await mkdtemp(join(tmpdir(), 'm136-viewport-'));
 const modules = join(root, 'node_modules/.pnpm');

@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { mkdir, writeFile, access } from "node:fs/promises";
 import path from "node:path";
-import { chromium } from "playwright-core";
+import { chromium, managedShell } from "./managed-headless.mjs";
 import { allocateLoopbackPort, waitForAcceptanceDocument } from "./headless-acceptance-support.mjs";
 const root = process.cwd();
 const artifacts = path.join(root, "artifacts/m83/headless");
@@ -17,7 +17,8 @@ let browser;
 try {
   const url = `http://127.0.0.1:${port}/dispatch-bridge-acceptance.html`;
   await waitForAcceptanceDocument(server, url, "Dispatch Bridge Acceptance");
-  let executablePath;
+  let executablePath = managedShell;
+  if (!managedShell)
   for (const candidate of [process.env.CHROME_PATH, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge", "/usr/bin/chromium", "/usr/bin/google-chrome"].filter(Boolean)) {
     try { await access(candidate); executablePath = candidate; break; } catch { /* next installed browser */ }
   }
