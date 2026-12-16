@@ -23,7 +23,8 @@ import { useChatStore, type SessionRuntime } from "../stores/chat";
 import { useSettingsStore } from "../stores/settings";
 import { deliveryReferenceFromMessages } from "./deliveryReference";
 import { DispatchRequestError } from "./dispatchErrors";
-import { sessionTurnState, type SessionTurnState } from "./sessionTurnState";
+import { sessionTurnState, summarizeReply, type SessionTurnState } from "./sessionTurnState";
+import { currentTurnOwnership, rootTurnIdForMessage } from "./turnOwnership";
 import type { DispatchSendMode } from "./desktopDispatch";
 import { tauriQueuedSendPort } from "./queuedSend";
 import type { ModelInfo, PermissionMode, Session } from "./tauri";
@@ -494,6 +495,29 @@ export async function dispatchSetModel(input: {
  * context_tokens 都来自库内事实（消息投影、交付记录、上下文用量），并与 R11 的
  * 界面提示同源。
  */
+// A steer establishes a reply boundary, not necessarily a new execution root.
+// Anchor to the latest input and its first projection, never to a late tail row.
+function dispatchReply(messages: SessionRuntime["messages"]): string | null {
+  let index = messages.length - 1;
+  while (index >= 0 && messages[index].role !== "user") index--;
+  const user = messages[index];
+  if (user?.steerPending || index === messages.length - 1) return null;
+  const tail = messages.slice(index + 1);
+  const explicit = user && rootTurnIdForMessage(user);
+  const roots = tail.map(rootTurnIdForMessage);
+  let root = explicit ?? user?.id;
+  if (user && !explicit && !roots.includes(user.id)) {
+    const previous = currentTurnOwnership(messages.slice(0, index));
+    if (!previous.released && roots[0] === previous.rootTurnId) root = roots[0] ?? user.id;
+  }
+  for (let i = tail.length - 1; i >= 0; i--) {
+    if (tail[i].role !== "assistant" || (root && roots[i] && roots[i] !== root)) continue;
+    const summary = summarizeReply(tail[i].content);
+    if (summary) return summary;
+  }
+  return null;
+}
+
 export async function dispatchStatus(input: { sessionId: string }): Promise<DispatchStatusResult> {
   const session = requireSession(input.sessionId);
   const runtime = runtimeOf(session.id);
@@ -516,7 +540,7 @@ export async function dispatchStatus(input: { sessionId: string }): Promise<Disp
     objective_state: state.objectiveState,
     running: state.running,
     waiting_permission: state.waitingPermission,
-    latest_reply: state.latestReply,
+    latest_reply: dispatchReply(messages),
     pr_number: state.prNumber,
     context_tokens: state.contextTokens,
   };

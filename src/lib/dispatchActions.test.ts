@@ -625,6 +625,30 @@ describe("CF-HDE-R9 · 状态可信且够用", () => {
     expect(status.context_tokens).toBe(12_345);
   });
 
+  it("does not report an earlier answer after steer, but accepts identical text in a new row", async () => {
+    const messages = [userMessage("root", "first"), assistantMessage("old", "root", "same"),
+      userMessage("steer", "next"), assistantMessage("empty", "root", "")];
+    seed({ a: { streaming: true, messages } });
+    expect((await dispatchStatus({ sessionId: "A" })).latest_reply).toBeNull();
+    seed({ a: { streaming: false, messages: [...messages, assistantMessage("new", "root", "same")] } });
+    expect((await dispatchStatus({ sessionId: "A" })).latest_reply).toBe("same");
+  });
+
+  it.each([
+    { name: 'no reply yet', tail: [], expected: null },
+    { name: 'late previous root after empty current bubble', tail: [assistantMessage('open', 'current', ''), assistantMessage('late', 'previous', 'late')], expected: null },
+    { name: 'late previous root after current answer', tail: [assistantMessage('ok', 'current', 'fresh'), assistantMessage('late', 'previous', 'late')], expected: 'fresh' },
+    { name: 'multiple replies and blank tail', tail: [assistantMessage('one', 'current', 'one'), assistantMessage('two', 'current', 'two'), assistantMessage('blank', 'current', '  ')], expected: 'two' },
+    { name: 'late response after a settled root', tail: [assistantMessage('late', 'previous', 'late')], expected: null },
+    { name: 'another steer without a reply', tail: [assistantMessage('one', 'current', 'one'), userMessage('more', 'more')], expected: null },
+  ])('latest_reply: $name', async ({ tail, expected }) => {
+    seed({ a: { streaming: true, messages: [
+      userMessage('previous', 'before'), assistantMessage('old', 'previous', 'old', { turnSettledAt: 3 }),
+      userMessage('current', 'after'), ...tail,
+    ] } });
+    expect((await dispatchStatus({ sessionId: 'A' })).latest_reply).toBe(expected);
+  });
+
   it("已结束的会话如实汇报终态", async () => {
     seed({
       a: {
