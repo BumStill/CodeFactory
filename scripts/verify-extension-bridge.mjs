@@ -25,6 +25,10 @@ import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 
+import { checkHost } from './headless-policy.mjs';
+import { realpathSync, accessSync, constants } from 'node:fs';
+const mac = platform() === 'darwin';
+if (mac) checkHost();
 const PROTOCOL_VERSION = 1;
 const TOKEN = "0123456789abcdef0123456789abcdef";
 const root = process.cwd();
@@ -64,6 +68,8 @@ function managedRelativePath(version) {
   return join(version, "chrome-linux64", "chrome");
 }
 
+const managedMacBinary = mac ? await chromiumBinary() : undefined;
+
 /**
  * Find a Chromium to drive.
  *
@@ -74,7 +80,7 @@ function managedRelativePath(version) {
  * is the same class of problem as the install bug it is here to guard.
  */
 async function chromiumBinary() {
-  if (process.env.CODEFACTORY_CHROME) return process.env.CODEFACTORY_CHROME;
+  if (!mac && process.env.CODEFACTORY_CHROME) return process.env.CODEFACTORY_CHROME;
 
   const home = process.env.HOME || process.env.USERPROFILE || "";
   const roots = [
@@ -87,10 +93,18 @@ async function chromiumBinary() {
     const marker = join(managedRoot, ".codefactory-chromium-version");
     if (!(await exists(marker))) continue;
     const version = (await readFile(marker, "utf8")).trim();
+    if (mac && !/^\d+(?:\.\d+){3}$/.test(version)) continue;
     const binary = join(managedRoot, managedRelativePath(version));
+    if (mac) {
+      if (!(await exists(binary))) continue;
+      if (realpathSync(binary) !== join(realpathSync(managedRoot), managedRelativePath(version))) continue;
+      accessSync(binary, constants.X_OK);
+      return binary;
+    }
     if (await exists(binary)) return binary;
   }
 
+  if (mac) throw new Error('MV3 acceptance requires managed Chrome for Testing on unrestricted CI. No system fallback.');
   // Environment-provided Chromium: what CI and the cloud dev containers have.
   const fallbacks = [
     process.env.PLAYWRIGHT_BROWSERS_PATH && join(process.env.PLAYWRIGHT_BROWSERS_PATH, "chromium"),
@@ -271,7 +285,7 @@ const profile = await mkdtemp(join(tmpdir(), "cf-ext-"));
 // against modified production code and could not have caught a broken pairing
 // path. Now the file *is* the mechanism, and a connection below is proof that a
 // user has nothing to copy.
-const binary = await chromiumBinary();
+const binary = managedMacBinary ?? await chromiumBinary();
 log(`chromium: ${binary}`);
 const extension = join(profile, "ext");
 await cp(join(root, "extension/dist"), extension, { recursive: true });
@@ -287,7 +301,7 @@ const chrome = spawn(
     `--disable-extensions-except=${extension}`,
     "--no-first-run",
     "--no-default-browser-check",
-    "--no-sandbox",
+    ...(mac ? [] : ["--no-sandbox"]),
     // The profile is disposable test state. Never let a local/CI smoke reach
     // the user's login Keychain or show a modal macOS credential prompt.
     "--password-store=basic",
