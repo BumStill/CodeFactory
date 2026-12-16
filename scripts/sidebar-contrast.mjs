@@ -18,8 +18,8 @@ export function inspectSidebarContrast() {
   const luminance = channels => channels.slice(0, 3).map(v => v / 255)
     .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
     .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
-  const measure = (element, label, pseudo) => {
-    if (!element || !element.getClientRects().length || (!pseudo && element !== search && !element.textContent.trim())) throw new Error(`Missing ${label}`);
+  const measure = (element, label, pseudo, graphic) => {
+    if (!element || !element.getClientRects().length || (!graphic && !pseudo && element !== search && !element.textContent.trim())) throw new Error(`Missing ${label}`);
     const layers = [];
     for (let node = element; node; node = node.parentElement) layers.unshift(getComputedStyle(node));
     const backdrop = layers.reduce((base, style) => {
@@ -28,7 +28,7 @@ export function inspectSidebarContrast() {
     }, [0, 0, 0, 0]);
     if (backdrop[3] !== 1) throw new Error(`Transparent background for ${label}`);
     const style = getComputedStyle(element, pseudo);
-    const foreground = rgb(style.color);
+    const foreground = rgb(graphic ? getComputedStyle(graphic)[graphic.matches('circle') ? 'stroke' : 'backgroundColor'] : style.color);
     if (pseudo) foreground[3] *= Number(style.opacity);
     const light = luminance(over(foreground, backdrop));
     const dark = luminance(backdrop);
@@ -39,7 +39,10 @@ export function inspectSidebarContrast() {
   const searchBg = getComputedStyle(search.closest('label')).backgroundColor;
   for (const [index, row] of rows.entries()) {
     samples.push(measure(row.querySelector('[data-session-title]'), `row ${index + 1} title`));
-    samples.push(measure(row.querySelector('[data-session-meta]'), `row ${index + 1} metadata`));
+    const slot = row.querySelector('[data-session-slot]');
+    const graphic = slot.querySelector('circle, :scope > span');
+    if (graphic) samples.push(measure(slot, `row ${index + 1} indicator`, null, graphic));
+    if (row.textContent !== row.querySelector('[data-session-title]').textContent) throw new Error('Unexpected visible row metadata');
   }
   return { searchBg, selectedBg: getComputedStyle(selected).backgroundColor, samples };
 }

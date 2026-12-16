@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The default rail groups individual sessions by action and recency.
+// The default rail preserves recent order across receipt changes.
 // Project navigation remains available through the toolbar toggle.
 //
 // Nobody creates a project here. There is no "new project" action and no
@@ -27,7 +27,6 @@ import {
   FolderOpen,
   MessageSquare,
   Loader2,
-  Pause,
   Pencil,
   Trash2,
   MoreHorizontal,
@@ -36,12 +35,10 @@ import {
   ChevronLeft,
 } from "lucide-react";
 import { useChatStore } from "../stores/chat";
-import { formatRelativeTime } from "../lib/time";
 import { buildSessionRail, folderName, isProjectSession } from "../lib/projects";
 import type { UIMessage } from "../stores/chatEvents";
 import type { Session } from "../lib/tauri";
 
-const SECTION_LABELS = ["需要你", "进行中", "今天", "昨天", "更早"] as const;
 
 function sidebarStatus(session: Session, runtime?: { messages?: UIMessage[]; streaming?: boolean; pendingPermission?: unknown }) {
   const messages = runtime?.messages ?? [];
@@ -56,7 +53,7 @@ function sidebarStatus(session: Session, runtime?: { messages?: UIMessage[]; str
   // Preserve the existing close-out menu independently of the status indicator.
   const parked = !running && activity?.objectiveStatus === "waiting_system" && activity.nextObservationAt == null;
   const text = needsYou ? "等待确认" : running ? "运行中" : state === "interrupted" ? "已中断" : null;
-  return { running, parked, activity, needsYou, inProgress: running, text };
+  return { running, parked, activity, needsYou, text };
 }
 
 function sidebarTitle(session: Session, messages: UIMessage[]) {
@@ -144,12 +141,6 @@ export function SessionSidebar({
 
   const [query, setQuery] = useState("");
   const [projectView, setProjectView] = useState(false);
-  const [calendarDay, setCalendarDay] = useState(() => new Date().setHours(0, 0, 0, 0));
-  useEffect(() => {
-    const refreshDay = () => setCalendarDay(new Date().setHours(0, 0, 0, 0));
-    const timer = window.setInterval(refreshDay, SESSION_ACTIVITY_REFRESH_MS);
-    return () => window.clearInterval(timer);
-  }, []);
   const filteredSessions = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
     const visible = sessions.filter((session) => session.kind !== "anonymous");
@@ -160,18 +151,7 @@ export function SessionSidebar({
         .includes(normalized),
     );
   }, [query, sessions, runtime]);
-  const groups = useMemo(() => {
-    const buckets: Session[][] = SECTION_LABELS.map(() => []);
-    const yesterday = new Date(calendarDay);
-    yesterday.setDate(yesterday.getDate() - 1);
-    for (const session of [...filteredSessions].sort((a, b) => b.updated_at - a.updated_at)) {
-      const status = sidebarStatus(session, runtime?.[session.id]);
-      const index = status.needsYou ? 0 : status.inProgress ? 1
-        : session.updated_at >= calendarDay ? 2 : session.updated_at >= yesterday.getTime() ? 3 : 4;
-      buckets[index].push(session);
-    }
-    return buckets;
-  }, [calendarDay, filteredSessions, runtime, now]);
+  const recent = useMemo(() => [...filteredSessions].sort((a, b) => b.updated_at - a.updated_at), [filteredSessions]);
   const rail = useMemo(() => buildSessionRail(filteredSessions), [filteredSessions]);
   const draftActive = draftSession?.id === currentSessionId;
   const draftProject = draftActive ? draftSession?.cwd ?? null : null;
@@ -285,11 +265,8 @@ export function SessionSidebar({
             </span>
           </p>
         ) : !projectView ? (
-          groups.map((sessions, index) => sessions.length > 0 && (
-            <section key={SECTION_LABELS[index]} aria-label={SECTION_LABELS[index]}>
-              <h2 className="flex h-5 items-center px-2 text-caption font-medium text-[var(--muted)]">{SECTION_LABELS[index]}</h2>
-              <ul>
-                {sessions.map((session) => (
+          <ul>
+                {recent.map((session) => (
                   <SessionRow
                     key={session.id}
                     session={session}
@@ -300,9 +277,7 @@ export function SessionSidebar({
                     onRename={(title) => renameSession(session.id, title)}
                   />
                 ))}
-              </ul>
-            </section>
-          ))
+          </ul>
         ) : (
           <ul className="space-y-0.5">
             {rail.map((entry) =>
@@ -490,37 +465,31 @@ function SessionRow({
     && view.started_at > 0 && view.started_at <= Date.now()
     && (view.until === null || view.until > Date.now())
     && (!ownership.rootTurnId || (root != null && root.createdAt <= view.started_at));
-  const statusIndicator = running ? (
-    <Loader2 size={14} className="shrink-0 animate-spin text-[var(--acc)] motion-reduce:animate-none" aria-label="运行中" />
-  ) : status.needsYou ? (
-    <Pause size={14} fill="currentColor" className="shrink-0 text-[var(--warn)]" aria-label="等待确认" />
-  ) : status.text === "已中断" ? (
-    <span role="img" aria-label="已中断" className="grid size-3 shrink-0 place-items-center">
-      <span aria-hidden="true" className="size-[10px] rounded-[1.5px] bg-[var(--bad)]" />
-    </span>
-  ) : waitingModel ? (
-    <span aria-label="等模型" className="flex w-3 shrink-0 justify-center">
-      <span aria-hidden="true" className="size-1.5 rounded-full bg-[var(--warn)]" />
-    </span>
-  ) : (
-    <span aria-hidden="true" className="flex w-3 shrink-0 justify-center">
-      <span className="size-1.5 rounded-full bg-[var(--ok)]" />
+  const statusText = waitingModel ? "等模型" : status.text;
+  const statusIndicator = (
+    <span data-session-slot role={statusText ? "img" : undefined} aria-label={statusText ?? undefined}
+      className="grid size-4 shrink-0 place-items-center">
+      {running ? (
+        <svg aria-hidden="true" width="11" height="11" viewBox="0 0 11 11" className="animate-spin text-[#164bb5] dark:text-[#79baff] motion-reduce:animate-none" style={{ animationDuration: '0.95s' }}>
+          <circle cx="5.5" cy="5.5" r="4.5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeDasharray="19 10" />
+        </svg>
+      ) : status.needsYou || status.text === "已中断" ? (
+        <span aria-hidden="true" className={`size-1.5 rounded-full ${status.needsYou ? 'bg-[#a34700] dark:bg-[#ffac58]' : 'bg-[#bd1725] dark:bg-[#ff8383]'}`} />
+      ) : null}
     </span>
   );
-  const statusText = waitingModel ? "等模型" : status.text ?? formatRelativeTime(session.updated_at);
 
   return (
     <li>
       <div
         data-session-row={session.id}
-        className={`group relative flex h-10 w-full items-center rounded-[var(--r-s)] px-2 text-left ${
+        className={`group relative flex h-10 w-full items-center rounded-[var(--r-s)] px-2.5 text-left ${
           active ? "bg-[color:var(--sel)]" : "hover:bg-[color:var(--hover)]"
         }`}
       >
         {editing ? (
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              {statusIndicator}
               <input
                 autoFocus
                 aria-label="重命名会话"
@@ -540,12 +509,12 @@ function SessionRow({
             type="button"
             aria-label={`打开会话 ${sessionAccessibleName(title, session.id, session.updated_at)}`}
             aria-current={active ? "page" : undefined}
-            title={[title, !nested && projectName, formatRelativeTime(session.updated_at), "双击标题可重命名"].filter(Boolean).join(" · ")}
+            aria-description={statusText ?? undefined}
+            title={[title, !nested && projectName, "双击标题可重命名"].filter(Boolean).join(" · ")}
             onClick={onClick}
             className="min-w-0 flex-1 cursor-pointer rounded-lg text-left focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent/60"
           >
             <div className="flex items-center gap-1.5">
-              {statusIndicator}
               <span
                 title={`${title} · 双击重命名`}
                 onDoubleClick={(e) => {
@@ -557,21 +526,20 @@ function SessionRow({
               >
                 {title}
               </span>
-              <span data-session-meta className={`max-w-[35%] truncate text-label ${active ? "text-[color:var(--ink)]" : "text-[color:var(--ink2)]"}`}>{statusText}</span>
             </div>
           </button>
         )}
         {!editing && !confirming && (
-          <div className="relative shrink-0" ref={menuRef}>
+          <div className={`relative h-6 shrink-0 ${menuOpen ? 'w-6' : 'w-0 group-hover:w-6 group-focus-within:w-6'}`} ref={menuRef}>
             <button
               type="button"
               title="更多操作"
               aria-label="更多操作"
               onClick={() => setMenuOpen((v) => !v)}
-              className={`flex h-6 w-6 items-center justify-center rounded transition-opacity hover:bg-surface-3 hover:text-gray-200 ${
+              className={`absolute right-0 top-1/2 -translate-y-1/2 flex h-6 w-6 items-center justify-center rounded transition-opacity hover:bg-surface-3 hover:text-gray-200 ${
                 menuOpen
                   ? "text-gray-200 opacity-100"
-                  : "text-gray-600 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
+                  : "pointer-events-none group-hover:pointer-events-auto group-focus-within:pointer-events-auto text-gray-600 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
               }`}
             >
               <MoreHorizontal size={14} />
@@ -635,6 +603,7 @@ function SessionRow({
             </button>
           </span>
         )}
+        {statusIndicator}
       </div>
     </li>
   );

@@ -72,7 +72,7 @@ describe("SessionSidebar", () => {
     mocks.loadSessions.mockResolvedValue(undefined);
   });
 
-  it.each(["light", "dark"])("keeps status metadata above 4.5:1 in %s", theme => {
+  it.each(["light", "dark"])("keeps titles above 4.5:1 in %s", theme => {
     const previous = fakeChatState.sessions;
     const tokens = readFileSync("src/styles/design-tokens.css", "utf8");
     const luminance = (key: string) => {
@@ -91,7 +91,7 @@ describe("SessionSidebar", () => {
         const rows = container.querySelectorAll<HTMLElement>("[data-session-row]");
         expect(rows).toHaveLength(3);
         rows.forEach(row => {
-          const meta = row.querySelector("[data-session-meta]")!;
+          const meta = row.querySelector("[data-session-title]")!;
           const fg = luminance(meta.className.match(/var\(--(\w+)\)/)![1]);
           for (const key of row.dataset.sessionRow === selected ? ["sel"] : ["side", "hover"]) {
             const bg = luminance(key);
@@ -123,7 +123,7 @@ describe("SessionSidebar", () => {
     try {
       const { container } = render(<SessionSidebar currentSessionId="current" onOpenSession={noop} onNewConversation={noop} />);
       await act(async () => { fireEvent.focus(window); });
-      expect(screen.queryAllByText("等模型").map(el => el.closest("[data-session-row]")?.getAttribute("data-session-row"))).toEqual(["current", "no-reset"]);
+      expect(screen.queryAllByLabelText("等模型").map(el => el.closest("[data-session-row]")?.getAttribute("data-session-row"))).toEqual(["current", "no-reset"]);
       expect(container.querySelector(".animate-spin")).toBeNull();
       expect(screen.queryByText("需要你")).toBeNull();
       expect(screen.queryByText("进行中")).toBeNull();
@@ -146,9 +146,9 @@ describe("SessionSidebar", () => {
     try {
       const { container } = render(<SessionSidebar currentSessionId="other" onOpenSession={noop} onNewConversation={noop} />);
       expect(container.querySelectorAll(".animate-spin")).toHaveLength(1);
-      expect(within(screen.getByRole("region", { name: "进行中" })).getByText("live")).toBeVisible();
+      expect(screen.getByLabelText("运行中").closest('[data-session-row]')).toHaveTextContent('live');
       expect(screen.queryByRole("region", { name: "需要你" })).toBeNull();
-      expect(within(screen.getByRole("region", { name: "更早" })).getAllByRole("button", { name: /^打开会话/ })).toHaveLength(4);
+      expect(container.querySelectorAll('[data-session-slot]:empty')).toHaveLength(4);
     } finally { fakeChatState.sessions = previous; fakeChatState.runtime = runtime; }
   });
 
@@ -170,7 +170,7 @@ describe("SessionSidebar", () => {
     } finally { fakeChatState.runtime = previousRuntime; }
   });
 
-  it("groups each session exactly once by action, then local calendar day", () => {
+  it("keeps a single recent list without dates or visible metadata", () => {
     const previousSessions = fakeChatState.sessions;
     const previousRuntime = fakeChatState.runtime;
     const now = new Date();
@@ -185,11 +185,12 @@ describe("SessionSidebar", () => {
     fakeChatState.runtime = { confirm: { pendingPermission: { intentId: "synthetic" } } };
     try {
       render(<SessionSidebar currentSessionId="today" onOpenSession={noop} onNewConversation={noop} />);
-      const groups = screen.getAllByRole("region");
-      expect(groups.map((group) => group.getAttribute("aria-label"))).toEqual(["需要你", "进行中", "今天", "昨天", "更早"]);
-      expect(groups.map((group) => within(group).getAllByRole("button", { name: /^打开会话/ }).length)).toEqual([1, 1, 1, 1, 1]);
-      expect(within(groups[0]).getByText("等待确认")).toBeInTheDocument();
-      expect(within(groups[1]).getByText("运行任务")).toBeInTheDocument();
+      expect(screen.queryAllByRole("region")).toHaveLength(0);
+      const rows = screen.getAllByRole("button", { name: /^打开会话/ }).map(b => b.closest('[data-session-row]')!);
+      expect(rows.map(r => r.textContent)).toEqual(['今日记录','昨日记录','旧记录','运行任务','审批任务']);
+      expect(rows[3].querySelector('[aria-label="运行中"] circle')).toHaveAttribute('r','4.5');
+      expect(rows[4].querySelector('[aria-label="等待确认"]')).toBeTruthy();
+      expect(rows[4].querySelector('.animate-spin')).toBeNull();
     } finally {
       fakeChatState.sessions = previousSessions;
       fakeChatState.runtime = previousRuntime;
@@ -211,15 +212,15 @@ describe("SessionSidebar", () => {
     expect(screen.queryByText("独立任务")).not.toBeInTheDocument();
   });
 
-  it("shows only the update time without current evidence, even with a recorded PR", () => {
+  it("hides update time without current evidence, even with a recorded PR", () => {
     const previousRuntime = fakeChatState.runtime;
     fakeChatState.runtime = { p1a: { messages: [{ id: "receipt", role: "assistant", content: "", createdAt: 1,
       toolCalls: [{ name: "deliver_changes", status: "done", result: "分支: test/sidebar\nPR #1212" }],
     }] } };
     try {
       render(<SessionSidebar currentSessionId="p1a" onOpenSession={noop} onNewConversation={noop} />);
-      expect(within(screen.getByRole("button", { name: /^打开会话 CodeFactory 主线/ })).getByText(new Date(400).toLocaleDateString())).toBeVisible();
-      expect(within(screen.getByRole("button", { name: /^打开会话 改图脚本/ })).getByText(new Date(300).toLocaleDateString())).toBeVisible();
+      expect(screen.queryByText(new Date(400).toLocaleDateString())).toBeNull();
+      expect(screen.getByRole('button', {name:/^打开会话 改图脚本/}).textContent).toBe('改图脚本');
     } finally { fakeChatState.runtime = previousRuntime; }
   });
 
@@ -388,24 +389,25 @@ describe("SessionSidebar", () => {
       expect(row).toHaveAttribute("data-session-row", "q1");
       expect(row).toHaveClass("h-10");
       expect(row.querySelector("[data-session-title]")).toHaveClass("text-reading", "leading-[22px]");
-      expect(row.querySelector("[data-session-meta]")).toHaveClass("text-label", "max-w-[35%]", "truncate");
-      expect(within(button()).getByText("运行中")).toBeVisible();
+      expect(row.querySelector('[data-session-meta]')).toBeNull();
+      expect(button()).toHaveAccessibleDescription('运行中');
       update("waiting_user");
       rerender(view());
       expect(button()).toHaveFocus();
-      expect(within(screen.getByRole("region", { name: "需要你" })).getByText("等待确认")).toBeVisible();
-      expect(button().querySelector(".lucide-pause")).toBeTruthy();
+      expect(button()).toHaveAccessibleDescription('等待确认');
+      expect(row.querySelector('[aria-label="等待确认"] span')).toHaveClass('bg-[#a34700]', 'dark:bg-[#ffac58]');
+      expect(row.querySelector('.animate-spin')).toBeNull();
       expect(onOpen).not.toHaveBeenCalled();
       fireEvent.click(button());
       expect(onOpen).toHaveBeenCalledWith("q1");
       update("interrupted");
       rerender(view());
       expect(button()).toHaveFocus();
-      const interrupted = within(button()).getByRole("img", { name: "已中断" });
-      expect(interrupted).toHaveClass("size-3", "shrink-0");
-      expect(interrupted.firstElementChild).toHaveClass("size-[10px]", "rounded-[1.5px]", "bg-[var(--bad)]");
+      const interrupted = screen.getByRole("img", { name: "已中断" });
+      expect(interrupted).toHaveClass("size-4", "shrink-0");
+      expect(interrupted.firstElementChild).toHaveClass("size-1.5", "rounded-full", "bg-[#bd1725]", "dark:bg-[#ff8383]");
       expect(interrupted).not.toHaveAttribute("tabindex");
-      expect(within(screen.getByRole("region", { name: "更早" })).getByText("已中断")).toBeVisible();
+      expect(button()).toHaveAccessibleDescription('已中断');
       expect(screen.getByRole("button", { name: /^打开会话 CodeFactory 主线/ })).toHaveAttribute("aria-current", "page");
       update("running");
       rerender(view());

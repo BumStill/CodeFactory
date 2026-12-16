@@ -111,16 +111,32 @@ async function main() {
         const rect = item.getBoundingClientRect();
         const rail = item.closest(".scrollbar-auto-hide").getBoundingClientRect();
         const title = item.querySelector("[data-session-title]");
-        const meta = item.querySelector("[data-session-meta]");
+        const slot = item.querySelector('[data-session-slot]');
+        const box = slot.getBoundingClientRect();
+        const icon = slot.firstElementChild;
+        const indicator = item.dataset.sessionRow === 'dense-1' ? icon?.clientWidth === 11 && icon.clientHeight === 11 && getComputedStyle(icon).animationDuration === '0.95s' && icon.querySelector('circle').getAttribute('stroke-width') === '2' : item.dataset.sessionRow === 'dense-0' ? icon?.clientWidth === 6 && icon.clientHeight === 6 : !icon;
         const style = getComputedStyle(title);
-        const typography = style.fontSize === "15px" && style.lineHeight === "22px" && getComputedStyle(meta).fontSize === "12px";
-        return { typography, titleFirst: title.clientWidth > meta.clientWidth, height: rect.height, visible: rect.top >= rail.top && rect.bottom <= rail.bottom, fits: rect.right <= rail.right };
+        const typography = style.fontSize === "15px" && style.lineHeight === "22px" && style.textOverflow === 'ellipsis' && title.getBoundingClientRect().left - rail.left === 16 && box.width === 16 && box.height === 16 && box.top - rect.top === 12 && rail.right - box.right === 16 && indicator;
+        return { typography, titleFirst: title.clientWidth > box.width && item.querySelector('[title="更多操作"]').getBoundingClientRect().right <= box.left && (item.dataset.sessionRow !== 'dense-1' || title.scrollWidth > title.clientWidth), height: rect.height, visible: rect.top >= rail.top && rect.bottom <= rail.bottom, fits: rect.right <= rail.right };
       }));
-      assert(rows.length === 22 && rows.every((row) => row.height === 40 && row.fits && row.typography && row.titleFirst), "expected 40px rows with 15/22px title taking priority over 12px status");
+      assert(rows.length === 22 && rows.every((row) => row.height === 40 && row.fits && row.typography && row.titleFirst), "expected 40px rows with 15/22px title and non-overlapping receipt slot");
       assert(rows.filter((row) => row.visible).length >= 16, "expected at least 16 fully visible rows below the fixed entry at 900px");
-      for (const name of ["需要你", "进行中", "今天", "昨天", "更早"]) await dense.getByRole("region", { name, exact: true }).waitFor();
+      assert(await dense.locator('.scrollbar-auto-hide section, .scrollbar-auto-hide h2').count() === 0, 'unexpected list sections');
       assertSidebarContrast(await dense.evaluate(inspectSidebarContrast), theme);
       await dense.screenshot({ path: path.join(artifactDir, `grouped-sidebar-${theme}-1366x900.png`) });
+      const sample = dense.locator('[data-session-row="dense-0"]');
+      assert(await sample.evaluate(row => {
+        const title = row.querySelector('[data-session-title]');
+        return row.closest('.scrollbar-auto-hide').clientWidth === 262 && title.textContent === '修复订阅派单归属与失败重试' && title.scrollWidth <= title.clientWidth && title.clientWidth === 214;
+      }), '262px rail must use all 214px for the sample title');
+      await sample.hover();
+      const more = sample.getByRole('button', {name:'更多操作'});
+      await more.focus();
+      await dense.mouse.move(600, 50);
+      await more.press('Enter');
+      await sample.getByText('重命名', {exact:true}).waitFor();
+      assert(await sample.evaluate(row => row.querySelector('[title="更多操作"]').getBoundingClientRect().right <= row.querySelector('[data-session-slot]').getBoundingClientRect().left), 'menu covers dot');
+      await more.press('Enter');
       await dense.close();
     }
     const receipt={status:"pass",target:"pnpm:test:sidebar-expansion:headless",artifactDir,syntheticSessions:true,native:false,provider:false,permissionProof:false,chromiumSandbox:true,viewports,themes,checks:{expandedProjectSurvivesSessionSwitch:true,fixedLocalEntry:true,unavailableStaysInPlace:true,titlePriority:true,noHorizontalOverflow:true}};

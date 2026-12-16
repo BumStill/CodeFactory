@@ -273,20 +273,21 @@ async function runAcceptance() {
         return { count: rows.length, height: innerHeight, groups: [...rail.querySelectorAll('section')].map(el => el.getAttribute('aria-label')),
           fits: rows.every(el => {
             const title = el.querySelector('[data-session-title]');
-            const meta = el.querySelector('[data-session-meta]');
-            if (!title || !meta) return false;
+            const slot = el.querySelector('[data-session-slot]')?.getBoundingClientRect();
+            if (!title || !slot || el.textContent !== title.textContent) return false;
             const style = getComputedStyle(title);
             return el.getBoundingClientRect().height === 40 && el.scrollWidth <= el.clientWidth + 1 &&
-              style.fontSize === '15px' && style.lineHeight === '22px' && getComputedStyle(meta).fontSize === '12px' &&
-              title.clientWidth > meta.clientWidth && [title, meta].every(node =>
+              style.fontSize === '15px' && style.lineHeight === '22px' && slot.width === 16 && slot.height === 16 &&
+              slot.top - el.getBoundingClientRect().top === 12 && title.getBoundingClientRect().left - bounds.left === 16 &&
+              bounds.right - slot.right === 16 && style.textOverflow === 'ellipsis' && [title].every(node =>
                 getComputedStyle(node).whiteSpace === 'nowrap' && node.scrollHeight <= node.clientHeight + 1);
           }),
           visible: rows.filter(el => {const box=el.getBoundingClientRect(); return box.top>=bounds.top && box.bottom<=bounds.bottom;}).length,
           bg: getComputedStyle(rail.parentElement).backgroundColor };
       `, [theme]);
-      assert(metrics && metrics.count === 22 && metrics.fits, "UI-R8: expected 22 single-line 40px rows with 15/22px titles taking priority over 12px status");
+      assert(metrics && metrics.count === 22 && metrics.fits, "UI-R8: expected 22 single-line 40px rows with 15/22px titles and centered 16px receipt slots");
       assert(metrics.height >= 900 && metrics.visible >= 16, `UI-R8: sidebar density ${JSON.stringify(metrics)}`);
-      assert.deepEqual(metrics.groups, ["需要你", "进行中", "今天", "昨天", "更早"]);
+      assert.deepEqual(metrics.groups, []);
       assert.equal(metrics.bg, theme === "light" ? "rgb(243, 243, 241)" : "rgb(20, 20, 22)");
       const measured = await execute(session, `return (${inspectSidebarContrast})()`);
       sidebarContrast.push({ theme, minimum: assertSidebarContrast(measured, theme) });
