@@ -137,8 +137,29 @@ function Acceptance() {
   );
 }
 
+function showComposerRingFixture() {
+  const session: Session = {
+    ...sidebarSessions[0], id: "cf031", title: "上下文用量验收", permission_mode: "trusted", is_running: false, sidebar_receipt: null,
+  };
+  useChatStore.setState({
+    activeSession: session, sessions: [session], activeModel: session.model_id,
+    loadSessions: async () => [session], loadModels: async () => {},
+    runtime: { [session.id]: {
+      ...freshRuntime(), contextUsage: { used: 42000, limit: 100000, maxLimit: 100000 },
+    } },
+  });
+  createRoot(document.getElementById("root")!).render(
+    <WorkspacePage sessionId={session.id} onNewConversation={() => {}} onOpenSettings={() => {}} onOpenSession={() => {}} />,
+  );
+}
+
 const params = new URLSearchParams(location.search);
-if (params.has("ui5")) {
+if (params.has("cf031")) {
+  const dark = params.get("theme") === "dark";
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  document.documentElement.classList.toggle("dark", dark);
+  showComposerRingFixture();
+} else if (params.has("ui5")) {
   document.documentElement.dataset.theme = params.get("theme") === "dark" ? "dark" : "light";
   showUpdateNoticeFixture();
 } else {

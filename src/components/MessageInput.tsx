@@ -129,6 +129,16 @@ export function readComposerText(
 export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
   const [value, setValue] = useState("");
   const stopDescriptionId = useId();
+  const shortcutId = useId();
+  const windows = /^Win/i.test(navigator.platform);
+  const enterAction = !guidanceActive ? "发送"
+    : !steeringActive ? "当前步骤结束后读取"
+    : hasPendingSteer ? "继续引导当前执行 · 上一条等当前步骤结束后读取"
+    : "引导当前执行";
+  const queueHint = windows
+    ? (guidanceActive || streaming ? " · Ctrl+Enter 这轮结束后再发" : "")
+    : (guidanceActive && steeringActive && !hasPendingSteer ? " · ⌘Enter 等这轮结束再发" : "");
+  const shortcut = `Enter ${enterAction}${queueHint} · Shift+Enter 换行`;
   const ref = useRef<HTMLTextAreaElement>(null);
   const [attachments, setAttachments] = useState<AttachmentChip[]>([]);
   const [pendingUploads, setPendingUploads] = useState(0);
@@ -706,15 +716,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
           className="composer-text min-h-8 max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-1 text-reading leading-6 outline-none disabled:opacity-40"
         />
         </div>
-        <ComposerControlBar
-          shortcutHint={guidanceActive && steeringActive && hasPendingSteer
-            ? "Enter 继续引导当前执行 · 上一条等当前步骤结束后读取 · Shift+Enter 换行"
-            : guidanceActive && steeringActive
-            ? "Enter 引导当前执行 · ⌘Enter 等这轮结束再发 · Shift+Enter 换行"
-            : guidanceActive
-            ? "Enter 当前步骤结束后读取 · Shift+Enter 换行"
-            : "Enter 发送 · Shift+Enter 换行"}
-        >
+        <ComposerControlBar shortcutHint={windows ? undefined : shortcut}>
         <button
           type="button"
           onClick={() => void onPickFiles()}
@@ -726,18 +728,17 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
           <Paperclip size={16} />
         </button>
         {toolbar}
-        <div className="ml-auto flex shrink-0 items-center gap-1">
-        {/* Two buttons during streaming: queue-send (default, primary)
-            and cancel-stream (secondary, square icon). Outside streaming
-            it's just the regular send. */}
+        {/* Keep the buttons anchored at the bottom right when help wraps. */}
+        <div className={windows ? "ml-auto flex max-w-full flex-1 items-end justify-end gap-1" : "ml-auto flex shrink-0 items-center gap-1"}>
         {streaming && submitReady && (
           <button
             type="button"
             onClick={() => void submit({ forceQueue: true })}
             disabled={!submitReady}
             aria-label="排到当前执行之后"
-            className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center lg:h-[36px] lg:w-[36px]"
-            title="排到当前执行之后"
+            className={`${windows ? "peer" : ""} composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center lg:h-[36px] lg:w-[36px]`}
+            title={windows ? undefined : "排到当前执行之后"}
+            aria-describedby={windows ? shortcutId : undefined}
           >
             <Send size={16} />
           </button>
@@ -747,9 +748,9 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
           onClick={streaming ? onCancel : () => void submit()}
           disabled={!streaming && !submitReady}
           aria-label={streaming ? "停止后续生成" : guidanceActive && steeringActive ? "引导当前执行" : guidanceActive ? "当前步骤结束后读取" : "发送"}
-          className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
-          title={streaming ? "停止后续生成不会撤销已经完成的修改、提交或推送" : "Enter 发送 · Shift+Enter 换行"}
-          aria-describedby={streaming ? stopDescriptionId : undefined}
+          className={`${windows && !streaming ? "peer" : ""} composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]`}
+          title={streaming ? "停止后续生成不会撤销已经完成的修改、提交或推送" : windows ? undefined : "Enter 发送 · Shift+Enter 换行"}
+          aria-describedby={streaming ? stopDescriptionId : windows ? shortcutId : undefined}
         >
           {streaming ? (
             <Square size={16} />
@@ -759,6 +760,13 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
             <Send size={16} />
           )}
         </button>
+        {windows && <span
+          id={shortcutId}
+          data-testid="composer-shortcut-hint"
+          className="pointer-events-none order-first hidden min-w-0 select-none self-center text-right text-caption text-[var(--muted)] [overflow-wrap:anywhere] peer-hover:block peer-focus-visible:block"
+        >
+          {shortcut}
+        </span>}
         {streaming && (
           <span id={stopDescriptionId} className="sr-only">停止后续生成不会撤销已经完成的修改、提交或推送</span>
         )}

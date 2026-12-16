@@ -26,9 +26,11 @@ const artifactDir = process.env.CODEFACTORY_ENTER_STEER_ARTIFACT_DIR
   ?? path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), "codefactory-enter-steer-headless");
 const bundleDir = path.join(artifactDir, "site");
 
-const HINT_LIVE = "Enter 引导当前执行 · ⌘Enter 等这轮结束再发 · Shift+Enter 换行";
-const HINT_PENDING = "Enter 继续引导当前执行 · 上一条等当前步骤结束后读取 · Shift+Enter 换行";
-const HINT_STALLED = "Enter 当前步骤结束后读取 · Shift+Enter 换行";
+const windows = process.platform === "win32";
+const suffix = `${windows ? " · Ctrl+Enter 这轮结束后再发" : ""} · Shift+Enter 换行`;
+const HINT_LIVE = `Enter 引导当前执行${windows ? "" : " · ⌘Enter 等这轮结束再发"}${suffix}`;
+const HINT_PENDING = `Enter 继续引导当前执行 · 上一条等当前步骤结束后读取${suffix}`;
+const HINT_STALLED = `Enter 当前步骤结束后读取${suffix}`;
 
 function assert(condition, message) {
   if (!condition) throw new Error(message);
