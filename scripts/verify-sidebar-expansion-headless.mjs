@@ -18,6 +18,89 @@ const port = Number(process.env.CODEFACTORY_SIDEBAR_EXPANSION_PORT ?? 1453);
 const baseUrl = `http://127.0.0.1:${port}/sidebar-expansion-acceptance.html`;
 const artifactDir = process.env.CODEFACTORY_SIDEBAR_EXPANSION_ARTIFACT_DIR ?? path.join(process.env.RUNNER_TEMP ?? os.tmpdir(), "codefactory-sidebar-expansion-headless");
 function assert(condition, message) { if (!condition) throw new Error(message); }
+async function verifyPmJourney(browser, viewport, theme, journey) {
+  const page = await browser.newPage({viewport, colorScheme: theme});
+  const label = `pm-${journey}-${theme}-${viewport.width}x${viewport.height}`;
+  const main = page.getByRole('main', {name:'PM journey'});
+  const button = name => page.getByRole('button', {name, exact:true});
+  const dialog = page.getByRole('dialog');
+  const field = page.getByLabel('数字人的名字', {exact:true});
+  const legacy = journey === 'legacy';
+  const save = journey === 'save';
+  const original = legacy ? '旧伙伴' : '项目数字人';
+  const entry = button(save ? '海蓝' : original);
+  const fits = async locator => {
+    await locator.waitFor({state:'visible'});
+    assert(await locator.evaluate((el, expected) => {
+      const root = document.documentElement;
+      const box = el.getBoundingClientRect();
+      return root.dataset.theme === expected && root.scrollWidth <= innerWidth && el.scrollWidth <= el.clientWidth &&
+        box.left >= 0 && box.right <= innerWidth && box.width > 0 && box.height > 0;
+    }, theme), `${label}: theme or overflow`);
+  };
+  const selected = async () => {
+    await main.locator('button[aria-current=true]').waitFor();
+    await fits(main);
+    await entry.click({trial:true});
+    assert(await entry.getAttribute('aria-current') === 'true' && await entry.evaluate(el => {
+      const frame = el.parentElement;
+      const style = getComputedStyle(frame);
+      return frame.getBoundingClientRect().height === 40 && style.borderRadius === '10px' &&
+        style.borderTopWidth === '1px' && getComputedStyle(el).fontSize === '15px' &&
+        el.querySelector('svg').getBoundingClientRect().width === 22 &&
+        style.backgroundColor === (document.documentElement.dataset.theme === 'dark' ? 'rgb(32, 54, 83)' : 'rgb(226, 237, 255)');
+    }), `${label}: selected entry`);
+    const id = await main.getAttribute('data-session');
+    assert(id && id !== 'p1a' && (!legacy || id === 'legacy-router'), `${label}: wrong identity`);
+    return id;
+  };
+  try {
+    await gotoScenario(page, `${baseUrl}?pmJourney=${journey}`, {landmark:main,label});
+    await fits(main);
+    await button(original).click();
+    if (!legacy) {
+      await fits(dialog);
+      assert(await field.inputValue() === '小贝' && await dialog.getByText('认识你的项目数字人').isVisible(), `${label}: first setup`);
+      assert(await dialog.locator('button[aria-pressed] > svg[viewBox="0 0 48 48"]').evaluateAll(images =>
+        images.length === 4 && images.every(image => {
+          const box = image.getBoundingClientRect();
+          return box.width === 34 && box.height === 34;
+        })), `${label}: picker illustration dimensions`);
+      await button('选用珍珠').click();
+      await field.fill('海蓝');
+      await page.getByLabel('怎么称呼你', {exact:true}).fill('老师');
+      await page.screenshot({path:path.join(artifactDir,`${label}-setup.png`)});
+      await button(save ? '保存并开始对话' : '稍后设置').click();
+    }
+    const id = await selected();
+    await page.screenshot({path:path.join(artifactDir,`${label}-selected.png`)});
+    const gear = button('编辑数字人');
+    await entry.focus();
+    await page.keyboard.press('Tab');
+    assert(await gear.evaluate(el => document.activeElement === el && getComputedStyle(el).opacity === '1'), `${label}: keyboard gear`);
+    const gearBox = await gear.locator('svg').boundingBox();
+    assert(gearBox?.width === 16 && gearBox.height === 16, `${label}: gear dimensions`);
+    await gear.click({trial:true});
+    await page.keyboard.press('Enter');
+    await fits(dialog);
+    assert(await field.inputValue() === (save ? '海蓝' : original), `${label}: saved name or discarded draft`);
+    if (save) assert(await button('选用珍珠').getAttribute('aria-pressed') === 'true' && await page.getByLabel('怎么称呼你',{exact:true}).inputValue() === '老师', `${label}: profile`);
+    await field.fill('未保存');
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({state:'hidden'});
+    assert(await gear.evaluate(el => document.activeElement === el), `${label}: cancel focus`);
+    await button('普通会话').click();
+    assert(await main.getAttribute('data-session') === 'p1a' && !await entry.getAttribute('aria-current'), `${label}: deselect`);
+    await page.reload();
+    await fits(main);
+    await entry.click();
+    assert(await selected() === id && !await dialog.isVisible(), `${label}: reload identity`);
+    const calls = await page.evaluate(() => ['pm_status','pm_ensure'].map(cmd => Number(sessionStorage.getItem(`acceptance.${cmd}`))));
+    assert(calls[0] === 2 && calls[1] === (legacy ? 0 : 1), `${label}: unexpected IPC ${calls}`);
+    return {label, statusCalls:calls[0], ensureCalls:calls[1]};
+  } finally { await page.close(); }
+}
+
 async function firstBrowser() {
   if (managedShell) return managedShell;
   const candidates = process.platform === "darwin"
@@ -146,6 +229,13 @@ async function main() {
       await dense.close();
     }
     const receipt={status:"pass",target:"pnpm:test:sidebar-expansion:headless",artifactDir,syntheticSessions:true,native:false,provider:false,permissionProof:false,chromiumSandbox:true,viewports,themes,checks:{expandedProjectSurvivesSessionSwitch:true,fixedLocalEntry:true,unavailableStaysInPlace:true,titlePriority:true,noHorizontalOverflow:true}};
+    const pmJourneys = [];
+    for (const viewport of viewports) for (const theme of themes) {
+      for (const journey of ['save','skip','legacy']) {
+        pmJourneys.push(await verifyPmJourney(browser, viewport, theme, journey));
+      }
+    }
+    await writeFile(path.join(artifactDir,'pm-journeys.json'), JSON.stringify({syntheticIPC:true, native:false, pmJourneys}, null, 2));
     await writeFile(path.join(artifactDir,"receipt.json"),JSON.stringify(receipt,null,2));
     console.log(JSON.stringify(receipt,null,2));
   } finally {

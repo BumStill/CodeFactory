@@ -81,4 +81,48 @@ function SidebarExpansionAcceptance() {
   );
 }
 
-createRoot(document.getElementById("root")!).render(<SidebarExpansionAcceptance />);
+const pmJourney = new URLSearchParams(location.search).get('pmJourney');
+
+// Isolated browser-only boundary: reload preserves the synthetic Router, not selection.
+function installPmJourney(legacy: boolean) {
+  document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  const project = sessions[0];
+  const key = 'acceptance.pm';
+  const stored = sessionStorage.getItem(key);
+  let id = stored ?? (legacy ? 'legacy-router' : '');
+  const router = () => mk({ id, kind: 'project_pm', title: legacy ? '旧伙伴' : '项目数字人' });
+  useChatStore.setState({activeSession: project, sessions: id ? [project, router()] : [project]});
+  Object.defineProperty(window, '__TAURI_INTERNALS__', {value: {
+    async invoke(command: string, args?: Record<string, unknown>) {
+      const count = `acceptance.${command}`;
+      sessionStorage.setItem(count, String(Number(sessionStorage.getItem(count)) + 1));
+      if (command === 'pm_status') {
+        if (!id) throw 'Router has not been initialized';
+        return {pm: {sessionId: id, runtimeAvailable: true}};
+      }
+      if (command !== 'pm_ensure' || id || args?.project !== project.cwd || args.model !== project.model_id) {
+        throw new Error('Unexpected synthetic IPC');
+      }
+      id = crypto.randomUUID();
+      sessionStorage.setItem(key, id);
+      useChatStore.setState({sessions: [project, router()]});
+      return {sessionId: id, runtimeAvailable: true};
+    },
+  }});
+}
+
+function PmJourney() {
+  const active = useChatStore(s => s.activeSession)!;
+  const select = (id: string) => {
+    const target = useChatStore.getState().sessions.find(s => s.id === id);
+    if (!target) throw new Error('Unknown session');
+    useChatStore.setState({activeSession: target});
+  };
+  return <main aria-label="PM journey" data-session={active.id} className="w-[272px] max-w-full bg-[color:var(--side)]">
+    <ProjectPmEntry sessionId={active.id} onOpen={select}/>
+    <button onClick={() => select(sessions[0].id)}>普通会话</button>
+  </main>;
+}
+
+if (pmJourney) installPmJourney(pmJourney === 'legacy');
+createRoot(document.getElementById("root")!).render(pmJourney ? <PmJourney/> : <SidebarExpansionAcceptance />);
