@@ -5783,12 +5783,16 @@ mod tests {
                         "waiting" => "UPDATE thin_session_state SET state='waiting_user',question='permission'",
                         "pending_tool" => "UPDATE tool_calls SET status='pending'",
                         "background" => "CREATE TABLE IF NOT EXISTS background_tasks(session_id TEXT,status TEXT,wake_state TEXT); INSERT INTO background_tasks(session_id,status,wake_state) SELECT id,'running','none' FROM sessions",
-                        "wake" => "INSERT INTO wakeup_schedules(id,session_id,root_turn_id,prompt,source,next_at,status,created_at) SELECT 'wake',id,'r','continue','system',9999999999999,'pending',1 FROM sessions",
                         "takeover" | "native_live_lease" => "UPDATE objectives SET lease_owner='other',lease_expires_at=9999999999999",
                         "other_failure" => "UPDATE thin_session_state SET failure_signature='unrelated'",
                         _ => "SELECT 1",
-                };
+                    };
                     sqlx::raw_sql(setup).execute(&pool).await.unwrap();
+                    if guard == "wake" {
+                        crate::agent::usage_windows::model_wait::record(
+                            &pool, &id, "fixture model unavailable", Some(now + 60_000),
+                        ).await.unwrap();
+                    }
                     let registered = matches!(guard, "foreground_mixed" | "foreground_alive" | "product_exit");
                     if registered {
                         crate::register_session_executor(&id, &control);

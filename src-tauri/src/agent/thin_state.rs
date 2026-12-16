@@ -781,7 +781,6 @@ pub(crate) async fn finish_unowned_timeout(db: &SqlitePool, run: &str) -> sqlx::
            AND NOT EXISTS (SELECT 1 FROM session_liveness_leases WHERE session_id=s.id AND status='active' AND deadline_at>?2)
            AND NOT EXISTS (SELECT 1 FROM permission_intents WHERE session_id=s.id AND status='pending')
            AND NOT EXISTS (SELECT 1 FROM queued_dispatch_messages WHERE session_id=s.id AND status IN ('queued','delivering'))
-           AND NOT EXISTS (SELECT 1 FROM wakeup_schedules WHERE session_id=s.id AND status IN ('pending','claimed','running'))
            AND NOT EXISTS (SELECT 1 FROM model_availability_waits WHERE session_id=s.id)
            AND NOT EXISTS (SELECT 1 FROM provider_route_episodes WHERE session_id=s.id AND root_turn_id=t.root_turn_id)
            AND NOT EXISTS (SELECT 1 FROM objective_remediations WHERE objective_id=o.id AND status IN ('pending','claimed'))
