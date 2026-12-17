@@ -503,7 +503,7 @@ async fn settle_model_output_failure(
         Some("MODEL_OUTPUT_PROVIDER_ERROR") => "模型服务在回复过程中返回错误",
         _ => "模型没有返回完整答复",
     };
-    let notice = format!("{cause}。已保留当前进度，未重复执行工具。");
+    let notice = format!("{cause}。已完成的工具结果和当前进度已保留，本次未重放工具操作。");
     model_notice(persistence, events, &notice, tokens).await?;
     publish_turn_activity(persistence, events, root_turn_id, "finalizing", "failed_internal",
         "model_output_incomplete", "模型答复未完成", None, Some("model_output_incomplete")).await?;

@@ -31,7 +31,7 @@ const msg = (over: Partial<UIMessage> = {}): UIMessage => ({
 
 describe("MessageList completion-review isolation", () => {
   it("keeps the model error and reported usage after a successful browser read", () => {
-    const detail = "模型返回了空答复。已保留当前进度，未重复执行工具。";
+    const detail = "模型返回了空答复。已完成的工具结果和当前进度已保留，本次未重放工具操作。";
     let state: ChatEventState = {
       messages: [msg({ id: "a", rootTurnId: "root", content: "" })],
       streaming: true, inputTokenTotal: 0, outputTokenTotal: 0,
