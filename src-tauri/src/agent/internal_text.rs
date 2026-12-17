@@ -95,6 +95,7 @@ pub(crate) async fn generate_bounded_text(
             // through a thinking route return an empty answer.
             thinking_disabled: true,
             interactive_save: false,
+            single_http_attempt: false,
             retry_response_body: crate::http_util::RetryResponseBody::Redact,
             provider_attempt: None,
             // U33: metadata sidecars never fall back on an endpoint, so the
@@ -105,7 +106,7 @@ pub(crate) async fn generate_bounded_text(
         let options = RoundOptions {
             require_tool: false,
             reasoning_effort: "low".into(),
-            tool_outcomes_so_far: 0,
+            ..RoundOptions::default()
         };
         transport
             .complete(&messages, &[], &options)

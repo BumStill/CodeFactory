@@ -581,6 +581,17 @@ pub async fn settle_outcome(
     stop_label: &str,
     external_what: Option<String>,
 ) -> sqlx::Result<ThinState> {
+    // The model transport has settled this request. Leave the original typed
+    // failure and its notice intact instead of scheduling the whole turn again.
+    if !finished && stop_label == "FailedInternal" {
+        let exhausted: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=? AND session_id=?
+               AND status='failed_internal' AND terminal_reason='model_output_incomplete')",
+        ).bind(root_turn_id).bind(session_id).fetch_one(db).await?;
+        if exhausted {
+            return end_with_reason(db, session_id, "模型答复未完成，已保留当前进度").await;
+        }
+    }
     // M179: permission transport/identity reconciliation is system-owned,
     // not a real technical failure. Use the persisted typed turn fact, never
     // model prose or the broad PlatformIncident label alone.
@@ -972,6 +983,16 @@ mod settle_tests {
              INSERT INTO objectives (id,status) VALUES ('o-1','active');",
         ).execute(&db).await.unwrap();
         db
+    }
+
+    #[tokio::test]
+    async fn resume_after_tool_exhaustion_does_not_start_a_new_turn() {
+        let db = db().await;
+        sqlx::query("UPDATE chat_turn_state SET status='failed_internal',terminal_reason='model_output_incomplete' WHERE root_turn_id='root-1'").execute(&db).await.unwrap();
+        let state = settle_outcome(&db, "s-1", "root-1", false, false, "", "FailedInternal", None).await.unwrap();
+        assert_eq!(state.state, SessionState::Ended);
+        let reason: String = sqlx::query_scalar("SELECT terminal_reason FROM chat_turn_state WHERE root_turn_id='root-1'").fetch_one(&db).await.unwrap();
+        assert_eq!(reason, "model_output_incomplete");
     }
 
     #[tokio::test]

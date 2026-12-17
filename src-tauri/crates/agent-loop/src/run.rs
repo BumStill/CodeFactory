@@ -500,6 +500,10 @@ async fn settle_model_output_failure(
     let cause = match failure.split(':').next() {
         Some("MODEL_OUTPUT_EMPTY") => "模型返回了空答复",
         Some("MODEL_OUTPUT_TRUNCATED") => "模型答复被截断",
+        Some("MODEL_OUTPUT_REJECTED") if failure.ends_with(": authentication") => "模型服务拒绝了当前凭据或访问权限",
+        Some("MODEL_OUTPUT_REJECTED") => "模型服务拒绝了当前请求",
+        Some("MODEL_OUTPUT_REPLAY") => "模型再次请求已完成的工具，自动续接未能取得新结果",
+        Some("MODEL_OUTPUT_STREAM") => "模型连接中断，自动续接未能取得完整答复",
         Some("MODEL_OUTPUT_PROVIDER_ERROR") => "模型服务在回复过程中返回错误",
         _ => "模型没有返回完整答复",
     };
@@ -1064,6 +1068,7 @@ pub async fn run_agent_loop(
     );
     let mut thin_final_evidence = None;
     let mut completion_sequence = 0_u64;
+    let mut completed_tools = crate::transport::CompletedTools::default();
     let mut last_completion_nudge_sequence = None;
     let mut successful_local_verifications = BTreeSet::new();
     let mut progress_tracker = codefactory_agent_core::ProgressTracker::new(progress_window as u32);
@@ -1285,6 +1290,7 @@ pub async fn run_agent_loop(
             let round_options = crate::transport::RoundOptions {
                 require_tool: required_tool_response,
                 tool_outcomes_so_far: completion_sequence as usize,
+                completed_tools: completed_tools.clone(),
                 reasoning_effort: context_policy.round_reasoning_effort().await,
             };
             let call_result = transport
@@ -1539,6 +1545,7 @@ pub async fn run_agent_loop(
                     output_tokens: 0,
                 });
                 emitted_terminal = true;
+                terminal_stop_reason = Some(StopReason::Cancelled);
                 break;
             }
 
@@ -2856,6 +2863,9 @@ pub async fn run_agent_loop(
                     ));
                 }
 
+                if output.status == crate::tool::ToolExecutionStatus::Done && !output.is_error {
+                    completed_tools.remember(tc, &args);
+                }
                 result_messages.push(crate::types::ChatMessage {
                     role: "tool".into(),
                     content: crate::types::MessageContent::Text(output.content),
@@ -3302,6 +3312,7 @@ pub async fn run_agent_loop(
         let checkpoint_options = crate::transport::RoundOptions {
             require_tool: false,
             tool_outcomes_so_far: completion_sequence as usize,
+            completed_tools: completed_tools.clone(),
             reasoning_effort: context_policy.round_reasoning_effort().await,
         };
         let checkpoint_round = model_round_index;
@@ -3646,6 +3657,7 @@ mod tests {
         require_tool: Mutex<Vec<bool>>,
         requests: Mutex<Vec<Vec<ChatMessage>>>,
         advertised_tools: Mutex<Vec<Vec<ToolDefinition>>>,
+        completed: Mutex<Vec<crate::transport::CompletedTools>>,
     }
 
     impl ScriptedTransport {
@@ -3656,6 +3668,7 @@ mod tests {
                 require_tool: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 advertised_tools: Mutex::new(Vec::new()),
+                completed: Mutex::new(Vec::new()),
             }
         }
 
@@ -3687,6 +3700,7 @@ mod tests {
                 require_tool: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 advertised_tools: Mutex::new(Vec::new()),
+                completed: Mutex::new(Vec::new()),
             }
         }
     }
@@ -3699,6 +3713,7 @@ mod tests {
             tools: &[ToolDefinition],
             opts: &RoundOptions,
         ) -> Result<ModelResponse, TransportError> {
+            self.completed.lock().unwrap().push(opts.completed_tools.clone());
             self.calls.lock().expect("calls").push(tools.len());
             self.require_tool
                 .lock()
@@ -3887,6 +3902,9 @@ mod tests {
             ("MODEL_OUTPUT_EMPTY: no usable output", "空"),
             ("MODEL_OUTPUT_TRUNCATED: length", "截断"),
             ("MODEL_OUTPUT_PROVIDER_ERROR: confidential-fixture", "服务"),
+            ("MODEL_OUTPUT_REJECTED: authentication", "权限"),
+            ("MODEL_OUTPUT_REPLAY: retry budget exhausted", "已完成"),
+            ("MODEL_OUTPUT_STREAM: retry budget exhausted", "中断"),
             ("OpenAI-compatible stream ended before [DONE] or finish_reason", "中断"),
             ("HTTP 400 Bad Request: confidential-fixture", "400"),
         ] {
@@ -3946,6 +3964,12 @@ mod tests {
         assert!(outcome.completion_evidence.completed, "{:?}", outcome.completion_evidence);
         assert!(outcome.completion_evidence.blockers.is_empty());
         assert_eq!(transport.requests().len(), 3, "no repeated final answer");
+        let completed = transport.completed.lock().unwrap();
+        let opened = call("fresh-id", "browser_session", serde_json::json!({"url":"https://example.com","action":"open"}));
+        assert!(!completed[0].contains(&opened));
+        assert!(completed[1].contains(&opened) && completed[2].contains(&opened));
+        assert!(!completed[2].contains(&call("tabs", "browser_session", serde_json::json!({"action":"tabs"}))));
+        assert!(!completed[2].contains(&call("other", "browser_session", serde_json::json!({"action":"open","url":"https://example.org"}))));
         assert_eq!(persistence.messages.lock().unwrap().iter().filter(|(role, text, _)|
             role == "assistant" && text.starts_with("Example Domain")).count(), 1);
         assert!(!persistence.notices.lock().unwrap().iter().any(|(kind, _)| kind == "gate_recovery"));

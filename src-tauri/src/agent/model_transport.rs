@@ -169,6 +169,8 @@ pub(super) struct DesktopModelTransport {
     pub(super) thinking_disabled: bool,
     /// Only a live user turn may consume a local login-save reply.
     pub(super) interactive_save: bool,
+    /// The routed transport owns the retry budget for this request.
+    pub(super) single_http_attempt: bool,
     /// Metadata prompts must not be echoed from transient Provider bodies into
     /// logs or retry events. Interactive requests retain their diagnostics.
     pub(super) retry_response_body: crate::http_util::RetryResponseBody,
@@ -233,6 +235,71 @@ const REQUIRED_TOOL_CHOICE_NEEDS_NEW_ATTEMPT: &str =
 enum ProviderFailureAction {
     RetrySafe,
     DurableWaiting,
+}
+
+// CF-DOT-027E. Stream the first answer normally. A recovery attempt is
+// provisional until its prefix and the entire batch of tools are validated.
+struct ResumeEvents {
+    delegate: Arc<dyn EventSink>,
+    visible: Arc<std::sync::Mutex<String>>,
+    recovering: bool,
+}
+
+impl EventSink for ResumeEvents {
+    fn emit(&self, event: StreamEvent) {
+        match &event {
+            StreamEvent::TextDelta { content } => {
+                if self.recovering { return; }
+                self.visible.lock().unwrap().push_str(content);
+            }
+            StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallArgsDelta { .. }
+                | StreamEvent::ToolCallEnd { .. } if self.recovering => return,
+            _ => {}
+        }
+        self.delegate.emit(event);
+    }
+
+    fn usage_recorded(&self, session_id: &str) {
+        self.delegate.usage_recorded(session_id);
+    }
+}
+
+// Gate retries using structured codes only. Never propagate the provider's
+// free-form error payload into the transcript or an automatic retry notice.
+pub(super) fn stream_error(event: &serde_json::Value) -> crate::errors::AppError {
+    let error = event.pointer("/response/error").or_else(|| event.get("error")).unwrap_or(event);
+    let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or("");
+    let message = match code {
+        "invalid_api_key" | "authentication_error" | "permission_error" | "unauthorized"
+            | "access_denied" | "401" | "403" =>
+            "MODEL_OUTPUT_REJECTED: authentication",
+        "model_not_found" | "unsupported_model" | "model_not_supported" | "unknown_model" =>
+            "MODEL_OUTPUT_REJECTED: model_not_found",
+        "invalid_request_error" | "bad_request" | "insufficient_quota"
+            | "content_filter" | "billing_error" | "400" | "402" | "404" =>
+            "MODEL_OUTPUT_REJECTED: request",
+        _ => "MODEL_OUTPUT_PROVIDER_ERROR: 模型服务在回复过程中返回错误",
+    };
+    crate::errors::AppError::Other(message.into())
+}
+
+fn resumable_failure(error: &TransportError) -> Option<&'static str> {
+    let message = error.message();
+    if error.forbids_replay() { return None; }
+    if message.starts_with("MODEL_OUTPUT_EMPTY:") { return Some("MODEL_OUTPUT_EMPTY"); }
+    if message.starts_with("MODEL_OUTPUT_TRUNCATED:") { return Some("MODEL_OUTPUT_TRUNCATED"); }
+    if message.starts_with("MODEL_OUTPUT_PROVIDER_ERROR:") { return Some("MODEL_OUTPUT_PROVIDER_ERROR"); }
+    if message.starts_with("MODEL_OUTPUT_INCOMPLETE: OpenAI Responses stream ended")
+        || message.starts_with("OpenAI-compatible stream ended")
+        || message.starts_with("OpenAI-compatible stream contained")
+        || message.starts_with("Anthropic stream ended without message_stop")
+        || message.starts_with("provider_stream_interrupted_no_side_effect:")
+        || (message.contains("HTTP 429") && matches!(classify_provider_failure(message), ProviderFailureClass::RateLimited))
+        || matches!(classify_provider_failure(message), ProviderFailureClass::TransportUnreachable)
+    {
+        return Some("MODEL_OUTPUT_STREAM");
+    }
+    None
 }
 
 struct TrackingEventSink {
@@ -369,6 +436,7 @@ fn build_chatgpt_responses_body(
 }
 fn parse_openai_responses_sse(
     payload: &str,
+    tool_started: &AtomicBool,
 ) -> Result<(String, Vec<ToolCall>, Option<Usage>, Option<String>)> {
     let mut text = String::new();
     let mut reasoning = String::new();
@@ -384,6 +452,11 @@ fn parse_openai_responses_sse(
         let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
             continue;
         };
+        if event.pointer("/item/type").and_then(|v| v.as_str()) == Some("function_call")
+            || event["type"] == "response.function_call_arguments.delta"
+        {
+            tool_started.store(true, Ordering::SeqCst);
+        }
         match event.get("type").and_then(|v| v.as_str()).unwrap_or("") {
             "response.output_text.delta" => {
                 if let Some(delta) = event.get("delta").and_then(|v| v.as_str()) {
@@ -432,11 +505,7 @@ fn parse_openai_responses_sse(
                 return Ok((text, calls, usage, (!reasoning.is_empty()).then_some(reasoning)));
             }
             "response.incomplete" => return Err(responses_event_incomplete(&event)),
-            "response.failed" => {
-                let message = event.pointer("/response/error/message").and_then(|v| v.as_str())
-                    .unwrap_or("OpenAI Responses failed");
-                return Err(crate::errors::AppError::Other(message.into()));
-            }
+            "response.failed" | "error" => return Err(stream_error(&event)),
             _ => {}
         }
     }
@@ -1196,6 +1265,7 @@ impl RoutedDesktopModelTransport {
             billing,
             thinking_disabled: false,
             interactive_save: !self.anonymous && self.durable_provider_required && self.root_turn_id.is_some(),
+            single_http_attempt: false,
             retry_response_body: crate::http_util::RetryResponseBody::Include,
             provider_attempt,
             round_side_effect_started,
@@ -1213,7 +1283,7 @@ impl DesktopModelTransport {
     }
 
     fn provider_http_attempt_budget(&self) -> usize {
-        if self.provider_attempt.is_some() || super::dispatch_subscription_policy::is_pinned(&self.session_id) {
+        if self.single_http_attempt || self.provider_attempt.is_some() || super::dispatch_subscription_policy::is_pinned(&self.session_id) {
             1
         } else {
             3
@@ -1388,7 +1458,7 @@ impl DesktopModelTransport {
             self.provider_http_attempt_budget(),
         )
         .await?;
-        if response.status().as_u16() == 401 && self.provider_http_attempt_budget() == 1 {
+        if response.status().as_u16() == 401 && (self.provider_attempt.is_some() || super::dispatch_subscription_policy::is_pinned(&self.session_id)) {
             crate::codex_auth::mark_auth_expired();
             return Err(crate::errors::AppError::Other(
                 "AUTH_EXPIRED: ChatGPT 授权已过期；当前 POST 已入账，刷新后由 Auth/Provider 对账续接"
@@ -1520,6 +1590,11 @@ impl DesktopModelTransport {
                     received_reply = true;
                     super::turn_view::progress(&self.session_id, super::turn_view::TurnView::running(format!("模型 {} 正在回复", self.model_id)));
                 }
+                if ev.pointer("/item/type").and_then(|v| v.as_str()) == Some("function_call")
+                    || ev["type"] == "response.function_call_arguments.delta"
+                {
+                    self.round_side_effect_started.store(true, Ordering::SeqCst);
+                }
                 match ev.get("type").and_then(|v| v.as_str()).unwrap_or("") {
                     "response.output_text.delta" => {
                         if let Some(d) = ev.get("delta").and_then(|v| v.as_str()) {
@@ -1606,17 +1681,11 @@ impl DesktopModelTransport {
                             });
                         }
                     }
-                    "response.failed" => {
-                        let msg = ev
-                            .get("response")
-                            .and_then(|r| r.get("error"))
-                            .and_then(|e| e.get("message"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("response.failed")
-                            .to_string();
-                        return Err(crate::errors::AppError::Other(format!(
-                            "ChatGPT 后端返回错误：{msg}"
-                        )));
+                    "response.failed" | "error" => {
+                        if let Some(message) = ev.pointer("/response/error/message").and_then(|v| v.as_str()) {
+                            crate::codex_auth::signal_model_error(message);
+                        }
+                        return Err(stream_error(&ev));
                     }
                     _ => {}
                 }
@@ -1677,7 +1746,7 @@ impl DesktopModelTransport {
         ).await?;
         let response = crate::http_util::check_status(response).await?;
         let payload = response.text().await?;
-        parse_openai_responses_sse(&payload)
+        parse_openai_responses_sse(&payload, &self.round_side_effect_started)
     }
 
 
@@ -1908,12 +1977,12 @@ impl DesktopModelTransport {
                 }
                 // Never copy an upstream error body (potentially a prompt or
                 // credential) into the transcript. A nested "error" is content.
-                if data.contains("\"error\"") && serde_json::from_str::<serde_json::Value>(data)
-                    .ok().is_some_and(|v| !v["error"].is_null())
-                {
-                    return Err(crate::errors::AppError::Other(
-                        "MODEL_OUTPUT_PROVIDER_ERROR: 模型服务在回复过程中返回错误".into(),
-                    ));
+                if data.contains("\"error\"") {
+                    if let Ok(event) = serde_json::from_str::<serde_json::Value>(data) {
+                        if !event["error"].is_null() {
+                            return Err(stream_error(&event));
+                        }
+                    }
                 }
                 let Ok(sc) = serde_json::from_str::<StreamChunk>(data) else {
                     tracing::warn!("dropped malformed SSE data line (len={})", data.len());
@@ -2261,6 +2330,7 @@ impl DesktopModelTransport {
             self.cancel.as_ref(),
             self.events.as_ref(),
             self.provider_attempt.as_ref(),
+            &self.round_side_effect_started,
             self.provider_http_attempt_budget(),
         )
         .await;
@@ -2291,6 +2361,7 @@ impl DesktopModelTransport {
             self.cancel.as_ref(),
             self.events.as_ref(),
             self.provider_attempt.as_ref(),
+            &self.round_side_effect_started,
             self.provider_http_attempt_budget(),
         )
         .await
@@ -2432,6 +2503,8 @@ impl ModelTransport for RoutedDesktopModelTransport {
         // opened by the next turn of this loop.
         let mut downgraded_options: Option<RoundOptions> = None;
         let mut stream_interruption_retries = 0_usize;
+        let mut recovering_route = None;
+        let visible = Arc::new(std::sync::Mutex::new(String::new()));
         let is_thin = super::thin::is_thin(&self.db, &self.session_id).await;
         loop {
             let opts = downgraded_options.as_ref().unwrap_or(opts);
@@ -2487,7 +2560,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                     return Err(TransportError::Fatal("CF-DOT-001: invalid subscription route".into()));
                 }
             }
-            let transport = match self
+            let mut transport = match self
                 .transport_for(
                     &route,
                     output_started.clone(),
@@ -2559,7 +2632,68 @@ impl ModelTransport for RoutedDesktopModelTransport {
             if pinned {
                 self.validate_subscription_dispatch_route(&route)?;
             }
-            match Box::pin(transport.complete(messages, tools, opts)).await {
+            // The outer loop owns the entire retry budget. In particular a
+            // successful tool in messages is data, never a request to run it.
+            let resume = !pinned && is_thin && !self.anonymous && provider_attempt.is_none()
+                && self.mutation_permit.is_none() && !side_effect_before_round
+                && (recovering_route.is_some() || !self.turn_uncommitted_output.load(Ordering::SeqCst));
+            let recovering = recovering_route.is_some();
+            if recovering && (!resume || recovering_route.as_ref() != Some(&(
+                route.endpoint_name.clone(), route.model_id.clone(), route.base_url.clone(),
+            ))) {
+                return Err(TransportError::Fatal("MODEL_OUTPUT_STREAM: route changed".into()));
+            }
+            if resume {
+                transport.single_http_attempt = opts.tool_outcomes_so_far > 0 || recovering;
+                transport.events = Arc::new(ResumeEvents {
+                    delegate: transport.events.clone(), visible: visible.clone(), recovering,
+                });
+            }
+            if recovering && transport.is_cancelled() {
+                return Ok(ModelResponse::default());
+            }
+            let result = Box::pin(transport.complete(messages, tools, opts)).await;
+            if resume && !transport.is_cancelled() {
+                let after_tool = opts.tool_outcomes_so_far > 0;
+                let failure = match &result {
+                    Ok(reply) if recovering && reply.tool_calls.iter().any(|call| opts.completed_tools.contains(call)) =>
+                        Some("MODEL_OUTPUT_REPLAY"),
+                    Ok(reply) if reply.text.trim().is_empty() && reply.tool_calls.is_empty() =>
+                        Some("MODEL_OUTPUT_EMPTY"),
+                    Ok(reply) if recovering => {
+                        let prefix = visible.lock().unwrap();
+                        if let Some(suffix) = reply.text.strip_prefix(prefix.as_str()) {
+                            if !suffix.is_empty() {
+                                self.events.emit(StreamEvent::TextDelta { content: suffix.to_owned() });
+                            }
+                            None
+                        } else {
+                            Some("MODEL_OUTPUT_STREAM")
+                        }
+                    }
+                    Err(error) if !round_side_effect_started.load(Ordering::SeqCst)
+                        && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst)
+                        && (after_tool || (!output_started.load(Ordering::SeqCst)
+                            && (error.message().starts_with("MODEL_OUTPUT_")
+                                || error.message().starts_with("OpenAI-compatible stream")
+                                || error.message().starts_with("Anthropic stream ended")))) =>
+                        resumable_failure(error),
+                    _ => None,
+                };
+                if let Some(code) = failure {
+                    if stream_interruption_retries >= STREAM_INTERRUPTION_RETRY_LIMIT as usize {
+                        self.route_state.record_current_failure(code);
+                        return Err(TransportError::Fatal(format!("{code}: retry budget exhausted")));
+                    }
+                    recovering_route = Some((route.endpoint_name.clone(), route.model_id.clone(), route.base_url.clone()));
+                    self.wait_for_stream_retry(&mut stream_interruption_retries).await;
+                    if transport.is_cancelled() {
+                        return Ok(ModelResponse::default());
+                    }
+                    continue;
+                }
+            }
+            match result {
                 // No durable request ledger exists for this ordinary thin turn.
                 // Do not turn an uncertain provider failure into a fresh wake.
                 Err(error) if pinned && is_thin && provider_attempt.is_none() => {
@@ -3595,6 +3729,7 @@ pub(crate) mod tests {
             billing: None,
             thinking_disabled: false,
             interactive_save: false,
+            single_http_attempt: false,
             retry_response_body: crate::http_util::RetryResponseBody::Include,
             provider_attempt: None,
             round_side_effect_started: Arc::new(AtomicBool::new(false)),
@@ -4914,6 +5049,102 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     }
 
     #[tokio::test]
+    async fn resume_after_tool_reuses_same_history_across_model_dialects() {
+        let empty = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let partial = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"o\"},\"finish_reason\":\"length\"}]}\n\n";
+        let silent = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let duplicate = "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"new-id\",\"type\":\"function\",\"function\":{\"name\":\"browser_session\",\"arguments\":\"{\\\"page\\\":1,\\\"action\\\":\\\"read\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let incomplete = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n";
+        let ok = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+        let anthropic_ok = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
+        let frame = |body| ("200 OK", "text/event-stream", body);
+        for (name, style, model, replies, success) in [
+            ("enterprise", ApiStyle::Openai, "local", vec![frame(empty),frame(duplicate),OPENAI_OK], true),
+            ("partial", ApiStyle::Openai, "local", vec![frame(partial),OPENAI_OK], true),
+            ("eof", ApiStyle::Openai, "local", vec![frame("data: {bad}\n\n"),OPENAI_OK], true),
+            ("reasoning", ApiStyle::Openai, "deepseek-chat", vec![frame(silent),OPENAI_OK], true),
+            ("responses", ApiStyle::Openai, "gpt-6.2", vec![frame(incomplete),frame(ok)], true),
+            ("subscription", ApiStyle::Chatgpt, "fixture", vec![frame(incomplete),frame(ok)], true),
+            ("claude", ApiStyle::Anthropic, "fixture", vec![frame(""),frame(anthropic_ok)], true),
+            ("cancel-backoff", ApiStyle::Openai, "local", vec![frame(empty)], false),
+            ("exhaust", ApiStyle::Openai, "local", vec![frame(empty);3], false),
+            ("duplicate-exhaust", ApiStyle::Openai, "local", vec![frame(empty),frame(duplicate),frame(duplicate)], false),
+            ("gateway", ApiStyle::Openai, "local", vec![("502 Bad Gateway","text/plain",""),frame(empty),OPENAI_OK], true),
+            ("inband-auth", ApiStyle::Openai, "local", vec![frame("data: {\"error\":{\"code\":\"invalid_api_key\"}}\n\n")], false),
+            ("inband-transient", ApiStyle::Chatgpt, "fixture", vec![frame("data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n"),frame(ok)], true),
+            ("inband-refused", ApiStyle::Anthropic, "fixture", vec![frame("data: {\"type\":\"error\",\"error\":{\"type\":\"permission_error\"}}\n\n")], false),
+            ("filtered", ApiStyle::Openai, "local", vec![frame(r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"content_filter"}]}
+
+"#)], false),
+            ("partial-tool", ApiStyle::Anthropic, "fixture", vec![frame(r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"browser_session"}}
+
+"#)], false),
+            ("refuse", ApiStyle::Openai, "local", vec![("400 Bad Request","application/json","{}")], false),
+        ] {
+            let expected = replies.len();
+            let (url, hits, captures) = serve_captured_responses(replies);
+            let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES (?,'fixture','/synthetic',?,?,'fixed',1,1,'thin')")
+                .bind(name).bind(model).bind(name).execute(&pool).await.unwrap();
+            let mut transport = fixture_chatgpt_transport(pool, name, "r", false);
+            if style != ApiStyle::Chatgpt {
+                let mut route = openai_candidate(name, model, url.clone());
+                route.api_style = style;
+                transport.route_state = ActiveRouteState::from_plan_with_health(
+                    super::super::failover::RouteCandidatePlan::new(route),
+                    super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120)),
+                );
+            }
+            let events = Arc::new(super::super::events::CollectingEventSink::new());
+            transport.events = events.clone();
+            if name == "cancel-backoff" {
+                let cancel = Arc::new(AtomicBool::new(false));
+                transport.cancel = Some(cancel.clone());
+                let observed = events.clone();
+                tokio::spawn(async move {
+                    while !observed.events().iter().any(|event| matches!(event, StreamEvent::TransportRetry { .. })) {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    cancel.store(true, Ordering::SeqCst);
+                });
+            }
+            let mut assistant = cm("assistant", "");
+            let call = ToolCall { id:"read-once".into(), r#type:"function".into(), function: FunctionCall {
+                name:"browser_session".into(), arguments:r#"{"action":"read","page":1}"#.into()
+            }};
+            assistant.tool_calls = Some(vec![call.clone()]);
+            let history = [cm("user","read the page"), assistant, tool_cm("read-once","SYNTHETIC_BODY")];
+            let mut opts = RoundOptions { tool_outcomes_so_far: 1, ..RoundOptions::default() };
+            opts.completed_tools.remember(&call, &serde_json::from_str(&call.function.arguments).unwrap());
+            let reply = LOCAL_RESPONSES.scope(url, transport.complete(&history, &[deepseek_tool()], &opts)).await;
+            assert_eq!(hits.load(Ordering::SeqCst),expected,"{name} {reply:?}");
+            let requests = captures.lock().unwrap();
+            assert!(requests.iter().all(|r| r.contains("SYNTHETIC_BODY") && r.contains("read-once")), "{name}");
+            let stream = events.events();
+            if name == "cancel-backoff" {
+                assert!(transport.cancel.as_ref().unwrap().load(Ordering::SeqCst));
+                assert!(reply.unwrap().tool_calls.is_empty());
+                assert_eq!(stream.iter().filter(|e| matches!(e,StreamEvent::TransportRetry{..})).count(), 1);
+                continue;
+            }
+            assert_eq!(stream.iter().filter(|e| matches!(e,StreamEvent::TransportRetry{..})).count(),expected-1,"{name}");
+            assert!(!stream.iter().any(|e| matches!(e,StreamEvent::Error{..}|StreamEvent::ToolCallStart{..})), "{name}");
+            if name == "duplicate-exhaust" {
+                assert!(reply.as_ref().unwrap_err().message().starts_with("MODEL_OUTPUT_REPLAY:"));
+            }
+            if success {
+                let reply = reply.unwrap();
+                assert_eq!(reply.text,"ok","{name}");
+                assert!(reply.tool_calls.is_empty());
+                if name == "partial" {
+                    let text = stream.iter().filter_map(|e| if let StreamEvent::TextDelta{content}=e { Some(content.as_str()) } else {None}).collect::<String>();
+                    assert_eq!(text,"ok");
+                }
+            } else { assert!(reply.is_err(),"{name}"); }
+        }
+    }
+
+    #[tokio::test]
     async fn ordinary_thin_timeout_retries_only_the_model_request() {
         let stalled = ("hold-stream", "", "");
         let idle =
@@ -5832,8 +6063,22 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
             for (status, content_type, body) in responses {
                 let (mut stream, _) = listener.accept().expect("accept fixture request");
                 fixture_hits.fetch_add(1, Ordering::SeqCst);
-                let mut request = [0_u8; 64 * 1024];
-                let read = stream.read(&mut request).unwrap_or(0);
+                let mut request = vec![0_u8; 64 * 1024];
+                // Headers and body can arrive in separate TCP reads.
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                let mut read = 0;
+                while read < request.len() {
+                    let n = stream.read(&mut request[read..]).unwrap_or(0);
+                    if n == 0 { break; }
+                    read += n;
+                    if let Some(end) = request[..read].windows(4).position(|b| b == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let len = headers.lines().filter_map(|l| l.split_once(':'))
+                            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok()).unwrap_or(0);
+                        if read >= end + 4 + len { break; }
+                    }
+                }
                 fixture_captured
                     .lock()
                     .expect("capture mutex")

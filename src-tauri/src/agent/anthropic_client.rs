@@ -49,6 +49,7 @@ pub(super) async fn stream_anthropic(
     cancel: Option<&Arc<AtomicBool>>,
     events: &dyn crate::agent::events::EventSink,
     provider_attempt: Option<&super::model_transport::ProviderAttemptRuntime>,
+    tool_started: &AtomicBool,
     http_attempt_budget: usize,
 ) -> Result<AnthropicResponse> {
     let url = format!("{}/v1/messages", base_url.trim_end_matches('/'));
@@ -152,6 +153,7 @@ pub(super) async fn stream_anthropic(
                 .to_string();
 
             match event_type.as_str() {
+                "error" => return Err(super::model_transport::stream_error(&event)),
                 "content_block_start" => {
                     let idx = event.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                     current_block_idx = idx;
@@ -164,6 +166,7 @@ pub(super) async fn stream_anthropic(
                     current_block_type = Some(block_type.clone());
 
                     if block_type == "tool_use" {
+                        tool_started.store(true, std::sync::atomic::Ordering::SeqCst);
                         let id = event
                             .pointer("/content_block/id")
                             .and_then(|v| v.as_str())
