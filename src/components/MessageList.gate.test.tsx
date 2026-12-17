@@ -30,6 +30,40 @@ const msg = (over: Partial<UIMessage> = {}): UIMessage => ({
 });
 
 describe("MessageList completion-review isolation", () => {
+  it("keeps the model error and reported usage after a successful browser read", () => {
+    const detail = "模型返回了空答复。已完成的工具结果和当前进度已保留，本次未重放工具操作。";
+    let state: ChatEventState = {
+      messages: [msg({ id: "a", rootTurnId: "root", content: "" })],
+      streaming: true, inputTokenTotal: 0, outputTokenTotal: 0,
+      pendingPermission: null, contextUsage: null, compressionToast: null,
+    };
+    const apply = (event: Parameters<typeof reduceChatStreamEvent>[1]) => {
+      state = reduceChatStreamEvent(state, event, "a");
+    };
+    apply({ type: "tool_call_start", id: "t", name: "browser_session", args: { action: "read" } });
+    apply({ type: "tool_result", tool_call_id: "t", content: "Example Domain", is_error: false, status: "done" });
+    apply({ type: "interrupted_usage", input_tokens: 120, output_tokens: 8 });
+    apply({ type: "completion_gate_action", kind: "turn_notice", detail });
+    apply({
+      type: "turn_activity_updated", root_turn_id: "root", revision: 2, phase: "finalizing",
+      status: "failed_internal", recent_activity_kind: "model_output_incomplete",
+      recent_activity_label: "模型答复未完成", terminal_reason: "model_output_incomplete", updated_at: Date.now(),
+    });
+    apply({ type: "error", message: detail });
+    apply({ type: "interrupted_usage", input_tokens: 120, output_tokens: 8 });
+    expect(state.messages[0].toolCalls?.[0]).toMatchObject({ status: "done", result: "Example Domain" });
+    expect(state.streaming).toBe(false);
+    expect(state.transportDoneSucceeded).toBe(false);
+    const { rerender } = render(<MessageList messages={state.messages} streaming={false} cwd={null} />);
+    expect(screen.getAllByText(detail)).toHaveLength(1);
+    expect(screen.getByTestId("settled-turn-status")).toHaveTextContent("128 tokens");
+    rerender(<MessageList streaming={false} cwd={null} messages={[
+      { ...state.messages[0], gateActions: undefined },
+      msg({ id: "notice", role: "system", completionState: "turn_notice", content: detail }),
+    ]} />);
+    expect(screen.getAllByText(detail)).toHaveLength(1);
+  });
+
   it("hides gate-rejected final-answer drafts while keeping the accepted final reply", () => {
     render(
       <MessageList

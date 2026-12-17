@@ -1895,13 +1895,25 @@ impl DesktopModelTransport {
                 let line = String::from_utf8_lossy(&line_bytes[..line_bytes.len() - 1]);
                 let line = line.trim_end_matches('\r'); // SSE may use CRLF
 
-                let Some(data) = line.strip_prefix("data: ") else {
+                // SSE permits one optional space after the colon. Enterprise
+                // gateways can also return an error frame inside HTTP 200.
+                let Some(data) = line.strip_prefix("data:") else {
                     continue;
                 };
+                let data = data.strip_prefix(' ').unwrap_or(data);
                 if data.trim() == "[DONE]" {
                     saw_terminal_marker = true;
                     byte_buffer.clear();
                     break 'sse;
+                }
+                // Never copy an upstream error body (potentially a prompt or
+                // credential) into the transcript. A nested "error" is content.
+                if data.contains("\"error\"") && serde_json::from_str::<serde_json::Value>(data)
+                    .ok().is_some_and(|v| !v["error"].is_null())
+                {
+                    return Err(crate::errors::AppError::Other(
+                        "MODEL_OUTPUT_PROVIDER_ERROR: 模型服务在回复过程中返回错误".into(),
+                    ));
                 }
                 let Ok(sc) = serde_json::from_str::<StreamChunk>(data) else {
                     tracing::warn!("dropped malformed SSE data line (len={})", data.len());
@@ -3812,6 +3824,25 @@ pub(crate) mod tests {
         assert_eq!(result.tool_calls[0].function.name, "read_pptx");
         let usage = result.usage.unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (321, 1800));
+    }
+
+    #[tokio::test]
+    async fn browser_result_followup_accepts_compact_sse_and_refuses_error_frames() {
+        let compact = "data:{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"page summary\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata:[DONE]\r\n\r\n";
+        let rejected = "data: {\"error\":{\"message\":\"private-fixture\"}}\n\ndata: [DONE]\n\n";
+        for body in [compact, rejected] {
+            let (url, hits) = serve_responses(vec![("200 OK", "text/event-stream", body)]);
+            let mut t = transport();
+            t.base_url = url;
+            let result = t.complete(&[cm("user", "describe the synthetic page")], &[], &RoundOptions::default()).await;
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            if body == compact {
+                assert_eq!(result.unwrap().text, "page summary");
+            } else {
+                let err = result.unwrap_err().to_string();
+                assert!(err.starts_with("MODEL_OUTPUT_PROVIDER_ERROR:") && !err.contains("private-fixture"), "{err}");
+            }
+        }
     }
 
     #[tokio::test]
