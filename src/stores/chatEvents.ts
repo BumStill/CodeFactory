@@ -493,10 +493,11 @@ export function reduceChatStreamEvent(
       };
     }
 
+    case "interrupted_usage":
     case "done": {
       return {
         ...state,
-        transportDoneSucceeded: true,
+        transportDoneSucceeded: event.type === "done",
         inputTokenTotal: state.inputTokenTotal + event.input_tokens,
         outputTokenTotal: state.outputTokenTotal + event.output_tokens,
         messages: updateMessageById(state.messages, msgId, (message) => ({

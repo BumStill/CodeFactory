@@ -324,6 +324,12 @@ pub enum StreamEvent {
         args: serde_json::Value,
         expires_at: i64,
     },
+    /// Already recorded usage for an interrupted run. Display only: this
+    /// neither records a second bill nor signals successful completion.
+    InterruptedUsage {
+        input_tokens: u32,
+        output_tokens: u32,
+    },
     Done {
         input_tokens: u32,
         output_tokens: u32,
