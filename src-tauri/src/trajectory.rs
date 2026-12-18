@@ -193,7 +193,7 @@ pub(crate) async fn record_tool_call_finished(
     let result = result.map(|text| redact_text(text, MAX_RESULT_CHARS));
     let error = error.map(|text| redact_text(text, MAX_ERROR_CHARS));
     let updated = sqlx::query(
-        "UPDATE tool_calls SET result = ?, status = ?, error = ?, duration_ms = ? WHERE id = ?",
+        "UPDATE tool_calls SET result = ?, status = ?, error = ?, duration_ms = ?, metadata=CASE WHEN json_valid(metadata) THEN json_remove(metadata,'$.native_process_exit') ELSE metadata END WHERE id = ?",
     )
     .bind(result)
     .bind(status)
@@ -234,7 +234,7 @@ pub(crate) async fn record_terminal_tool_outcome(
     let redacted_result = result.map(|text| redact_text(text, MAX_RESULT_CHARS));
     let redacted_error = error.map(|text| redact_text(text, MAX_ERROR_CHARS));
     let updated = sqlx::query(
-        "UPDATE tool_calls SET result = ?, status = ?, error = ?, duration_ms = ? WHERE id = ?",
+        "UPDATE tool_calls SET result = ?, status = ?, error = ?, duration_ms = ?, metadata=CASE WHEN json_valid(metadata) THEN json_remove(metadata,'$.native_process_exit') ELSE metadata END WHERE id = ?",
     )
     .bind(redacted_result)
     .bind(status)
@@ -284,10 +284,11 @@ pub(crate) async fn record_tool_call_metadata(
     metadata: &Value,
 ) -> Result<(), AppError> {
     let id = trace_record_id(session_id, provider_tool_call_id);
-    let redacted = redact_json(metadata);
+    let mut redacted = redact_json(metadata);
+    if let Some(fields) = redacted.as_object_mut() { fields.remove("native_process_exit"); }
     let serialized = serde_json::to_string(&redacted)
         .map_err(|error| AppError::Other(format!("serialize tool metadata: {error}")))?;
-    let metadata = if serialized.chars().count() <= MAX_RESULT_CHARS {
+    let compact_metadata = if serialized.chars().count() <= MAX_RESULT_CHARS {
         serialized
     } else {
         let bounded = redact_json_with_limit(metadata, 256);
@@ -312,16 +313,29 @@ pub(crate) async fn record_tool_call_metadata(
         compact.insert("truncated".into(), Value::Bool(true));
         Value::Object(compact).to_string()
     };
+    let exit = metadata.get("native_process_exit").filter(|exit| {
+        exit.get("code").and_then(Value::as_i64).is_some_and(|code| (1..=255).contains(&code))
+            && exit.get("duration_ms").and_then(Value::as_u64).is_some()
+            && matches!(exit.get("risk").and_then(Value::as_str), Some("low" | "medium" | "high"))
+    }).map(|exit| serde_json::json!({
+        "trace_id": id, "code": exit["code"], "risk": exit["risk"], "duration_ms": exit["duration_ms"],
+        "unreceipted_root": exit.get("unreceipted_root").and_then(Value::as_str)
+    }).to_string());
     let mut transaction = crate::storage::db::begin_write(pool).await?;
     let updated = sqlx::query("UPDATE tool_calls SET metadata = CASE \
         WHEN json_extract(metadata, '$.execution_started_at_ms') IS NOT NULL \
         THEN json_set(?, '$.execution_started_at_ms', json_extract(metadata, '$.execution_started_at_ms')) \
         ELSE ? END WHERE id = ?")
-        .bind(&metadata)
-        .bind(&metadata)
+        .bind(&compact_metadata)
+        .bind(&compact_metadata)
         .bind(&id)
         .execute(&mut *transaction)
         .await?;
+    if let Some(exit) = exit {
+        sqlx::query("UPDATE tool_calls SET metadata=json_set(metadata,'$.native_process_exit',json(?))
+            WHERE id=? AND tool_name='bash' AND status='error' AND duration_ms>=0")
+            .bind(exit).bind(&id).execute(&mut *transaction).await?;
+    }
     if updated.rows_affected() != 1 {
         return Err(AppError::Other(format!(
             "normalized tool call missing for metadata: {id}"
@@ -340,7 +354,7 @@ pub(crate) async fn record_tool_call_metadata(
     {
         if let Ok(mut envelope) = serde_json::from_str::<Value>(&content) {
             if let Some(fields) = envelope.as_object_mut() {
-                let replay_metadata = serde_json::from_str::<Value>(&metadata)
+                let replay_metadata = serde_json::from_str::<Value>(&compact_metadata)
                     .unwrap_or_else(|_| Value::Object(Default::default()));
                 fields.insert("metadata".into(), replay_metadata);
                 sqlx::query("UPDATE messages SET content = ? WHERE id = ?")

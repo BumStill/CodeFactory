@@ -362,7 +362,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
 }
 
 #[cfg(test)]
-async fn execute_with_timeout(
+pub(crate) async fn execute_with_timeout(
     args: Value,
     ctx: &ExecCtx,
     timeout_duration: Duration,
@@ -670,6 +670,13 @@ async fn execute_inner(
                         &ctx.cwd,
                         timeout_secs,
                     ));
+                }
+                if let Some(code) = return_code {
+                    let metadata = result.metadata.get_or_insert_with(|| serde_json::json!({}));
+                    metadata["native_process_exit"] = serde_json::json!({
+                        "code": code, "risk": risk.label(), "duration_ms": duration_ms,
+                        "unreceipted_root": ctx.root_turn_id.as_deref().filter(|_| ctx.outer_receipt_id.is_none())
+                    });
                 }
                 Ok(result)
             } else {

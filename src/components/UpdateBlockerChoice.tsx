@@ -1,54 +1,94 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useState } from "react";
+import { Check, LoaderCircle } from "lucide-react";
 import {
+  countUpdateBlockers,
   describeUpdateBlockers,
   useUpdaterStore,
   type UpdateSafetyStatus,
 } from "../stores/updater";
 
-/** Lists what an update is waiting for and lets the user wait or update now. */
-export function UpdateBlockerChoice({ blockers }: { blockers: UpdateSafetyStatus }) {
-  const forceRequested = useUpdaterStore((s) => s.forceRequested);
-  const forceInstall = useUpdaterStore((s) => s.forceInstall);
-  const minimized = useUpdaterStore((s) => s.updateMinimized);
-  const setMinimized = useUpdaterStore((s) => s.setUpdateMinimized);
-  const [confirming, setConfirming] = useState(false);
-
-  const button = "flex-1 rounded border border-border py-1 text-caption transition-colors hover:bg-surface-3";
+function RunningWork({ blockers, confirming = false }: { blockers: UpdateSafetyStatus; confirming?: boolean }) {
+  const sessions = blockers.active_sessions ?? [];
+  // The backend signals chat/scheduler cancellations per session. Terminals,
+  // approvals and leases still block installation; never promise to stop them.
+  const lines = describeUpdateBlockers({
+    ...blockers,
+    active_chat_turns: sessions.length ? 0 : blockers.active_chat_turns,
+    active_task_schedulers: sessions.length ? 0 : blockers.active_task_schedulers,
+  });
   return (
-    <div className="space-y-1.5 pt-1">
-      <ul className="list-disc pl-4 text-caption text-gray-500">
-        {describeUpdateBlockers(blockers).map((line) => <li key={line}>{line}</li>)}
-      </ul>
-      {forceRequested ? (
-        <p className="text-caption text-gray-500">正在立即更新…</p>
-      ) : confirming ? (
+    <ul className="update-work">
+      {sessions.map(({ id, title }) => (
+        <li key={id}><LoaderCircle size={14} aria-hidden /><span tabIndex={0} title={title}>{title || "会话正在运行"}</span></li>
+      ))}
+      {confirming && lines.length > 0 && <li>仍需等待以下工作结束</li>}
+      {lines.map(line => <li key={line}><LoaderCircle size={14} aria-hidden /><span>{line}</span></li>)}
+    </ul>
+  );
+}
+
+export function UpdateBlockerChoice({ blockers, waiting }: { blockers: UpdateSafetyStatus | null; waiting: boolean }) {
+  const { confirmingForce, prepared, prepareForce, forceInstall, cancelForce, install, dismiss,
+    cancelInstall, setPanelOpen, committed } = useUpdaterStore();
+  const count = blockers ? countUpdateBlockers(blockers) : 0;
+  const locked = blockers?.locked;
+  const affected = blockers?.active_sessions?.length ?? 0;
+  const canInterrupt = blockers && affected > 0 && !committed && !locked && (!prepared || !!blockers.force_token);
+  if (confirmingForce) {
+    const valid = canInterrupt && prepared && !!blockers.force_token;
+    return (
+      <>
+        <p>{valid ? `以下 ${affected} 项任务会被中断，贝壳将在安全时重启。` : "暂时无法安全中断任务，请返回核对当前状态。"}</p>
+        {blockers && <RunningWork blockers={blockers} confirming />}
+        {valid && <p className="update-caution">尚未保存的任务进度可能丢失，重启后需要核对执行结果。</p>}
+        <footer>
+          <button type="button" data-update-cancel onClick={cancelForce}>取消</button>
+          {valid && (
+            <button type="button" className="danger" onClick={() => void forceInstall()}>
+              中断 {affected} 项任务并升级
+            </button>
+          )}
+        </footer>
+      </>
+    );
+  }
+
+  const busy = count > 0 || locked || !blockers;
+  return (
+    <>
+      {waiting ? (
         <>
-          <p className="text-caption text-gray-500">上面的工作会被中断，应用随后重启。</p>
-          <div className="flex gap-2">
-            <button type="button" className={`${button} text-gray-500`} onClick={() => setConfirming(false)}>
-              取消
-            </button>
-            <button type="button" className={`${button} text-accent font-medium`} onClick={() => void forceInstall()}>
-              中断并更新
-            </button>
-          </div>
+          {blockers && count > 0 && <RunningWork blockers={blockers} />}
+          <p>{locked ? "解锁后会重新核对运行中的任务。" : "可以继续工作。任务结束且空闲后，贝壳会自动安装并重启。"}</p>
         </>
       ) : (
-        <>
-          {minimized && <p className="text-caption text-gray-500">完成后会自动更新。</p>}
-          <div className="flex gap-2">
-            {!minimized && (
-              <button type="button" className={`${button} text-gray-500`} onClick={() => setMinimized(true)}>
-                等完成后更新
-              </button>
-            )}
-            <button type="button" className={`${button} text-accent font-medium`} onClick={() => setConfirming(true)}>
-              立即更新
-            </button>
-          </div>
-        </>
+        <div className="update-timing">
+          <strong>
+            {busy ? <LoaderCircle size={14} aria-hidden /> : <Check size={16} aria-hidden />}
+            {!blockers ? "正在核对运行中的任务" : locked ? "设备已锁屏" : count ? `${count} 项任务正在运行` : "当前没有运行中的任务"}
+          </strong>
+          {busy ? "空闲时将自动安装并重启。" : "更新包通过校验后，贝壳会自动安装并重启。"}
+          {canInterrupt && "强制升级会中断任务。"}
+          {blockers && count > 0 && <details><summary>查看任务</summary><RunningWork blockers={blockers} /></details>}
+        </div>
       )}
-    </div>
+      {count > 0 && !canInterrupt && !locked && <p className="update-caution">当前任务无法安全中断，请等待任务结束。</p>}
+      <footer>
+        {canInterrupt && <button type="button" className="force" onClick={() => void prepareForce()}>强制升级…</button>}
+        {waiting ? (
+          <>
+            {!committed && <button type="button" onClick={() => void cancelInstall()}>取消安排</button>}
+            <button type="button" className="primary" onClick={() => setPanelOpen(false)}>收起</button>
+          </>
+        ) : (
+          <>
+            <button type="button" onClick={dismiss}>稍后</button>
+            <button type="button" className={busy ? "primary" : "primary wide"} onClick={() => void install()}>
+              {busy ? "空闲时更新" : "更新并重启"}
+            </button>
+          </>
+        )}
+      </footer>
+    </>
   );
 }

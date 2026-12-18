@@ -446,12 +446,69 @@ async fn publish_turn_activity(
     Ok(())
 }
 
+// Timeline messages render tool segments separately from assistant content.
+// Deliver the existing notice before the terminal watermark fences later output.
+async fn model_notice(
+    persistence: &dyn Persistence,
+    events: &dyn EventSink,
+    notice: &str,
+    tokens: (u64, u64),
+) -> Result<(), LoopError> {
+    if tokens != (0, 0) {
+        events.emit(crate::types::StreamEvent::InterruptedUsage {
+            input_tokens: tokens.0.min(u32::MAX as u64) as u32,
+            output_tokens: tokens.1.min(u32::MAX as u64) as u32,
+        });
+    }
+    persistence.persist_gate_message(notice, "turn_notice").await?;
+    events.emit(crate::types::StreamEvent::CompletionGateAction {
+        kind: "turn_notice".into(),
+        detail: notice.into(),
+    });
+    Ok(())
+}
+
+// Do not display the response body, URL, credentials or arbitrary provider text.
+fn followup_transport_notice(error: &str) -> Option<String> {
+    let cause = if let Some(status) = error.strip_prefix("HTTP ")
+        .and_then(|s| s.split([' ', ':']).next())
+        .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|code| (400..600).contains(code))
+    {
+        format!("模型服务返回 HTTP {status}")
+    } else if error.starts_with("OpenAI-compatible stream ended")
+        || error.starts_with("OpenAI-compatible stream contained")
+        || error.starts_with("HTTP error: error decoding response body")
+    {
+        "模型回复中断或格式异常".into()
+    } else if error.starts_with("provider_stream_interrupted_no_side_effect: ") {
+        "等待模型回复超时".into()
+    } else if error.starts_with("HTTP error: ") {
+        "请求模型服务时发生网络错误".into()
+    } else {
+        return None;
+    };
+    Some(format!("{cause}，未收到完整答复。已保留工具结果。"))
+}
+
 async fn settle_model_output_failure(
     persistence: &dyn Persistence, events: &dyn EventSink, root_turn_id: Option<&str>,
     gate: &codefactory_agent_core::CompletionGate, tokens: (u64, u64), final_text: &str,
+    failure: &str,
 ) -> Result<RunOutcome, LoopError> {
-    let notice = "模型没有返回完整的后续答复；已完成的工具结果和当前进度已保留，本次未重放工具操作。";
-    persistence.persist_gate_message(notice, "turn_notice").await?;
+    let cause = match failure.split(':').next() {
+        Some("MODEL_OUTPUT_EMPTY") => "模型返回了空答复",
+        Some("MODEL_OUTPUT_TRUNCATED") => "模型答复被截断",
+        Some("MODEL_OUTPUT_REJECTED") if failure.ends_with(": authentication") => "模型服务拒绝了当前凭据或访问权限",
+        Some("MODEL_OUTPUT_REJECTED") => "模型服务拒绝了当前请求",
+        Some("MODEL_OUTPUT_REPLAY") => "模型再次请求已完成的工具，自动续接未能取得新结果",
+        Some("MODEL_OUTPUT_STREAM") => "模型连接中断，自动续接未能取得完整答复",
+        Some("MODEL_OUTPUT_PROVIDER_ERROR") => "模型服务在回复过程中返回错误",
+        _ => "模型没有返回完整答复",
+    };
+    let notice = format!("{cause}。已完成的工具结果和当前进度已保留，本次未重放工具操作。");
+    model_notice(persistence, events, &notice, tokens).await?;
     publish_turn_activity(persistence, events, root_turn_id, "finalizing", "failed_internal",
         "model_output_incomplete", "模型答复未完成", None, Some("model_output_incomplete")).await?;
     events.emit(crate::types::StreamEvent::Error { message: notice.into() });
@@ -1011,6 +1068,7 @@ pub async fn run_agent_loop(
     );
     let mut thin_final_evidence = None;
     let mut completion_sequence = 0_u64;
+    let mut completed_tools = crate::transport::CompletedTools::default();
     let mut last_completion_nudge_sequence = None;
     let mut successful_local_verifications = BTreeSet::new();
     let mut progress_tracker = codefactory_agent_core::ProgressTracker::new(progress_window as u32);
@@ -1232,6 +1290,7 @@ pub async fn run_agent_loop(
             let round_options = crate::transport::RoundOptions {
                 require_tool: required_tool_response,
                 tool_outcomes_so_far: completion_sequence as usize,
+                completed_tools: completed_tools.clone(),
                 reasoning_effort: context_policy.round_reasoning_effort().await,
             };
             let call_result = transport
@@ -1434,9 +1493,23 @@ pub async fn run_agent_loop(
                 Err(e) if e.message().contains("MODEL_OUTPUT_") => {
                     return settle_model_output_failure(persistence.as_ref(), events.as_ref(),
                         root_turn_id.as_deref(), &completion_gate,
-                        (total_input_tokens, total_output_tokens), &last_final_text).await;
+                        (total_input_tokens, total_output_tokens), &last_final_text, e.message()).await;
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    if !is_cancelled(cancel.as_ref()) && completion_gate.evidence().outcome_count > 0 {
+                        if let Some(notice) = followup_transport_notice(e.message()) {
+                            // A failed notice write must not replace the transport error or
+                            // interfere with the owner's existing recovery decision.
+                            if let Err(err) = model_notice(
+                                persistence.as_ref(), events.as_ref(), &notice,
+                                (total_input_tokens, total_output_tokens),
+                            ).await {
+                                tracing::warn!("failed to record model follow-up notice: {err}");
+                            }
+                        }
+                    }
+                    return Err(e.into());
+                }
             };
             output_started_in_run |= !text.is_empty();
             finalization_pending = false;
@@ -1472,13 +1545,14 @@ pub async fn run_agent_loop(
                     output_tokens: 0,
                 });
                 emitted_terminal = true;
+                terminal_stop_reason = Some(StopReason::Cancelled);
                 break;
             }
 
             if text.trim().is_empty() && tool_calls.is_empty() {
                 return settle_model_output_failure(persistence.as_ref(), events.as_ref(),
                     root_turn_id.as_deref(), &completion_gate,
-                    (total_input_tokens, total_output_tokens), &last_final_text).await;
+                    (total_input_tokens, total_output_tokens), &last_final_text, "MODEL_OUTPUT_EMPTY").await;
             }
 
             // Emit real (provider-reported) context-usage right after each
@@ -2789,6 +2863,9 @@ pub async fn run_agent_loop(
                     ));
                 }
 
+                if output.status == crate::tool::ToolExecutionStatus::Done && !output.is_error {
+                    completed_tools.remember(tc, &args);
+                }
                 result_messages.push(crate::types::ChatMessage {
                     role: "tool".into(),
                     content: crate::types::MessageContent::Text(output.content),
@@ -3235,6 +3312,7 @@ pub async fn run_agent_loop(
         let checkpoint_options = crate::transport::RoundOptions {
             require_tool: false,
             tool_outcomes_so_far: completion_sequence as usize,
+            completed_tools: completed_tools.clone(),
             reasoning_effort: context_policy.round_reasoning_effort().await,
         };
         let checkpoint_round = model_round_index;
@@ -3579,6 +3657,7 @@ mod tests {
         require_tool: Mutex<Vec<bool>>,
         requests: Mutex<Vec<Vec<ChatMessage>>>,
         advertised_tools: Mutex<Vec<Vec<ToolDefinition>>>,
+        completed: Mutex<Vec<crate::transport::CompletedTools>>,
     }
 
     impl ScriptedTransport {
@@ -3589,6 +3668,7 @@ mod tests {
                 require_tool: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 advertised_tools: Mutex::new(Vec::new()),
+                completed: Mutex::new(Vec::new()),
             }
         }
 
@@ -3620,6 +3700,7 @@ mod tests {
                 require_tool: Mutex::new(Vec::new()),
                 requests: Mutex::new(Vec::new()),
                 advertised_tools: Mutex::new(Vec::new()),
+                completed: Mutex::new(Vec::new()),
             }
         }
     }
@@ -3632,6 +3713,7 @@ mod tests {
             tools: &[ToolDefinition],
             opts: &RoundOptions,
         ) -> Result<ModelResponse, TransportError> {
+            self.completed.lock().unwrap().push(opts.completed_tools.clone());
             self.calls.lock().expect("calls").push(tools.len());
             self.require_tool
                 .lock()
@@ -3815,6 +3897,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn browser_result_followup_failure_reaches_live_and_reopened_chat() {
+        for (failure, cause) in [
+            ("MODEL_OUTPUT_EMPTY: no usable output", "空"),
+            ("MODEL_OUTPUT_TRUNCATED: length", "截断"),
+            ("MODEL_OUTPUT_PROVIDER_ERROR: confidential-fixture", "服务"),
+            ("MODEL_OUTPUT_REJECTED: authentication", "权限"),
+            ("MODEL_OUTPUT_REPLAY: retry budget exhausted", "已完成"),
+            ("MODEL_OUTPUT_STREAM: retry budget exhausted", "中断"),
+            ("OpenAI-compatible stream ended before [DONE] or finish_reason", "中断"),
+            ("HTTP 400 Bad Request: confidential-fixture", "400"),
+        ] {
+            let transport = Arc::new(ScriptedTransport::from_results(vec![
+                Ok(response("", vec![call("read-page", "browser_session", serde_json::json!({"action":"open","url":"https://example.com"}))], 0)),
+                Err(TransportError::Fatal(failure.into())),
+            ]));
+            let persistence = Arc::new(RecordingPersistence::default());
+            let events = Arc::new(CollectingEventSink::new());
+            let mut svc = services(transport.clone(), persistence.clone(), events.clone());
+            svc.tools = Arc::new(ThinBrowserTools);
+            let result = run_agent_loop(inputs(), config(), svc).await;
+            let sent = transport.requests();
+            assert_eq!(sent.len(), 2);
+            assert!(sent[1].iter().any(|m| m.role == "tool" && matches!(&m.content,
+                MessageContent::Text(t) if t.contains("Example Domain"))));
+            let stream = events.events();
+            assert!(!stream.iter().any(|e| matches!(e, StreamEvent::Done { .. })));
+            // The UI intentionally ignores non-control events after the terminal watermark.
+            let before_close = stream.iter().take_while(|e| !matches!(e,
+                StreamEvent::TurnActivityUpdated { terminal_reason: Some(_), .. }));
+            let usage: Vec<_> = before_close.clone().filter_map(|e| match e {
+                StreamEvent::InterruptedUsage { input_tokens, output_tokens } => Some((*input_tokens, *output_tokens)),
+                _ => None,
+            }).collect();
+            assert_eq!(usage, [(1, 2)], "only the first, provider-reported round counts");
+            let visible: Vec<_> = before_close.filter_map(|e| match e {
+                StreamEvent::CompletionGateAction { kind, detail } if kind == "turn_notice" => Some(detail),
+                _ => None,
+            }).collect();
+            assert_eq!(visible.len(), 1, "{failure} must reach the tool timeline before settlement");
+            let msg = visible[0];
+            assert!(msg.contains("模型") && msg.contains(cause) && !msg.contains("confidential-fixture"), "{msg}");
+            assert_eq!(persistence.notices.lock().unwrap().iter().filter(|(k, v)| k == "turn_notice" && v == msg).count(), 1);
+            if failure.starts_with("MODEL_OUTPUT_") {
+                assert_eq!(result.unwrap().stop_reason, StopReason::FailedInternal);
+            } else {
+                assert!(result.unwrap_err().to_string().contains(failure), "preserve the recovery path");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn thin_browser_error_final_answer_is_accepted_once() {
         let transport = Arc::new(ScriptedTransport::new(vec![
             response("", vec![call("open", "browser_session", serde_json::json!({"action":"open","url":"https://example.com"}))], 0),
@@ -3831,6 +3964,12 @@ mod tests {
         assert!(outcome.completion_evidence.completed, "{:?}", outcome.completion_evidence);
         assert!(outcome.completion_evidence.blockers.is_empty());
         assert_eq!(transport.requests().len(), 3, "no repeated final answer");
+        let completed = transport.completed.lock().unwrap();
+        let opened = call("fresh-id", "browser_session", serde_json::json!({"url":"https://example.com","action":"open"}));
+        assert!(!completed[0].contains(&opened));
+        assert!(completed[1].contains(&opened) && completed[2].contains(&opened));
+        assert!(!completed[2].contains(&call("tabs", "browser_session", serde_json::json!({"action":"tabs"}))));
+        assert!(!completed[2].contains(&call("other", "browser_session", serde_json::json!({"action":"open","url":"https://example.org"}))));
         assert_eq!(persistence.messages.lock().unwrap().iter().filter(|(role, text, _)|
             role == "assistant" && text.starts_with("Example Domain")).count(), 1);
         assert!(!persistence.notices.lock().unwrap().iter().any(|(kind, _)| kind == "gate_recovery"));

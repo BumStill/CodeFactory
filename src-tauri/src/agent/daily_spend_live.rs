@@ -110,7 +110,7 @@ pub async fn refresh(settings: &Settings, force: bool) {
         }
         let balance = async {
             let key_ref = endpoint.key_ref.as_deref()?;
-            let key = crate::secrets::get_key(key_ref).ok()??;
+            let key = crate::secrets::passive_key(key_ref).ok()??;
             fetch_balance(&client, &endpoint.base_url, &key).await
         }.await;
         let success = if let Some(balance) = balance {

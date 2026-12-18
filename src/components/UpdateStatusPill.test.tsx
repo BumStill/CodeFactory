@@ -1,103 +1,60 @@
 // SPDX-License-Identifier: Apache-2.0
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-
-const mocks = vi.hoisted(() => ({
-  state: {
-    phase: { kind: "error", message: "network unavailable", checkedAt: 1 },
-    currentVersion: "1.79.0",
-    install: vi.fn(),
-    checkNow: vi.fn(),
-  } as Record<string, unknown>,
-  countUpdateBlockers: vi.fn(),
-  describeUpdateObjectiveBlockers: vi.fn(),
-}));
-
-vi.mock("../stores/updater", () => ({
-  countUpdateBlockers: mocks.countUpdateBlockers,
-  describeUpdateObjectiveBlockers: mocks.describeUpdateObjectiveBlockers,
-  useUpdaterStore: <T,>(selector: (state: typeof mocks.state) => T): T => selector(mocks.state),
-}));
-
+import type { Update } from "@tauri-apps/plugin-updater";
+import { useUpdaterStore, type UpdateSafetyStatus } from "../stores/updater";
 import { UpdateStatusPill } from "./UpdateStatusPill";
+
+const update = { version: "1.79.1" } as Update;
 
 describe("UpdateStatusPill", () => {
   beforeEach(() => {
-    mocks.state = {
-      phase: { kind: "error", message: "network unavailable", checkedAt: 1 },
-      currentVersion: "1.79.0",
-      install: vi.fn(),
-      checkNow: vi.fn(),
-    };
-    mocks.countUpdateBlockers.mockReset();
-    mocks.describeUpdateObjectiveBlockers.mockReset();
+    useUpdaterStore.setState({ ...useUpdaterStore.getInitialState(), install: vi.fn(), checkNow: vi.fn() });
   });
 
-  it("describes automatic polling after a failed check without a retry CTA", () => {
+  it("does not add a permanent version row when up to date", () => {
+    useUpdaterStore.setState({ phase: { kind: "up_to_date", checkedAt: 1 } });
     render(<UpdateStatusPill />);
-
-    const pill = screen.getByRole("button", { name: "v1.79.0" });
-    expect(pill).toHaveAttribute(
-      "title",
-      "上次检查失败：network unavailable\n系统会按计划自动再次检查；点击仅用于立即检查。",
-    );
-    expect(pill.getAttribute("title")).not.toMatch(/重试|继续执行|回到对话/);
+    expect(screen.queryByRole("button")).toBeNull();
   });
 
-  it("shows the active Objective lease count without claiming the package is downloaded", () => {
-    mocks.state = {
-      phase: {
-        kind: "waiting_for_safe_restart",
-        update: { version: "1.79.1" },
-        blockers: {
-          active_objective_leases: 2,
-          objective_blocker_owners: ["objective-supervisor:chat"],
-        },
-        safetyCheckError: null,
-        checkedAt: 1,
-      },
-      currentVersion: "1.79.0",
-      install: vi.fn(),
-      checkNow: vi.fn(),
-    };
-    mocks.countUpdateBlockers.mockReturnValue(2);
-    mocks.describeUpdateObjectiveBlockers.mockReturnValue(
-      "2 个目标仍由 objective-supervisor:chat 持有",
-    );
+  it("opens the panel without installing or polling, including in the narrow header", () => {
+    useUpdaterStore.setState({ phase: { kind: "available", checkedAt: 1, update } });
+    render(<UpdateStatusPill compact />);
+    const button = screen.getByRole("button", { name: /有新版本/ });
+    fireEvent.click(button);
+    expect(button).toHaveAttribute("aria-expanded", "true");
+    expect(useUpdaterStore.getState().install).not.toHaveBeenCalled();
+    expect(useUpdaterStore.getState().checkNow).not.toHaveBeenCalled();
+  });
 
+  it("describes automatic polling after a failed check without exposing the raw error", () => {
+    useUpdaterStore.setState({ phase: { kind: "error", message: "network unavailable", checkedAt: 1 } });
     render(<UpdateStatusPill />);
+    const pill = screen.getByRole("button", { name: /检查失败/ });
+    expect(pill.title).toContain("自动");
+    expect(pill.title).not.toContain("network unavailable");
+  });
 
-    const pill = screen.getByText("等待安全更新 · 2");
-    expect(pill).toHaveAttribute(
-      "title",
-      expect.stringContaining("2 个目标仍由 objective-supervisor:chat 持有"),
-    );
-    expect(pill.getAttribute("title")).toContain("自动下载、安装并重启");
-    expect(pill.getAttribute("title")).not.toContain("已下载");
+  it("shows active leases without claiming the package is downloaded", () => {
+    const blockers = {
+      active_chat_turns: 0, active_task_schedulers: 0, active_delivery_leases: 0, active_objective_leases: 2,
+      pending_permissions: 0, managed_browser_sessions: 0, terminal_sessions: 0,
+      objective_blocker_owners: ["objective-supervisor:chat"], update_install_state: "queued",
+    } as UpdateSafetyStatus;
+    useUpdaterStore.setState({ phase: { kind: "waiting_for_safe_restart", update, blockers, checkedAt: 1, safetyCheckError: null } });
+    render(<UpdateStatusPill />);
+    const pill = screen.getByRole("button", { name: /空闲时更新.*2 项进行中/ });
+    expect(pill.title).toContain("自动");
+    expect(pill.title).not.toContain("已下载");
   });
 
   it("describes an unknown install as observe-only instead of promising replay", () => {
-    mocks.state = {
-      phase: {
-        kind: "waiting_for_safe_restart",
-        update: { version: "1.79.1" },
-        blockers: { update_install_state: "observe_only" },
-        safetyCheckError: null,
-        checkedAt: 1,
-      },
-      currentVersion: "1.79.0",
-      install: vi.fn(),
-      checkNow: vi.fn(),
-    };
-    mocks.describeUpdateObjectiveBlockers.mockReturnValue(null);
-
+    const blockers = { update_install_state: "observe_only" } as UpdateSafetyStatus;
+    useUpdaterStore.setState({ phase: { kind: "waiting_for_safe_restart", update, blockers, checkedAt: 1, safetyCheckError: null } });
     render(<UpdateStatusPill />);
-
-    const pill = screen.getByText("正在核对更新结果");
-    expect(pill).toHaveAttribute(
-      "title",
-      expect.stringContaining("系统只读核对，不会重复安装"),
-    );
-    expect(pill.getAttribute("title")).not.toContain("自动安装");
+    const pill = screen.getByRole("button", { name: /正在核对更新/ });
+    expect(pill.title).toContain("不会重复安装");
+    expect(pill.title).not.toContain("自动安装");
   });
 });

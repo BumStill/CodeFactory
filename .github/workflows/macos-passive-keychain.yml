@@ -1,0 +1,63 @@
+name: macOS passive Keychain regression
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/macos-passive-keychain.yml'
+      - 'tools/qa026/**'
+      - 'src-tauri/crates/device-cache/**'
+      - 'src-tauri/src/secrets.rs'
+      - 'src-tauri/src/secrets/**'
+      - 'src-tauri/src/codex_auth*.rs'
+      - 'src-tauri/src/codex_auth/**'
+      - 'src-tauri/src/commands/models.rs'
+      - 'src-tauri/src/agent/*_live.rs'
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+permissions:
+  contents: read
+jobs:
+  passive-keychain:
+    runs-on: macos-15
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify silent owner, replacement and missing-item reads
+        if: runner.environment == 'github-hosted'
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir=$(mktemp -d "$RUNNER_TEMP/fixture.XXXXXX")
+          kc="$dir/fixture.keychain-db"
+          original=$(security default-keychain -d user | cut -d '"' -f 2)
+          test -n "$original"
+          cleanup() {
+            security default-keychain -d user -s "$original"
+            security delete-keychain "$kc"
+          }
+          password=$(uuidgen)
+          security create-keychain -p "$password" "$kc"
+          trap cleanup EXIT
+          security unlock-keychain -p "$password" "$kc"
+          security default-keychain -d user -s "$kc"
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          support=$(dirname "$(xcrun --find swiftc)")/../lib/swift/macosx
+          xcrun swiftc -O -parse-as-library -emit-library -static -module-name CFDeviceCache src-tauri/crates/device-cache/src/DeviceCache.swift -o "$dir/libcfdevicecache.a"
+          for role in owner replacement; do
+            PROBE_VERSION="$role" rustc --edition 2021 tools/qa026/probe.rs -L "$dir" -L "$support" -L "$sdk/usr/lib/swift" -l static=cfdevicecache -C link-arg=-Wl,-rpath,/usr/lib/swift -o "$dir/$role"
+            codesign --force --sign - --identifier com.codefactory.fixture "$dir/$role"
+            codesign --verify --strict "$dir/$role"
+            codesign -dv --verbose=4 "$dir/$role" 2>&1 | grep '^CDHash=' > "$dir/$role.hash"
+          done
+          if cmp -s "$dir/owner.hash" "$dir/replacement.hash"; then exit 1; fi
+          service="com.codefactory.fixture.$(uuidgen)"
+          security add-generic-password -s "$service" -a fixture -w synthetic -T "$dir/owner" "$kc"
+          python3 - "$dir" "$service" <<'PY'
+          import pathlib, subprocess, sys
+          for role in ("owner", "replacement", "owner"):
+              subprocess.run([str(pathlib.Path(sys.argv[1]) / role), sys.argv[2]],
+                             check=True, timeout=8)
+              print(f"{role} and missing-item checks passed", flush=True)
+          PY

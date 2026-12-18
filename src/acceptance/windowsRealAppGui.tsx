@@ -25,11 +25,15 @@ const sidebarSessions: Session[] = Array.from({ length: 22 }, (_, i) => ({
   } : null,
 }));
 import { WorkspacePage } from "../pages/Workspace/WorkspacePage";
+import { UpdaterBanner } from "../components/UpdaterBanner";
 import { useUpdaterStore } from "../stores/updater";
 import type { Update } from "@tauri-apps/plugin-updater";
 
 function UpdateNoticeFixture() {
-  return <WorkspacePage sessionId="ui5-fixture" onNewConversation={() => {}} onOpenSettings={() => {}} onOpenSession={() => {}} />;
+  return <>
+    <UpdaterBanner />
+    <WorkspacePage sessionId="ui5-fixture" onNewConversation={() => {}} onOpenSettings={() => {}} onOpenSession={() => {}} />
+  </>;
 }
 
 function showUpdateNoticeFixture() {
@@ -41,7 +45,15 @@ function showUpdateNoticeFixture() {
       update: { version: "99.5.0", body: "### 修复启动崩溃\n\n- **更稳定**\n- 恢复上一次会话\n\n> 保留本地记录\n\n```text\nupdate-ready\n```" } as Update,
     },
     dismissedVersion: null,
-    dismiss: () => useUpdaterStore.setState({ dismissedVersion: "99.5.0" }),
+    // Exercise the real disclosure and dismiss handlers. Keep the fixture
+    // disconnected from native polling, installation and restart.
+    initialize: async () => {},
+    currentVersion: "99.4.0",
+    safety: {
+      safe_to_restart: true, restart_reserved: false, active_chat_turns: 0, active_task_schedulers: 0,
+      active_delivery_leases: 0, active_objective_leases: 0, objective_blocker_owners: [],
+      pending_permissions: 0, managed_browser_sessions: 0, terminal_sessions: 0,
+    },
     install: async () => { throw new Error("The UI-5 fixture must not install updates"); },
   });
   createRoot(document.getElementById("root")!).render(<UpdateNoticeFixture />);

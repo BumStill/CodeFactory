@@ -200,6 +200,18 @@
     { "pattern": "src-tauri/src/session_title.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/codex_auth/save_retry.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/codex_auth/save_retry/tests.rs", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/src/commands/session_quick_tests.rs", "scenario_id": "HLT-005" }
+    { "pattern": "src-tauri/src/commands/session_quick_tests.rs", "scenario_id": "HLT-005" },
+    { "pattern": "src-tauri/src/secrets/quiet.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/codex_auth/passive_tests.rs", "scenario_id": "UI-015" },
+    { "pattern": "src-tauri/src/codex_auth/passive_tests.rs", "scenario_id": "RTE-005" },
+    { "pattern": "src-tauri/crates/device-cache/src/DeviceCache.swift", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/secrets/device_cache.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/secrets/device_cache.rs", "scenario_id": "RTE-005" },
+    { "pattern": "src-tauri/crates/device-cache/src/lib.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/device-cache/build.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/crates/device-cache/Cargo.toml", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/agent/update_recovery.rs", "scenario_id": "UI-005" },
+    { "pattern": "src/components/UpdatePanel.css", "scenario_id": "UI-005" },
+    { "pattern": "src/lib/updateWorkspace.ts", "scenario_id": "UI-005" }
   ]
 }

@@ -48,6 +48,14 @@ pub(super) fn persist(grant: CodexTokens) -> Result<CodexTokens> {
     Err(AppError::Other(UNKNOWN.into()))
 }
 
+#[cfg(target_os = "macos")]
+pub(super) fn check_pending_passive() -> Result<()> {
+    if ROTATION.lock().unwrap().is_some() {
+        return Err(super::probe_unknown());
+    }
+    Ok(())
+}
+
 pub(super) fn check_pending() -> Result<()> {
     let mut slot = ROTATION.lock().unwrap();
     let Some(rotation) = slot.as_mut() else { return Ok(()); };

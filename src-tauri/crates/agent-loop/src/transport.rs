@@ -34,8 +34,35 @@ pub struct RoundOptions {
     /// 4.8c b15). A transport may scale its retry budget with it — the eval
     /// sidecar allows 3 attempts before any tool has run and 5 after, on the
     /// grounds that abandoning a run that has already done work costs more.
-    /// Desktop transports ignore it.
     pub tool_outcomes_so_far: usize,
+    /// Current execution only. Never serialized into the model request.
+    pub completed_tools: CompletedTools,
+}
+
+/// A cheap per-request snapshot. Keep arguments out of diagnostics.
+#[derive(Clone, Default)]
+pub struct CompletedTools(std::sync::Arc<Vec<(String, String, serde_json::Value)>>);
+
+impl std::fmt::Debug for CompletedTools {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("CompletedTools").field(&self.0.len()).finish()
+    }
+}
+
+impl CompletedTools {
+    pub fn remember(&mut self, call: &ToolCall, args: &serde_json::Value) {
+        std::sync::Arc::make_mut(&mut self.0).push((
+            call.id.clone(), call.function.name.clone(), args.clone(),
+        ));
+    }
+
+    pub fn contains(&self, call: &ToolCall) -> bool {
+        let args = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+            .unwrap_or_default();
+        self.0.iter().any(|(id, name, completed)| {
+            (!id.is_empty() && id == &call.id) || (name == &call.function.name && completed == &args)
+        })
+    }
 }
 
 /// The canonical model answer, provider-independent. (Not `Clone`: `Usage` is
@@ -154,7 +181,7 @@ mod tests {
                 &RoundOptions {
                     require_tool: true,
                     reasoning_effort: String::new(),
-                    tool_outcomes_so_far: 0,
+                    ..RoundOptions::default()
                 },
             )
             .await

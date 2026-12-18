@@ -58,7 +58,10 @@ export async function syncChatGptCatalog(knownSignedIn = false): Promise<void> {
     if (!account) return;
   }
 
-  const fetched = await codexModels().catch(() => null);
+  const fetched = await codexModels().catch((error) =>
+    String(error).includes('CHATGPT_PROBE_UNKNOWN') ? undefined : null,
+  );
+  if (fetched === undefined) return;
   const liveModels = fetched?.length ? fetched : null;
 
   const { settings, load } = useSettingsStore.getState();

@@ -14,24 +14,16 @@ async function openReleasePage(version: string) {
 }
 
 /** The way out when an update has nothing to wait for and still is not moving. */
-export function UpdateStalledChoice({ version, detail }: { version: string; detail: string | null }) {
+export function UpdateStalledChoice({ version }: { version: string }) {
   const retryInstall = useUpdaterStore((s) => s.retryInstall);
 
-  const button = "flex-1 rounded border border-border py-1 text-caption transition-colors hover:bg-surface-3";
   return (
-    <div className="space-y-1.5 pt-1">
-      <p className="text-caption text-gray-500">
-        没有任务在占用，但更新一直没开始。可能是网络不通，或上次下载、安装失败了。
-      </p>
-      {detail && <p className="text-caption text-gray-500 break-words">{detail}</p>}
-      <div className="flex gap-2">
-        <button type="button" className={`${button} text-gray-500`} onClick={() => void openReleasePage(version)}>
-          手动下载
-        </button>
-        <button type="button" className={`${button} text-accent font-medium`} onClick={() => void retryInstall()}>
-          重试
-        </button>
-      </div>
-    </div>
+    <>
+      <p>更新暂时无法继续。可重试，或前往官方发布页下载对应版本。</p>
+      <footer>
+        <button type="button" onClick={() => void openReleasePage(version)}>手动下载</button>
+        <button type="button" className="primary" onClick={() => void retryInstall()}>重试</button>
+      </footer>
+    </>
   );
 }
