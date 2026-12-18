@@ -99,6 +99,7 @@ describe("Workspace virtual draft", () => {
     const sessionRail = screen.getByRole("complementary", { name: "会话列表" });
     const workspaceHeader = screen.getByRole("banner", { name: "会话工具栏" });
     expect(sessionRail).toBeInTheDocument();
+    expect(sessionRail).toHaveClass("w-[262px]");
     expect(screen.getByRole("main", { name: "会话窗口" })).toBeInTheDocument();
     const collapse = within(sessionRail).getByRole("button", { name: "收起会话侧栏" });
     expect(collapse).toBeInTheDocument();
