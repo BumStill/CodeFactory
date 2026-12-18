@@ -19,6 +19,7 @@ mockIPC((command) => {
 const failed = params.get("case") === "error";
 const now = Date.now();
 useUpdaterStore.setState({
+  committed: true,
   updateMinimized: true,
   waitingSince: now - 61_000,
   phase: {

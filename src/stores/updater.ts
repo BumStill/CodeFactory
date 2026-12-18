@@ -6,6 +6,7 @@
 // how many components observe it, and the "is there an update?" indicator
 // stays in sync across the whole UI.
 
+import { discardUpdateWorkspace, saveUpdateWorkspace } from "../lib/updateWorkspace";
 import { create } from "zustand";
 import { check, type Update } from "@tauri-apps/plugin-updater";
 import { getVersion } from "@tauri-apps/api/app";
@@ -42,6 +43,9 @@ export interface UpdateSafetyStatus {
   target_version?: string | null;
   target_build?: string | null;
   forced?: boolean;
+  locked?: boolean;
+  force_token?: string | null;
+  active_sessions?: { id: string; title: string }[];
 }
 
 export interface UpdateInstallObservation {
@@ -62,7 +66,7 @@ export interface UpdateInstallObservation {
 interface UpdateInstallProgress {
   target_version: string;
   target_build: string;
-  phase: "downloading" | "installing";
+  phase: "downloading" | "verifying" | "installing" | "failed";
   received: number;
   total: number | null;
 }
@@ -102,7 +106,7 @@ export function describeUpdateBlockers(status: UpdateSafetyStatus): string[] {
 
 /** Queued behind real work: the only state where the user can choose. */
 export function canChooseUpdateTiming(status: UpdateSafetyStatus | null): status is UpdateSafetyStatus {
-  return status?.update_install_state === "queued" && countUpdateBlockers(status) > 0;
+  return !!status && !status.locked && (status.update_install_state === "queued" || status.update_install_state == null) && countUpdateBlockers(status) > 0;
 }
 
 /**
@@ -115,6 +119,7 @@ export function isUpdateStalled(
   forceRequested: boolean,
 ): boolean {
   if (phase.kind !== "waiting_for_safe_restart") return false;
+  if (phase.blockers?.locked || unresolved(phase.blockers)) return false;
   if (phase.safetyCheckError) return true;
   if (!forceRequested && countUpdateBlockers(phase.blockers) > 0) return false;
   return waitingSince !== null && phase.checkedAt - waitingSince >= UPDATE_STALL_MS;
@@ -139,11 +144,31 @@ export type UpdaterPhase =
       safetyCheckError: string | null;
       checkedAt: number;
     }
+  | { kind: "preparing"; update: Update }
+  | { kind: "verifying"; update: Update }
   | { kind: "installing"; update: Update }
   | { kind: "ready" }
   | { kind: "error"; message: string; checkedAt: number };
 
+export type UpdateMode = "notify" | "download" | "idle";
+type Intent = "install" | "force" | "cache";
 interface UpdaterStore {
+  panelOpen: boolean;
+  stopping: boolean;
+  recheckInstall: () => Promise<void>;
+  safety: UpdateSafetyStatus | null;
+  confirmingForce: boolean;
+  prepared: boolean;
+  committed: boolean;
+  preparationError: string | null;
+  downloadIntent: Intent;
+  mode: UpdateMode;
+  lastInstall: UpdateInstallObservation | null;
+  setMode: (mode: UpdateMode) => void;
+  setPanelOpen: (open: boolean) => void;
+  prepareForce: () => Promise<void>;
+  cancelForce: () => void;
+  cancelInstall: () => Promise<void>;
   phase: UpdaterPhase;
   currentVersion: string | null;
   pollHandle: number | null;
@@ -163,271 +188,364 @@ interface UpdaterStore {
   dismiss: () => void;                    // hide banner for this version
 }
 
-export const useUpdaterStore = create<UpdaterStore>((set, get) => ({
-  phase: { kind: "idle" },
-  currentVersion: null,
-  pollHandle: null,
-  safeRetryHandle: null,
-  progressListening: false,
-  dismissedVersion: null,
-  forceRequested: false,
-  updateMinimized: false,
-  waitingSince: null,
+export function downloadPercent(received: number, total: number | null): number | null {
+  if (!total || !Number.isSafeInteger(total) || total < received || !Number.isSafeInteger(received) || received < 0) return null;
+  // Only the native, signature-verified completion event ends this phase.
+  return Math.min(99, Math.floor(received / total * 100));
+}
+export function formatUpdateBytes(bytes: number) {
+  if (bytes < 1024) return Math.max(0, bytes) + " B";
+  if (bytes < 1048576) return (bytes / 1024).toFixed(1) + " KB";
+  return (bytes / 1048576).toFixed(1) + " MB";
+}
+function unresolved(s: UpdateSafetyStatus | null) {
+  return ["observe_only", "still_unknown", "conflict"].includes(s?.update_install_state ?? "");
+}
+const modeKey = "cf.updater.mode";
+const skipKey = "cf.updater.skip";
+function preference(key: string) {
+  try { return window.localStorage?.getItem(key); } catch { return undefined; }
+}
+function persist(key: string, value: string) {
+  try {
+    window.localStorage?.setItem(key, value);
+    return preference(key) === value;
+  } catch { return false; }
+}
+function readMode(): UpdateMode {
+  const mode = preference(modeKey);
+  return mode === "download" || mode === "idle" ? mode : "notify";
+}
+const target = (update: Update) => ({ targetVersion: update.version, targetBuild: targetBuildIdentity(update) });
+const identity = (update: Update) => JSON.stringify(target(update));
+const preview = (update: Update) => invoke<UpdateSafetyStatus>("preview_update_install", target(update));
+const available = (update: Update) => ({ kind: "available" as const, update, checkedAt: Date.now() });
+const initialAttempt = {
+  stopping: false, prepared: false, committed: false, confirmingForce: false, forceRequested: false, safety: null,
+  waitingSince: null, preparationError: null, safeRetryHandle: null, downloadIntent: "install" as const,
+};
 
-  initialize: async () => {
-    // Download and installation are backend-owned after the renderer queues a
-    // durable Update Objective. Subscribe before any update check so the UI
-    // cannot spend the actual package transfer claiming it is still waiting
-    // for local work to finish.
-    if (!get().progressListening) {
-      set({ progressListening: true });
-      try {
-        await listen<UpdateInstallProgress>("update-install-progress", (event) => {
-          const progress = event.payload;
-          const phase = get().phase;
-          const update =
-            phase.kind === "available" ||
-            phase.kind === "waiting_for_safe_restart" ||
-            phase.kind === "downloading" ||
-            phase.kind === "installing"
-              ? phase.update
-              : null;
-          if (
-            !update ||
-            update.version !== progress.target_version ||
-            targetBuildIdentity(update) !== progress.target_build
-          ) {
-            return;
-          }
-          if (phase.kind === "installing" && progress.phase === "downloading") {
-            return;
-          }
-          const retryHandle = get().safeRetryHandle;
-          if (retryHandle !== null) window.clearTimeout(retryHandle);
-          if (progress.phase === "installing") {
-            set({
-              safeRetryHandle: null,
-              phase: { kind: "installing", update },
-            });
-            return;
-          }
-          const previousReceived = phase.kind === "downloading" ? phase.received : 0;
-          const previousTotal = phase.kind === "downloading" ? phase.total : null;
-          set({
-            safeRetryHandle: null,
-            phase: {
-              kind: "downloading",
-              update,
-              received: Math.max(previousReceived, progress.received),
-              total: progress.total ?? previousTotal,
-            },
-          });
+export const useUpdaterStore = create<UpdaterStore>((set, get) => {
+  // Cancellation invalidates pending IPC replies even when the next attempt targets the same version.
+  let generation = 0;
+  let downloadFailures = 0;
+  let executing = false;
+  let resumeWait = false;
+  let lastInput = 0;
+  let initializing: Promise<void> | undefined;
+  function stopTimer() {
+    const handle = get().safeRetryHandle;
+    if (handle != null) window.clearTimeout(handle);
+    set({ safeRetryHandle: null });
+  }
+  function reschedule() {
+    stopTimer();
+    if (get().confirmingForce) return;
+    set({ safeRetryHandle: window.setTimeout(() => {
+      set({ safeRetryHandle: null });
+      const {phase}=get();
+      if (phase.kind==="waiting_for_safe_restart" && unresolved(phase.blockers)) {
+        void get().recheckInstall().then(() => {
+          if (get().phase===phase && Date.now()-(get().waitingSince??0)<60000) reschedule();
         });
-      } catch (error) {
-        set({ progressListening: false });
-        console.warn("[updater] progress listener failed:", error);
+      } else void advance("install");
+    }, SAFE_RESTART_RETRY_MS) });
+  }
+  function wait(update: Update, blockers: UpdateSafetyStatus | null, safetyCheckError: string | null = null) {
+    const now = Date.now();
+    set({
+      safety: blockers, waitingSince: get().waitingSince ?? now,
+      phase: { kind: "waiting_for_safe_restart", update, blockers, safetyCheckError, checkedAt: now },
+    });
+    reschedule();
+  }
+  function progress({ payload: p }: { payload: UpdateInstallProgress }) {
+    const { phase } = get();
+    if (!("update" in phase) || phase.kind === "available") return;
+    const { update } = phase;
+    if (update.version !== p.target_version || targetBuildIdentity(update) !== p.target_build) return;
+    if (p.phase === "failed") {
+      if (get().committed) {
+        wait(update, null, "安装未完成，正在核对结果。");
       }
-    }
-
-    // Resolve current installed version once.
-    try {
-      const v = await getVersion();
-      set({ currentVersion: v });
-    } catch (e) {
-      console.warn("[updater] getVersion failed:", e);
-    }
-    try {
-      const observation = await invoke<UpdateInstallObservation | null>("observe_update_install");
-      if (observation?.state === "applied") {
-        set({
-          currentVersion: observation.target_version,
-          phase: { kind: "up_to_date", checkedAt: Date.now() },
-        });
-      }
-    } catch (e) {
-      // Observation failure is fail-closed by reserve_update_install: an
-      // unresolved receipt still cannot become a second install admission.
-      console.warn("[updater] prior install observation failed:", e);
-    }
-
-    // In dev, the unsigned bundle has no updater pubkey — checking would
-    // always error. Skip the schedule entirely so DevTools stays quiet.
-    if ((import.meta as { env?: { DEV?: boolean } }).env?.DEV) return;
-
-    // Schedule the recurring poll, then kick one off immediately.
-    if (get().pollHandle === null) {
-      const handle = window.setInterval(() => { void get().checkNow(); }, POLL_INTERVAL_MS);
-      set({ pollHandle: handle });
-    }
-    void get().checkNow();
-  },
-
-  checkNow: async () => {
-    const phase = get().phase;
-    // Don't disturb an in-flight install/download with a new check.
-    if (
-      phase.kind === "downloading" ||
-      phase.kind === "waiting_for_safe_restart" ||
-      phase.kind === "installing" ||
-      phase.kind === "ready"
-    ) {
       return;
     }
-    set({ phase: { kind: "checking" } });
-    try {
-      const update = await check();
-      if (update?.available) {
-        set({ phase: { kind: "available", update, checkedAt: Date.now() } });
-      } else {
-        set({ phase: { kind: "up_to_date", checkedAt: Date.now() } });
-      }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      set({ phase: { kind: "error", message: msg, checkedAt: Date.now() } });
-      console.warn("[updater] check failed:", err);
+    if (phase.kind === "installing") return;
+    if (p.phase === "installing" || p.phase === "verifying") {
+      stopTimer();
+      set({ phase: { kind: p.phase, update } });
+      return;
     }
-  },
-
-  install: async () => {
+    if (phase.kind === "verifying" || !Number.isSafeInteger(p.received) || p.received < 0) return;
+    const previous = phase.kind === "downloading" ? phase : null;
+    const received = Math.max(previous?.received ?? 0, p.received);
+    const total = previous?.total ?? (downloadPercent(received, p.total) == null ? null : p.total);
+    stopTimer();
+    set({ phase: { kind: "downloading", update, received, total } });
+  }
+  async function inspect(update: Update) {
+    if (!targetBuildIdentity(update)) return;
     const phase = get().phase;
-    if (phase.kind !== "available" && phase.kind !== "waiting_for_safe_restart") return;
-    const update = phase.update;
-    const targetBuild = targetBuildIdentity(update);
-    if (!targetBuild) {
+    const safety = await preview(update).catch(() => null);
+    if (get().phase === phase && !executing && !get().confirmingForce) set({ safety });
+  }
+
+  function recoverDownload(update: Update, intent: Intent, cause: unknown) {
+    const invalid = /signature|签名|校验|manifest.*mismatch|different target/i.test(String(cause));
+    const delay = [5000,30000,120000][downloadFailures++];
+    if (invalid || !delay) {
+      persist(skipKey, identity(update));
       set({
-        phase: {
-          kind: "waiting_for_safe_restart",
-          update,
-          blockers: null,
-          safetyCheckError: "更新清单缺少 build_git_sha；系统不会安装或重放该更新。",
-          checkedAt: Date.now(),
-        },
+        phase: available(update),
+        preparationError: invalid ? "更新包未通过验证，已停止本次更新。" : "未能下载更新，已保留当前版本。可查看网络和可用空间。",
       });
-      if (get().safeRetryHandle === null) {
-        const handle = window.setTimeout(() => {
-          set({ safeRetryHandle: null });
-          void get().install();
-        }, SAFE_RESTART_RETRY_MS);
-        set({ safeRetryHandle: handle });
-      }
       return;
     }
-    try {
-      let safety: UpdateSafetyStatus | null = null;
-      let safetyCheckError: string | null = null;
-      try {
-        safety = await invoke<UpdateSafetyStatus>("reserve_update_install", {
-          targetVersion: update.version,
-          targetBuild,
-        });
-      } catch (error) {
-        // Unknown safety is unsafe. Keep retrying locally instead of asking the
-        // user to click install again or risking an in-flight session.
-        safetyCheckError = error instanceof Error ? error.message : String(error);
-      }
+    const current = generation;
+    set({
+      phase: {kind:"preparing",update},
+      preparationError: "下载暂时中断，将自动恢复。当前工作不受影响。",
+      safeRetryHandle:window.setTimeout(()=>{
+        if (current !== generation) return;
+        set({safeRetryHandle:null,phase:available(update)});
+        void advance(intent,undefined,true);
+      },delay),
+    });
+  }
 
-      // The backend may have acquired its exact mutation permit and started
-      // transferring the package while this renderer observation was in
-      // flight. Never overwrite that newer phase with another queued snapshot.
-      if (
-        get().phase.kind === "downloading" ||
-        get().phase.kind === "installing" ||
-        get().phase.kind === "ready"
-      ) {
+  async function advance(intent: Intent, consent?: string, recovering=false) {
+    const { phase } = get();
+    if (executing || (phase.kind !== "available" && phase.kind !== "waiting_for_safe_restart")) return;
+    if (get().confirmingForce && !consent) return;
+    const { update } = phase;
+    if (!recovering) downloadFailures=0;
+    const binding = target(update);
+    const epoch = ++generation;
+    const stale = () => epoch !== generation;
+    executing = true;
+    stopTimer();
+    set({ stopping: !!consent, downloadIntent: intent, preparationError: null, confirmingForce: false });
+    try {
+      if (!binding.targetBuild) {
+        wait(update, null, "更新清单缺少 build_git_sha，暂时无法更新。");
         return;
       }
-
-      if (safety?.update_install_state === "applied") {
-        if (get().safeRetryHandle !== null) {
-          window.clearTimeout(get().safeRetryHandle!);
-          set({ safeRetryHandle: null });
+      if (!get().prepared && !get().committed) {
+        set({ phase: { kind: "preparing", update } });
+        try {
+          await invoke("prepare_update_install", binding);
+        } catch (err) {
+          if (!stale()) recoverDownload(update,intent,err);
+          return;
         }
-        set({
-          currentVersion: safety.target_version ?? update.version,
-          phase: { kind: "up_to_date", checkedAt: Date.now() },
-        });
+        if (stale()) return;
+        set({ prepared: true });
+      }
+      if (!get().committed) {
+        const safety = await preview(update);
+        if (stale()) return;
+        set({ safety });
+        if (intent === "cache") { set({ phase: available(update) }); return; }
+        if (!safety || unresolved(safety)) { wait(update, safety); return; }
+        if (intent === "force" && !consent && (countUpdateBlockers(safety) > 0 || safety.locked || !get().panelOpen)) {
+          if (resumeWait) wait(update, safety);
+          else set({ phase: available(update) });
+          if (!safety.force_token || safety.locked || countUpdateBlockers(safety) === 0) {
+            set({ preparationError: safety.locked ? "请在解锁后继续。" :
+              countUpdateBlockers(safety) ? "当前工作无法安全中断，请等任务结束后更新。" : null });
+          } else if (get().panelOpen) {
+            stopTimer();
+            set({ confirmingForce: true });
+          }
+          return;
+        }
+        if (consent && (safety.locked || safety.force_token !== consent || !get().panelOpen)) {
+          if (resumeWait) wait(update, safety);
+          else set({ phase: available(update) });
+          set({ preparationError: "运行中的任务已变化，请重新查看受影响的任务。" });
+          return;
+        }
+        if (!consent && (safety.locked || !safety.safe_to_restart || countUpdateBlockers(safety) > 0 ||
+          (lastInput && Date.now() - lastInput < 5000))) {
+          wait(update, safety);
+          return;
+        }
+        try {
+          await saveUpdateWorkspace(binding.targetVersion, binding.targetBuild);
+        } catch {
+          if (!stale()) {
+            wait(update, safety);
+            set({ preparationError: "工作尚未保存，已暂停安装。输入、附件和存储状态恢复后会自动继续。" });
+          }
+          return;
+        }
+        if (stale()) return;
+        if (consent) {
+          if (!get().panelOpen) { set({phase:available(update)}); return; }
+          try {
+            await invoke("force_update_install", { ...binding, forceToken: consent });
+          } catch {
+            if (!stale()) {
+              if (resumeWait) wait(update, safety); else set({ phase: available(update) });
+              set({ preparationError: "工作状态已变化，未继续强制升级。请重新核对。" });
+            }
+            return;
+          }
+          if (stale()) return;
+          set({ forceRequested: true, waitingSince: Date.now(), downloadIntent: "install" });
+          wait(update, safety);
+          return;
+        }
+        set({ committed: true });
+      }
+      // Only the backend supervisor may mutate the app, using its exact owner + epoch permit.
+      const safety = await invoke<UpdateSafetyStatus>("reserve_update_install", { ...binding, requireIdle:true });
+      if (stale() || ["downloading", "installing", "ready"].includes(get().phase.kind)) return;
+      if (safety && safety.update_install_state === null) set({committed:false});
+      if (safety?.update_install_state === "applied") {
+        set({ ...initialAttempt, currentVersion: update.version, phase: {kind:"up_to_date",checkedAt:Date.now()} });
         return;
       }
-
-      // The renderer only requests durable recovery. It never owns an Update
-      // mutation permit and therefore never downloads, installs, or relaunches
-      // the app. The backend supervisor observes the exact target binding and
-      // may install only with its current owner+epoch permit.
-      const checkedAt = Date.now();
-      set({
-        waitingSince: get().waitingSince ?? checkedAt,
-        phase: {
-          kind: "waiting_for_safe_restart",
-          update,
-          blockers: safety,
-          safetyCheckError,
-          checkedAt,
-        },
-      });
-      if (get().safeRetryHandle === null) {
-        const handle = window.setTimeout(() => {
-          set({ safeRetryHandle: null });
-          void get().install();
-        }, SAFE_RESTART_RETRY_MS);
-        set({ safeRetryHandle: handle });
+      wait(update, safety);
+      const state = get();
+      if (state.waitingSince != null && Date.now() - state.waitingSince >= UPDATE_AUTO_RETRY_MS &&
+          isUpdateStalled(state.phase, state.waitingSince, state.forceRequested) && !unresolved(safety)) {
+        await invoke("retry_update_install", binding);
+        set({ waitingSince: Date.now() });
       }
-      const { phase: waiting, waitingSince, forceRequested } = get();
-      if (
-        waitingSince !== null &&
-        checkedAt - waitingSince >= UPDATE_AUTO_RETRY_MS &&
-        isUpdateStalled(waiting, waitingSince, forceRequested)
-      ) {
-        await get().retryInstall();
+    } catch {
+      if (stale()) return;
+      if (intent !== "install" && !resumeWait) {
+        set({ phase: available(update), preparationError: "无法核对当前任务，没有中断任何工作。" });
+      } else wait(update, null, "无法核对当前工作状态，稍后将自动重试。");
+    } finally {
+      if (!stale()) { executing = false; set({stopping:false}); }
+    }
+  }
+  return {
+    ...initialAttempt,
+    phase: { kind: "idle" }, currentVersion: null, pollHandle: null,
+    progressListening: false, dismissedVersion: null, updateMinimized: false,
+    panelOpen: false, lastInstall: null, mode: readMode(),
+    initialize: async () => {
+      if (initializing) return initializing;
+      initializing = (async () => {
+        if (!get().progressListening) {
+          set({ progressListening: true });
+          try { await listen<UpdateInstallProgress>("update-install-progress", progress); }
+          catch { set({ progressListening: false }); }
+        }
+        if (get().pollHandle !== null) return;
+        try { set({ currentVersion: await getVersion() }); } catch (e) { console.warn("[updater] getVersion failed:", e); }
+        try {
+          const observation = await invoke<UpdateInstallObservation | null>("observe_update_install");
+          if (observation) set({lastInstall:observation});
+          if (observation?.state === "applied" && !("update" in get().phase)) {
+            set({currentVersion: observation.target_version, phase: {kind:"up_to_date",checkedAt:Date.now()}});
+          }
+        } catch { /* never infer installation from missing evidence */ }
+        if ((import.meta as {env?:{DEV?:boolean}}).env?.DEV) return;
+        const activity = () => { lastInput = Date.now(); };
+        for (const type of ["input","keydown","pointerdown"]) window.addEventListener(type,activity,{capture:true,passive:true});
+        set({ pollHandle: window.setInterval(() => void get().checkNow(), POLL_INTERVAL_MS) });
+        void get().checkNow();
+      })();
+      try { await initializing; } finally { initializing = undefined; }
+    },
+    setMode: mode => {
+      if (!persist(modeKey, mode)) { set({ mode:"notify" }); return; }
+      set({mode});
+      const {phase} = get();
+      if (phase.kind === "available" && mode !== "notify" && preference(skipKey) !== identity(phase.update)) {
+        void advance(mode === "idle" ? "install" : "cache");
       }
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      set({
-        phase: {
-          kind: "waiting_for_safe_restart",
-          update,
-          blockers: null,
-          safetyCheckError: msg,
-          checkedAt: Date.now(),
-        },
-      });
-    }
-  },
-
-  forceInstall: async () => {
-    const phase = get().phase;
-    if (phase.kind !== "waiting_for_safe_restart") return;
-    const targetBuild = targetBuildIdentity(phase.update);
-    if (!targetBuild) return;
-    try {
-      await invoke("force_update_install", { targetVersion: phase.update.version, targetBuild });
-      set({ forceRequested: true, updateMinimized: false, waitingSince: Date.now() });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      set({ phase: { ...phase, safetyCheckError: `无法立即更新：${msg}` } });
-    }
-  },
-
-  retryInstall: async () => {
-    const phase = get().phase;
-    if (phase.kind !== "waiting_for_safe_restart") return;
-    const targetBuild = targetBuildIdentity(phase.update);
-    if (!targetBuild) return;
-    try {
-      await invoke("retry_update_install", { targetVersion: phase.update.version, targetBuild });
-      set({ waitingSince: Date.now() });
-      await get().install();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      set({ phase: { ...phase, safetyCheckError: `无法重试：${msg}` } });
-    }
-  },
-
-  setUpdateMinimized: (minimized) => set({ updateMinimized: minimized }),
-
-  dismiss: () => {
-    const phase = get().phase;
-    if (phase.kind === "available") {
-      set({ dismissedVersion: phase.update.version });
-    }
-  },
-}));
+    },
+    checkNow: async () => {
+      const { phase } = get();
+      if (executing || phase.kind === "checking" || ("update" in phase && phase.kind !== "available") ||
+          phase.kind === "ready" || get().confirmingForce || get().prepared) return;
+      set({phase:{kind:"checking"}});
+      try {
+        const update = await check();
+        if (!update?.available) {
+          set({phase:{kind:"up_to_date",checkedAt:Date.now()}});
+          return;
+        }
+        set({...initialAttempt,phase:available(update)});
+        const mode = get().mode;
+        if (mode !== "notify" && preference(skipKey) !== identity(update)) {
+          await advance(mode === "idle" ? "install" : "cache");
+        } else if (get().panelOpen) await inspect(update);
+      } catch {
+        set({phase:{kind:"error",message:"暂时无法检查更新，网络恢复后会按计划检查。",checkedAt:Date.now()}});
+      }
+    },
+    setPanelOpen: panelOpen => {
+      set({panelOpen,updateMinimized:!panelOpen});
+      if (!panelOpen) get().cancelForce();
+      else {
+        const {phase}=get();
+        if (phase.kind === "available") void inspect(phase.update);
+      }
+    },
+    recheckInstall: async () => {
+      const {phase} = get();
+      if (phase.kind !== "waiting_for_safe_restart" || !unresolved(phase.blockers)) return;
+      const receipt = await invoke<UpdateInstallObservation | null>("observe_update_install").catch(() => null);
+      if (!receipt || get().phase !== phase) return;
+      set({lastInstall:receipt});
+      if (receipt.state === "applied" && receipt.target_version === phase.update.version &&
+          receipt.target_build === targetBuildIdentity(phase.update)) {
+        stopTimer();
+        set({...initialAttempt,currentVersion:receipt.target_version,phase:{kind:"up_to_date",checkedAt:Date.now()}});
+      }
+    },
+    install: () => advance("install"),
+    prepareForce: async () => {
+      if (executing || get().committed || get().forceRequested) return;
+      resumeWait = get().phase.kind === "waiting_for_safe_restart";
+      await advance("force");
+    },
+    forceInstall: async () => {
+      const {safety,confirmingForce,panelOpen}=get();
+      if (panelOpen && confirmingForce && safety?.force_token) await advance("force",safety.force_token);
+    },
+    cancelForce: () => {
+      if (!get().confirmingForce) return;
+      set({confirmingForce:false,downloadIntent:"install"});
+      if (resumeWait) reschedule();
+    },
+    cancelInstall: async () => {
+      const {phase,committed,forceRequested}=get();
+      if (!("update" in phase) || committed || forceRequested || get().stopping) return;
+      const binding=target(phase.update);
+      ++generation;
+      executing=false;
+      stopTimer();
+      if (!persist(skipKey, identity(phase.update))) set({mode:"notify"});
+      set({...initialAttempt,phase:available(phase.update)});
+      try { await invoke("cancel_update_download",binding); } catch { /* No install admitted. */ }
+      if (typeof indexedDB !== "undefined") await discardUpdateWorkspace().catch(()=>{});
+    },
+    retryInstall: async () => {
+      const {phase,committed}=get();
+      if (phase.kind !== "waiting_for_safe_restart" || executing || unresolved(phase.blockers)) return;
+      if (committed && targetBuildIdentity(phase.update)) {
+        try { await invoke("retry_update_install",target(phase.update)); }
+        catch {
+          set({preparationError:"安装状态暂时不可用，将自动核对。", waitingSince:Date.now()});
+          reschedule();
+          return;
+        }
+      }
+      set({waitingSince:Date.now()});
+      await advance("install");
+    },
+    setUpdateMinimized: minimized => get().setPanelOpen(!minimized),
+    dismiss: () => {
+      const {phase}=get();
+      if (phase.kind==="available") set({dismissedVersion:phase.update.version});
+      get().setPanelOpen(false);
+    },
+  };
+});

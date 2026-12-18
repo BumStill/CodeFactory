@@ -564,6 +564,7 @@ export function MessageList({
     }}>
       <div
         ref={scrollerRef}
+        data-conversation-scroll
         className="absolute inset-0 overflow-y-auto px-4 py-4"
       >
         <div

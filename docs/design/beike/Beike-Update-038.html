@@ -1,0 +1,212 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>贝壳 · 软件更新体验审核</title>
+<style>
+*{box-sizing:border-box}html,body{margin:0;height:100%}body{--bg:#fbfbfa;--side:#f3f3f1;--panel:#fff;--line:#e7e6e3;--ink:#1d1d1f;--hint:#656569;--muted:#78787b;--sel:#e6e6e2;--hover:#eaeae7;--a:#4f46e5;--lite:#eeefff;--ok:#177948;--warn:#97590f;--bad:#bc3732;--soft:#f7f7f6;background:var(--bg);color:var(--ink);font:14px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif; -webkit-font-smoothing:antialiased}
+body.dark{--bg:#1a1a1c;--side:#141416;--panel:#232326;--line:#353538;--ink:#ececee;--hint:#b3b3bb;--muted:#a3a3ad;--sel:#303035;--hover:#26262a;--a:#a099ff;--lite:#302e50;--ok:#6bdda6;--warn:#f9be6f;--bad:#ff9b8e;--soft:#2b2b2f;color-scheme:dark}
+button,select{font:inherit;color:inherit;cursor:pointer;border:0;background:none;border-radius:7px;padding:0;transition:background .14s}button:focus-visible,select:focus-visible{outline:3px solid var(--a);outline-offset:2px}button:hover{background:var(--hover)}svg{flex:none;vertical-align:middle;width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
+.row,.btn,.col,.top,.entry,.tools,.stagehead,.pair,.item,.tag,.title,.panelhead,.actions,.icon,.ind{display:flex;align-items:center;gap:9px}.col{flex-direction:column;align-items:stretch;gap:0}.grow{flex:1;min-width:0}.between{justify-content:space-between}small,.sub{color:var(--hint);font-size:13px}.review{background:#222434;color:white;display:flex;align-items:center;gap:12px;padding:12px 22px;min-height:58px}.review button,.review select{color:white;background:#34374b;padding:7px 12px}.review option{background:#34374b}.review b{font-weight:550}.review button:hover{background:#494d66}.review small{color:#c0c1d1}.review select{min-width:185px}.review .sub{color:#bebfd5}
+#window{position:relative;height:calc(100dvh - 59px);display:flex;overflow:hidden;min-height:470px}.shot .review{display:none}.shot #window{height:100vh}
+aside{width:272px;flex:none;background:var(--side);padding:0 10px 9px;border-right:1px solid var(--line)}.traffic{gap:8px;padding-left:10px;height:50px}.traffic i{width:12px;height:12px;border-radius:50%;background:#ff6059;box-shadow:inset 0 0 0 .5px #0002}.traffic i+i{background:#ffbd44}.traffic i+i+i{background:#2aca46}.pm{height:40px;padding:0 11px;border:1px solid var(--line);border-radius:10px;background:var(--panel);font-weight:550;margin:2px 2px 10px}.pm svg:first-child,.accent{color:var(--a)}
+.tools{height:40px;padding:0 7px;font-weight:590;gap:14px}.tools svg,.search,.dim{color:var(--hint)}.search{border:1px solid var(--line);height:32px;padding:0 9px;border-radius:7px;margin:1px 1px 13px;font-size:13px}.sessions{overflow:hidden;flex:1;min-height:0}.item{padding:0 12px;height:40px;font-size:15px;border-radius:7px;gap:12px}.item.sel{background:var(--sel);font-weight:550}.item span:first-child{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.spin{width:11px;height:11px;flex:none;border:2.25px solid #2872cf;border-right-color:transparent;border-radius:50%;transform:rotate(-22deg);animation:turn 1.25s linear infinite}.shot .spin{animation:none}@keyframes turn{to{transform:rotate(338deg)}}.dot{display:inline-block;width:7px;height:7px;background:#e49a27;border-radius:50%}
+.entry{width:100%;height:40px;padding:0 11px;font-size:14px;font-weight:510;gap:11px;text-align:left}.entry .sub{font-size:12px}.entry.current{background:var(--sel)}.entry svg:last-child{width:14px;color:var(--hint)}.entry .i-arrow,.entry .i-check{color:var(--a);height:18px;width:18px}.entry .i-check{color:var(--ok)}.foot{border-top:1px solid var(--line);padding-top:7px;margin-top:8px}
+main{position:relative;background:var(--bg);min-width:0;flex:1}.top{height:52px;padding:0 24px;border-bottom:1px solid var(--line);gap:15px}.top b{font-weight:560}.top .dim,.tag{font-size:13px}.top .dim{white-space:nowrap;text-overflow:ellipsis;overflow:hidden}.chat{overflow:auto;max-width:798px;width:88%;margin:0 auto;padding:46px 26px 12px;font-size:15px;line-height:1.8}.user{padding:10px 16px;align-self:flex-end;background:var(--hover);border-radius:17px;max-width:84%;margin:0 0 34px}.title{font-size:15px;font-weight:600;gap:8px}.title svg{height:22px;width:22px}.reply{padding-left:30px}.reply p{margin:12px 0}.reply .trace{font-size:13px;color:var(--hint);margin:13px 0}.reply h4{font-weight:590;margin:18px 0 7px}.reply ol{padding-left:21px;margin:6px 0}.reply li{padding-left:3px;margin:4px 0}.reply strong{font-weight:580}.reply .copy{margin-top:17px;color:var(--muted);gap:15px}
+.composer{width:min(85%,762px);margin:0 auto 23px;padding-top:12px}.editor{background:var(--panel);box-shadow:0 2px 6px #2221;border-radius:17px;border:1px solid var(--line);padding:15px 16px 12px}.editor .placeholder{font-size:15px;color:var(--muted);height:55px}.editor .row{font-size:13px;gap:13px}.editor .send{border-radius:50%;background:var(--sel);height:28px;width:28px;display:grid;place-items:center}.editor .send.active{color:#fff;background:#1d1d1f}.tag{margin:0 4px 11px;color:var(--hint)}.ico{width:28px;height:28px;display:grid;place-items:center;color:var(--hint);border-radius:7px}
+#panel{position:absolute;left:12px;bottom:54px;z-index:4;width:min(328px,calc(100% - 24px));border-radius:16px;border:1px solid var(--line);background:var(--panel);box-shadow:0 12px 44px #1f21351a,0 2px 8px #1214330c;max-height:calc(100% - 70px);overflow:auto;overscroll-behavior:contain;padding:20px;animation:show .16s ease-out}.shot #panel{animation:none}#panel[hidden],#settings[hidden],#toast[hidden]{display:none}@keyframes show{from{transform:translateY(4px);opacity:0}}.panelhead{align-items:flex-start;gap:12px}.panelhead h2,.panelhead p{margin:0}.panelhead h2{font-size:18px;line-height:25px;font-weight:610;letter-spacing:-.25px}.panelhead p{font-size:12px;margin-top:2px;color:var(--hint)}.panelhead .ico{margin:-5px 0 0 0}.icon{height:42px;width:42px;border-radius:12px;background:var(--lite);color:var(--a);justify-content:center;flex:none}.icon svg{width:24px;height:24px}.icon.success{color:var(--ok);background:#21956d14}.icon.alert{color:var(--warn);background:#ea95161a}
+.notes{padding:15px 0 2px}.notes b{font-weight:580;display:block;margin:0 0 5px}.notes p,.desc{font-size:14px;line-height:1.65;margin:0;color:var(--ink)}.notes p{color:var(--hint)}.desc{margin:15px 0 0}.status{margin:16px 0 0;border-top:1px solid var(--line);padding-top:14px;line-height:1.6;font-size:13px;color:var(--hint)}.status .row{gap:8px;font-size:14px;font-weight:530;color:var(--ink);margin-bottom:5px}.status>div{margin-bottom:4px}.actions{margin-top:19px;gap:10px;justify-content:flex-end}.btn{min-height:35px;font-size:14px;font-weight:510;border:1px solid var(--line);padding:6px 15px;justify-content:center;white-space:nowrap}.btn.primary{color:white;background:#4f46e5;border-color:transparent;appearance:none}.btn.primary:hover{background:#4138cc}.btn.primary:active{background:#342ca8}.btn.wide{flex:1}.text{font-size:13px;padding:3px 5px;margin-left:-5px;color:var(--a)}.actions .plain{margin-right:auto;font-size:13px;color:var(--hint);padding:5px}.outline{margin:14px 0 3px;background:var(--soft);padding:9px 12px;border-radius:9px}.outline .row{height:28px;gap:9px;font-size:13px}.outline .row span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+progress{appearance:none;width:100%;height:5px;border-radius:20px;background:var(--sel);border:none}progress::-webkit-progress-bar{background:var(--sel);border-radius:20px}progress::-webkit-progress-value{background:var(--a);border-radius:20px}progress::-moz-progress-bar{background:var(--a)}.prog{margin:13px 0 2px;font-size:13px;color:var(--hint)}details{margin-top:12px;font-size:13px;color:var(--hint)}summary{cursor:pointer}details p{margin:8px 0;overflow-wrap:anywhere}
+#settings{position:absolute;inset:0;background:#15162724;z-index:6;display:grid;place-items:center}.sheet{background:var(--panel);width:min(648px,94%);border:1px solid var(--line);border-radius:16px;padding:22px 26px 24px;box-shadow:0 24px 90px #0002;max-height:94%;overflow:auto}.sheet h2{font-size:19px;margin:0}.sheet .pair{padding:17px 0;border-bottom:1px solid var(--line);justify-content:space-between;gap:16px}.sheet .pair:last-child{border:0;padding-bottom:0}.pair .sub{margin-top:3px}.sheet select{border:1px solid var(--line);background:var(--panel);padding:7px 10px}.sheet .pair strong{font-weight:550}#toast{position:absolute;bottom:19px;left:50%;transform:translateX(-50%);z-index:5;background:var(--panel);box-shadow:0 6px 30px #0002;border:1px solid var(--line);padding:10px 12px 10px 16px;border-radius:11px;white-space:nowrap}.mobile{display:none}
+@media(max-width:930px){.review small,.review b,.review .sub{display:none}.chat{width:96%;padding-top:25px}.composer{width:90%}.top{padding:0 14px}.entry{height:42px}.review{padding:8px 12px;gap:6px}.review select{min-width:0}.review button{padding:7px 9px}}
+@media(max-width:780px){aside.col{display:none}.mobile{display:flex}.top>.dim,.top>.slash,.top>.extra{display:none}.review .optional{display:none}.review{font-size:12px}.review select{max-width:47vw}#panel{width:calc(100% - 24px);max-width:380px;left:50%;transform:translateX(-50%);bottom:12px;max-height:calc(100% - 24px);animation:none}.chat{padding:22px 14px}.user{max-width:95%;margin-bottom:20px}.top b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.composer{width:94%}.sheet .pair{flex-wrap:wrap}.editor .row{gap:6px}.entry.mobile{flex-shrink:0;width:auto;padding:0 6px;white-space:nowrap}.mobile .sub,.mobile svg:last-child,.editor .secondary{display:none}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
+@media(min-width:940px) and (max-width:1150px){.composer{width:calc(100% - 106px);margin-left:82px}.chat{padding-left:48px}}
+@media(max-width:940px){.entry.mobile{white-space:nowrap}.entry.mobile .grow{font-size:13px}}
+@media(max-width:520px){.review button{font-size:12px;padding:6px}.review{gap:4px;padding:8px}.review select{padding:6px 5px}.top{gap:8px}.btn{padding:6px 11px}.panelhead h2{font-size:17px}.editor .row{gap:8px}}
+.dangerLink{color:var(--bad);font-size:13px;padding:4px 7px;margin-left:-7px;white-space:nowrap}
+.btn.danger{background:#b52c25;border-color:#b52c25;color:white}.btn.danger:hover{background:#93241f}.warnRow{font-size:13px;margin-top:11px;color:var(--hint);line-height:1.6}.actionbar{display:flex;gap:6px;align-items:center;margin-top:16px;justify-content:space-between}.actionbar .actions{margin:0;gap:7px}.actionbar .btn{padding:6px 11px}.dangerBox{color:var(--bad);background:#db453710}.measure{display:flex;gap:8px;align-items:center;color:var(--hint);margin-top:18px;font-size:13px}
+@media(max-width:360px){.actionbar{flex-wrap:wrap}.actionbar .actions{flex:1;justify-content:flex-end}.btn{padding:6px 8px}.review button{font-size:11px}.review select{max-width:41vw}}
+</style>
+<header class="review"><b>贝壳 · 升级体验</b><small>第三版　仅模拟，不会安装软件</small><span class="grow"></span><button id="prev" aria-label="上一场景">‹</button><select id="scene" aria-label="选择预览场景"></select><button id="next" aria-label="下一场景">›</button><button id="advance">模拟下一步</button><button id="theme" class="optional">深色</button><button id="reset">重置</button></header>
+<div id="window"><aside class="col"><div class="row traffic"><i></i><i></i><i></i></div><div class="pm row" id="pm"></div><div class="tools" id="tools"></div><div class="row search" id="search"></div><div class="sessions" id="sessions"></div><div class="foot"><button class="entry" data-a="settings" id="pref"></button><button class="entry" data-a="open" id="badge"></button></div></aside>
+<main class="col"><div class="top" id="top"></div><div id="chat" class="chat col grow"></div><div id="composer" class="composer"></div></main>
+<section id="panel" role="dialog" aria-label="软件更新" hidden></section>
+<section id="settings" role="dialog" aria-modal="true" aria-label="软件更新设置" hidden></section>
+<div id="toast" role="status" hidden></div></div>
+<script>
+const $=id=>document.getElementById(id),icons={
+shell:'M4 15C0 9 5 3 12 3s12 6 8 12l-6 6h-4z M5 6l6 14M12 3v17M19 6l-6 14M3 11l7 9M21 11l-7 9M9 21h6',
+arrow:'M12 16V7m-4 4 4-4 4 4M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',
+up:'M12 19V5m-6 6 6-6 6 6',down:'M12 4v12m-5-5 5 5 5-5M4 16v4h16v-4',
+restart:'M4 6v5h5M4 11a8 8 0 1 1 1.2 5',check:'M8 12l3 3 5-6M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',
+folder:'M3 6Q3 4 5 4h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2z',plus:'M5 12h14M12 5v14',search:'M16 16l5 5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0',
+gear:'M10 2h4l.6 2.6 2 .9 2.5-1.1 2 3.4-1.9 1.9.2 2.3-.2 2.3 1.9 1.9-2 3.4-2.5-1.1-2 .9L14 22h-4l-.6-2.6-2-.9-2.5 1.1-2-3.4 1.9-1.9-.2-2.3.2-2.3-1.9-1.9 2-3.4 2.5 1.1 2-.9zM15.4 12a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 1 1 6.8 0',
+close:'M6 6l12 12M18 6 6 18',clock:'M12 6v6l4 2m5-2a9 9 0 1 1-18 0 9 9 0 1 1 18 0',warn:'M12 7v6m0 3v.1M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',right:'M9 6l6 6-6 6',left:'M15 6l-6 6 6 6',more:'M4 12h.1m7.9 0h.1m7.9 0h.1',copy:'M8 8h12v12H8zM5 16H3V3h13v2',panel:'M3 4h18v16H3zM15 4v16',chev:'M6 9l6 6 6-6',clip:'M8 12l7-7a3 3 0 0 1 4 4l-9 9a5 5 0 1 1-7-7l10-10',book:'M4 4h16v16H4zM8 4v16M12 9h5M12 13h4',shield:'M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8 12l3 3 5-6'}
+const I=k=>'<svg aria-hidden="true" class="i-'+k+'" viewBox="0 0 24 24"><path d="'+icons[k]+'"/></svg>',grow='<span class="grow"></span>',spin='<i class="spin"></i>',cross='<button class="ico" data-a="close" aria-label="收起">'+I("close")+'</button>'
+const entries=[['discover','发现更新'],['busy','工作中 · 更新详情'],['free','空闲 · 更新详情'],['prepare','准备下载'],['sizeUnknown','下载 · 大小未知'],['down','下载 · 真实进度'],['verify','校验更新包'],['forceConfirm','确认强制升级'],['stopping','正在停止任务'],['interrupted','重启后 · 核对中断任务'],['changed','新增任务 · 重新确认'],['wait','等待任务完成'],['ready','自动保存工作'],['reboot','自动重启'],['done','回到原会话'],['offline','下载失败'],['unknown','安装结果待确认'],['rollback','启动失败 · 已恢复'],['settings','更新偏好'],['latest','已是最新'],['invalid','校验未通过'],['paused','等待保存草稿'],['locked','设备锁屏'],['partial','部分任务需核对'],['cached','自动下载完成']]
+const keys=entries.map(x=>x[0]),params=new URLSearchParams(location.search)
+let affected=2,forceIntent=false,origin='cached',received=0,transferTotal=null;let state='discover',open=false,busy=true,prefs=false,mode='提醒我',scheduled=false,percent=46,timer,toastTimer,lastFocus
+$('scene').innerHTML=entries.map(([k,n],i)=>'<option value="'+k+'">'+String(i+1).padStart(2,'0')+'　'+n+'</option>').join('')
+if(params.has('shot')) document.body.classList.add('shot')
+if(params.has('dark')) document.body.classList.add('dark')
+const button=(a,label,type='')=>'<button data-a="'+a+'" class="btn '+type+'">'+label+'</button>',line=(a,label)=>'<button data-a="'+a+'" class="text">'+label+'</button>'
+const head=(k,h,p,kind='')=>'<div class="panelhead"><span class="icon '+kind+'">'+I(k)+'</span><div class="grow"><h2>'+h+'</h2><p>'+p+'</p></div>'+cross+'</div>'
+const action=(...s)=>'<div class="actions">'+s.join('')+'</div>',desc=s=>'<p class="desc">'+s+'</p>',detail=(h,p)=>'<details><summary>'+h+'</summary><p>'+p+'</p></details>',progress=p=>'<progress aria-label="下载进度" value="'+p+'" max="100"></progress>'
+const title='贝壳 1.209.3',release='当前 1.209.2　·　更新包 16 MB',notes='<div class="notes"><b>会话中断后，自动接着做</b><p>模型意外断开时，贝壳最多自动重试两次。已完成的工具操作不会重复执行。</p></div>'
+const list='<div class="outline"><div class="row">'+spin+'<span>整理版本更新说明</span>'+grow+'<small>生成摘要</small></div><div class="row">'+spin+'<span>检查 Windows 安装包</span>'+grow+'<small>执行测试</small></div></div>'
+const forceLink='<button class="dangerLink" data-a="force">强制升级…</button>'
+const forceBar=(a,b)=>'<div class="actionbar">'+forceLink+action(a,b)+'</div>'
+const mb=n=>n>0&&n<1024*1024?Math.ceil(n/1024)+' KB':(n/(1024*1024)).toFixed(1)+' MB'
+function badge(){
+let [ic,txt,extra]=({prepare:['down','准备下载',''],sizeUnknown:['down','正在下载',mb(received)],verify:['shield','正在校验',''],forceConfirm:['warn','等待确认','强制升级'],stopping:['clock','正在停止任务',''],interrupted:['warn','已更新',affected+' 项需核对'],changed:['warn','任务有变化','重新确认'],cached:['check','已下载更新','1.209.3'],discover:['arrow','有新版本','1.209.3'],busy:['arrow','有新版本','1.209.3'],free:['arrow','有新版本','1.209.3'],down:['down','正在下载',percent+'%'],wait:['clock','空闲时更新','2 项进行中'],ready:['restart','正在保存工作',''],reboot:['restart','正在重启',''],done:['check','已更新','1.209.3'],offline:['warn','下载中断','重试'],unknown:['clock','正在核对更新',''],rollback:['warn','已恢复旧版','1.209.2'],invalid:['warn','已暂停更新',''],paused:['warn','草稿未保存',''],locked:['clock','等待解锁',''],partial:['warn','1 项待核对',''],latest:['check','已是最新','1.209.3']})[state]
+return I(ic)+'<span class="grow">'+txt+'</span><span class="sub">'+extra+'</span>'+I("right")
+}
+function panel(){
+ const later=button('later','稍后'),hide=button('close','收起','primary'),cancel=button('cancel','取消安排')
+ switch(state){
+ case 'discover':case 'busy':case 'free':
+ return head('arrow',title,release)+notes+'<div class="status">'+(busy?'<div class="row">'+spin+'2 项任务正在运行</div>空闲时将自动重启，回到这个会话。强制升级会中断任务。'+detail('查看任务',list):'<div class="row">'+I('check')+'当前没有运行中的任务</div>下载并校验后自动保存草稿、重启并回到这个会话。')+'</div>'+(busy?forceBar(later,button('download','空闲时更新','primary')):action(later,button('download','更新并重启','primary wide')))
+ case 'cached':return head('check','更新已准备好','贝壳 1.209.3 已下载并校验','success')+notes+desc('有 2 项任务正在运行。你可以等任务完成，也可以选择强制升级。')+forceBar(later,button('wait','空闲时更新','primary'))
+ case 'prepare':case 'sizeUnknown':case 'down':case 'verify':{
+ const checking=state==='verify', preparing=state==='prepare'
+ const body=state==='down'?'<div class="prog row between"><span id="amount">'+mb(received)+' / '+mb(transferTotal)+'</span><b id="pct">'+percent+'%</b></div>'+progress(percent):'<div class="measure">'+spin+(preparing?'正在连接更新服务…':checking?'下载完成，正在验证签名和文件完整性…':'已下载 '+mb(received))+'</div>'
+ return head(checking?'shield':'down',checking?'正在校验更新包':preparing?'准备下载':'正在下载更新','贝壳 1.209.3')+body+desc(forceIntent?'当前任务继续运行。校验通过后，需你确认才会中断任务。':scheduled?'可以继续工作，等任务完成后再重启。':'验证通过后将自动重启，回到这个会话。')+action(button('cancel','取消更新'),hide)}
+ case 'wait':return head('clock','等任务完成后更新','贝壳 1.209.3 已下载并校验')+list+desc('可以继续工作。任务完成且你空闲后，贝壳会保存草稿、自动重启并回到原会话。')+forceBar(cancel,hide)
+ case 'forceConfirm':return head('warn','强制升级到 1.209.3？','更新包已通过校验','dangerBox')+desc('以下 2 项任务会被中断，贝壳随后重启。')+list+'<div class="warnRow">会话和草稿会保留。尚未保存的任务进度可能丢失，重启后需要核对执行结果。</div>'+action(button('back','取消'),button('interrupt','中断 2 项任务并升级','danger'))
+ case 'changed':return head('warn','运行中的任务已变化','没有中断任何任务','alert')+desc('刚刚新增了 1 项任务。升级会中断以下 3 项任务并重启，请重新确认。')+list.replace('</span>'+grow+'<small>执行测试</small></div></div>','</span>'+grow+'<small>执行测试</small></div><div class="row">'+spin+'<span>整理接口文档</span>'+grow+'<small>读取文件</small></div></div>')+action(button('back','取消'),button('interrupt','中断 3 项任务并升级','danger'))
+ case 'stopping':return head('clock','正在停止任务','贝壳 1.209.3 已准备好')+desc('正在保存会话和草稿，等待写入完成。若无法安全停止，将保留当前版本。')
+ case 'interrupted':return head('check','已更新到 1.209.3','会话和草稿已恢复','success')+desc('升级前中断了 '+affected+' 项任务。请核对已有结果，再决定是否继续。')+list.replaceAll(spin,'').replace('生成摘要','已中断').replace('执行测试','结果待核对').replace('</div></div>',affected===3?'</div><div class="row"><span>整理接口文档</span>'+grow+'<small>已中断</small></div></div>':'</div></div>')+action(button('close','稍后'),button('review','查看任务','primary'))
+ case 'ready':return head('restart','正在保存工作','贝壳 1.209.3 已准备好')+desc('保存完成后将自动重启，回到这个会话。')
+ case 'reboot':return head('restart','正在重启贝壳','即将使用 1.209.3')+desc('会话和草稿已保存。启动完成后会回到这里。')
+ case 'done':return head('check','已更新到 1.209.3','已回到「整理版本更新说明」','success')+desc('会话和输入框中的草稿已恢复。')+notes
+ case 'offline':return head('warn','下载中断','仍在使用 1.209.2','alert')+desc('暂时连不上更新服务。会话不受影响，网络恢复后可以重试。')+action(later,button('download','重新下载','primary'))
+ case 'unknown':return head('clock','正在确认安装结果','正在核对本机版本与启动记录')+desc('暂时没收到启动确认。可以继续工作，贝壳不会重复安装或再次重启。')+detail('查看详情','目标版本 1.209.3。尚未确认启动结果，暂不判定升级失败。')+action(button('recheck','重新核对'),hide)
+ case 'rollback':return head('shield','已恢复到 1.209.2','上次更新未成功','alert')+desc('1.209.3 启动失败，贝壳已暂停这个版本。下个版本通过验证后仍会提示更新。')+detail('查看详情','已确认原版本启动正常。会话记录可用，本机不会再次尝试安装 1.209.3。')+action(button('diagnose','复制诊断摘要'),hide)
+ case 'invalid':return head('shield','更新包未通过验证','仍在使用 1.209.2','alert')+desc('贝壳已拦截这份安装包。当前任务照常运行，通过验证的新包发布后再提醒你。')+action(button('diagnose','复制诊断摘要'),hide)
+ case 'paused':return head('warn','草稿还没保存','已暂停更新，当前版本仍可使用','alert')+desc('先检查磁盘空间。草稿保存成功后会继续更新并自动重启。')+action(cancel,button('ready','重试保存','primary'))
+ case 'locked':return head('clock','等待解锁后更新','贝壳 1.209.3 已准备好')+desc('已保留更新安排。解锁后，贝壳会在任务结束且你空闲时自动重启。')+action(cancel,hide)
+ case 'partial':return head('warn','有 1 项任务需要核对','已更新到 1.209.3','alert')+desc('「检查 Windows 安装包」的上次执行结果还没确认。贝壳保留了进度，暂时不会重复执行。')+action(button('close','稍后'),button('review','查看会话','primary'))
+ case 'latest':return head('check','贝壳已是最新版本','当前版本 1.209.3','success')+notes+action(button('settings','更新设置'),button('check','检查更新','primary'))
+ }}
+function settings(){
+ return '<div class="sheet"><div class="row between"><h2>软件更新</h2>'+cross+'</div><div class="pair"><div><strong>贝壳 '+(['done','latest','partial','interrupted'].includes(state)?'1.209.3':'1.209.2')+'</strong><div class="sub">正式版　·　刚刚检查过</div></div>'+button('open','查看更新')+'</div><div class="pair"><div class="grow"><strong>发现新版本时</strong><div class="sub" id="modesub">'+modeHint()+'</div></div><select aria-label="更新偏好" id="mode">'+['提醒我','自动下载','空闲时自动更新'].map(x=>'<option '+(mode===x?'selected':'')+'>'+x+'</option>').join('')+'</select></div><div class="pair"><div><strong>上次更新</strong><div class="sub">'+(state==='rollback'?'1.209.3 未能启动，已恢复到 1.209.2':(['done','latest','partial','interrupted'].includes(state)?'1.209.3 已安装并验证':'1.209.2 已安装并验证'))+'</div></div>'+line('history','更新记录')+'</div></div>'
+}
+function modeHint(){return mode==='提醒我'?'只在侧栏提示，点一次更新后自动安装并重启。':mode==='自动下载'?'后台下载并验证，点一次更新后自动重启。':'验证通过后等你和任务都空闲，自动保存工作。'}
+function paint(){
+ const running=busy&&!['ready','reboot','done','latest','partial','paused','locked'].includes(state)
+ const data=['整理版本更新说明','检查 Windows 安装包','调整会话列表的间距','排查订阅状态异常','梳理新手引导流程','修复工作区路径识别','对比两个版本的性能','汇总本周发布记录','更新项目说明文档']
+ $('pm').innerHTML=I('shell')+'小贝'+grow+I('more')
+ $('tools').innerHTML='会话'+I('left')+grow+I('folder')+I('plus');$('search').innerHTML=I('search')+'搜索会话'
+ $('sessions').innerHTML=data.map((s,i)=>'<div class="item '+(i===0?'sel':'')+'"><span class="grow">'+s+'</span>'+(i<2&&running?spin:i===3?'<i class="dot"></i>':'')+'</div>').join('')
+ $('pref').innerHTML=I('gear')+'设置';$('badge').innerHTML=badge();$('badge').classList.toggle('current',open)
+ $('top').innerHTML='<b>整理版本更新说明</b><span class="dim slash">/</span><span class="dim">贝壳桌面端</span>'+grow+'<button class="entry mobile" data-a="open">'+badge()+'</button><span class="extra">'+I('panel')+'</span>'+I('more')
+ $('chat').innerHTML='<div class="user">把这次修复整理成一份更新说明，用户能看懂就好。</div><div class="title">'+I('shell')+'贝壳</div><div class="reply"><div class="trace row">'+I('book')+'已阅读 3 份变更记录 '+I('right')+'</div><p>这次更新主要解决了<strong>网页读完了，会话却突然结束</strong>的问题。</p><p>比如，贝壳读完网页，正准备整理摘要时模型断开了。现在，它会保留已经读到的正文，直接接着整理。</p><h4>这次改了什么</h4><ol><li>模型意外断开时，最多自动重试两次。</li><li>自动续接时，已经完成的操作不会再做一遍。</li><li>如果仍未成功，会说明原因，保留已有进度。</li></ol>'+(running?'<div class="trace row">'+spin+'正在整理更新说明</div>':'<p>我已把更新说明写入项目文档。</p><div class="copy row">'+I('copy')+I('restart')+I('more')+'</div>')+'</div>'
+ $('composer').innerHTML='<div class="tag">'+I('folder')+'贝壳桌面端 '+I('chev')+'</div><div class="editor"><div class="placeholder" style="color:var(--ink)">把第三点展开，给我几个具体的例子</div><div class="row dim">'+I('plus')+'<span>企业模型 '+I('chev')+'</span><span class="secondary">思考强度 · 中 '+I('chev')+'</span>'+grow+'<span class="send active">'+I('up')+'</span></div></div>'
+ $('panel').hidden=!open||prefs;$('panel').innerHTML=panel()
+ $('settings').hidden=!prefs;if(prefs)$('settings').innerHTML=settings()
+ $('scene').value=prefs?'settings':state
+ $('advance').textContent=({prepare:'模拟收到数据',sizeUnknown:'模拟取得总量',verify:'模拟校验通过',forceConfirm:'模拟新增任务',changed:'查看影响',stopping:'模拟停止完成',interrupted:'查看任务',wait:'模拟任务完成',locked:'模拟解锁',offline:'模拟重试',unknown:'模拟核对成功',reboot:'模拟启动完成',down:'模拟下载完成',ready:'模拟保存完成',paused:'模拟保存恢复',partial:'模拟查看',busy:'模拟选择更新',free:'模拟选择更新'})[state]||'模拟下一步'
+}
+function message(t){clearTimeout(toastTimer);$('toast').textContent=t;$('toast').hidden=false;toastTimer=setTimeout(()=>$('toast').hidden=true,2800)}
+function updateBytes(bytes,total){
+ if(!['prepare','sizeUnknown','down'].includes(state)||!Number.isFinite(bytes)||bytes<0)return
+ received=Math.max(received,bytes)
+ if(!transferTotal&&Number.isFinite(total)&&total>0&&total>=received)transferTotal=total
+ state=transferTotal?'down':'sizeUnknown'
+ percent=transferTotal?Math.max(percent,Math.min(99,Math.floor(received*100/transferTotal))):0
+ const element=$('panel').querySelector('progress')
+ if(state==='down'&&element){
+  element.value=percent;$('amount').textContent=mb(received)+' / '+mb(transferTotal);$('pct').textContent=percent+'%'
+ }else $('panel').innerHTML=panel()
+ $('badge').innerHTML=badge();document.querySelector('.entry.mobile').innerHTML=badge();$('scene').value=state
+ $('advance').textContent=state==='sizeUnknown'?'模拟取得总量':'模拟下载完成'
+}
+function verified(auto){
+ if(forceIntent&&busy){show('forceConfirm',open);if(auto&&!open)message('更新包已验证，等待你确认是否中断任务。');return}
+ show(scheduled&&busy?'wait':'ready',open,auto)
+}
+function show(s,visible=true,animate=false){
+ clearInterval(timer);$('toast').hidden=true;state=s;open=visible;prefs=false;percent=0;received=0;transferTotal=null
+ if(s==='sizeUnknown')received=1.2*1024*1024
+ if(s==='down'){transferTotal=16*1024*1024;received=0.46*transferTotal;percent=46}
+ paint()
+ if(open&&['forceConfirm','changed'].includes(s))$('panel').querySelector('[data-a=back]').focus({preventScroll:true});if(!animate||params.has('shot'))return
+ if(s==='prepare'){
+ const startedAt=performance.now();let tick=0;timer=setInterval(()=>{
+   tick=tick<2?tick+1:Math.max(tick+1,Math.floor((performance.now()-startedAt)/350))
+   if(tick===1)updateBytes(12288,null)
+   else if(tick===2)updateBytes(32768,16777216)
+   else if(tick<=24)updateBytes(Math.floor((tick-2)*16777216/22),16777216)
+   else show('verify',open,true)
+ },350)}
+ if(s==='verify')timer=setTimeout(()=>verified(true),1300)
+ if(s==='stopping')timer=setTimeout(()=>{busy=false;show('reboot',open,true)},1800)
+ if(s==='ready')timer=setTimeout(()=>{if(busy){show('wait',open);return}show('reboot',open,true)},1200)
+ if(s==='reboot')timer=setTimeout(()=>{show(forceIntent?'interrupted':'done',false);message(forceIntent?'升级完成，有中断的任务待核对。':'已更新到 1.209.3，会话和草稿已恢复')},1900)
+}
+function preview(s){
+ affected=2;forceIntent=['forceConfirm','changed','stopping','interrupted'].includes(s);origin='cached';busy=['discover','busy','prepare','sizeUnknown','verify','forceConfirm','changed','stopping','down','wait','offline','invalid','cached'].includes(s);scheduled=busy
+ if(s==='settings'){busy=true;show('discover',false);prefs=true;paint();return}
+ show(s,s!=='discover')
+}
+function act(a){
+ switch(a){
+ case 'open':if(prefs){prefs=false;open=true}else open=!open
+ if(!open&&['forceConfirm','changed'].includes(state)){forceIntent=false;show(origin,false);return}if(state==='discover'&&open){if(mode==='自动下载'){show('cached',true);return}if(mode==='空闲时自动更新'){scheduled=busy;show('prepare',true,true);return}state=busy?'busy':'free'}
+ paint();if(open)($('panel').querySelector('[data-a=back]')||$('panel').querySelector('button')).focus({preventScroll:true});return
+ case 'settings':prefs=true;open=false;paint();$('settings').querySelector('button').focus();return
+ case 'close':case 'later':if(!prefs&&['forceConfirm','changed'].includes(state)){forceIntent=false;show(origin,false);return}prefs=false;open=false;paint();if(a==='later')message('已收起，可从更新入口继续。');return
+ case 'download':forceIntent=false;scheduled=busy;show('prepare',true,true);return
+ case 'force':
+  if(!['busy','wait','cached'].includes(state)||!busy)return
+  origin=state==='wait'?'wait':'cached';forceIntent=true
+  show(state==='busy'?'prepare':'forceConfirm',true,true);return
+ case 'back':forceIntent=false;show(origin,true);return
+ case 'interrupt':
+  if(!['forceConfirm','changed'].includes(state)||!open||prefs)return
+  affected=state==='changed'?3:2;show('stopping',true,true);return
+ case 'cancel':forceIntent=false;show(busy?'busy':'free',false);message('已取消安排，不会自动重启。');return
+ case 'finish':show('latest',false);return
+ case 'diagnose':{
+ const text=state==='invalid'?'贝壳 1.209.3 更新包校验未通过，仍在使用 1.209.2。':'贝壳 1.209.3 启动失败，已恢复至 1.209.2。'
+ try{navigator.clipboard.writeText(text).then(()=>message('已复制模拟诊断摘要')).catch(()=>message(text))}catch{message(text)} return}
+ case 'review':show('partial',false);$('top').querySelector('b').textContent='检查 Windows 安装包';$('sessions').children[0].classList.remove('sel');$('sessions').children[1].classList.add('sel');$('chat').innerHTML='<div class="user">核对新版本安装包。</div><div class="title">'+I('shell')+'贝壳</div><div class="reply"><p>上次安装包验证的结果还没返回。我保留了进度，没有重复运行测试。</p></div>';$('composer').querySelector('.placeholder').textContent='';return
+ case 'recheck':message('仍在核对启动记录。没有重新安装。');return
+ case 'check':message('已是最新版本');return
+ case 'history':$('settings').querySelector('.pair:last-child').innerHTML='<div><strong>最近的更新</strong>'+(['done','latest','partial','interrupted'].includes(state)?'<p>1.209.3　已验证</p>':state==='rollback'?'<p>1.209.3　启动失败，已回退</p>':'')+'<p>1.209.2　已验证</p><p>1.209.1　已验证</p></div>'+line('settings','返回');return
+ default:if(keys.includes(a)){if(['ready','reboot','done'].includes(a))busy=false;show(a,true,true)}
+ }}
+function advance(){
+ if(prefs){act('open');return}
+ if(state==='discover')return act('open')
+ if(['free','busy','offline'].includes(state))return act('download')
+ if(['partial','interrupted'].includes(state))return act('review')
+ if(state==='forceConfirm'){show('changed');return}
+ if(state==='changed'){message('请先核对任务，再选择取消或中断。');return}
+ if(state==='prepare'){clearInterval(timer);updateBytes(12288,null);return}
+ if(state==='sizeUnknown'){clearInterval(timer);updateBytes(received,16777216);return}
+ if(state==='down'){show('verify',true);return}
+ if(state==='verify'){clearInterval(timer);verified(false);return}
+ const n=({cached:'wait',stopping:'reboot',wait:'ready',ready:'reboot',reboot:forceIntent?'interrupted':'done',unknown:'done',locked:'ready',paused:'ready',done:'latest',latest:'discover',invalid:'discover',rollback:'discover'})[state]
+ if(n==='discover')return preview(n)
+ if(n!=='wait')busy=false
+ show(n,open,['ready','reboot'].includes(n))
+}
+document.addEventListener('click',e=>{
+ const b=e.target.closest('[data-a]');if(b){act(b.dataset.a);return}
+ if(e.target===$('settings')||open&&e.target.closest('main, aside'))act('close')
+})
+document.addEventListener('change',e=>{
+ if(e.target.id==='scene')preview(e.target.value)
+ if(e.target.id==='mode'){mode=e.target.value;$('modesub').textContent=modeHint()}
+})
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&(prefs||open)){act('close');(window.innerWidth<=780?document.querySelector('.entry.mobile'):$('badge')).focus()}
+ if(e.key==='Tab'&&(prefs||open&&['forceConfirm','changed'].includes(state))){
+ const buttons=$(prefs?'settings':'panel').querySelectorAll('button,select'),first=buttons[0],last=buttons[buttons.length-1];
+ if(e.shiftKey&&document.activeElement===first){last.focus();e.preventDefault()}else if(!e.shiftKey&&document.activeElement===last){first.focus();e.preventDefault()}}
+})
+$('theme').onclick=()=>{$('theme').textContent=document.body.classList.toggle('dark')?'浅色':'深色'}
+$('advance').onclick=advance
+$('reset').onclick=()=>{mode='提醒我';preview('discover')}
+$('next').onclick=()=>preview(keys[($('scene').selectedIndex+1)%keys.length])
+$('prev').onclick=()=>preview(keys[($('scene').selectedIndex+keys.length-1)%keys.length])
+preview(keys.includes(params.get('s'))?params.get('s'):'discover')
+</script></html>
