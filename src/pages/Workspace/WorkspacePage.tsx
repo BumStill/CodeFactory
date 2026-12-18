@@ -894,8 +894,8 @@ export function WorkspacePage({
             aria-label="会话列表"
             className={`flex min-h-0 flex-col border-r border-border/80 bg-surface-1 ${
               narrowViewport
-                ? "absolute inset-y-0 left-0 z-40 w-[min(272px,88vw)] shadow-2xl"
-                : "w-[272px] shrink-0"
+                ? "absolute inset-y-0 left-0 z-40 w-[min(262px,88vw)] shadow-2xl"
+                : "w-[262px] shrink-0"
             }`}
           >
             <ProjectPmEntry sessionId={sessionId} onOpen={async (id) => {
