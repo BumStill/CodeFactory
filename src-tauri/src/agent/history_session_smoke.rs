@@ -1233,15 +1233,14 @@ fn worker_observation_budget() -> Duration {
     ))
 }
 
-async fn run_phase(state_dir: &Path, phase: &str) -> anyhow::Result<u32> {
+async fn run_phase(state_dir: &Path, phase: &str) -> anyhow::Result<std::process::Child> {
     let mut child = spawn_worker(state_dir, phase)?;
-    let pid = child.id();
     let budget = worker_observation_budget();
     let deadline = Instant::now() + budget;
     loop {
         if let Some(status) = child.try_wait()? {
             if status.success() {
-                return Ok(pid);
+                return Ok(child);
             }
             bail!("history-session worker {phase} exited {status}");
         }
@@ -1257,9 +1256,8 @@ async fn run_phase(state_dir: &Path, phase: &str) -> anyhow::Result<u32> {
     }
 }
 
-async fn run_stop_request_fault(state_dir: &Path) -> anyhow::Result<u32> {
+async fn run_stop_request_fault(state_dir: &Path) -> anyhow::Result<std::process::Child> {
     let mut child = spawn_worker(state_dir, "stop-request")?;
-    let pid = child.id();
     let marker = state_dir.join("stop-fence-ready");
     let budget = worker_observation_budget();
     let deadline = Instant::now() + budget;
@@ -1273,7 +1271,7 @@ async fn run_stop_request_fault(state_dir: &Path) -> anyhow::Result<u32> {
             if status.success() {
                 bail!("stop-request hard kill unexpectedly returned success");
             }
-            return Ok(pid);
+            return Ok(child);
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
@@ -1296,11 +1294,13 @@ pub(crate) async fn run_parent() -> anyhow::Result<serde_json::Value> {
     let result = async {
         let schema_matrix = schema_matrix::run(&root).await?;
         let phases = ["seed", "verify-incident", "continue", "verify-continue"];
-        let mut pids = Vec::new();
+        // Keep the reaped process handles alive until the identity check.
+        // Windows may recycle a PID once the last handle is closed.
+        let mut workers = Vec::new();
         for phase in phases {
-            pids.push(run_phase(&root, phase).await?);
+            workers.push(run_phase(&root, phase).await?);
         }
-        pids.push(run_stop_request_fault(&root).await?);
+        workers.push(run_stop_request_fault(&root).await?);
         for phase in [
             "verify-stop",
             "verify-stop-again",
@@ -1315,7 +1315,7 @@ pub(crate) async fn run_parent() -> anyhow::Result<serde_json::Value> {
             "verify-liveness",
             "verify-liveness-again",
         ] {
-            pids.push(run_phase(&root, phase).await?);
+            workers.push(run_phase(&root, phase).await?);
         }
         // M187/R4: the PR hard gate must run the real AgentLoop/provider/tool
         // path too, not only fixtures representing an interrupted turn.
@@ -1329,11 +1329,14 @@ pub(crate) async fn run_parent() -> anyhow::Result<serde_json::Value> {
         anyhow::ensure!(receipt["ok"] == true && receipt["tool_wait_exercised"] == true
             && receipt["answers"] == 1 && receipt["bash_results"] == 1,
             "M187 live executor receipt failed: {receipt}");
+        let mut pids: Vec<_> = workers.iter().map(std::process::Child::id).collect();
         pids.sort_unstable();
         pids.dedup();
-        if pids.len() != 14 {
-            bail!("history-session smoke did not observe distinct worker processes");
+        if workers.len() != 14 || pids.len() != workers.len() {
+            bail!("history-session smoke did not observe distinct worker processes: {pids:?}");
         }
+        let process_restart_count = workers.len();
+        drop(workers);
 
         let db_url = format!("sqlite:{}", root.join("history-session.db").display());
         let pool = crate::storage::db::connect(&db_url).await?;
@@ -1404,7 +1407,7 @@ pub(crate) async fn run_parent() -> anyhow::Result<serde_json::Value> {
             "schema_matrix": schema_matrix,
             "scenario_ids": ["E2E-002", "E2E-003", "E2E-007"],
             "build_git_sha": option_env!("CODEFACTORY_BUILD_GIT_SHA").unwrap_or("unknown"),
-            "process_restart_count": 14,
+            "process_restart_count": process_restart_count,
             "abandoned_objective_reaped_across_restart": true,
             "terminal_objective_orphan_receipt_swept": true,
             "liveness_receipt_schema": "codefactory.liveness_restart_smoke.v1",
