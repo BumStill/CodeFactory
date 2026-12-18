@@ -63,6 +63,7 @@ describe("updater safe restart gate", () => {
     mocks.invoke.mockReset();
     mocks.listen.mockReset().mockResolvedValue(() => undefined);
     useUpdaterStore.setState({
+      ...useUpdaterStore.getInitialState(),
       phase: { kind: "idle" },
       currentVersion: "1.79.0",
       pollHandle: null,
@@ -105,7 +106,8 @@ describe("updater safe restart gate", () => {
     await useUpdaterStore.getState().checkNow();
     await useUpdaterStore.getState().install();
 
-    expect(mocks.invoke).toHaveBeenCalledWith("reserve_update_install", {
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).not.toContain("reserve_update_install");
+    expect(mocks.invoke).toHaveBeenCalledWith("preview_update_install", {
       targetVersion: "1.79.1",
       targetBuild: TARGET_BUILD,
     });
@@ -119,7 +121,7 @@ describe("updater safe restart gate", () => {
     });
   });
 
-  it("queues update recovery without treating a null frontend permit as install authority", async () => {
+  it("waits without reserving during live work or treating a null permit as install authority", async () => {
     const update = {
       available: true,
       version: "1.79.1",
@@ -141,7 +143,8 @@ describe("updater safe restart gate", () => {
     await useUpdaterStore.getState().install();
     expect(useUpdaterStore.getState().phase.kind).toBe("waiting_for_safe_restart");
 
-    expect(mocks.invoke).toHaveBeenCalledWith("reserve_update_install", {
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).not.toContain("reserve_update_install");
+    expect(mocks.invoke).toHaveBeenCalledWith("preview_update_install", {
       targetVersion: "1.79.1",
       targetBuild: TARGET_BUILD,
     });
@@ -161,7 +164,7 @@ describe("updater safe restart gate", () => {
       install: mocks.install,
     };
     mocks.check.mockResolvedValue(update);
-    mocks.invoke.mockRejectedValue(new Error("safety database unavailable"));
+    mocks.invoke.mockResolvedValueOnce(undefined).mockRejectedValue(new Error("safety database unavailable"));
 
     await useUpdaterStore.getState().checkNow();
     await useUpdaterStore.getState().install();
@@ -170,7 +173,7 @@ describe("updater safe restart gate", () => {
     expect(useUpdaterStore.getState().phase).toMatchObject({
       kind: "waiting_for_safe_restart",
       blockers: null,
-      safetyCheckError: "safety database unavailable",
+      safetyCheckError: "无法核对当前工作状态，稍后将自动重试。",
     });
   });
 
@@ -262,11 +265,12 @@ describe("updater safe restart gate", () => {
     await useUpdaterStore.getState().checkNow();
     await useUpdaterStore.getState().install();
 
-    expect(mocks.invoke).toHaveBeenNthCalledWith(1, "reserve_update_install", {
+    expect(mocks.invoke).toHaveBeenNthCalledWith(3, "reserve_update_install", {
+      requireIdle: true,
       targetVersion: "1.79.1",
       targetBuild: TARGET_BUILD,
     });
-    expect(mocks.invoke).toHaveBeenCalledTimes(1);
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).toEqual(["prepare_update_install", "preview_update_install", "reserve_update_install"]);
     expect(mocks.download).not.toHaveBeenCalled();
     expect(mocks.install).not.toHaveBeenCalled();
     expect(useUpdaterStore.getState().phase).toMatchObject({
@@ -294,7 +298,8 @@ describe("updater safe restart gate", () => {
     await useUpdaterStore.getState().checkNow();
     await useUpdaterStore.getState().install();
 
-    expect(mocks.invoke).toHaveBeenCalledWith("reserve_update_install", {
+    expect(mocks.invoke.mock.calls.map(([command]) => command)).not.toContain("reserve_update_install");
+    expect(mocks.invoke).toHaveBeenCalledWith("preview_update_install", {
       targetVersion: "1.79.1",
       targetBuild: TARGET_BUILD,
     });
