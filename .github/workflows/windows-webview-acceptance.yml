@@ -1,0 +1,199 @@
+name: Windows WebView2 acceptance
+# Independent evidence only. The original desktop gate stays enabled.
+on:
+  pull_request:
+    paths: ['.github/workflows/windows-webview-acceptance.yml']
+  workflow_dispatch:
+    inputs:
+      head:
+        description: Full commit SHA of the candidate to verify
+        type: string
+        required: true
+permissions:
+  contents: read
+env:
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: utf-8
+jobs:
+  verify-webview:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        scale: [1, 1.25, 1.5]
+    env:
+      MAX_ATTEMPTS: 2
+      CODEFACTORY_ACCEPTANCE_SCALE: ${{ matrix.scale }}
+    steps:
+      - name: Resolve the exact candidate in this repository
+        id: candidate
+        shell: pwsh
+        env:
+          MANUAL_HEAD: ${{ inputs.head }}
+        run: |
+          $head = $env:MANUAL_HEAD
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $event = Get-Content $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+            $head = $event.pull_request.head.sha
+            if ($event.pull_request.body -match '(?m)^Verification-Head: ([0-9a-f]{40})\r?$') { $head = $Matches[1] }
+          }
+          if ($head -notmatch '^[a-f0-9]{40}$') { throw 'A full commit SHA is required' }
+          "head=$head" >> $env:GITHUB_OUTPUT
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.candidate.outputs.head }}
+          persist-credentials: false
+      - name: Check source and prepare the Microsoft runtime
+        shell: pwsh
+        env:
+          EXPECTED_HEAD: ${{ steps.candidate.outputs.head }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:EXPECTED_HEAD) { throw 'Wrong checkout' }
+          # https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution
+          function Get-WebViewRuntime {
+            $locations = @("${env:ProgramFiles(x86)}\Microsoft\EdgeWebView\Application", "$env:ProgramFiles\Microsoft\EdgeWebView\Application")
+            foreach ($root in $locations) {
+              if (!(Test-Path $root)) { continue }
+              $exe = Get-ChildItem -Path "$root\*\msedgewebview2.exe" -File |
+                Sort-Object { [version]$_.VersionInfo.ProductVersion } -Descending | Select-Object -First 1
+              if ($exe) { return $exe.VersionInfo.ProductVersion }
+            }
+          }
+          $version = Get-WebViewRuntime
+          if (!$version) {
+            $installer = Join-Path $env:RUNNER_TEMP 'MicrosoftEdgeWebview2Setup.exe'
+            Invoke-WebRequest 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $installer
+            $signature = Get-AuthenticodeSignature -FilePath $installer
+            if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'CN=Microsoft Corporation,') {
+              throw 'The WebView2 installer signature could not be verified'
+            }
+            $setup = Start-Process -FilePath $installer -ArgumentList '/silent','/install' -Wait -PassThru
+            $version = Get-WebViewRuntime
+            if (!$version) { throw "No WebView2 runtime after setup (exit $($setup.ExitCode))" }
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw 'Invalid WebView2 version' }
+          "WEBVIEW_VERSION=$version" >> $env:GITHUB_ENV
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: webview-cargo-registry-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: webview-cargo-registry-
+
+      - name: Initialize isolated acceptance paths
+        shell: pwsh
+        run: |
+          "CODEFACTORY_ACCEPTANCE_HOME=$env:RUNNER_TEMP\codefactory-m296-home-${{ matrix.scale }}" >> $env:GITHUB_ENV
+          "EVIDENCE_DIR=$env:RUNNER_TEMP\codefactory-m296-evidence-${{ matrix.scale }}" >> $env:GITHUB_ENV
+          "WEBVIEW2_USER_DATA_FOLDER=$env:RUNNER_TEMP\codefactory-m296-webview-${{ matrix.scale }}" >> $env:GITHUB_ENV
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Install Tauri WebDriver and matching Edge driver
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force $env:EVIDENCE_DIR | Out-Null
+          cargo install tauri-driver --locked
+          $webviewVersion = $env:WEBVIEW_VERSION
+          git rev-parse HEAD | Set-Content (Join-Path $env:EVIDENCE_DIR "candidate-sha.txt")
+          $driverDir = Join-Path $env:RUNNER_TEMP "msedgedriver"
+          New-Item -ItemType Directory -Force $driverDir | Out-Null
+          Invoke-WebRequest "https://msedgedriver.microsoft.com/$webviewVersion/edgedriver_win64.zip" -OutFile "$driverDir\driver.zip"
+          Expand-Archive "$driverDir\driver.zip" -DestinationPath $driverDir -Force
+          $driverVersion = (& "$driverDir\msedgedriver.exe" --version)
+          if ($driverVersion -notmatch [regex]::Escape($webviewVersion)) { throw "msedgedriver $driverVersion does not match WebView2 Runtime $webviewVersion" }
+          "WebView2 Runtime $webviewVersion; $driverVersion" | Set-Content (Join-Path $env:EVIDENCE_DIR "driver-version.log")
+          "TAURI_NATIVE_DRIVER=$driverDir\msedgedriver.exe" >> $env:GITHUB_ENV
+
+      - name: Build release-equivalent isolated acceptance app
+        shell: pwsh
+        env:
+          HOME: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}
+          APPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Roaming
+          LOCALAPPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Local
+          CARGO_INCREMENTAL: "0"
+          CARGO_NET_RETRY: "10"
+          CODEFACTORY_M296_ACCEPTANCE: "1"
+          CODEFACTORY_BUILD_GIT_SHA: ${{ steps.candidate.outputs.head }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_LTO: "false"
+        run: |
+          New-Item -ItemType Directory -Force $env:HOME, $env:APPDATA, $env:LOCALAPPDATA, $env:EVIDENCE_DIR, $env:WEBVIEW2_USER_DATA_FOLDER, ".codefactory-cache" | Out-Null
+          $acceptanceConfig = Get-Content "src-tauri/tauri.m296-acceptance.conf.json" -Raw | ConvertFrom-Json
+          $acceptanceConfig.app.windows[0] | Add-Member -NotePropertyName additionalBrowserArgs -NotePropertyValue "--remote-debugging-port=0 --force-device-scale-factor=${{ matrix.scale }} --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection" -Force
+          $acceptanceConfig.app.windows[0] | Add-Member -NotePropertyName dataDirectory -NotePropertyValue "m296-webview-${{ matrix.scale }}" -Force
+          $matrixConfig = ".codefactory-cache/tauri-m296-${{ matrix.scale }}.json"
+          $acceptanceConfig | ConvertTo-Json -Depth 20 | Set-Content $matrixConfig
+          "scale=${{ matrix.scale }} build-start" | Set-Content (Join-Path $env:EVIDENCE_DIR "build.log")
+          pnpm tauri build --no-bundle --features m296-webdriver --config $matrixConfig
+          $exe = Get-ChildItem "src-tauri/target/release" -Filter "codefactory.exe" -File | Select-Object -First 1
+          if (-not $exe) { throw "Windows release acceptance executable was not produced" }
+          "CODEFACTORY_ACCEPTANCE_APP=$($exe.FullName)" >> $env:GITHUB_ENV
+
+      - name: Run Windows real-app GUI acceptance with Tauri WebDriver
+        shell: pwsh
+        env:
+          HOME: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}
+          APPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Roaming
+          LOCALAPPDATA: ${{ env.CODEFACTORY_ACCEPTANCE_HOME }}\AppData\Local
+        run: |
+          $stdout = Join-Path $env:EVIDENCE_DIR "tauri-driver.stdout.log"
+          $stderr = Join-Path $env:EVIDENCE_DIR "tauri-driver.stderr.log"
+          $process = Start-Process "$env:USERPROFILE\.cargo\bin\tauri-driver.exe" -ArgumentList @("--native-driver", $env:TAURI_NATIVE_DRIVER) -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($process.HasExited) { throw "tauri-driver exited $($process.ExitCode); see $stderr" }
+              try { Invoke-WebRequest "http://127.0.0.1:4444/status" -UseBasicParsing | Out-Null; $ready = $true; break } catch { Start-Sleep -Milliseconds 500 }
+            }
+            if (-not $ready) { throw "tauri-driver failed to become ready; see $stderr" }
+            node scripts/verify-windows-real-app-gui.mjs
+            if ($LASTEXITCODE -ne 0) { throw "Windows real-app GUI acceptance exited $LASTEXITCODE" }
+          } finally {
+            Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Write Windows acceptance summary
+        if: always()
+        shell: pwsh
+        run: |
+          "## Windows real-app GUI — scale ${{ matrix.scale }}" >> $env:GITHUB_STEP_SUMMARY
+          $scaleToken = "${{ matrix.scale }}".Replace('.', '_')
+          $receipt = Join-Path $env:EVIDENCE_DIR "receipt-scale-$scaleToken.json"
+          if (Test-Path $receipt) {
+            $result = Get-Content $receipt -Raw | ConvertFrom-Json
+            foreach ($case in $result.results) { "- $($case.case): **$($case.status)** $($case.reason)" >> $env:GITHUB_STEP_SUMMARY }
+            "- Screenshots/logs: artifact windows-real-app-gui-scale-${{ matrix.scale }}" >> $env:GITHUB_STEP_SUMMARY
+          } else {
+            "- **app/driver failure or assertion failure** — inspect uploaded logs and failure screenshot." >> $env:GITHUB_STEP_SUMMARY
+          }
+
+      - name: Upload Windows GUI screenshots and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-real-app-gui-scale-${{ matrix.scale }}
+          path: ${{ env.EVIDENCE_DIR }}
+          if-no-files-found: error
