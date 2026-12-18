@@ -83,4 +83,40 @@ describe("CF-DOT-038 单次升级决定",()=>{
     expect(commands()).not.toContain("reserve_update_install");
     expect(store.getState().phase.kind).toBe("available");
   });
+  it("网络恢复后沿用原安装决定，收起不影响恢复",async()=>{
+    ipc.mockRejectedValueOnce(new Error("network"));
+    await store.getState().install();
+    expect(commands()).not.toContain("reserve_update_install");
+    store.getState().setPanelOpen(false);
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(commands().filter(c=>c==="prepare_update_install")).toHaveLength(2);
+    expect(commands().filter(c=>c==="reserve_update_install")).toHaveLength(1);
+  });
+  it("用户可取消待恢复的下载",async()=>{
+    ipc.mockRejectedValueOnce(new Error("network"));
+    await store.getState().install();
+    expect(store.getState().safeRetryHandle).not.toBeNull();
+    await store.getState().cancelInstall();
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(commands().filter(c=>c==="prepare_update_install")).toHaveLength(1);
+    expect(commands()).not.toContain("reserve_update_install");
+  });
+  it("校验失败直接隔离，不能自动安装或中断",async()=>{
+    ipc.mockRejectedValueOnce(new Error("invalid signature"));
+    await store.getState().prepareForce();
+    await vi.advanceTimersByTimeAsync(120000);
+    expect(commands()).toEqual(["prepare_update_install"]);
+    expect(store.getState().preparationError).toContain("未通过验证");
+  });
+  it("安装许可申请时新工作到达，退回等待再保存，绝不重复下载",async()=>{
+    let active=true;
+    ipc.mockImplementation(async c=>c==="reserve_update_install"?active?busy:{...idle,update_install_state:"queued"}:idle);
+    await store.getState().install();
+    expect(store.getState().committed).toBe(false);
+    active=false;
+    await vi.advanceTimersByTimeAsync(5500);
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(commands().filter(c=>c==="prepare_update_install")).toHaveLength(1);
+    expect(store.getState().committed).toBe(true);
+  });
 });

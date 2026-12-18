@@ -131,6 +131,7 @@ function UpdateContent({ stalled }: { stalled: boolean }) {
           <Heading icon={phase.kind === "verifying" ? ShieldCheck : Download} subtitle={version}>
             {phase.kind === "verifying" ? "正在校验更新包" : phase.kind === "preparing" ? "准备下载" : "正在下载更新"}
           </Heading>
+          {error}
           {phase.kind === "downloading" ? <UpdateDownloadProgress received={phase.received} total={phase.total} /> : (
             <div className="update-measure">
               <RefreshCw size={14} className="animate-spin motion-reduce:animate-none" aria-hidden />

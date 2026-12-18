@@ -228,6 +228,7 @@ const initialAttempt = {
 export const useUpdaterStore = create<UpdaterStore>((set, get) => {
   // Cancellation invalidates pending IPC replies even when the next attempt targets the same version.
   let generation = 0;
+  let downloadFailures = 0;
   let executing = false;
   let resumeWait = false;
   let lastInput = 0;
@@ -289,11 +290,35 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
     if (get().phase === phase && !executing && !get().confirmingForce) set({ safety });
   }
 
-  async function advance(intent: Intent, consent?: string) {
+  function recoverDownload(update: Update, intent: Intent, cause: unknown) {
+    const invalid = /signature|签名|校验|manifest.*mismatch|different target/i.test(String(cause));
+    const delay = [5000,30000,120000][downloadFailures++];
+    if (invalid || !delay) {
+      persist(skipKey, identity(update));
+      set({
+        phase: available(update),
+        preparationError: invalid ? "更新包未通过验证，已停止本次更新。" : "未能下载更新，已保留当前版本。可查看网络和可用空间。",
+      });
+      return;
+    }
+    const current = generation;
+    set({
+      phase: {kind:"preparing",update},
+      preparationError: "下载暂时中断，将自动恢复。当前工作不受影响。",
+      safeRetryHandle:window.setTimeout(()=>{
+        if (current !== generation) return;
+        set({safeRetryHandle:null,phase:available(update)});
+        void advance(intent,undefined,true);
+      },delay),
+    });
+  }
+
+  async function advance(intent: Intent, consent?: string, recovering=false) {
     const { phase } = get();
     if (executing || (phase.kind !== "available" && phase.kind !== "waiting_for_safe_restart")) return;
     if (get().confirmingForce && !consent) return;
     const { update } = phase;
+    if (!recovering) downloadFailures=0;
     const binding = target(update);
     const epoch = ++generation;
     const stale = () => epoch !== generation;
@@ -310,11 +335,7 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
         try {
           await invoke("prepare_update_install", binding);
         } catch (err) {
-          if (!stale()) set({
-            phase: available(update),
-            preparationError: /signature|签名|校验/i.test(String(err))
-              ? "更新包未通过验证，请重新下载。" : "下载更新失败，当前版本仍可使用。请检查网络和磁盘空间后重试。",
-          });
+          if (!stale()) recoverDownload(update,intent,err);
           return;
         }
         if (stale()) return;
@@ -354,7 +375,7 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
         } catch {
           if (!stale()) {
             wait(update, safety);
-            set({ preparationError: "工作尚未保存。请先完成当前输入或附件上传，检查存储空间后重试。" });
+            set({ preparationError: "工作尚未保存，已暂停安装。输入、附件和存储状态恢复后会自动继续。" });
           }
           return;
         }
@@ -395,7 +416,7 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
     } catch {
       if (stale()) return;
       if (intent !== "install" && !resumeWait) {
-        set({ phase: available(update), preparationError: "无法核对当前任务，请稍后重试。" });
+        set({ phase: available(update), preparationError: "无法核对当前任务，没有中断任何工作。" });
       } else wait(update, null, "无法核对当前工作状态，稍后将自动重试。");
     } finally {
       if (!stale()) { executing = false; set({stopping:false}); }
@@ -456,7 +477,7 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
           await advance(mode === "idle" ? "install" : "cache");
         } else if (get().panelOpen) await inspect(update);
       } catch {
-        set({phase:{kind:"error",message:"暂时无法检查更新，请检查网络后重试。",checkedAt:Date.now()}});
+        set({phase:{kind:"error",message:"暂时无法检查更新，网络恢复后会按计划检查。",checkedAt:Date.now()}});
       }
     },
     setPanelOpen: panelOpen => {
@@ -511,7 +532,11 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
       if (phase.kind !== "waiting_for_safe_restart" || executing || unresolved(phase.blockers)) return;
       if (committed && targetBuildIdentity(phase.update)) {
         try { await invoke("retry_update_install",target(phase.update)); }
-        catch { set({preparationError:"重试未成功，请稍后再试。"});return; }
+        catch {
+          set({preparationError:"安装状态暂时不可用，将自动核对。", waitingSince:Date.now()});
+          reschedule();
+          return;
+        }
       }
       set({waitingSince:Date.now()});
       await advance("install");
