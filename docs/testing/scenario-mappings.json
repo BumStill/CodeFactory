@@ -209,6 +209,9 @@
     { "pattern": "src-tauri/src/secrets/device_cache.rs", "scenario_id": "RTE-005" },
     { "pattern": "src-tauri/crates/device-cache/src/lib.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/crates/device-cache/build.rs", "scenario_id": "HLT-001" },
-    { "pattern": "src-tauri/crates/device-cache/Cargo.toml", "scenario_id": "HLT-001" }
+    { "pattern": "src-tauri/crates/device-cache/Cargo.toml", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/agent/update_recovery.rs", "scenario_id": "UI-005" },
+    { "pattern": "src/components/UpdatePanel.css", "scenario_id": "UI-005" },
+    { "pattern": "src/lib/updateWorkspace.ts", "scenario_id": "UI-005" }
   ]
 }

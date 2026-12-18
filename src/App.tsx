@@ -8,6 +8,7 @@ import { SettingsPage, type SettingsTab } from "./pages/Settings/SettingsPage";
 import { ProfilePage } from "./pages/Profile/ProfilePage";
 import { ToastContainer } from "./components/Toast";
 import { EvidenceViewer } from "./components/EvidenceViewer";
+import { pendingWorkspace, stageWorkspace } from "./lib/updateWorkspace";
 import { UpdaterBanner } from "./components/UpdaterBanner";
 import { OnboardingWizard } from "./components/OnboardingWizard";
 import { useSettingsStore } from "./stores/settings";
@@ -55,12 +56,25 @@ export default function App() {
 
     let cancelled = false;
     void loadSessions()
-      .then((sessions) => {
+      .then(async (sessions) => {
         // M236/T3: a queue that survived a restart owes a delivery; resume it
         // now instead of waiting for a settlement event that already happened.
         void resumePendingQueuedDelivery().catch(() => {});
         if (cancelled) return;
         if (useChatStore.getState().draftSession || useChatStore.getState().activeSession) return;
+        const saved = await pendingWorkspace().catch(() => undefined);
+        if (cancelled || useChatStore.getState().draftSession || useChatStore.getState().activeSession) return;
+        if (saved?.draft && !saved.draft.anonymous && saved.draft.id === saved.id) {
+          stageWorkspace(saved);
+          useChatStore.setState({ draftSession:saved.draft, activeModel:saved.model });
+          return;
+        }
+        if (saved && sessions.some(s=>s.id===saved.id && s.kind!=="anonymous")) {
+          stageWorkspace(saved);
+          await selectSession(saved.id);
+          if (useChatStore.getState().activeSession?.id === saved.id) useChatStore.getState().setModel(saved.model);
+          return;
+        }
         const latest = sessions[0];
         if (latest) {
           void selectSession(latest.id);

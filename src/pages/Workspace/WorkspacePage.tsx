@@ -22,7 +22,7 @@ import { MessageList } from "../../components/MessageList";
 import { DocumentPreview, type DocumentTab } from "../../components/DocumentPreview";
 import { MessageInput, type MessageInputHandle } from "../../components/MessageInput";
 import { SessionSidebar } from "../../components/SessionSidebar";
-import { UpdaterBanner } from "../../components/UpdaterBanner";
+import { UpdateStatusPill } from "../../components/UpdateStatusPill";
 import { ProjectPmEntry } from "./ProjectPmEntry";
 import { DraftScopeBar } from "../../components/DraftScopeBar";
 import { ModelPicker } from "../../components/ModelPicker";
@@ -676,6 +676,7 @@ export function WorkspacePage({
 
       {/* ── Header ────────────────────────────────────────────────────────── */}
       <header aria-label="会话工具栏" className="ui3-toolbar flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-border/80 bg-surface-1/95 px-3 py-1.5">
+        {!sidebarVisible && <UpdateStatusPill compact />}
         {!sidebarVisible && (
           <button
             type="button"
@@ -914,7 +915,7 @@ export function WorkspacePage({
               onCollapse={toggleSidebar}
               collapseLabel={narrowViewport ? "关闭会话侧栏" : "收起会话侧栏"}
             />
-            <UpdaterBanner availableOnly />
+            <UpdateStatusPill />
           </aside>
         )}
 
@@ -990,6 +991,7 @@ export function WorkspacePage({
                 </div>
               )}
               <MessageInput
+                checkpointForUpdate
                 ref={composerRef}
                 key={activeSession?.id ?? activeDraft?.id ?? sessionId}
                 loginSaveReply={!!saveReply}
