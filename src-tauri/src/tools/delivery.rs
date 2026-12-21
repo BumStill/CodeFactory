@@ -60,8 +60,8 @@ pub fn definition() -> ToolDefinition {
                     "body":  { "type": "string", "description": "Optional PR body." },
                     "release_urgency": {
                         "type": "string",
-                        "enum": ["immediate", "hold"],
-                        "description": "Optional release-cadence signal. `immediate` is yours to judge: use it when the rubric applies (main path broken, data loss, security bypass, a released version exposing the defect, the user said urgent, or a large self-contained capability just landed). `hold` is NOT yours to set — it stops the entire batch including other people's merges and only the user can clear it. Pass it only when the user explicitly asked to withhold the release, and quote their instruction in `hold_requested_by_user`; an unmandated `hold` is ignored and delivery proceeds normally."
+                        "enum": ["default", "immediate", "hold"],
+                        "description": "Optional release-cadence signal. Preserve confirmed decisions. Use `default` for explicit routine scheduling; omit when undecided. Never fill in urgency from a title or an unconfirmed assumption. Use `immediate` only when confirmed facts meet the rubric (main path broken, data loss, security bypass, a released version exposing the defect, the user said urgent, or a large self-contained capability just landed). `hold` is NOT yours to set — it stops the entire batch including other people's merges and only the user can clear it. Pass it only when the user explicitly asked to withhold the release, and quote their instruction in `hold_requested_by_user`; an unmandated `hold` is ignored and delivery proceeds normally."
                     },
                     "release_impact": {
                         "type": "string",
@@ -3907,14 +3907,14 @@ pub(super) fn release_urgency_from_args(args: &Value) -> std::result::Result<Opt
         return Ok(release_urgency_basis(args).map(|_| ReleaseUrgency::Immediate));
     };
     let Some(value) = raw.as_str() else {
-        return Err("deliver_changes.release_urgency 必须是 immediate 或 hold".into());
+        return Err("deliver_changes.release_urgency 必须是 default、immediate 或 hold".into());
     };
     if value == "default" {
         return Ok(None);
     }
     let urgency = parse_release_urgency(value).ok_or_else(|| {
         format!(
-            "无效的 deliver_changes.release_urgency: {value}; 只允许 immediate 或 hold，\
+            "无效的 deliver_changes.release_urgency: {value}; 只允许 default、immediate 或 hold，\
 未执行任何交付动作。"
         )
     })?;

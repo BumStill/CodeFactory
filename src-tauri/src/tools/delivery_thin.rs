@@ -232,14 +232,11 @@ fn open_pr_title(commands: &mut impl Commands, branch: &str) -> Option<String> {
 /// the type from what the whole delivery actually changes. Nothing usable means no
 /// delivery at all.
 fn resolve_title(commands: &mut impl Commands, args: &Value, branch: &str) -> Result<String, String> {
+    if let Some(title) = args.get("title").and_then(Value::as_str).filter(|t| usable_title(t, branch)) {
+        return Ok(title.trim().to_owned());
+    }
     let subjects = recent_subjects(commands);
-    let chosen = args
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|title| usable_title(title, branch))
-        .map(str::to_owned)
-        .or_else(|| subjects.iter().find(|s| usable_title(s, branch)).cloned())
+    let chosen = subjects.iter().find(|s| usable_title(s, branch)).cloned()
         .or_else(|| open_pr_title(commands, branch).filter(|title| usable_title(title, branch)));
     let Some(chosen) = chosen else {
         return Err(format!(
@@ -853,12 +850,23 @@ mod tests {
     }
 
     #[test]
+    fn routine_explicit_titles_survive_feature_text() {
+        for title in ["refactor(core): simplify recovery", "fix(core)!: recover writes"] {
+            let mut forge = Forge { changed_paths: "src/runtime.rs".into(), spec_text: "+feat: synthetic example".into(), ..Default::default() };
+            let args = json!({"title":title,"body":"synthetic","release_urgency":"default"});
+            run(&mut forge, &args, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.created_title.as_deref(), Some(title));
+            assert_eq!(forge.commit_message.as_deref(), Some(title));
+        }
+    }
+
+    #[test]
     fn m171_whole_diff_controls_title_and_commit() {
         for (paths, subjects, explicit, spec, expected) in [
             ("src/runtime.rs\ntests/runtime.rs", vec!["test: cover recovery", "fix: recover writes"], None, "", "fix: cover recovery"),
             ("tests/runtime.rs", vec!["test: cover recovery"], None, "", "test: cover recovery"),
-            ("docs/guide.md", vec!["docs: explain recovery"], Some("fix: explain recovery"), "", "docs: explain recovery"),
-            ("src/runtime.rs", vec!["test: cover recovery", "feat: add recovery"], Some("test: cover recovery"), "", "feat: cover recovery"),
+            ("docs/guide.md", vec!["docs: explain recovery"], Some("fix: explain recovery"), "", "fix: explain recovery"),
+            ("src/runtime.rs", vec!["test: cover recovery", "feat: add recovery"], Some("test: cover recovery"), "", "test: cover recovery"),
             ("src/runtime.rs\ndocs/specs/feature.md", vec!["test: cover recovery"], None, "+feat: add recovery", "feat: cover recovery"),
             ("src/runtime.rs", vec!["test: cover recovery"], None, "", "fix: cover recovery"),
         ] {
