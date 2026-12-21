@@ -35,6 +35,14 @@ const RECOVERY_SUPERVISOR_POLL_MS: u64 = 15_000;
 const DELIVERY_LEASE_HEARTBEAT_MS: u64 = 20_000;
 const DELIVERY_LEASE_TTL_MS: i64 = 90_000;
 
+#[test]
+fn production_schema_exposes_routine_cadence() {
+    let schema = definition().function.parameters;
+    assert_eq!(schema["properties"]["release_urgency"]["enum"], json!(["default", "immediate", "hold"]));
+    let args = json!({"release_urgency":"default", "release_impact":"user_urgent", "release_impact_evidence":"synthetic"});
+    assert!(release_urgency_from_args(&args).unwrap().is_none());
+}
+
 pub fn definition() -> ToolDefinition {
     ToolDefinition {
         r#type: "function".into(),

@@ -100,8 +100,9 @@ fn usable_title(title: &str, branch: &str) -> bool {
 
 /// The branch's own commits, newest first — the fallback description of the work.
 fn recent_subjects(commands: &mut impl Commands) -> Vec<String> {
+    let range = format!("{}..HEAD", base_revision(commands));
     commands
-        .git(&["log", "--format=%s", "-n", "20"])
+        .git(&["log", "--format=%s", &range, "--"])
         .map(|log| {
             log.lines()
                 .map(str::trim)
@@ -185,11 +186,11 @@ fn declares_feature(commands: &mut impl Commands, subjects: &[String]) -> bool {
     }
     let base = base_revision(commands);
     commands
-        .git(&["diff", &base])
+        .git(&["diff", "--unified=0", &base, "--", "docs/specs/"])
         .unwrap_or_default()
         .lines()
-        .map(|line| line.trim_start_matches(['+', '-']).trim())
-        .any(|line| line.starts_with("feat:") || line.starts_with("feat("))
+        .filter_map(|line| line.strip_prefix('+'))
+        .any(|line| split_subject(line).is_some_and(|(kind, _, _)| kind == "feat"))
 }
 
 fn derived_kind(commands: &mut impl Commands, subjects: &[String], fallback: &str) -> String {
@@ -232,11 +233,12 @@ fn open_pr_title(commands: &mut impl Commands, branch: &str) -> Option<String> {
 /// the type from what the whole delivery actually changes. Nothing usable means no
 /// delivery at all.
 fn resolve_title(commands: &mut impl Commands, args: &Value, branch: &str) -> Result<String, String> {
-    if let Some(title) = args.get("title").and_then(Value::as_str).filter(|t| usable_title(t, branch)) {
-        return Ok(title.trim().to_owned());
-    }
     let subjects = recent_subjects(commands);
-    let chosen = subjects.iter().find(|s| usable_title(s, branch)).cloned()
+    let chosen = args.get("title").and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| usable_title(title, branch))
+        .map(str::to_owned)
+        .or_else(|| subjects.iter().find(|s| usable_title(s, branch)).cloned())
         .or_else(|| open_pr_title(commands, branch).filter(|title| usable_title(title, branch)));
     let Some(chosen) = chosen else {
         return Err(format!(
@@ -850,13 +852,52 @@ mod tests {
     }
 
     #[test]
-    fn routine_explicit_titles_survive_feature_text() {
-        for title in ["refactor(core): simplify recovery", "fix(core)!: recover writes"] {
-            let mut forge = Forge { changed_paths: "src/runtime.rs".into(), spec_text: "+feat: synthetic example".into(), ..Default::default() };
+    fn m171_real_branch_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| delivery::git(root, args).unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Synthetic"]);
+        git(&["config", "user.email", "synthetic@example.invalid"]);
+        std::fs::create_dir_all(root.join("docs/specs")).unwrap();
+        let spec = root.join("docs/specs/task.md");
+        std::fs::write(&spec, "feat(old): retired\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "feat: upstream only"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-b", "topic"]);
+        assert!(recent_subjects(&mut Local(root)).is_empty());
+        let resolve = |args: Value| resolve_title(&mut Local(root), &args, "topic").unwrap();
+        std::fs::write(&spec, "routine\n").unwrap();
+        assert_eq!(resolve(json!({"title":"fix(api)!: explain"})), "docs(api)!: explain");
+        std::fs::write(root.join("runtime.rs"), "// repair\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "fix(api)!: repair"]);
+        assert_eq!(recent_subjects(&mut Local(root)), ["fix(api)!: repair"]);
+        assert_eq!(resolve(json!({})), "fix(api)!: repair");
+        assert_eq!(resolve(json!({"title":"test(core): repair"})), "fix(core): repair");
+        std::fs::write(&spec, "feat(api): new operation\n").unwrap();
+        assert_eq!(resolve(json!({})), "feat(api)!: repair");
+        std::fs::write(&spec, "routine\n").unwrap();
+        std::fs::write(root.join("runtime.rs"), "// new operation\n").unwrap();
+        git(&["commit", "-am", "feat(api): new operation"]);
+        std::fs::create_dir(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/api.rs"), "// test\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "test(api): cover operation"]);
+        assert_eq!(resolve(json!({})), "feat(api): cover operation");
+        assert_eq!(resolve(json!({"title":"test(core)!: verify"})), "feat(core)!: verify");
+    }
+
+    #[test]
+    fn routine_product_titles_keep_description_without_feature_evidence() {
+        for (title, expected) in [("refactor(core): simplify recovery", "fix(core): simplify recovery"), ("fix(core)!: recover writes", "fix(core)!: recover writes")] {
+            let mut forge = Forge { changed_paths: "src/runtime.rs\ndocs/specs/task.md".into(), spec_text: "-feat: removed example".into(), ..Default::default() };
             let args = json!({"title":title,"body":"synthetic","release_urgency":"default"});
             run(&mut forge, &args, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
-            assert_eq!(forge.created_title.as_deref(), Some(title));
-            assert_eq!(forge.commit_message.as_deref(), Some(title));
+            assert_eq!(forge.created_title.as_deref(), Some(expected));
+            assert_eq!(forge.commit_message.as_deref(), Some(expected));
+            assert!(!forge.created_body.unwrap().contains("Release-Urgency:"));
         }
     }
 
@@ -865,8 +906,8 @@ mod tests {
         for (paths, subjects, explicit, spec, expected) in [
             ("src/runtime.rs\ntests/runtime.rs", vec!["test: cover recovery", "fix: recover writes"], None, "", "fix: cover recovery"),
             ("tests/runtime.rs", vec!["test: cover recovery"], None, "", "test: cover recovery"),
-            ("docs/guide.md", vec!["docs: explain recovery"], Some("fix: explain recovery"), "", "fix: explain recovery"),
-            ("src/runtime.rs", vec!["test: cover recovery", "feat: add recovery"], Some("test: cover recovery"), "", "test: cover recovery"),
+            ("docs/guide.md", vec!["docs: explain recovery"], Some("fix: explain recovery"), "", "docs: explain recovery"),
+            ("src/runtime.rs", vec!["test: cover recovery", "feat: add recovery"], Some("test: cover recovery"), "", "feat: cover recovery"),
             ("src/runtime.rs\ndocs/specs/feature.md", vec!["test: cover recovery"], None, "+feat: add recovery", "feat: cover recovery"),
             ("src/runtime.rs", vec!["test: cover recovery"], None, "", "fix: cover recovery"),
         ] {
