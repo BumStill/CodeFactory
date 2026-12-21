@@ -619,7 +619,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     : hasContent && (!disabled || Boolean(commandCandidate));
 
   return (
-    <div className="group relative">
+    <div className="group relative mx-auto w-full min-w-0 max-w-[752px]">
       {dragOver && (
         <div
           role="status"
@@ -716,9 +716,9 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
       )}
       <div
         data-testid="message-input-control-row"
-        className="composer-card"
+        className="composer-card rounded-2xl"
       >
-        <div className="flex px-3 pt-2">
+        <div className="flex px-[13px] pt-[14px]">
         <textarea
           ref={ref}
           value={value}

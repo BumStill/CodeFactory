@@ -342,7 +342,7 @@ const TimelineMarkdownSegment = memo(function TimelineMarkdownSegment({
           // than the step narration above it. It used to carry no font size at
           // all and inherited the row's 14px, so a turn with tool calls showed
           // its mid-turn narration at 15px and its actual answer at 14px.
-          ? "prose dark:prose-invert prose-sm max-w-none text-reading leading-6 [&_pre]:!p-0 [&_pre]:!bg-transparent [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
+          ? "prose dark:prose-invert prose-sm max-w-none text-reading leading-[1.8] [overflow-wrap:anywhere] [&_pre]:!p-0 [&_pre]:!bg-transparent [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
           : "prose dark:prose-invert prose-sm max-w-none py-0.5 text-reading leading-6 text-gray-300 [&_pre]:!p-0 [&_pre]:!bg-transparent [&_p]:my-1 [&_ul]:my-1 [&_ol]:my-1 [&_h1]:mt-2 [&_h2]:mt-2 [&_h3]:mt-1.5 [&_h4]:mt-1.5 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0"
       }
     >
@@ -1102,11 +1102,11 @@ const MessageRow = memo(function MessageRow({
     return (
       <div className="flex flex-col items-end">
         <div
-          className={`max-w-[85%] bg-surface-3 rounded-2xl rounded-br-sm px-4 py-2.5 ${
+          className={`ml-auto min-w-0 w-fit max-w-[87%] max-[780px]:max-w-[95%] [overflow-wrap:anywhere] bg-surface-3 rounded-2xl px-4 py-2.5 ${
             msg.steerPending ? "opacity-60" : ""
           }`}
         >
-          <div className="prose dark:prose-invert prose-sm max-w-none whitespace-pre-wrap text-body text-gray-200 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+          <div className="prose dark:prose-invert prose-sm max-w-none whitespace-pre-wrap text-[15px] leading-6 text-gray-200 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
             <MarkdownContent content={msg.content} onOpenDocument={onOpenDocument} />
           </div>
         </div>
@@ -1323,7 +1323,7 @@ const MessageRow = memo(function MessageRow({
           </div>
         ))}
       {!timeline && msg.content ? (
-        <div className="prose dark:prose-invert prose-sm max-w-none text-reading leading-6 [&_pre]:!p-0 [&_pre]:!bg-transparent [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+        <div className="prose dark:prose-invert prose-sm max-w-none text-reading leading-[1.8] [overflow-wrap:anywhere] [&_pre]:!p-0 [&_pre]:!bg-transparent [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
           <MarkdownContent content={msg.content} />
         </div>
       ) : null}
