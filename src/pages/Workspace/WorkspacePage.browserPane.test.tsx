@@ -50,12 +50,13 @@ vi.mock("../../stores/settings", () => ({
 }));
 vi.mock("../../stores/git", () => ({
   useGitStore: (selector?: (s: Record<string, unknown>) => unknown) => {
-    const state = { status: null, load: vi.fn() };
+    const state = { status: gitFixture.status, load: vi.fn() };
     return selector ? selector(state) : state;
   },
 }));
 vi.mock("../../components/ModelPicker", () => ({ ModelPicker: () => null }));
 vi.mock("../../components/ReasoningEffortPicker", () => ({ ReasoningEffortPicker: () => null }));
+const gitFixture = vi.hoisted(() => ({ status: null as null | { is_repo: boolean; branch: string } }));
 vi.mock("../../components/GitStatusBar", () => ({
   GitStatusBar: ({ onOpenChanges, detailsId, detailsOpen }: { onOpenChanges: () => void; detailsId?: string; detailsOpen?: boolean }) => (
     <button type="button" aria-label="打开本地 Git" aria-controls={detailsId} aria-expanded={detailsOpen} onClick={onOpenChanges}>Git</button>
@@ -307,6 +308,29 @@ describe("Workspace on-demand embedded browser pane", () => {
     expect(within(pane).getByRole("alert")).toHaveTextContent("任务服务暂时不可用");
     await userEvent.click(within(pane).getByRole("button", { name: "重试加载任务" }));
     expect(taskState.loadTasks).toHaveBeenLastCalledWith("s-browser");
+  });
+
+  it.each([1440, 1041, 1040, 780, 375])("039C switches details in place at %i and restores focus", async (width) => {
+    gitFixture.status = { is_repo: true, branch: "detail-test" };
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    const user = userEvent.setup();
+    renderWorkspace();
+    const trigger = screen.getByRole("button", { name: "打开本地 Git" });
+    await user.click(trigger);
+    const pane = screen.getByTestId("workspace-auxiliary-pane");
+    expect(pane.dataset.layout).toBe(width > 1040 ? "dock" : "overlay");
+    if (width > 1040) expect(pane.style.width).toBe("326px");
+    for (const name of ["任务", "变更", "信息"]) {
+      await user.click(within(pane).getByRole("tab", { name }));
+      expect(screen.getByTestId("workspace-auxiliary-pane")).toBe(pane);
+      expect(within(pane).getByRole("tab", { name })).toHaveAttribute("aria-selected", "true");
+    }
+    expect(pane).toHaveTextContent("会话信息");
+    expect(pane).toHaveTextContent("detail-test");
+    gitFixture.status = null;
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(pane).not.toBeInTheDocument();
   });
 
   it("only exposes aria-controls for the trigger that owns the mounted auxiliary pane", async () => {

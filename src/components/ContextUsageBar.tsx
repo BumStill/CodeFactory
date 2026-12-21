@@ -33,6 +33,8 @@ export function formatContextTokens(n: number): string {
 
 interface Props {
   sessionId?: string | null;
+  onOpenInfo?: (button: HTMLButtonElement) => void;
+  infoOpen?: boolean;
   onOpenUsage?: (scope: "session" | "today") => void;
 }
 
@@ -92,7 +94,7 @@ function costDescription(summary: UsageSummary | null): string {
  * is deliberately limited to the current context pressure; cumulative token
  * and cost telemetry remains available from the keyboard-openable detail.
  */
-export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
+export function ContextUsageBar({ sessionId, onOpenUsage, onOpenInfo, infoOpen }: Props) {
   const usage = useChatStore((s) => (sessionId ? s.runtime?.[sessionId]?.contextUsage ?? null : null));
   const toast = useChatStore((s) => (sessionId ? s.runtime?.[sessionId]?.compressionToast ?? null : null));
 
@@ -261,9 +263,9 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
           percent == null ? "text-gray-500" : presentation.textClass
         }`}
         aria-label={`打开上下文与用量详情，${meterText}`}
-        aria-expanded={detailOpen}
-        aria-controls={detailId}
-        onClick={() => setDetailOpen((open) => !open)}
+        aria-expanded={onOpenInfo ? infoOpen : detailOpen}
+        aria-controls={onOpenInfo ? (infoOpen ? "workspace-auxiliary-pane" : undefined) : detailId}
+        onClick={(event) => onOpenInfo ? onOpenInfo(event.currentTarget) : setDetailOpen((open) => !open)}
       >
         {percent == null ? (
           <svg

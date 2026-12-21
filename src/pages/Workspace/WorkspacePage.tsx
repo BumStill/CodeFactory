@@ -60,7 +60,12 @@ type WorkspaceBrowserSession = BrowserSession & {
   page_title?: string | null;
 };
 
-type AuxiliaryPaneKind = "browser" | "document" | "git" | "tasks" | "delivery" | "evidence";
+type DetailKind = "tasks" | "git" | "info";
+const detailTabs = [["tasks", "任务"], ["git", "变更"], ["info", "信息"]] as const;
+function isDetail(kind: AuxiliaryPaneKind | null): kind is DetailKind {
+  return detailTabs.some(([id]) => id === kind);
+}
+type AuxiliaryPaneKind = DetailKind | "browser" | "document" | "delivery" | "evidence";
 type AuxiliaryLayout = "dock" | "drawer" | "overlay";
 
 const AUXILIARY_PANE_DEFAULT_WIDTH = 520;
@@ -88,6 +93,7 @@ function auxiliaryPaneLabel(kind: AuxiliaryPaneKind): string {
   switch (kind) {
     case "browser": return "浏览器";
     case "document": return "文档";
+    case "info": return "会话信息";
     case "git": return "变更";
     case "tasks": return "任务活动";
     case "delivery": return "交付详情";
@@ -442,12 +448,15 @@ export function WorkspacePage({
       ? "browser"
       : null;
   const auxiliaryPaneKind = requestedAuxiliaryPane ?? passiveAuxiliaryPane;
+  const [detailSelection, setDetailSelection] = useState(false);
   const auxiliaryPaneHasContent = auxiliaryPaneKind !== "tasks"
     ? auxiliaryPaneKind !== "evidence" || messages.some((message) => message.id === evidenceId)
-    : projectTasks === undefined || projectTaskCount > 0;
+    : detailSelection || projectTasks === undefined || projectTaskCount > 0;
   const auxiliaryPaneOpen = Boolean(auxiliaryPaneKind) && !browserPaneCollapsed && auxiliaryPaneHasContent;
   const taskActivityOpen = auxiliaryPaneOpen && auxiliaryPaneKind === "tasks";
-  const auxiliaryLayout = auxiliaryLayoutForWidth(viewportWidth);
+  const auxiliaryLayout = isDetail(auxiliaryPaneKind)
+    ? viewportWidth > 1040 ? "dock" : "overlay"
+    : auxiliaryLayoutForWidth(viewportWidth);
   const selectedBrowserSessionId = selectedRightTab?.startsWith("browser:")
     ? selectedRightTab.slice("browser:".length)
     : null;
@@ -463,6 +472,7 @@ export function WorkspacePage({
     auxiliaryOpenerRef.current = opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     setAuxiliaryFocusRequest((request) => request + 1);
     setNarrowSidebarOpen(false);
+    setDetailSelection(false);
     setRequestedAuxiliaryPane(kind);
     setBrowserPaneCollapsed(false);
   }, []);
@@ -632,9 +642,11 @@ export function WorkspacePage({
         target?.focus();
       });
     }
-    if (auxiliaryLayout === "dock") return;
+    if (auxiliaryLayout === "dock" && !isDetail(auxiliaryPaneKind)) return;
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing) return;
       if (event.key === "Escape") {
+        if (document.querySelector('[role="dialog"]:not(#workspace-auxiliary-pane), dialog[open]')) return;
         event.preventDefault();
         collapseAuxiliaryPane();
         return;
@@ -986,6 +998,8 @@ export function WorkspacePage({
                 <div className="mb-1 flex justify-end">
                   <ContextUsageBar
                     sessionId={activeSession.id}
+                    onOpenInfo={isProjectSession ? (button) => openAuxiliaryPane("info", button) : undefined}
+                    infoOpen={auxiliaryPaneOpen && auxiliaryPaneKind === "info"}
                     onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
                   />
                 </div>
@@ -1037,6 +1051,12 @@ export function WorkspacePage({
           )}
           <WorkspaceAuxiliaryPane
             paneRef={auxiliaryPaneRef}
+            onSelectDetail={(next) => {
+              setDetailSelection(true);
+              setGitPanel("changes");
+              setRequestedAuxiliaryPane(next);
+            }}
+            canOpenGit={Boolean(activeCwd && gitStatus?.is_repo)}
             kind={auxiliaryPaneKind}
             layout={auxiliaryLayout}
             width={auxiliaryPaneWidth}
@@ -1121,8 +1141,20 @@ export function WorkspacePage({
                 ) : projectTasksLoading || projectTasks === undefined ? (
                   <TaskActivityState onClose={closeTaskActivity} />
                 ) : (
-                  null
+                  <p className="p-4 text-caption text-gray-500">暂无任务活动</p>
                 )
+              ) : auxiliaryPaneKind === "info" ? (
+                <section className="min-h-0 overflow-auto p-4 text-body text-gray-200">
+                  <h2 className="mb-4 font-semibold">会话信息</h2>
+                  <dl>{[
+                    ["项目", sourceCwd], ["当前分支", executionWorkspace?.branch_name || gitBranch],
+                    ["当前模型", activeSession?.model_id], ["思考强度", activeSession?.reasoning_effort ?? "默认"],
+                    ["操作模式", activeSession?.permission_mode ?? "standard"],
+                  ].map(([label, value]) => value && <div key={label} className="flex justify-between gap-3 border-b border-border py-3">
+                    <dt className="shrink-0 text-gray-500">{label}</dt><dd className="min-w-0 break-all text-right">{value}</dd>
+                  </div>)}</dl>
+                  {activeSession && <div className="flex items-center justify-between py-2">上下文占用<ContextUsageBar sessionId={activeSession.id} onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined} /></div>}
+                </section>
               ) : auxiliaryPaneKind === "delivery" ? (
                 <WorkspaceDeliveryStatus
                   detailsOnly
@@ -1161,8 +1193,10 @@ export function WorkspacePage({
 // EmbeddedBrowserPane
 // ─────────────────────────────────────────────────────────────────────────────
 
-function WorkspaceAuxiliaryPane({ paneRef, kind, layout, width, maxWidth, sessions, documents, activeTab, loadError, suspendNativeBrowser, cwd, content, onSelectTab, onCloseDocument, onCollapse, onCloseSession, onResize, onRetryBrowserSessions }: {
+function WorkspaceAuxiliaryPane({ onSelectDetail, canOpenGit, paneRef, kind, layout, width, maxWidth, sessions, documents, activeTab, loadError, suspendNativeBrowser, cwd, content, onSelectTab, onCloseDocument, onCollapse, onCloseSession, onResize, onRetryBrowserSessions }: {
   paneRef: RefObject<HTMLElement>;
+  onSelectDetail: (kind: DetailKind) => void;
+  canOpenGit: boolean;
   kind: AuxiliaryPaneKind;
   layout: AuxiliaryLayout;
   width: number;
@@ -1190,8 +1224,13 @@ function WorkspaceAuxiliaryPane({ paneRef, kind, layout, width, maxWidth, sessio
   const activeBrowser = sessions.find((session) => `browser:${session.session_id}` === selected) ?? null;
   const activeDocument = documents.find((tab) => tab.id === selected) ?? null;
   const tabbed = kind === "browser" || kind === "document";
+  const [detailWidth, setDetailWidth] = useState(326);
   const resizable = tabbed || kind === "git";
-  const effectiveWidth = resizable
+  const resize = (value: number) => {
+    if (isDetail(kind)) setDetailWidth(Math.max(300, Math.min(value, maxWidth)));
+    else onResize(clampAuxiliaryPaneWidth(value, maxWidth));
+  };
+  const effectiveWidth = isDetail(kind) ? Math.min(detailWidth, maxWidth) : resizable
     ? clampAuxiliaryPaneWidth(width, maxWidth)
     : AUXILIARY_STATUS_PANE_WIDTH;
   const activeTabDomId = selected ? `workspace-aux-tab-${selected.replace(/[^a-zA-Z0-9_-]/g, "-")}` : undefined;
@@ -1208,9 +1247,9 @@ function WorkspaceAuxiliaryPane({ paneRef, kind, layout, width, maxWidth, sessio
   const beginResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     event.preventDefault();
     const startX = event.clientX;
-    const startWidth = width;
+    const startWidth = effectiveWidth;
     const move = (pointerEvent: PointerEvent) => {
-      onResize(clampAuxiliaryPaneWidth(startWidth + startX - pointerEvent.clientX, maxWidth));
+      resize(startWidth + startX - pointerEvent.clientX);
     };
     const end = () => {
       document.removeEventListener("pointermove", move);
@@ -1221,7 +1260,7 @@ function WorkspaceAuxiliaryPane({ paneRef, kind, layout, width, maxWidth, sessio
   };
 
   const paneStyle = layout === "overlay"
-    ? { width: "100%" }
+    ? { width: isDetail(kind) ? "min(360px, 91vw, 100%)" : "100%" }
     : { width: `${Math.min(effectiveWidth, viewportSafeWidth())}px`, maxWidth: "100%" };
   const paneClass = layout === "dock"
     ? "relative z-20 flex min-h-0 shrink-0 flex-col border-l border-border bg-surface-1"
@@ -1241,13 +1280,30 @@ function WorkspaceAuxiliaryPane({ paneRef, kind, layout, width, maxWidth, sessio
       className={paneClass}
       style={paneStyle}
     >
+      {isDetail(kind) && <div className="flex min-h-[50px] shrink-0 items-center gap-1 border-b border-border px-3">
+        <div role="tablist" aria-label="详情" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
+          {detailTabs.map(([id, title]) => <button key={id} type="button" role="tab" id={`detail-${id}`} aria-selected={id === kind}
+            aria-controls={panelId} tabIndex={id === kind ? 0 : -1} disabled={id === "git" && !canOpenGit && kind !== id}
+            onClick={() => { if (kind !== id) onSelectDetail(id); }}
+            onKeyDown={(event) => {
+              if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+              event.preventDefault();
+              const buttons = Array.from(event.currentTarget.parentElement!.querySelectorAll<HTMLButtonElement>("button:enabled"));
+              const next = buttons[(buttons.indexOf(event.currentTarget) + (event.key === "ArrowLeft" ? -1 : 1) + buttons.length) % buttons.length];
+              next.focus();
+              next.click();
+            }}
+            className={`min-h-9 shrink-0 rounded-lg px-3 text-caption disabled:opacity-50 ${id === kind ? "bg-surface-3 font-medium text-gray-200" : "text-gray-500 hover:bg-surface-2"}`}>{title}</button>)}
+        </div>
+        {kind === "info" && <button data-auxiliary-initial-focus type="button" onClick={onCollapse} aria-label="关闭会话信息" className="grid size-9 place-items-center rounded-lg text-gray-500 hover:bg-surface-3"><X size={16} /></button>}
+      </div>}
       {resizable && layout === "dock" && (
         <div
           role="separator"
           tabIndex={0}
           aria-label="调整辅助工作区宽度"
           aria-orientation="vertical"
-          aria-valuemin={AUXILIARY_PANE_MIN_WIDTH}
+          aria-valuemin={isDetail(kind) ? 300 : AUXILIARY_PANE_MIN_WIDTH}
           aria-valuemax={maxWidth}
           aria-valuenow={effectiveWidth}
           onPointerDown={beginResize}
@@ -1255,7 +1311,7 @@ function WorkspaceAuxiliaryPane({ paneRef, kind, layout, width, maxWidth, sessio
             if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
               event.preventDefault();
               const delta = event.key === "ArrowLeft" ? 24 : -24;
-              onResize(clampAuxiliaryPaneWidth(effectiveWidth + delta, maxWidth));
+              resize(effectiveWidth + delta);
             }
           }}
           className="absolute inset-y-0 -left-1.5 z-10 w-3 cursor-col-resize outline-none after:absolute after:inset-y-0 after:left-1/2 after:w-px after:bg-border hover:after:bg-accent focus:after:bg-accent"
@@ -1299,7 +1355,7 @@ function WorkspaceAuxiliaryPane({ paneRef, kind, layout, width, maxWidth, sessio
             <EmbeddedBrowserPane sessions={[activeBrowser]} width={effectiveWidth} suspended={suspendNativeBrowser} onCloseSession={onCloseSession} />
           ) : null}
         </div>
-      ) : content}
+      ) : isDetail(kind) ? <div role="tabpanel" id={panelId} aria-labelledby={`detail-${kind}`} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-auto [overflow-wrap:anywhere]">{content}</div> : content}
     </aside>
   );
 }
