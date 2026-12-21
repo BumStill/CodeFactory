@@ -2,7 +2,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
   ArrowLeft, Plus, Trash2, Eye, EyeOff, Check, AlertCircle, ChevronDown,
-  RefreshCw, Download, Package, LogIn, LogOut, Sparkles, Github, ExternalLink,
+  RefreshCw, Package, LogIn, LogOut, Sparkles, Github, ExternalLink,
   ArrowRight, UserRound, GitPullRequestArrow, Puzzle, ShieldCheck,
   PanelTop,
 } from "lucide-react";
@@ -21,10 +21,8 @@ import {
 import { useSettingsStore } from "../../stores/settings";
 import { useChatStore } from "../../stores/chat";
 import { useGitRemoteStore } from "../../stores/gitRemote";
-import { canChooseUpdateTiming, countUpdateBlockers, isUpdateStalled, useUpdaterStore, type UpdaterPhase } from "../../stores/updater";
-import { UpdateBlockerChoice } from "../../components/UpdateBlockerChoice";
-import { UpdateStalledChoice } from "../../components/UpdateStalledChoice";
-import { UpdateReleaseNotes } from "../../components/UpdaterBanner";
+import { useUpdaterStore, type UpdateMode } from "../../stores/updater";
+import { UpdateDownloadProgress, UpdateStatusPill } from "../../components/UpdateStatusPill";
 import type {
   Settings,
   Endpoint,
@@ -2477,146 +2475,17 @@ function ChatGptLoginCard() {
 
 // ── AboutTab — app version + in-app updater ──────────────────────────────────
 
-// Renders the single status line under "软件更新", driven by the shared
-// updater phase. Kept as its own component so the switch stays exhaustive and
-// the markup for each phase is easy to read.
-function UpdateStatusLine({
-  phase,
-  currentVersion,
-  stalled,
-  onInstall,
-}: {
-  phase: UpdaterPhase;
-  currentVersion: string | null;
-  stalled: boolean;
-  onInstall: () => void;
-}) {
-  switch (phase.kind) {
-    case "idle":
-      return (
-        <p className="text-label text-gray-500">
-          点击「检查更新」以查看是否有新版本。
-        </p>
-      );
-    case "checking":
-      return (
-        <p className="flex items-center gap-1.5 text-label text-gray-400">
-          <RefreshCw size={14} className="animate-spin" /> 正在检查最新版本…
-        </p>
-      );
-    case "up_to_date":
-      return (
-        <p className="flex flex-wrap items-center gap-1.5 text-label text-emerald-700 dark:text-emerald-400">
-          <Check size={14} />
-          已是最新版本{currentVersion ? ` (v${currentVersion})` : ""}。
-          <span className="text-gray-600">
-            上次检查 {new Date(phase.checkedAt).toLocaleTimeString()}
-          </span>
-        </p>
-      );
-    case "available":
-      return (
-        <div className="space-y-2">
-          <p className="flex items-center gap-1.5 text-label text-accent">
-            <Download size={14} /> 发现新版本{" "}
-            <span className="font-semibold">v{phase.update.version}</span>
-          </p>
-          {phase.update.body && <UpdateReleaseNotes body={phase.update.body} />}
-          <button
-            onClick={onInstall}
-            className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-label text-white transition-colors hover:bg-accent-hover"
-          >
-            <Download size={14} /> 下载并安装
-          </button>
-          <p className="text-caption text-gray-600">安装完成后应用会自动重启。</p>
-        </div>
-      );
-    case "downloading": {
-      const pct = phase.total ? Math.round((phase.received / phase.total) * 100) : 0;
-      return (
-        <div className="space-y-1.5">
-          <p className="flex items-center gap-1.5 text-label text-accent">
-            <RefreshCw size={14} className="animate-spin" />
-            正在下载…{" "}
-            {phase.total ? `${pct}%` : `${(phase.received / 1024 / 1024).toFixed(1)} MB`}
-          </p>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-3">
-            <div
-              className="h-full bg-accent transition-all"
-              style={{ width: phase.total ? `${pct}%` : "100%" }}
-            />
-          </div>
-        </div>
-      );
-    }
-    case "installing":
-      return (
-        <p className="flex items-center gap-1.5 text-label text-emerald-700 dark:text-emerald-400">
-          <RefreshCw size={14} className="animate-spin" /> 正在安装…
-        </p>
-      );
-    case "waiting_for_safe_restart": {
-      if (stalled) {
-        return (
-          <div className="space-y-1.5 text-label text-amber-700 dark:text-amber-300">
-            <p className="flex items-center gap-1.5"><RefreshCw size={14} /> 更新没有开始</p>
-            <UpdateStalledChoice version={phase.update.version} detail={phase.safetyCheckError} />
-          </div>
-        );
-      }
-      const observingUnknownInstall =
-        phase.blockers?.update_install_state === "still_unknown" ||
-        phase.blockers?.update_install_state === "observe_only";
-      const startingDownload =
-        !observingUnknownInstall &&
-        !phase.safetyCheckError &&
-        phase.blockers?.update_install_state === "queued" &&
-        countUpdateBlockers(phase.blockers) === 0;
-      return (
-        <div className="space-y-1.5 text-label text-amber-700 dark:text-amber-300">
-          <p className="flex items-center gap-1.5">
-            <RefreshCw size={14} />{" "}
-            {observingUnknownInstall
-              ? "正在核对上次安装结果…"
-              : startingDownload
-                ? "安全检查已通过，正在启动下载…"
-              : "更新已排队，等待本地执行结束。"}
-          </p>
-          <p className="text-caption text-gray-600">
-            {observingUnknownInstall
-              ? "当前仅观察目标版本与 build_git_sha，不会重复安装未知结果。"
-              : startingDownload
-                ? "后端正在取得安装许可；下载开始后会显示实时进度。"
-              : `当前 ${countUpdateBlockers(phase.blockers)} 项工作仍在运行；结束后自动下载、安装并重启，无需再次点击。`}
-          </p>
-          {canChooseUpdateTiming(phase.blockers) && <UpdateBlockerChoice blockers={phase.blockers} />}
-        </div>
-      );
-    }
-    case "ready":
-      return (
-        <p className="flex items-center gap-1.5 text-label text-emerald-700 dark:text-emerald-400">
-          <Check size={14} /> 安装完成，即将重启…
-        </p>
-      );
-    case "error":
-      return (
-        <p className="flex items-start gap-1.5 text-label text-rose-500">
-          <AlertCircle size={14} className="mt-0.5 shrink-0" />
-          检查更新失败：{phase.message}
-        </p>
-      );
-  }
-}
-
 const REPO_URL = "https://github.com/BumStill/CodeFactory";
 
 function AboutTab() {
   const phase = useUpdaterStore((s) => s.phase);
   const currentVersion = useUpdaterStore((s) => s.currentVersion);
-  const stalled = useUpdaterStore((s) => isUpdateStalled(s.phase, s.waitingSince, s.forceRequested));
+  const mode = useUpdaterStore((s) => s.mode);
+  const setMode = useUpdaterStore((s) => s.setMode);
+  const prepared = useUpdaterStore((s) => s.prepared);
+  const lastInstall = useUpdaterStore((s) => s.lastInstall);
   const checkNow = useUpdaterStore((s) => s.checkNow);
-  const install = useUpdaterStore((s) => s.install);
+
   const initialize = useUpdaterStore((s) => s.initialize);
 
   // Ensure the version is resolved even if the floating UpdaterBanner isn't
@@ -2626,14 +2495,8 @@ function AboutTab() {
     void initialize();
   }, [initialize]);
 
-  // A check is in flight, or an install is mid-flight — don't let the user
-  // kick off a second check on top of either.
-  const busy =
-    phase.kind === "checking" ||
-    phase.kind === "downloading" ||
-    phase.kind === "waiting_for_safe_restart" ||
-    phase.kind === "installing" ||
-    phase.kind === "ready";
+  const busy = phase.kind === "checking" || phase.kind === "ready" ||
+    ("update" in phase && (phase.kind !== "available" || prepared));
 
   return (
     <div className="max-w-2xl space-y-6">
@@ -2643,7 +2506,7 @@ function AboutTab() {
           <Package size={20} />
         </div>
         <div>
-          <h2 className="text-title font-semibold text-gray-100">灵台</h2>
+          <h2 className="text-title font-semibold text-gray-100">贝壳</h2>
           <p className="font-mono text-label text-gray-500">
             {currentVersion ? `v${currentVersion}` : "版本加载中…"}
           </p>
@@ -2666,12 +2529,27 @@ function AboutTab() {
           </button>
         </div>
 
-        <UpdateStatusLine
-          phase={phase}
-          stalled={stalled}
-          currentVersion={currentVersion}
-          onInstall={() => void install()}
-        />
+        <label className="flex flex-wrap items-center justify-between gap-2 text-label">
+          发现新版本时
+          <select className="rounded border border-border bg-surface-2 p-2" value={mode}
+            onChange={event => setMode(event.target.value as UpdateMode)}>
+            <option value="notify">提醒我</option>
+            <option value="download">自动下载</option>
+            <option value="idle">空闲时自动更新</option>
+          </select>
+        </label>
+        <p className="text-caption text-gray-500">
+          {mode === "idle" ? "任务结束且你空闲时，自动保存、安装并重启。" :
+            mode === "download" ? "后台下载并校验，确认更新后自动重启。" : "有新版本时在侧栏提示，确认更新后自动重启。"}
+        </p>
+        {phase.kind === "up_to_date" && <p role="status">已是最新版本</p>}
+        <UpdateStatusPill />
+        {phase.kind === "downloading" && <UpdateDownloadProgress received={phase.received} total={phase.total} />}
+        {lastInstall && <details className="text-caption text-gray-500">
+          <summary>最近一次更新</summary>
+          <p>贝壳 {lastInstall.target_version} · {lastInstall.state === "applied" ? "已安装" :
+            lastInstall.state === "definitely_not_applied" ? "未安装" : "正在核对安装结果"}</p>
+        </details>}
       </div>
 
       {/* Project link — opens the repo in the system browser (never in-webview) */}

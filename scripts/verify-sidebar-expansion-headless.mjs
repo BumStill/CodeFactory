@@ -193,18 +193,39 @@ async function main() {
       await gotoScenario(dense, `${baseUrl}?dense=1`, { landmark: dense.getByRole("main", { name: "Sidebar expansion acceptance" }), label: "grouped sidebar" });
       const rows = await dense.locator("[data-session-row]").evaluateAll((items) => items.map((item) => {
         const rect = item.getBoundingClientRect();
-        const rail = item.closest(".scrollbar-auto-hide").getBoundingClientRect();
+        const scroller = item.closest('.scrollbar-auto-hide');
+        const rail = scroller.getBoundingClientRect();
+        const left = rail.left + scroller.clientLeft;
+        const right = left + scroller.clientWidth;
         const title = item.querySelector("[data-session-title]");
-        const meta = item.querySelector("[data-session-meta]");
+        const slot = item.querySelector('[data-session-slot]');
+        const box = slot.getBoundingClientRect();
+        const icon = slot.firstElementChild;
+        const indicator = item.dataset.sessionRow === 'dense-1' ? icon?.clientWidth === 11 && icon.clientHeight === 11 && getComputedStyle(icon).animationDuration === '0.95s' && icon.querySelector('circle').getAttribute('stroke-width') === '2' : item.dataset.sessionRow === 'dense-0' ? icon?.clientWidth === 6 && icon.clientHeight === 6 : !icon;
         const style = getComputedStyle(title);
-        const typography = style.fontSize === "15px" && style.lineHeight === "22px" && getComputedStyle(meta).fontSize === "12px";
-        return { typography, titleFirst: title.clientWidth > meta.clientWidth, height: rect.height, visible: rect.top >= rail.top && rect.bottom <= rail.bottom, fits: rect.right <= rail.right };
+        const typography = style.fontSize === "15px" && style.lineHeight === "22px" && style.textOverflow === 'ellipsis' && title.getBoundingClientRect().left - left === 16 && box.width === 16 && box.height === 16 && box.top - rect.top === 12 && right - box.right === 16 && indicator;
+        return { id: item.dataset.sessionRow, outer: rail.width, client: scroller.clientWidth, insets: [title.getBoundingClientRect().left-left,right-box.right], slot: [box.width,box.height,box.top-rect.top], font: [style.fontSize,style.lineHeight,style.textOverflow], indicator, typography, titleFirst: title.clientWidth > box.width && item.querySelector('[title="更多操作"]').getBoundingClientRect().right <= box.left && (item.dataset.sessionRow !== 'dense-1' || title.scrollWidth > title.clientWidth), height: rect.height, visible: rect.top >= rail.top && rect.bottom <= rail.bottom, fits: rect.left >= left && rect.right <= right };
       }));
-      assert(rows.length === 22 && rows.every((row) => row.height === 40 && row.fits && row.typography && row.titleFirst), "expected 40px rows with 15/22px title taking priority over 12px status");
+      assert(rows.length === 22 && rows.every((row) => row.height === 40 && row.fits && row.typography && row.titleFirst), `expected 22 40px rows with 15/22px title and non-overlapping receipt slot: ${JSON.stringify(rows.filter(row => row.height !== 40 || !row.fits || !row.typography || !row.titleFirst))} count=${rows.length}`);
       assert(rows.filter((row) => row.visible).length >= 16, "expected at least 16 fully visible rows below the fixed entry at 900px");
-      for (const name of ["需要你", "进行中", "今天", "昨天", "更早"]) await dense.getByRole("region", { name, exact: true }).waitFor();
+      assert(await dense.locator('.scrollbar-auto-hide section, .scrollbar-auto-hide h2').count() === 0, 'unexpected list sections');
       assertSidebarContrast(await dense.evaluate(inspectSidebarContrast), theme);
       await dense.screenshot({ path: path.join(artifactDir, `grouped-sidebar-${theme}-1366x900.png`) });
+      const sample = dense.locator('[data-session-row="dense-0"]');
+      const widths = await sample.evaluate(row => {
+        const title = row.querySelector('[data-session-title]');
+        const rail = row.closest('.scrollbar-auto-hide');
+        return {outer: rail.getBoundingClientRect().width, client: rail.clientWidth, title: title.clientWidth, content: title.scrollWidth, text: title.textContent};
+      });
+      assert(widths.outer === 262 && widths.text === '修复订阅派单归属与失败重试' && widths.content <= widths.title && widths.title === widths.client - 2 * 16 - 16, `262px sample must use full client title space: ${JSON.stringify(widths)}`);
+      await sample.hover();
+      const more = sample.getByRole('button', {name:'更多操作'});
+      await more.focus();
+      await dense.mouse.move(600, 50);
+      await more.press('Enter');
+      await sample.getByText('重命名', {exact:true}).waitFor();
+      assert(await sample.evaluate(row => row.querySelector('[title="更多操作"]').getBoundingClientRect().right <= row.querySelector('[data-session-slot]').getBoundingClientRect().left), 'menu covers dot');
+      await more.press('Enter');
       await dense.close();
     }
     const receipt={status:"pass",target:"pnpm:test:sidebar-expansion:headless",artifactDir,syntheticSessions:true,native:false,provider:false,permissionProof:false,chromiumSandbox:true,viewports,themes,checks:{expandedProjectSurvivesSessionSwitch:true,fixedLocalEntry:true,unavailableStaysInPlace:true,titlePriority:true,noHorizontalOverflow:true}};

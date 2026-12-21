@@ -27,7 +27,7 @@ pub struct CredentialError {
 }
 
 type CredentialResult = Result<Option<String>, CredentialError>;
-type Reader = Arc<dyn Fn(&str) -> CredentialResult + Send + Sync>;
+type Reader = Arc<dyn Fn(&str, bool) -> CredentialResult + Send + Sync>;
 
 enum CredentialSlot {
     Loading(Arc<()>, Vec<oneshot::Sender<CredentialResult>>),
@@ -46,8 +46,8 @@ static GLOBAL: Lazy<Arc<CredentialBroker>> = Lazy::new(|| {
     Arc::new(CredentialBroker {
         fallback_policy: Some(crate::config::settings::plaintext_key_fallback_enabled),
         ..CredentialBroker::new(
-        Arc::new(|key_ref| {
-            crate::secrets::get_key(key_ref).map_err(|error| CredentialError {
+        Arc::new(|key_ref, official| {
+            crate::secrets::get_scoped_key(key_ref, official).map_err(|error| CredentialError {
                 kind: CredentialErrorKind::Store,
                 message: error.to_string(),
             })
@@ -72,10 +72,21 @@ impl CredentialBroker {
         GLOBAL.clone()
     }
 
+    pub async fn for_endpoint(&self, endpoint: &str, base: &str, key_ref: &str) -> CredentialResult {
+        if let Some(value) = crate::secrets::cached_openai(endpoint, base, key_ref) {
+            return Ok(Some(value));
+        }
+        self.get_scoped(key_ref, crate::secrets::is_official_openai(endpoint,base,key_ref)).await
+    }
+
     pub async fn get(&self, key_ref: &str) -> CredentialResult {
+        self.get_scoped(key_ref, false).await
+    }
+
+    async fn get_scoped(&self, key_ref: &str, official: bool) -> CredentialResult {
         for _ in 0..2 {
             let policy = self.fallback_policy.map(|read| read());
-            let result = self.get_under_policy(key_ref, policy).await;
+            let result = self.get_under_policy(key_ref, policy, official).await;
             if self.fallback_policy.map(|read| read()) == policy {
                 return result;
             }
@@ -86,7 +97,7 @@ impl CredentialBroker {
         })
     }
 
-    async fn get_under_policy(&self, key_ref: &str, policy: Option<bool>) -> CredentialResult {
+    async fn get_under_policy(&self, key_ref: &str, policy: Option<bool>, official: bool) -> CredentialResult {
         let (receiver, launch) = {
             let mut slots = self.slots.lock().await;
             if let Some(enabled) = policy {
@@ -117,7 +128,7 @@ impl CredentialBroker {
             let lookup_ref = key_ref.to_string();
             tokio::spawn(async move {
                 let blocking_ref = lookup_ref.clone();
-                let result = tokio::task::spawn_blocking(move || reader(&blocking_ref))
+                let result = tokio::task::spawn_blocking(move || reader(&blocking_ref, official))
                     .await
                     .unwrap_or_else(|error| {
                         Err(CredentialError {
@@ -130,7 +141,13 @@ impl CredentialBroker {
                     match slots.get_mut(&lookup_ref) {
                         Some(CredentialSlot::Loading(active, waiters)) if Arc::ptr_eq(active, &lookup) => {
                             let waiters = std::mem::take(waiters);
-                            slots.insert(lookup_ref, CredentialSlot::Ready(result.clone()));
+                            // A changed/deleted Keychain item must not be served
+                            // from an old Ready slot after its device binding failed.
+                            if cfg!(target_os="macos") && lookup_ref=="codefactory.endpoint.openai" && result.is_ok() {
+                                slots.remove(&lookup_ref);
+                            } else {
+                                slots.insert(lookup_ref, CredentialSlot::Ready(result.clone()));
+                            }
                             waiters
                         }
                         _ => Vec::new(),
@@ -204,7 +221,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let reader_calls = calls.clone();
         let broker = Arc::new(CredentialBroker::new(
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 reader_calls.fetch_add(1, Ordering::SeqCst);
                 std::thread::sleep(Duration::from_millis(25));
                 Ok(Some("secret".into()))
@@ -233,7 +250,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release_rx = std::sync::Mutex::new(release_rx);
         let broker = CredentialBroker::new(
-            Arc::new(move |_| {
+            Arc::new(move |_, _| {
                 if reader_calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     release_rx.lock().unwrap().recv().expect("release fake lookup");
                 }
@@ -262,4 +279,17 @@ mod tests {
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn external_openai_deletion_cannot_reuse_a_ready_secret() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let deleted = AtomicBool::new(false);
+    let broker = CredentialBroker::new(Arc::new(move |_, _| {
+        Ok((!deleted.swap(true, Ordering::SeqCst)).then(|| "synthetic".to_owned()))
+    }), Duration::from_secs(2));
+    let account = "codefactory.endpoint.openai";
+    assert!(broker.get(account).await.unwrap().is_some());
+    assert!(broker.get(account).await.unwrap().is_none());
 }

@@ -109,11 +109,17 @@ pub struct UpdateSafetyStatus {
     pub target_version: Option<String>,
     pub target_build: Option<String>,
     pub forced: bool,
+    pub locked: bool,
+    pub force_token: Option<String>,
+    pub active_sessions: Vec<UpdateSession>,
 }
 
 impl UpdateSafetyStatus {
     fn evaluate(mut self) -> Self {
-        self.safe_to_restart = self.active_chat_turns == 0
+        self.safe_to_restart = self.update_install_state.is_none()
+            && !self.locked
+            && !self.restart_reserved
+            && self.active_chat_turns == 0
             && self.active_task_schedulers == 0
             && self.active_delivery_leases == 0
             && self.active_objective_leases == 0
@@ -122,24 +128,172 @@ impl UpdateSafetyStatus {
             && self.terminal_sessions == 0;
         self
     }
+}
 
-    /// M238: the user accepted interrupting the listed work for this exact target.
-    fn apply_force(mut self, forced: bool) -> Self {
-        if forced && !self.safe_to_restart {
-            self.safe_to_restart = true;
-            self.forced = true;
-        }
-        self
+/// Consent authorizes a cooperative stop of exactly these executors, never a
+/// restart over live work. Pinning each flag also prevents address reuse if a
+/// session is replaced between the preview and the click.
+type StopFlag = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+struct OfferedStop {
+    token: String,
+    version: String,
+    build: String,
+    flags: Vec<StopFlag>,
+    issued: std::time::Instant,
+}
+
+impl OfferedStop {
+    fn matches(&self, version: &str, build: &str, flags: &[StopFlag]) -> bool {
+        self.version == version
+            && self.build == build
+            && self.issued.elapsed() < std::time::Duration::from_secs(120)
+            && self.flags.len() == flags.len()
+            && self
+                .flags
+                .iter()
+                .zip(flags)
+                .all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
     }
 }
 
-fn force_requested(state: &AppState, target_version: &str, target_build: &str) -> bool {
-    state
-        .update_force_target
-        .lock()
-        .unwrap_or_else(|poison| poison.into_inner())
-        .as_ref()
-        .is_some_and(|(version, build)| version == target_version && build == target_build)
+#[derive(Default)]
+pub(crate) struct ForceConsent(Option<OfferedStop>);
+
+impl ForceConsent {
+    fn offer(&mut self, version: &str, build: &str, flags: Vec<StopFlag>) -> String {
+        if let Some(previous) = &self.0 {
+            if previous.matches(version, build, &flags) {
+                return previous.token.clone();
+            }
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        self.0 = Some(OfferedStop {
+            token: token.clone(),
+            version: version.into(),
+            build: build.into(),
+            flags,
+            issued: std::time::Instant::now(),
+        });
+        token
+    }
+
+    fn accept(&mut self, token: &str, version: &str, build: &str, flags: &[StopFlag]) -> bool {
+        self.0.take().is_some_and(|offer| {
+            !flags.is_empty() && offer.token == token && offer.matches(version, build, flags)
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpdateSession {
+    pub id: String,
+    pub title: String,
+}
+
+fn interruptible_work(
+    chats: &std::collections::HashMap<String, std::sync::Arc<crate::ChatRunControl>>,
+    schedulers: &std::collections::HashMap<String, crate::commands::tasks::SchedulerHandle>,
+) -> (Vec<String>, Vec<StopFlag>) {
+    let mut work: Vec<_> = chats
+        .iter()
+        .map(|(session, run)| (session.clone(), "chat", run.cancel.clone()))
+        .chain(
+            schedulers
+                .iter()
+                .map(|(session, run)| (session.clone(), "task", run.cancel.clone())),
+        )
+        .filter(|(_, _, stop)| !stop.load(Ordering::SeqCst))
+        .collect();
+    work.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    let (mut sessions, flags): (Vec<_>, Vec<_>) = work
+        .into_iter()
+        .map(|(session, _, flag)| (session, flag))
+        .unzip();
+    sessions.dedup();
+    (sessions, flags)
+}
+
+// Observe the interactive desktop without requesting input, showing a dialog,
+// or switching desktops. Unknown availability on supported OSes blocks restart.
+#[cfg(target_os = "macos")]
+pub(crate) fn desktop_locked() -> bool {
+    use std::ffi::{c_char, c_void};
+    type Ref = *const c_void;
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> Ref;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(allocator: Ref, text: *const c_char, encoding: u32) -> Ref;
+        fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
+        fn CFRelease(object: Ref);
+        static kCFBooleanTrue: Ref;
+    }
+    // SAFETY: Copy/Create return owned objects, released once below.
+    // CFDictionaryGetValue returns a borrowed CFBoolean singleton.
+    unsafe {
+        let session = CGSessionCopyCurrentDictionary();
+        if session.is_null() {
+            return true;
+        }
+        let read = |name: &std::ffi::CStr| {
+            let key = CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x08000100);
+            if key.is_null() {
+                return None;
+            }
+            let value = CFDictionaryGetValue(session, key);
+            CFRelease(key);
+            Some(value == kCFBooleanTrue)
+        };
+        let locked = read(c"CGSSessionScreenIsLocked").unwrap_or(true)
+            || !read(c"kCGSSessionOnConsoleKey").unwrap_or(false);
+        CFRelease(session);
+        locked
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn desktop_locked() -> bool {
+    use std::ffi::c_void;
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenInputDesktop(flags: u32, inherit: i32, access: u32) -> *mut c_void;
+        fn GetUserObjectInformationW(
+            handle: *mut c_void,
+            index: i32,
+            value: *mut c_void,
+            length: u32,
+            needed: *mut u32,
+        ) -> i32;
+        fn CloseDesktop(handle: *mut c_void) -> i32;
+    }
+    // SAFETY: read-only DESKTOP_READOBJECTS and UOI_NAME, bounded stack
+    // buffer, and the handle is closed exactly once on all successful opens.
+    unsafe {
+        let desktop = OpenInputDesktop(0, 0, 1);
+        if desktop.is_null() {
+            return true;
+        }
+        let mut name = [0u16; 128];
+        let mut needed = 0;
+        let result = GetUserObjectInformationW(
+            desktop,
+            2,
+            name.as_mut_ptr().cast(),
+            std::mem::size_of_val(&name) as u32,
+            &mut needed,
+        );
+        CloseDesktop(desktop);
+        let end = name.iter().position(|n| *n == 0).unwrap_or(name.len());
+        result == 0 || !String::from_utf16_lossy(&name[..end]).eq_ignore_ascii_case("Default")
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(crate) fn desktop_locked() -> bool {
+    false
 }
 
 #[cfg(test)]
@@ -454,13 +608,23 @@ async fn retire_receipt(
 /// (`unknown`) is released; `install_started` may still be running.
 pub(crate) async fn retire_failed_update_attempt(
     pool: &sqlx::SqlitePool,
+    version: &str,
+    build: &str,
+    current_version: &str,
+    current_build: &str,
     now: i64,
 ) -> Result<bool, sqlx::Error> {
     ensure_update_receipt_schema(pool).await?;
     let mut tx = pool.begin().await?;
     let id = sqlx::query_scalar::<_, String>(
-        "SELECT id FROM update_install_receipts WHERE status='unknown' LIMIT 1",
+        "SELECT id FROM update_install_receipts WHERE status='unknown'
+         AND target_version=? AND target_build=?
+         AND pre_install_version=? AND pre_install_build=? LIMIT 1",
     )
+    .bind(version)
+    .bind(build)
+    .bind(current_version)
+    .bind(current_build)
     .fetch_optional(&mut *tx)
     .await?;
     if let Some(id) = &id {
@@ -1265,7 +1429,7 @@ pub(crate) async fn observe_update_restart_safety_inner(
         ));
     }
     let restart_reserved = state.update_restart_reserved.load(Ordering::SeqCst);
-    let mut status = UpdateSafetyStatus {
+    let status = UpdateSafetyStatus {
         safe_to_restart: false,
         restart_reserved,
         active_chat_turns: chat_turns.len(),
@@ -1281,20 +1445,47 @@ pub(crate) async fn observe_update_restart_safety_inner(
         update_receipt_id: None,
         target_version: Some(target_version.to_string()),
         target_build: Some(target_build.to_string()),
-        forced: false,
+        locked: desktop_locked(),
+        ..Default::default()
     }
-    .evaluate()
-    .apply_force(force_requested(state, target_version, target_build));
-    if restart_reserved {
-        status.safe_to_restart = false;
-    }
+    .evaluate();
     Ok(status)
 }
 
+/// Called under the admission gate. A poll for an existing job remains
+/// observable even if work arrived since it was queued. New jobs, however,
+/// cannot be created from a stale idle preview.
+async fn queue_when_idle(
+    pool: &sqlx::SqlitePool,
+    target_version: &str,
+    target_build: &str,
+    idle: bool,
+) -> Result<Option<String>, AppError> {
+    if idle {
+        return ensure_update_objective(pool, target_version, target_build)
+            .await
+            .map(Some);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT binding.objective_id
+         FROM objective_bindings binding
+         JOIN objectives objective ON objective.id=binding.objective_id
+         WHERE objective.domain='update' AND objective.status IN ('active','waiting_system')
+           AND binding.domain='update' AND binding.resource_kind=? AND binding.resource_id=?
+         ORDER BY binding.resource_generation DESC LIMIT 1",
+    )
+    .bind(UPDATE_TARGET_RESOURCE_KIND)
+    .bind(update_target_resource_id(target_version, target_build))
+    .fetch_optional(pool)
+    .await?)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn reserve_update_install_inner(
     target_version: String,
     target_build: String,
     claim_permit: Option<UpdateClaimPermit>,
+    require_idle: bool,
     app: &AppHandle,
     state: &AppState,
     schedulers: &SchedulerHandles,
@@ -1303,7 +1494,7 @@ pub(crate) async fn reserve_update_install_inner(
     validate_update_identity(target_version.trim(), target_build.trim())?;
     let target_version = target_version.trim().to_string();
     let target_build = target_build.trim().to_string();
-    let queued_objective_id = if claim_permit.is_none() {
+    let queued_objective_id = if claim_permit.is_none() && !require_idle {
         let pool = state.db.read().await;
         Some(ensure_update_objective(&pool, &target_version, &target_build).await?)
     } else {
@@ -1353,7 +1544,7 @@ pub(crate) async fn reserve_update_install_inner(
 
     let mut status = UpdateSafetyStatus {
         safe_to_restart: false,
-        restart_reserved: false,
+        restart_reserved: state.update_restart_reserved.load(Ordering::SeqCst),
         active_chat_turns,
         active_task_schedulers,
         active_delivery_leases,
@@ -1370,13 +1561,45 @@ pub(crate) async fn reserve_update_install_inner(
         update_receipt_id: None,
         target_version: Some(target_version.clone()),
         target_build: Some(target_build.clone()),
-        forced: false,
+        locked: desktop_locked(),
+        ..Default::default()
     }
-    .evaluate()
-    .apply_force(force_requested(state, &target_version, &target_build));
-    if queued_objective_id.is_some() {
+    .evaluate();
+    if claim_permit.is_none() && require_idle {
+        let (current_version, current_build) = current_app_identity(app)?;
+        status.update_install_state = pending_receipt(
+            &pool,
+            &target_version,
+            &target_build,
+            &current_version,
+            &current_build,
+        )
+        .await?;
+        if status.update_install_state.is_some() {
+            status.safe_to_restart = false;
+            return Ok(status);
+        }
+        let verified = state
+            .update_download
+            .lock()
+            .await
+            .verified_for(&target_version, &target_build);
+        status.update_objective_id = queue_when_idle(
+            &pool,
+            &target_version,
+            &target_build,
+            status.safe_to_restart && verified,
+        )
+        .await?;
+        if status.update_objective_id.is_none() {
+            if !verified {
+                return Err(AppError::Other("更新包已过期，请重新下载".into()));
+            }
+            return Ok(status);
+        }
+    }
+    if claim_permit.is_none() {
         status.safe_to_restart = false;
-        status.restart_reserved = false;
         status.update_install_state = Some(UpdateInstallState::Queued);
         return Ok(status);
     }
@@ -1423,10 +1646,12 @@ pub(crate) async fn reserve_update_install_inner(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn reserve_update_install(
     target_version: String,
     target_build: String,
     claim_permit: Option<UpdateClaimPermit>,
+    require_idle: Option<bool>,
     app: AppHandle,
     state: State<'_, AppState>,
     schedulers: State<'_, SchedulerHandles>,
@@ -1436,6 +1661,7 @@ pub async fn reserve_update_install(
         target_version,
         target_build,
         claim_permit,
+        require_idle.unwrap_or(false),
         &app,
         &state,
         &schedulers,
@@ -1454,37 +1680,205 @@ pub async fn observe_update_install(
 ) -> Result<Option<UpdateInstallReceiptView>, AppError> {
     let (current_version, current_build) = current_app_identity(&app)?;
     let pool = state.db.read().await;
-    Ok(observe_latest_update_install(
-        &pool,
-        &current_version,
-        &current_build,
-        chrono::Utc::now().timestamp_millis(),
-    )
-    .await?)
+    Ok(read_update_install(&pool, &current_version, &current_build).await?)
 }
 
-/// M238: the user chose to install now. The consent is process-local and bound
-/// to one target, so it never survives a restart or carries to another version.
+async fn read_update_install(
+    pool: &sqlx::SqlitePool,
+    current_version: &str,
+    current_build: &str,
+) -> Result<Option<UpdateInstallReceiptView>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, objective_id, target_version, target_build, pre_install_version,
+                pre_install_build, recovery_replay_count, status, observed_at
+         FROM update_install_receipts ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let state = classify_update_receipt(&row, current_version, current_build)?;
+    let state = if state != UpdateInstallState::Applied
+        && row.try_get::<String, _>("status")? == "install_started"
+    {
+        UpdateInstallState::StillUnknown
+    } else {
+        state
+    };
+    update_receipt_view(&row, state).map(Some)
+}
+
+/// Startup reconciliation owns the transition out of install_started. A
+/// preview can only observe it, including when another target is now offered.
+async fn pending_receipt(
+    pool: &sqlx::SqlitePool,
+    version: &str,
+    build: &str,
+    current_version: &str,
+    current_build: &str,
+) -> Result<Option<UpdateInstallState>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT target_version,target_build,pre_install_version,pre_install_build,status
+         FROM update_install_receipts
+         WHERE status IN ('install_started','unknown') LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    if row.try_get::<String, _>("status")? == "install_started" {
+        return Ok(Some(UpdateInstallState::StillUnknown));
+    }
+    // A completed old attempt can be superseded by a new target (M239).
+    if row.try_get::<String, _>("target_version")? != version
+        || row.try_get::<String, _>("target_build")? != build
+    {
+        return Ok(None);
+    }
+    Ok(
+        match classify_update_receipt(&row, current_version, current_build)? {
+            state @ (UpdateInstallState::StillUnknown | UpdateInstallState::Conflict) => {
+                Some(state)
+            }
+            _ => None,
+        },
+    )
+}
+
+/// Read-only with respect to the durable queue. Closing a preview or cancelling
+/// a prefetch cannot leave a supervisor job that will restart the app later.
 #[tauri::command]
-pub async fn force_update_install(
+pub async fn preview_update_install(
+    app: AppHandle,
     target_version: String,
     target_build: String,
     state: State<'_, AppState>,
-) -> Result<(), AppError> {
-    let target_version = target_version.trim().to_string();
-    let target_build = target_build.trim().to_string();
+    schedulers: State<'_, SchedulerHandles>,
+    terminals: State<'_, TerminalState>,
+) -> Result<UpdateSafetyStatus, AppError> {
     validate_update_identity(&target_version, &target_build)?;
-    tracing::warn!(%target_version, %target_build, "user forced update install over running work");
-    *state
-        .update_force_target
+    let pool = state.db.read().await.clone();
+    let now = chrono::Utc::now().timestamp_millis();
+    let (current_version, current_build) = current_app_identity(&app)?;
+    let update_install_state = pending_receipt(
+        &pool,
+        &target_version,
+        &target_build,
+        &current_version,
+        &current_build,
+    )
+    .await?;
+    let blockers = load_blockers_except(&pool, now, None).await?;
+    let deliveries = count_active_delivery_leases(&pool, now).await?;
+    let (sessions, flags, active_chat_turns, active_task_schedulers) = {
+        let chats = state.chat_cancels.lock().await;
+        let tasks = schedulers.lock().await;
+        let (sessions, flags) = interruptible_work(&chats, &tasks);
+        (sessions, flags, chats.len(), tasks.len())
+    };
+    let mut active_sessions = Vec::with_capacity(sessions.len());
+    for id in sessions {
+        let title =
+            sqlx::query_scalar::<_, Option<String>>("SELECT title FROM sessions WHERE id=?")
+                .bind(&id)
+                .fetch_optional(&pool)
+                .await?
+                .flatten()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| "未命名会话".into());
+        active_sessions.push(UpdateSession { id, title });
+    }
+    let pending_permissions = state.pending_permissions.lock().await.len();
+    let terminal_sessions = {
+        let terminal_map = terminals.0.lock().await;
+        crate::commands::terminal::busy_session_count(&terminal_map)
+    };
+    let verified = state
+        .update_download
         .lock()
-        .unwrap_or_else(|poison| poison.into_inner()) = Some((target_version, target_build));
+        .await
+        .verified_for(&target_version, &target_build);
+    let mut consent = state.update_consent.lock().await;
+    let locked = desktop_locked();
+    let restart_reserved = state.update_restart_reserved.load(Ordering::SeqCst);
+    let force_token = if verified
+        && update_install_state.is_none()
+        && !flags.is_empty()
+        && !locked
+        && !restart_reserved
+    {
+        Some(consent.offer(&target_version, &target_build, flags))
+    } else {
+        *consent = ForceConsent::default();
+        None
+    };
+    Ok(UpdateSafetyStatus {
+        restart_reserved,
+        active_chat_turns,
+        active_task_schedulers,
+        active_delivery_leases: deliveries,
+        active_objective_leases: blockers.count,
+        objective_blocker_owners: blockers.owners,
+        pending_permissions,
+        managed_browser_sessions: crate::tools::browser_session::list_managed_sessions().len(),
+        terminal_sessions,
+        target_version: Some(target_version),
+        target_build: Some(target_build),
+        locked,
+        active_sessions,
+        force_token,
+        update_install_state,
+        ..Default::default()
+    }
+    .evaluate())
+}
+
+#[tauri::command]
+pub async fn force_update_install(
+    app: AppHandle,
+    target_version: String,
+    target_build: String,
+    force_token: String,
+    state: State<'_, AppState>,
+    schedulers: State<'_, SchedulerHandles>,
+) -> Result<(), AppError> {
+    validate_update_identity(&target_version, &target_build)?;
+    let _admission = state.update_restart_admission.lock().await;
+    let pool = state.db.read().await.clone();
+    let (current_version, current_build) = current_app_identity(&app)?;
+    let unresolved = pending_receipt(
+        &pool,
+        &target_version,
+        &target_build,
+        &current_version,
+        &current_build,
+    )
+    .await?;
+    let chats = state.chat_cancels.lock().await;
+    let tasks = schedulers.lock().await;
+    let download = state.update_download.lock().await;
+    let mut consent = state.update_consent.lock().await;
+    let (_, flags) = interruptible_work(&chats, &tasks);
+    if !consent.accept(&force_token, &target_version, &target_build, &flags)
+        || unresolved.is_some()
+        || !download.verified_for(&target_version, &target_build)
+        || state.update_restart_reserved.load(Ordering::SeqCst)
+        || desktop_locked()
+    {
+        return Err(AppError::Other(
+            "升级条件已变化，请重新核对受影响的会话".into(),
+        ));
+    }
+    // No await between validating the locked set and signalling the exact runs.
+    // In particular, never remove an executor from the admission maps here.
+    for flag in flags {
+        flag.store(true, Ordering::SeqCst);
+    }
     Ok(())
 }
 
 /// M239: the user asked to try again after an update stalled or failed.
 #[tauri::command]
 pub async fn retry_update_install(
+    app: AppHandle,
     target_version: String,
     target_build: String,
     state: State<'_, AppState>,
@@ -1492,9 +1886,31 @@ pub async fn retry_update_install(
     let target_version = target_version.trim().to_string();
     let target_build = target_build.trim().to_string();
     validate_update_identity(&target_version, &target_build)?;
+    let _admission = state.update_restart_admission.lock().await;
     let pool = state.db.read().await;
-    let retired =
-        retire_failed_update_attempt(&pool, chrono::Utc::now().timestamp_millis()).await?;
+    let (current_version, current_build) = current_app_identity(&app)?;
+    if state.update_restart_reserved.load(Ordering::SeqCst)
+        || pending_receipt(
+            &pool,
+            &target_version,
+            &target_build,
+            &current_version,
+            &current_build,
+        )
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Other("正在核对安装结果，暂时无法重试".into()));
+    }
+    let retired = retire_failed_update_attempt(
+        &pool,
+        &target_version,
+        &target_build,
+        &current_version,
+        &current_build,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .await?;
     tracing::warn!(%target_version, %target_build, retired, "user retried a stalled update");
     ensure_update_objective(&pool, &target_version, &target_build).await?;
     Ok(())
@@ -1644,20 +2060,194 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
-        let blockers =
-            super::load_queued_update_blockers(&pool, 1_000, "update-self").await.unwrap();
+        let blockers = super::load_queued_update_blockers(&pool, 1_000, "update-self")
+            .await
+            .unwrap();
         assert_eq!(blockers.count, 1, "only real work blocks the update");
     }
 
+    #[tokio::test]
+    async fn cf038_arriving_work_does_not_leave_a_hidden_update_in_the_queue() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::agent::objective::ensure_schema(&pool).await.unwrap();
+        let arrive = UpdateSafetyStatus {
+            active_chat_turns: 1,
+            ..Default::default()
+        }
+        .evaluate();
+        let queue = |idle| super::queue_when_idle(&pool, TARGET_VERSION, TARGET_BUILD, idle);
+        assert!(queue(arrive.safe_to_restart).await.unwrap().is_none());
+        assert_eq!(count_nonterminal_objectives(&pool).await.unwrap(), 0);
+        let id = queue(true).await.unwrap().unwrap();
+        assert_eq!(queue(false).await.unwrap(), Some(id));
+        assert_eq!(count_nonterminal_objectives(&pool).await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn cf038_preview_never_relabels_an_in_flight_receipt() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(3)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let permit = claimed_update_permit(
+            &pool,
+            "update-preview",
+            "owner",
+            TARGET_VERSION,
+            TARGET_BUILD,
+        )
+        .await;
+        admit_update_install(
+            &pool,
+            Some(&permit),
+            TARGET_VERSION,
+            TARGET_BUILD,
+            CURRENT_VERSION,
+            CURRENT_BUILD,
+            1_000,
+        )
+        .await
+        .unwrap();
+        let read_back = super::read_update_install(&pool, CURRENT_VERSION, CURRENT_BUILD)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(read_back.state, UpdateInstallState::StillUnknown);
+        let preview = |version| {
+            super::pending_receipt(&pool, version, TARGET_BUILD, CURRENT_VERSION, CURRENT_BUILD)
+        };
+        assert_eq!(
+            preview(TARGET_VERSION).await.unwrap(),
+            Some(UpdateInstallState::StillUnknown)
+        );
+        assert_eq!(
+            preview("1.81.0").await.unwrap(),
+            Some(UpdateInstallState::StillUnknown)
+        );
+        let status: String = sqlx::query_scalar("SELECT status FROM update_install_receipts")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "install_started");
+        observe_latest_update_install(&pool, CURRENT_VERSION, CURRENT_BUILD, 1_500)
+            .await
+            .unwrap();
+        assert_eq!(preview("1.81.0").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn cf038_retry_does_not_retire_another_target_or_unproven_failure() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(3)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        let permit = claimed_update_permit(
+            &pool,
+            "update-retry-scope",
+            "owner",
+            TARGET_VERSION,
+            TARGET_BUILD,
+        )
+        .await;
+        admit_update_install(
+            &pool,
+            Some(&permit),
+            TARGET_VERSION,
+            TARGET_BUILD,
+            CURRENT_VERSION,
+            CURRENT_BUILD,
+            1_000,
+        )
+        .await
+        .unwrap();
+        observe_latest_update_install(&pool, CURRENT_VERSION, CURRENT_BUILD, 1_500)
+            .await
+            .unwrap();
+        assert!(!retire_failed_update_attempt(
+            &pool,
+            "1.81.0",
+            TARGET_BUILD,
+            CURRENT_VERSION,
+            CURRENT_BUILD,
+            2_000
+        )
+        .await
+        .unwrap());
+        assert!(!retire_failed_update_attempt(
+            &pool,
+            TARGET_VERSION,
+            TARGET_BUILD,
+            CURRENT_VERSION,
+            TARGET_BUILD,
+            2_500
+        )
+        .await
+        .unwrap());
+        assert!(retire_failed_update_attempt(
+            &pool,
+            TARGET_VERSION,
+            TARGET_BUILD,
+            CURRENT_VERSION,
+            CURRENT_BUILD,
+            3_000
+        )
+        .await
+        .unwrap());
+    }
+
     #[test]
-    fn m238_force_overrides_blockers_only_when_requested() {
-        let busy = UpdateSafetyStatus { active_chat_turns: 1, ..Default::default() };
-        let kept = busy.clone().evaluate().apply_force(false);
-        assert!(!kept.safe_to_restart && !kept.forced);
-        let forced = busy.evaluate().apply_force(true);
-        assert!(forced.safe_to_restart && forced.forced);
-        let idle = UpdateSafetyStatus::default().evaluate().apply_force(true);
-        assert!(idle.safe_to_restart && !idle.forced, "idle installs are not recorded as forced");
+    fn cf038_lock_screen_blocks_even_otherwise_idle_restart() {
+        let status = UpdateSafetyStatus {
+            locked: true,
+            ..Default::default()
+        }
+        .evaluate();
+        assert!(!status.safe_to_restart);
+    }
+
+    #[test]
+    fn cf038_consent_is_single_use_and_bound_to_exact_turns_and_build() {
+        use super::ForceConsent;
+        let mut consent = ForceConsent::default();
+        let first = super::StopFlag::default();
+        let second = super::StopFlag::default();
+        let offer = |consent: &mut ForceConsent| {
+            consent.offer(TARGET_VERSION, TARGET_BUILD, vec![first.clone()])
+        };
+        let token = offer(&mut consent);
+        assert_eq!(offer(&mut consent), token);
+        assert!(!consent.accept(
+            &token,
+            TARGET_VERSION,
+            CURRENT_BUILD,
+            std::slice::from_ref(&first)
+        ));
+        let token = offer(&mut consent);
+        assert!(!consent.accept(
+            &token,
+            TARGET_VERSION,
+            TARGET_BUILD,
+            std::slice::from_ref(&second)
+        ));
+        let token = offer(&mut consent);
+        assert!(consent.accept(
+            &token,
+            TARGET_VERSION,
+            TARGET_BUILD,
+            std::slice::from_ref(&first)
+        ));
+        assert!(!consent.accept(
+            &token,
+            TARGET_VERSION,
+            TARGET_BUILD,
+            std::slice::from_ref(&first)
+        ));
     }
 
     #[test]
@@ -2445,7 +3035,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!matches!(admission, UpdateInstallAdmission::InstallPermitted(_)));
-        assert!(!retire_failed_update_attempt(&pool, 3_000).await.unwrap());
+        assert!(!retire_failed_update_attempt(&pool, TARGET_VERSION, TARGET_BUILD, CURRENT_VERSION, CURRENT_BUILD, 3_000).await.unwrap());
     }
 
     #[tokio::test]
@@ -2463,7 +3053,7 @@ mod tests {
         observe_latest_update_install(&pool, CURRENT_VERSION, CURRENT_BUILD, 2_100).await.unwrap();
         assert!(!matches!(admit(3_000).await.unwrap(), UpdateInstallAdmission::InstallPermitted(_)));
 
-        assert!(retire_failed_update_attempt(&pool, 4_000).await.unwrap());
+        assert!(retire_failed_update_attempt(&pool, TARGET_VERSION, TARGET_BUILD, CURRENT_VERSION, CURRENT_BUILD, 4_000).await.unwrap());
         assert!(matches!(admit(5_000).await.unwrap(), UpdateInstallAdmission::InstallPermitted(_)));
     }
 

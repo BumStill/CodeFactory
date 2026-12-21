@@ -103,8 +103,12 @@ pub async fn refresh_if_needed(settings: &crate::config::settings::Settings, for
     let _guard = REFRESH_LOCK.lock().await;
     tracing::debug!(stage = "quota_refresh_lock", elapsed_ms = wait_started.elapsed().as_millis() as u64, "first request preparation");
     if !force && fresh() { return None; }
-    let (token, account) = match crate::codex_auth::valid_access_token().await {
-        Ok(auth) => auth, Err(_) => return Some("未登录或登录已过期"),
+    let (token, account) = match crate::codex_auth::probe_access_token().await {
+        Ok(auth) => auth,
+        #[cfg(target_os = "macos")]
+        Err(_) => return Some("Unknown"),
+        #[cfg(not(target_os = "macos"))]
+        Err(_) => return Some("未登录或登录已过期"),
     };
     let client = match reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(10)).build() {

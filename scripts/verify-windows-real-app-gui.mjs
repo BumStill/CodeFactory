@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
+import { sidebarGeometry, inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
 
 const endpoint = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
 const application = process.env.CODEFACTORY_M326_REAL_APP ?? process.env.CODEFACTORY_ACCEPTANCE_APP;
@@ -65,9 +65,9 @@ async function screenshot(session, name) {
 
 // Runs in the rendered browser, not against declared CSS or screenshot pixels.
 function inspectUpdateContrast(surface) {
-  const root = document.querySelector('#workspace-session-sidebar > details');
-  const notes = root.querySelector('[aria-label="发版说明"]');
-  const token = name => {
+  const entry = document.querySelector('#workspace-session-sidebar > .update-entry');
+  const panel = document.querySelector('#update-panel');
+  const token = (root, name) => {
     const probe = document.createElement('span');
     probe.style.backgroundColor = `var(--${name})`;
     root.append(probe);
@@ -87,28 +87,33 @@ function inspectUpdateContrast(surface) {
   const luminance = color => color.slice(0, 3).map(v => v / 255)
     .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)
     .reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
-  const expected = surface === 'row' ? [[root, 'side']] : [[root, 'side'], [notes, 'panel']];
-  if (surface === 'open') expected.push([root.querySelector('summary'), 'sel']);
-  if (surface === 'hover') expected.push([root.querySelector('summary'), 'hover']);
-  if (surface.startsWith('hover-action-')) expected.push([root.querySelectorAll('button')[Number(surface.at(-1))], 'hover']);
-  const surfaces = expected.map(([el, name]) => ({ token: name, expected: token(name), actual: getComputedStyle(el).backgroundColor }));
+  const expected = [[entry, surface === 'row' ? 'side' : surface === 'hover' ? 'hover' : 'sel']];
+  if (surface !== 'row') {
+    expected.push([panel, 'panel'], [panel.querySelector('[aria-label="发版说明"]'), 'panel']);
+    if (surface === 'hover-action-0') expected.push([panel.querySelector('footer button:first-child'), 'hover']);
+    if (surface === 'hover-action-1') expected.push([panel.querySelector('footer button.primary'), 'update-primary-hover']);
+  }
+  const surfaces = expected.map(([el, name]) => ({
+    token: name, expected: token(el, name), actual: getComputedStyle(el).backgroundColor,
+  }));
   const text = [];
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-  while (walker.nextNode()) {
-    const node = walker.currentNode;
-    if (!node.textContent.trim()) continue;
-    const el = node.parentElement;
-    if (!root.open && !el.closest('summary')) continue;
-    const chain = [];
-    for (let p = el; p; p = p.parentElement) chain.unshift(getComputedStyle(p));
-    const background = chain.reduce((base, style) => {
-      if (style.opacity !== '1' || style.backgroundImage !== 'none') throw new Error('Cannot measure layered update text');
-      return over(rgb(style.backgroundColor), base);
-    }, [0, 0, 0, 0]);
-    if (background[3] !== 1) throw new Error('Update text has no opaque background');
-    const fg = luminance(over(rgb(getComputedStyle(el).color), background));
-    const bg = luminance(background);
-    text.push({ text: node.textContent.trim(), ratio: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) });
+  for (const root of surface === 'row' ? [entry] : [entry, panel]) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (!node.textContent.trim()) continue;
+      const el = node.parentElement;
+      const chain = [];
+      for (let p = el; p; p = p.parentElement) chain.unshift(getComputedStyle(p));
+      const background = chain.reduce((base, style) => {
+        if (style.opacity !== '1' || style.backgroundImage !== 'none') throw new Error('Cannot measure layered update text');
+        return over(rgb(style.backgroundColor), base);
+      }, [0, 0, 0, 0]);
+      if (background[3] !== 1) throw new Error('Update text has no opaque background');
+      const fg = luminance(over(rgb(getComputedStyle(el).color), background));
+      const bg = luminance(background);
+      text.push({ text: node.textContent.trim(), ratio: (Math.max(fg, bg) + 0.05) / (Math.min(fg, bg) + 0.05) });
+    }
   }
   return { surfaces, text };
 }
@@ -360,23 +365,32 @@ async function runAcceptance() {
         const rail = rows[0]?.closest('.scrollbar-auto-hide');
         if (!rail) return null;
         const bounds = rail.getBoundingClientRect();
-        return { count: rows.length, height: innerHeight, groups: [...rail.querySelectorAll('section')].map(el => el.getAttribute('aria-label')),
+        const failures = [];
+        const measure = ${sidebarGeometry};
+        return { count: rows.length, failures, height: innerHeight, groups: [...rail.querySelectorAll('section')].map(el => el.getAttribute('aria-label')),
           fits: rows.every(el => {
             const title = el.querySelector('[data-session-title]');
-            const meta = el.querySelector('[data-session-meta]');
-            if (!title || !meta) return false;
+            const slot = el.querySelector('[data-session-slot]')?.getBoundingClientRect();
+            if (!title || !slot) { failures.push({id: el.dataset.sessionRow, missing: !title ? 'title' : 'slot'}); return false; }
             const style = getComputedStyle(title);
-            return el.getBoundingClientRect().height === 40 && el.scrollWidth <= el.clientWidth + 1 &&
-              style.fontSize === '15px' && style.lineHeight === '22px' && getComputedStyle(meta).fontSize === '12px' &&
-              title.clientWidth > meta.clientWidth && [title, meta].every(node =>
-                getComputedStyle(node).whiteSpace === 'nowrap' && node.scrollHeight <= node.clientHeight + 1);
+            const list = el.closest('ul').getBoundingClientRect();
+            const inset = getComputedStyle(rail);
+            const scrollport = {left: list.left - parseFloat(inset.paddingLeft), right: list.right + parseFloat(inset.paddingRight)};
+            const geometry = measure(rail, el.getBoundingClientRect(), title.getBoundingClientRect(), slot, scrollport);
+            const fits = geometry.fits && el.textContent === title.textContent && el.scrollWidth <= el.clientWidth + 1 &&
+              style.fontSize === '15px' && style.lineHeight === '22px' && style.textOverflow === 'ellipsis' &&
+              style.whiteSpace === 'nowrap' && title.scrollHeight <= title.clientHeight + 1;
+            if (!fits) failures.push({id: el.dataset.sessionRow, ...geometry, font: style.fontSize, line: style.lineHeight,
+              overflow: style.textOverflow, whitespace: style.whiteSpace, titleOnly: el.textContent === title.textContent,
+              width: [el.clientWidth, el.scrollWidth], titleHeight: [title.clientHeight, title.scrollHeight]});
+            return fits;
           }),
           visible: rows.filter(el => {const box=el.getBoundingClientRect(); return box.top>=bounds.top && box.bottom<=bounds.bottom;}).length,
           bg: getComputedStyle(rail.parentElement).backgroundColor };
       `, [theme]);
-      assert(metrics && metrics.count === 22 && metrics.fits, "UI-R8: expected 22 single-line 40px rows with 15/22px titles taking priority over 12px status");
+      assert(metrics && metrics.count === 22 && metrics.fits, `UI-R8: expected 22 single-line 40px rows with 15/22px titles and centered 16px receipt slots: ${JSON.stringify(metrics)}`);
       assert(metrics.height >= 900 && metrics.visible >= 16, `UI-R8: sidebar density ${JSON.stringify(metrics)}`);
-      assert.deepEqual(metrics.groups, ["需要你", "进行中", "今天", "昨天", "更早"]);
+      assert.deepEqual(metrics.groups, []);
       assert.equal(metrics.bg, theme === "light" ? "rgb(243, 243, 241)" : "rgb(20, 20, 22)");
       const measured = await execute(session, `return (${inspectSidebarContrast})()`);
       sidebarContrast.push({ theme, minimum: assertSidebarContrast(measured, theme) });
@@ -407,13 +421,14 @@ async function runAcceptance() {
     const url = await execute(session, "return location.href");
     for (const theme of ["light", "dark"]) {
       await command("POST", `/session/${session}/url`, { url: `${url.split("?")[0]}?ui5&theme=${theme}` });
-      await waitFor(session, `return !!document.querySelector('#workspace-session-sidebar > details > summary')`, "UI-5 sidebar update row");
+      await waitFor(session, `return !!document.querySelector('#workspace-session-sidebar > .update-entry')`, "UI-5 sidebar update row");
       const layout = await execute(session, `
         const sidebar = document.querySelector('#workspace-session-sidebar');
         const notice = sidebar.lastElementChild;
         const bounds = notice.getBoundingClientRect();
         const header = document.querySelector('header[aria-label="会话工具栏"]').getBoundingClientRect();
-        return { collapsed: !notice.open, oneRow: bounds.height <= 36,
+        return { collapsed: notice.getAttribute('aria-expanded') === 'false' && !document.querySelector('#update-panel'),
+          oneRow: bounds.height === 40 && notice.scrollHeight <= notice.clientHeight,
           belowHeader: bounds.top >= header.bottom,
           atBottom: sidebar.getBoundingClientRect().bottom - bounds.bottom < 12 };
       `);
@@ -421,17 +436,34 @@ async function runAcceptance() {
       await hoverElement(session, 'header[aria-label="会话工具栏"]');
       contrast.push(await checkUpdateContrast(session, theme, 'row'));
       await screenshot(session, `ui-r7-r8-${theme}-row`);
-      await execute(session, `document.querySelector('#workspace-session-sidebar > details > summary').click()`);
-      await waitFor(session, `return document.querySelector('#workspace-session-sidebar details[open] h3')?.textContent === '修复启动崩溃' && document.querySelector('#workspace-session-sidebar details[open] li strong')?.textContent === '更稳定'`, "UI-5 formatted release notes");
+      await execute(session, `document.querySelector('#workspace-session-sidebar > .update-entry').click()`);
+      await waitFor(session, `
+        const panel = document.querySelector('#update-panel');
+        const row = document.querySelector('#workspace-session-sidebar > .update-entry');
+        return row.getAttribute('aria-expanded') === 'true' && panel && getComputedStyle(panel).opacity === '1'
+          && panel.querySelector('h3')?.textContent === '修复启动崩溃' && panel.querySelector('li strong')?.textContent === '更稳定'
+          && panel.querySelector('blockquote')?.textContent.includes('保留本地记录')
+          && panel.querySelector('pre code')?.textContent.includes('update-ready')
+          && panel.querySelector('footer button:first-child')?.textContent === '稍后'
+          && panel.querySelector('footer button.primary')?.textContent === '更新并重启';
+      `, "UI-5 formatted release notes");
       contrast.push(await checkUpdateContrast(session, theme, 'open'));
       await screenshot(session, `ui-r7-r8-${theme}-notes`);
-      for (const [selector, state] of [['summary', 'hover'], ['button:first-child', 'hover-action-0'], ['button:last-child', 'hover-action-1']]) {
-        await hoverElement(session, `#workspace-session-sidebar > details ${selector}`);
+      for (const [selector, state] of [
+        ['#workspace-session-sidebar > .update-entry', 'hover'],
+        ['#update-panel footer button:first-child', 'hover-action-0'],
+        ['#update-panel footer button.primary', 'hover-action-1'],
+      ]) {
+        await hoverElement(session, selector);
+        await waitFor(session, `return document.querySelector('${selector}').matches(':hover')`, `UI-5 ${state}`);
         contrast.push(await checkUpdateContrast(session, theme, state));
         await screenshot(session, `ui-r7-r8-${theme}-${state}`);
       }
-      await execute(session, `Array.from(document.querySelectorAll('#workspace-session-sidebar details[open] button')).find(b => b.textContent === '稍后').click()`);
-      await waitFor(session, `return !document.querySelector('#workspace-session-sidebar > details')`, "UI-5 dismissed notice");
+      await execute(session, `document.querySelector('#update-panel footer button:first-child').click()`);
+      await waitFor(session, `return !document.querySelector('#update-panel') &&
+        document.querySelector('#workspace-session-sidebar > .update-entry[aria-expanded="false"]')?.textContent.includes('99.5.0')`, "UI-5 later closes only the panel");
+      await execute(session, `document.querySelector('#workspace-session-sidebar > .update-entry').click()`);
+      await waitFor(session, `return document.querySelector('#update-panel h3')?.textContent === '修复启动崩溃'`, "UI-5 update can be reopened");
     }
     results.push({ case: "ui-r7-r8-sidebar-update-light-dark", status: "pass", contrast });
     for (const theme of ["light", "dark"]) {

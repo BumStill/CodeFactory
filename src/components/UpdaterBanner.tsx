@@ -1,193 +1,257 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect } from "react";
-import { Minus, RefreshCw, CheckCircle, AlertCircle } from "lucide-react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { AlertTriangle, ArrowUpCircle, CheckCircle, Clock, Download, RefreshCw, ShieldCheck, X, type LucideIcon } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { UpdateBlockerChoice } from "./UpdateBlockerChoice";
 import { UpdateStalledChoice } from "./UpdateStalledChoice";
-import {
-  canChooseUpdateTiming,
-  countUpdateBlockers,
-  describeUpdateObjectiveBlockers,
-  isUpdateStalled,
-  useUpdaterStore,
-} from "../stores/updater";
+import { observingInstall, UpdateDownloadProgress } from "./UpdateStatusPill";
+import { countUpdateBlockers, isUpdateStalled, useUpdaterStore } from "../stores/updater";
 
-/**
- * Renders release notes without loading remote images or navigating the app.
- */
+/** Keep the human-facing changes, not the install instructions or internal references. */
 export function UpdateReleaseNotes({ body }: { body: string }) {
+  const notes = body.split(/^#{1,6}\s+(?:Install(?:ation)?|安装说明)\s*$/im)[0]
+    .replace(/^-{3,}\s*$/gm, "")
+    .replace(/^#{1,6}\s+[^\p{L}\n]*(?:Bug Fixes|Features|Other Changes)\s*$/gimu, "")
+    .replace(/^-\s+\*\*[\w-]+\*\*:\s*/gm, "- ")
+    .replace(/\s*[（(](?:CF-[A-Z-]+\d+[A-Z]*|#\d+)[）)]/gi, "")
+    .trim();
+  if (!notes) return null;
   return (
-    <div tabIndex={0} role="region" aria-label="发版说明" className="prose prose-sm max-h-[min(32vh,14rem)] max-w-none overflow-auto rounded-[var(--r-s)] bg-[var(--panel)] p-2 [overflow-wrap:anywhere] [--tw-prose-body:var(--ink2)] [--tw-prose-headings:var(--ink)] [--tw-prose-bold:var(--ink)] [--tw-prose-bullets:var(--muted)] [--tw-prose-links:var(--acc)] [--tw-prose-code:var(--ink)] [--tw-prose-pre-code:var(--ink)] [--tw-prose-pre-bg:var(--code)] [--tw-prose-quotes:var(--ink2)] [--tw-prose-counters:var(--ink2)]">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img", "a"]} unwrapDisallowed>{body}</ReactMarkdown>
+    <div tabIndex={0} role="region" aria-label="发版说明" className="update-notes">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} skipHtml disallowedElements={["img", "a"]} unwrapDisallowed>{notes}</ReactMarkdown>
     </div>
   );
 }
 
-// The global instance polls; the available-only instance lives in the session rail.
-export function UpdaterBanner({ availableOnly = false }: { availableOnly?: boolean }) {
-  const phase = useUpdaterStore((s) => s.phase);
-  const dismissedVersion = useUpdaterStore((s) => s.dismissedVersion);
-  const initialize = useUpdaterStore((s) => s.initialize);
-  const install = useUpdaterStore((s) => s.install);
-  const dismiss = useUpdaterStore((s) => s.dismiss);
-  const minimized = useUpdaterStore((s) => s.updateMinimized);
-  const setMinimized = useUpdaterStore((s) => s.setUpdateMinimized);
-  const waitingSince = useUpdaterStore((s) => s.waitingSince);
-  const forceRequested = useUpdaterStore((s) => s.forceRequested);
-
-  useEffect(() => { if (!availableOnly) void initialize(); }, [availableOnly, initialize]);
-
-  if (availableOnly) {
-    if (phase.kind !== "available" || phase.update.version === dismissedVersion) return null;
-    return (
-      <details key={phase.update.version} className="group mx-1.5 my-1.5 min-w-0 shrink-0 rounded-[var(--r-s)] border border-[var(--line)] bg-[var(--side)] text-[var(--ink)]">
-        <summary className="cursor-pointer truncate rounded-[var(--r-s)] px-2 py-1.5 text-caption font-medium group-open:bg-[var(--sel)] hover:!bg-[var(--hover)] focus-visible:outline focus-visible:outline-[var(--acc)]">
-          {`有可用更新：v${phase.update.version}`}
-        </summary>
-        <div className="border-t border-[var(--line)] p-2">
-          {phase.update.body && <UpdateReleaseNotes body={phase.update.body} />}
-          <div className="flex flex-wrap items-center justify-end gap-1 text-caption">
-            <button type="button" onClick={dismiss} className="rounded-[var(--r-s)] px-2 py-1 hover:bg-[var(--hover)]">稍后</button>
-            <button type="button" onClick={() => void install()} className="rounded-[var(--r-s)] px-2 py-1 font-medium text-[var(--acc)] hover:bg-[var(--hover)]">立即安装</button>
-          </div>
-        </div>
-      </details>
-    );
-  }
-
-
-  // Banner is visible only during user-actionable phases. "checking" /
-  // "up_to_date" / "idle" / "error" stay in the header pill instead so the
-  // banner doesn't flicker every poll cycle.
-  const visible =
-    phase.kind === "downloading" ||
-    phase.kind === "waiting_for_safe_restart" ||
-    phase.kind === "installing" ||
-    phase.kind === "ready";
-  const observingUnknownInstall =
-    phase.kind === "waiting_for_safe_restart" &&
-    (phase.blockers?.update_install_state === "still_unknown" ||
-      phase.blockers?.update_install_state === "observe_only");
-  const startingDownload =
-    phase.kind === "waiting_for_safe_restart" &&
-    !observingUnknownInstall &&
-    !phase.safetyCheckError &&
-    phase.blockers?.update_install_state === "queued" &&
-    countUpdateBlockers(phase.blockers) === 0;
-  const stalled = isUpdateStalled(phase, waitingSince, forceRequested);
-  if (!visible) return null;
-
-  if (phase.kind === "waiting_for_safe_restart" && minimized && !stalled) {
-    return (
-      <button
-        type="button"
-        onClick={() => setMinimized(false)}
-        title="打开更新窗口"
-        className="fixed top-3 right-3 z-50 flex items-center gap-1.5 rounded-full border border-accent/40 bg-surface-2 px-2.5 py-1 text-caption text-amber-700 dark:text-amber-300 shadow-lg hover:bg-surface-3 transition-colors"
-      >
-        <RefreshCw size={14} />
-        等待更新 · {countUpdateBlockers(phase.blockers)}
-      </button>
-    );
-  }
-
+function Heading({ icon: Icon, children, subtitle, caution = false }: {
+  icon: LucideIcon; children: ReactNode; subtitle?: string; caution?: boolean;
+}) {
   return (
-    <div className="fixed top-3 right-3 z-50 w-80 rounded-lg border border-accent/40 bg-surface-2 shadow-2xl overflow-hidden">
-      {phase.kind === "downloading" && (
-        <div className="p-3 space-y-2">
-          <div className="flex items-center gap-2 text-label text-gray-300">
-            <RefreshCw size={14} className="text-accent animate-spin motion-reduce:animate-none" />
-            <span>正在下载更新…</span>
-          </div>
-          <div className="h-1 bg-surface-3 rounded-full overflow-hidden">
-            <div
-              className="h-full bg-accent transition-all duration-300"
-              style={{
-                width: phase.total
-                  ? `${Math.min(100, (phase.received / phase.total) * 100)}%`
-                  : "30%",
-              }}
-            />
-          </div>
-          <div className="text-caption text-gray-600 text-right tabular-nums">
-            {(phase.received / 1024 / 1024).toFixed(1)} MB
-            {phase.total && ` / ${(phase.total / 1024 / 1024).toFixed(1)} MB`}
-          </div>
-        </div>
-      )}
+    <header>
+      <span className={caution ? "update-symbol caution" : "update-symbol"}><Icon size={24} aria-hidden /></span>
+      <div><h2 id="update-title" aria-live="polite">{children}</h2>{subtitle && <small>{subtitle}</small>}</div>
+    </header>
+  );
+}
 
-      {phase.kind === "installing" && (
-        <div className="flex items-center gap-2 p-3 text-label text-gray-300">
-          <RefreshCw size={14} className="text-accent animate-spin motion-reduce:animate-none" />
-          <span>安装中…</span>
-        </div>
-      )}
+function UpdateContent({ stalled }: { stalled: boolean }) {
+  const {
+    phase, confirmingForce, safety, prepared, forceRequested, committed, preparationError, downloadIntent,
+    currentVersion, checkNow, setPanelOpen, cancelInstall, stopping, recheckInstall,
+  } = useUpdaterStore();
+  const version = "update" in phase ? `贝壳 ${phase.update.version}` : undefined;
+  const current = currentVersion ? `当前版本 ${currentVersion}` : undefined;
+  const close = <button type="button" className="primary" onClick={() => setPanelOpen(false)}>收起</button>;
+  const error = preparationError && <p role="alert" className="update-caution">{preparationError}</p>;
 
-      {phase.kind === "waiting_for_safe_restart" && (
-        <div className="p-3 space-y-1 text-label text-amber-700 dark:text-amber-300">
-          <div className="flex items-center gap-2">
-            <RefreshCw size={14} />
-            <span className="flex-1">
-              {stalled
-                ? "更新没有开始"
-                : observingUnknownInstall
-                ? "正在核对上次安装结果…"
-                : startingDownload
-                  ? "安全检查已通过，正在启动下载…"
-                : "更新已排队，正在等待安全安装…"}
-            </span>
-            <button
-              type="button"
-              onClick={() => setMinimized(true)}
-              aria-label="收起"
-              title="收起，继续在后台等待"
-              className="p-0.5 text-gray-600 hover:text-gray-300 transition-colors"
-            >
-              <Minus size={14} />
-            </button>
-          </div>
-          {stalled ? (
-            <UpdateStalledChoice version={phase.update.version} detail={phase.safetyCheckError} />
-          ) : observingUnknownInstall ? (
-            <p className="text-caption text-gray-500">
-              当前仅观察目标版本与 build_git_sha，不会重复安装未知结果。
-            </p>
-          ) : startingDownload ? (
-            <p className="text-caption text-gray-500">
-              后端正在取得安装许可；下载开始后会显示实时进度。
-            </p>
-          ) : (
-            <p className="text-caption text-gray-500">
-              当前 {countUpdateBlockers(phase.blockers)} 项本地执行仍在运行。
-            </p>
+  if (stopping) return <Heading icon={Clock} subtitle={version}>正在保存工作并停止任务</Heading>;
+  switch (phase.kind) {
+    case "available":
+    case "waiting_for_safe_restart": {
+      const waiting = phase.kind === "waiting_for_safe_restart";
+      const blockers = waiting ? phase.blockers : safety;
+      if (observingInstall(phase)) {
+        return (
+          <>
+            <Heading icon={Clock} subtitle={version}>正在核对更新结果</Heading>
+            <p>尚未收到启动确认。贝壳会继续核对，不会重复安装或再次重启。</p>
+            {error}
+            <footer>
+              <button type="button" onClick={() => void recheckInstall()}>重新核对</button>
+              {close}
+            </footer>
+          </>
+        );
+      }
+      if (stalled) {
+        return (
+          <>
+            <Heading icon={AlertTriangle} subtitle={version} caution>更新没有开始</Heading>
+            {error}
+            <UpdateStalledChoice version={phase.update.version} />
+          </>
+        );
+      }
+      if (confirmingForce) {
+        return (
+          <>
+            <Heading icon={AlertTriangle} subtitle={prepared ? "更新包已通过校验" : undefined} caution>
+              强制升级到 {phase.update.version}？
+            </Heading>
+            {error}
+            <UpdateBlockerChoice blockers={blockers} waiting={waiting} />
+          </>
+        );
+      }
+      if (!waiting) {
+        return (
+          <>
+            <Heading icon={prepared ? CheckCircle : ArrowUpCircle} subtitle={prepared ? `${version} 已下载并校验` : current}>
+              {prepared ? "更新已准备好" : version}
+            </Heading>
+            {error}
+            {phase.update.body && <UpdateReleaseNotes body={phase.update.body} />}
+            <UpdateBlockerChoice blockers={blockers} waiting={false} />
+          </>
+        );
+      }
+      if (forceRequested) {
+        return (
+          <>
+            <Heading icon={Clock} subtitle={version}>正在停止任务</Heading>
+            {error || <p>等待任务安全停止，随后将自动安装并重启。</p>}
+          </>
+        );
+      }
+      const checking = !blockers || (!blockers.locked && !countUpdateBlockers(blockers));
+      return (
+        <>
+          <Heading icon={Clock} subtitle={prepared ? `${version} 已下载并校验` : version}>
+            {blockers?.locked ? "等待解锁后更新" : checking ? "正在准备更新" : "等任务完成后更新"}
+          </Heading>
+          {error}
+          {checking ? (
+            <>
+              <p>正在核对安装条件，确认安全后会自动安装并重启。</p>
+              <footer>
+                {!committed && <button type="button" onClick={() => void cancelInstall()}>取消安排</button>}
+                {close}
+              </footer>
+            </>
+          ) : <UpdateBlockerChoice blockers={blockers} waiting />}
+        </>
+      );
+    }
+    case "preparing":
+    case "downloading":
+    case "verifying":
+      return (
+        <>
+          <Heading icon={phase.kind === "verifying" ? ShieldCheck : Download} subtitle={version}>
+            {phase.kind === "verifying" ? "正在校验更新包" : phase.kind === "preparing" ? "准备下载" : "正在下载更新"}
+          </Heading>
+          {error}
+          {phase.kind === "downloading" ? <UpdateDownloadProgress received={phase.received} total={phase.total} /> : (
+            <div className="update-measure">
+              <RefreshCw size={14} className="animate-spin motion-reduce:animate-none" aria-hidden />
+              {phase.kind === "verifying" ? "下载完成，正在验证签名和文件完整性…" : "正在连接更新服务…"}
+            </div>
           )}
-          {stalled ? null : canChooseUpdateTiming(phase.blockers) ? (
-            <UpdateBlockerChoice blockers={phase.blockers} />
-          ) : describeUpdateObjectiveBlockers(phase.blockers) && (
-            <p className="text-caption text-gray-500">
-              {describeUpdateObjectiveBlockers(phase.blockers)}。
-            </p>
-          )}
-        </div>
-      )}
+          <p>{downloadIntent === "force" ? "当前任务继续运行。校验通过后，需你确认才会中断任务。"
+            : downloadIntent === "cache" ? "下载并验证后会提示你选择升级时间。"
+            : "可以继续工作。校验通过且任务结束后，贝壳会自动安装并重启。"}</p>
+          <footer>
+            {!committed && <button type="button" onClick={() => void cancelInstall()}>取消更新</button>}
+            {close}
+          </footer>
+        </>
+      );
+    case "installing":
+      return <><Heading icon={RefreshCw} subtitle={version}>正在安装更新</Heading><p>安装完成后将自动重启。</p></>;
+    case "ready":
+      return <Heading icon={RefreshCw}>正在重启贝壳</Heading>;
+    case "error":
+      return (
+        <>
+          <Heading icon={AlertTriangle} subtitle={current} caution>暂时无法检查更新</Heading>
+          {error || <p>请检查网络连接，贝壳也会稍后自动检查。</p>}
+          <footer><button type="button" className="primary" onClick={() => void checkNow()}>重新检查</button></footer>
+        </>
+      );
+    case "up_to_date":
+      return <Heading icon={CheckCircle} subtitle={current}>已是最新版本</Heading>;
+    default:
+      return <Heading icon={RefreshCw} subtitle={current}>正在检查更新</Heading>;
+  }
+}
 
-      {phase.kind === "ready" && (
-        <div className="flex items-center gap-2 p-3 text-label text-green-400">
-          <CheckCircle size={14} />
-          <span>已安装，正在重启…</span>
-        </div>
-      )}
+// Matching the receipt alone is insufficient. Wait for the workspace to
+// restore its editor before announcing success, without focusing a dialog.
+function useRestoredVersion() {
+  const [version, setVersion] = useState<string>();
+  useLayoutEffect(() => {
+    let timer: number | undefined;
+    const restored = () => {
+      const { lastInstall, currentVersion } = useUpdaterStore.getState();
+      if (lastInstall?.state !== "applied" || lastInstall.target_version !== currentVersion) return;
+      setVersion(currentVersion);
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => setVersion(undefined), 3000);
+    };
+    window.addEventListener("beike:update-restored", restored);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("beike:update-restored", restored);
+    };
+  }, []);
+  return version;
+}
 
-      {/* error phase intentionally not shown in the floating banner — it
-          sits in the header pill so transient network errors don't yank
-          attention with a giant popup. */}
-      {false && phase.kind === "error" && (
-        <div className="p-3 flex items-start gap-2 text-label text-red-400">
-          <AlertCircle size={14} className="shrink-0 mt-0.5" />
-          <span className="flex-1 break-words">更新失败</span>
-        </div>
-      )}
+/** One panel for workspace and settings. Background transfer never reopens a dismissed panel. */
+export function UpdaterBanner() {
+  const restored = useRestoredVersion();
+  const phase = useUpdaterStore(s => s.phase);
+  const open = useUpdaterStore(s => s.panelOpen);
+  const setOpen = useUpdaterStore(s => s.setPanelOpen);
+  const initialize = useUpdaterStore(s => s.initialize);
+  const confirming = useUpdaterStore(s => s.confirmingForce);
+  const since = useUpdaterStore(s => s.waitingSince);
+  const forcing = useUpdaterStore(s => s.forceRequested);
+  const stalled = !observingInstall(phase) && isUpdateStalled(phase, since, forcing);
+  const panel = useRef<HTMLElement>(null);
+
+  useEffect(() => { void initialize(); }, [initialize]);
+  useEffect(() => { if (stalled) setOpen(true); }, [stalled, setOpen]);
+
+  useLayoutEffect(() => {
+    const element = panel.current;
+    if (!open || !element) return;
+    const origin = document.activeElement;
+    const cancel = element.querySelector<HTMLButtonElement>("[data-update-cancel]");
+    if (confirming && cancel) cancel.focus({ preventScroll: true });
+    else if (!stalled) element.focus({ preventScroll: true });
+    const keydown = (event: KeyboardEvent) => {
+      if (confirming && event.key === "Tab") {
+        const controls = element.querySelectorAll<HTMLElement>('button:not(:disabled), [tabindex="0"]');
+        const first = controls[0];
+        const last = controls[controls.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+      if (event.key === "Escape" && !event.isComposing) {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+      }
+    };
+    const outside = (event: PointerEvent) => {
+      if (event.target instanceof Element && !element.contains(event.target) && !event.target.closest(".update-entry")) setOpen(false);
+    };
+    document.addEventListener("keydown", keydown, true);
+    document.addEventListener("pointerdown", outside, true);
+    return () => {
+      document.removeEventListener("keydown", keydown, true);
+      document.removeEventListener("pointerdown", outside, true);
+      if (origin instanceof HTMLElement && element.contains(document.activeElement)) origin.focus({ preventScroll: true });
+    };
+  }, [open, confirming, setOpen, stalled]);
+
+  if (!open) return restored ? (
+    <div className="update-restored" role="status">
+      <CheckCircle size={16} aria-hidden />
+      已更新到 {restored}，会话和草稿已恢复
     </div>
+  ) : null;
+  return (
+    <section ref={panel} id="update-panel" role="dialog" tabIndex={-1} aria-labelledby="update-title">
+      <button type="button" className="update-close" aria-label="关闭更新面板" onClick={() => setOpen(false)}><X size={16} /></button>
+      <UpdateContent stalled={stalled} />
+    </section>
   );
 }

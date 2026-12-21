@@ -150,6 +150,7 @@ export type StreamEvent = { source_root_turn_id?: string | null } & (
       args: unknown;
       expires_at?: number;
     }
+  | { type: "interrupted_usage"; input_tokens: number; output_tokens: number }
   | { type: "done"; input_tokens: number; output_tokens: number }
   | {
       type: "turn_settled";

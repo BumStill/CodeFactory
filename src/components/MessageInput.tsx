@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { forwardRef, useRef, useState, useEffect, useId, useImperativeHandle, KeyboardEvent, ClipboardEvent, type ReactNode } from "react";
+import { registerUpdateEditor, updateInput, finishWorkspaceRestore } from "../lib/updateWorkspace";
+import { useLayoutEffect, forwardRef, useRef, useState, useEffect, useId, useImperativeHandle, KeyboardEvent, ClipboardEvent, type ReactNode } from "react";
 import { recallHistory, pushHistory } from "./messageHistory";
 import { Send, Square, Paperclip, X, Loader2, Check } from "lucide-react";
 import {
@@ -85,6 +86,7 @@ interface Props {
    *  .codefactory/attachments dir. Without a cwd they land under the app
    *  data dir, scoped by sessionId, so projectless chats can attach too. */
   sessionId?: string | null;
+  checkpointForUpdate?: boolean;
   loginSaveReply?: boolean;
   loginSavePromptId?: string;
   cwd?: string | null;
@@ -128,8 +130,8 @@ export function readComposerText(
   return stateValue.trim();
 }
 
-export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
-  const [value, setValue] = useState("");
+export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ checkpointForUpdate, loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
+  const [value, setValue] = useState(() => !checkpointForUpdate || loginSaveReply ? "" : updateInput(sessionId)?.text ?? "");
   const stopDescriptionId = useId();
   const shortcutId = useId();
   const windows = /^Win/i.test(navigator.platform);
@@ -142,11 +144,23 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     : (guidanceActive && steeringActive && !hasPendingSteer ? " · ⌘Enter 等这轮结束再发" : "");
   const shortcut = `Enter ${enterAction}${queueHint} · Shift+Enter 换行`;
   const ref = useRef<HTMLTextAreaElement>(null);
-  const [attachments, setAttachments] = useState<AttachmentChip[]>([]);
+  const [attachments, setAttachments] = useState<AttachmentChip[]>(() => !checkpointForUpdate || loginSaveReply ? [] : updateInput(sessionId)?.attachments ?? []);
   const [pendingUploads, setPendingUploads] = useState(0);
   const [copyProgress, setCopyProgress] = useState<{ copyId: string; name: string; bytesCopied: number; totalBytes: number } | null>(null);
   const activeCopyIdRef = useRef<string | null>(null);
   const uploading = pendingUploads > 0;
+  const checkpoint = useRef({ text:value, attachments, secret:loginSaveReply, uploading });
+  useLayoutEffect(() => {
+    checkpoint.current = { text:value, attachments, secret:loginSaveReply, uploading };
+  }, [value, attachments, loginSaveReply, uploading]);
+  useLayoutEffect(() => {
+    if (!checkpointForUpdate || !sessionId) return;
+    const release = registerUpdateEditor(sessionId, () => ({
+      ...checkpoint.current, text:ref.current?.value ?? checkpoint.current.text,
+    }));
+    if (!loginSaveReply) finishWorkspaceRestore(sessionId);
+    return release;
+  }, [sessionId, loginSaveReply, checkpointForUpdate]);
   const [dragOver, setDragOver] = useState(false);
   const [dragFileCount, setDragFileCount] = useState(0);
   const dragDepthRef = useRef(0);

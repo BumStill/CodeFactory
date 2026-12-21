@@ -168,8 +168,10 @@ describe("SettingsPage parallel-task controls", () => {
     } as UpdaterPhase;
     const { unmount } = render(<SettingsPage onBack={() => {}} initialTab="about" />);
 
-    expect(screen.getByText("更新已排队，等待本地执行结束。")).toBeInTheDocument();
-    expect(screen.getByText(/结束后自动下载、安装并重启/)).toBeInTheDocument();
+    expect(screen.getByText("空闲时更新")).toBeInTheDocument();
+    expect(screen.getByText("1 项进行中")).toBeInTheDocument();
+    expect(screen.getByTitle(/空闲后会自动安装并重启/)).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).toBeNull();
     expect(screen.queryByText(/更新已下载/)).toBeNull();
     unmount();
 
@@ -184,8 +186,9 @@ describe("SettingsPage parallel-task controls", () => {
     } as UpdaterPhase;
     render(<SettingsPage onBack={() => {}} initialTab="about" />);
 
-    expect(screen.getByText("正在核对上次安装结果…")).toBeInTheDocument();
-    expect(screen.getByText(/不会重复安装未知结果/)).toBeInTheDocument();
+    expect(screen.getByText("正在核对更新")).toBeInTheDocument();
+    expect(screen.getByTitle(/只读核对，不会重复安装/)).toBeInTheDocument();
+    expect(screen.queryByRole("progressbar")).toBeNull();
     expect(screen.queryByText(/自动下载、安装并重启/)).toBeNull();
   });
 

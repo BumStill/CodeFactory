@@ -73,6 +73,185 @@ struct ClaimedUpdateTarget {
     build: String,
 }
 
+// The renderer can warm this single, process-local cache, never supply bytes or
+// an installation permit. The supervisor re-checks the signed manifest before
+// using a cached package. No second cache of credentials or files is created.
+struct PreparedPackage {
+    target: ClaimedUpdateTarget,
+    signature: String,
+    bytes: Arc<[u8]>,
+}
+
+impl PreparedPackage {
+    fn matches(&self, target: &ClaimedUpdateTarget, signature: &str) -> bool {
+        &self.target == target && self.signature == signature
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct DownloadSlot {
+    transfer: Option<(ClaimedUpdateTarget, Uuid, tokio::sync::oneshot::Sender<()>)>,
+    package: Option<PreparedPackage>,
+}
+
+impl DownloadSlot {
+    pub(crate) fn verified_for(&self, version: &str, build: &str) -> bool {
+        self.package
+            .as_ref()
+            .is_some_and(|p| p.target.version == version && p.target.build == build)
+    }
+
+    fn cancel(&mut self, target: &ClaimedUpdateTarget) {
+        if self.transfer.as_ref().is_some_and(|(t, _, _)| t == target) {
+            // Dropping the sender wakes the select! below, including during
+            // a pending manifest request or before the first chunk.
+            self.transfer = None;
+        }
+        if self.package.as_ref().is_some_and(|p| &p.target == target) {
+            self.package = None;
+        }
+    }
+}
+
+async fn exact_manifest(
+    app: &AppHandle,
+    target: &ClaimedUpdateTarget,
+) -> Result<tauri_plugin_updater::Update, AppError> {
+    let mut update = app
+        .updater()
+        .map_err(|error| app_error("initialize updater", error))?
+        .check()
+        .await
+        .map_err(|error| app_error("check update manifest", error))?
+        .ok_or_else(|| {
+            AppError::Other("claimed update target is absent from the updater manifest".into())
+        })?;
+    let manifest_build = manifest_build_identity(&update.raw_json)?;
+    if update.version != target.version || manifest_build != target.build {
+        return Err(AppError::Other(format!(
+            "updater manifest identity conflict: claimed {}@{}, observed {}@{}",
+            target.version, target.build, update.version, manifest_build
+        )));
+    }
+    update.timeout = Some(std::time::Duration::from_secs(10 * 60));
+    Ok(update)
+}
+
+async fn verified_package(
+    app: &AppHandle,
+    state: &AppState,
+    target: &ClaimedUpdateTarget,
+) -> Result<(tauri_plugin_updater::Update, Arc<[u8]>), AppError> {
+    let (sender, receiver) = tokio::sync::oneshot::channel::<()>();
+    let request = Uuid::new_v4();
+    {
+        let mut slot = state.update_download.lock().await;
+        if slot
+            .transfer
+            .as_ref()
+            .is_some_and(|(_, _, tx)| !tx.is_closed())
+        {
+            return Err(AppError::Other("已有更新包正在下载".into()));
+        }
+        slot.transfer = Some((target.clone(), request, sender));
+    }
+    let transfer = async {
+        let update = exact_manifest(app, target).await?;
+        let cached = state
+            .update_download
+            .lock()
+            .await
+            .package
+            .as_ref()
+            .filter(|pkg| pkg.matches(target, &update.signature))
+            .map(|pkg| pkg.bytes.clone());
+        if let Some(bytes) = cached {
+            return Ok((update, bytes));
+        }
+        let received = AtomicU64::new(0);
+        let progress = |phase, total| {
+            emit_update_install_progress(
+                app,
+                &target.version,
+                &target.build,
+                phase,
+                received.load(Ordering::Relaxed),
+                total,
+            )
+        };
+        progress("downloading", None);
+        // Tauri reports EOF immediately before checking the signed payload;
+        // only a successful return proves that verification actually passed.
+        let bytes = update
+            .download(
+                |chunk, total| {
+                    received.fetch_add(chunk as u64, Ordering::Relaxed);
+                    progress("downloading", total.filter(|n| *n > 0));
+                },
+                || progress("verifying", None),
+            )
+            .await
+            .map_err(|error| app_error("download and verify exact update package", error))?;
+        Ok((update, Arc::<[u8]>::from(bytes)))
+    };
+    let cancelled = || AppError::Other("更新下载已取消".into());
+    let result = tokio::select! {
+        biased;
+        _ = receiver => return Err(cancelled()),
+        result = transfer => result,
+    };
+    let mut slot = state.update_download.lock().await;
+    if slot
+        .transfer
+        .as_ref()
+        .is_none_or(|(_, id, _)| *id != request)
+    {
+        return Err(cancelled());
+    }
+    slot.transfer = None;
+    if let Ok((update, bytes)) = &result {
+        slot.package = Some(PreparedPackage {
+            target: target.clone(),
+            signature: update.signature.clone(),
+            bytes: bytes.clone(),
+        });
+    }
+    result
+}
+
+#[tauri::command]
+pub async fn prepare_update_install(
+    target_version: String,
+    target_build: String,
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), AppError> {
+    validate_update_identity(&target_version, &target_build)?;
+    let target = ClaimedUpdateTarget {
+        version: target_version,
+        build: target_build,
+    };
+    verified_package(&app, state.inner(), &target)
+        .await
+        .map(|_| ())
+}
+
+#[tauri::command]
+pub async fn cancel_update_download(
+    target_version: String,
+    target_build: String,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), AppError> {
+    validate_update_identity(&target_version, &target_build)?;
+    let target = ClaimedUpdateTarget {
+        version: target_version,
+        build: target_build,
+    };
+    state.update_download.lock().await.cancel(&target);
+    *state.update_consent.lock().await = Default::default();
+    Ok(())
+}
+
 fn app_error(context: &str, error: impl std::fmt::Display) -> AppError {
     AppError::Other(format!("{context}: {error}"))
 }
@@ -310,32 +489,25 @@ pub(crate) async fn resume_update_objective(
         return Ok(());
     }
 
-    let update = app
-        .updater()
-        .map_err(|error| app_error("initialize updater", error))?
-        .check()
+    // Even a recovered Objective without a warm cache must verify the package
+    // before acquiring the restart fence or writing an install receipt.
+    let failed =
+        || emit_update_install_progress(&app, &target.version, &target.build, "failed", 0, None);
+    let (update, bytes) = verified_package(&app, state.inner(), &target)
         .await
-        .map_err(|error| app_error("check update manifest", error))?
-        .ok_or_else(|| {
-            AppError::Other("claimed update target is absent from the updater manifest".into())
-        })?;
-    let manifest_build = manifest_build_identity(&update.raw_json)?;
-    if update.version != target.version || manifest_build != target.build {
-        return Err(AppError::Other(format!(
-            "updater manifest identity conflict: claimed {}@{}, observed {}@{}",
-            target.version, target.build, update.version, manifest_build
-        )));
-    }
+        .inspect_err(|_| failed())?;
     let safety = reserve_update_install_inner(
         target.version.clone(),
         target.build.clone(),
         Some(exact_claim),
+        false,
         &app,
         state.inner(),
         schedulers.inner(),
         terminals.inner(),
     )
-    .await?;
+    .await
+    .inspect_err(|_| failed())?;
     if !safety.safe_to_restart && safety.update_install_state.is_none() {
         let failure_signature = format!(
             "sha256:{:x}",
@@ -380,73 +552,44 @@ pub(crate) async fn resume_update_objective(
 
     match receipt.state {
         UpdateInstallState::Applied => {
-            settle_applied_update(&pool, &objective, &permit, &receipt).await?;
             release_update_install_reservation_inner(state.inner());
-            Ok(())
+            settle_applied_update(&pool, &objective, &permit, &receipt).await
         }
         UpdateInstallState::InstallPermitted => {
-            emit_update_install_progress(
-                &app,
-                &target.version,
-                &target.build,
-                "downloading",
-                0,
-                None,
-            );
-            let received = Arc::new(AtomicU64::new(0));
-            let progress_app = app.clone();
-            let progress_version = target.version.clone();
-            let progress_build = target.build.clone();
-            let progress_received = received.clone();
-            let bytes = match update
-                .download(
-                    move |chunk_length, content_length| {
-                        let cumulative = progress_received
-                            .fetch_add(chunk_length as u64, Ordering::Relaxed)
-                            + chunk_length as u64;
-                        emit_update_install_progress(
-                            &progress_app,
-                            &progress_version,
-                            &progress_build,
-                            "downloading",
-                            cumulative,
-                            content_length,
-                        );
-                    },
-                    || {},
-                )
-                .await
-            {
-                Ok(bytes) => bytes,
-                Err(error) => {
-                    mark_update_install_unknown(&pool, &receipt.id).await?;
-                    release_update_install_reservation_inner(state.inner());
-                    return Err(app_error("download exact update package", error));
+            let install = async {
+                let claim_is_current = store
+                    .claim_is_current(&permit)
+                    .await
+                    .map_err(|error| app_error("recheck update mutation permit", error))?;
+                if !claim_is_current
+                    || !state.update_restart_reserved.load(Ordering::SeqCst)
+                    || crate::commands::update_safety::desktop_locked()
+                {
+                    return Err(AppError::Other(
+                        "update admission changed before install; no mutation attempted".into(),
+                    ));
                 }
-            };
-            let claim_is_current = store
-                .claim_is_current(&permit)
-                .await
-                .map_err(|error| app_error("recheck update mutation permit", error))?;
-            if !claim_is_current {
-                mark_update_install_unknown(&pool, &receipt.id).await?;
-                release_update_install_reservation_inner(state.inner());
-                return Err(AppError::Other(
-                    "update mutation permit became stale before install; package discarded".into(),
-                ));
+                emit_update_install_progress(
+                    &app,
+                    &target.version,
+                    &target.build,
+                    "installing",
+                    bytes.len() as u64,
+                    None,
+                );
+                update
+                    .install(bytes.as_ref())
+                    .map_err(|error| app_error("install exact update package", error))
             }
-            emit_update_install_progress(
-                &app,
-                &target.version,
-                &target.build,
-                "installing",
-                received.load(Ordering::Relaxed),
-                None,
-            );
-            if let Err(error) = update.install(bytes) {
-                mark_update_install_unknown(&pool, &receipt.id).await?;
+            .await;
+            if let Err(error) = install {
+                // Keep the receipt fail-closed even on storage errors, but do
+                // not strand all new user work behind a failed installation.
+                let observation = mark_update_install_unknown(&pool, &receipt.id).await;
                 release_update_install_reservation_inner(state.inner());
-                return Err(app_error("install exact update package", error));
+                failed();
+                observation?;
+                return Err(error);
             }
             app.restart()
         }
@@ -454,7 +597,7 @@ pub(crate) async fn resume_update_objective(
         | UpdateInstallState::StillUnknown
         | UpdateInstallState::Conflict
         | UpdateInstallState::Queued => {
-            release_update_install_reservation_inner(state.inner());
+            failed();
             Err(deferred_admission_error(receipt.state))
         }
     }
@@ -471,6 +614,52 @@ mod tests {
     const OLD_BUILD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const TARGET_VERSION: &str = "1.80.0";
     const TARGET_BUILD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    #[tokio::test]
+    async fn cf038_cancellation_releases_only_the_matching_download() {
+        let target = ClaimedUpdateTarget {
+            version: TARGET_VERSION.into(),
+            build: TARGET_BUILD.into(),
+        };
+        let other = ClaimedUpdateTarget {
+            build: OLD_BUILD.into(),
+            ..target.clone()
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut slot = DownloadSlot {
+            transfer: Some((target.clone(), Uuid::new_v4(), tx)),
+            package: Some(PreparedPackage {
+                target: target.clone(),
+                signature: "signed-A".into(),
+                bytes: vec![42].into(),
+            }),
+        };
+        slot.cancel(&other);
+        assert!(slot.transfer.is_some() && slot.verified_for(TARGET_VERSION, TARGET_BUILD));
+        slot.cancel(&target);
+        assert!(slot.transfer.is_none() && !slot.verified_for(TARGET_VERSION, TARGET_BUILD));
+        assert!(rx.await.is_err());
+    }
+
+    #[test]
+    fn cf038_prepared_package_cannot_cross_targets_or_signatures() {
+        let target = ClaimedUpdateTarget {
+            version: TARGET_VERSION.into(),
+            build: TARGET_BUILD.into(),
+        };
+        let prepared = PreparedPackage {
+            target: target.clone(),
+            signature: "signed-A".into(),
+            bytes: vec![1, 2].into(),
+        };
+        assert!(prepared.matches(&target, "signed-A"));
+        assert!(!prepared.matches(&target, "signed-B"));
+        let other = ClaimedUpdateTarget {
+            build: OLD_BUILD.into(),
+            ..target
+        };
+        assert!(!prepared.matches(&other, "signed-A"));
+    }
 
     async fn claimed_update(
         owner: &str,

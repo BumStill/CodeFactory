@@ -37,7 +37,7 @@ const dense = new URLSearchParams(location.search).has("dense");
 const now = new Date();
 const denseSessions = Array.from({ length: 22 }, (_, i) => mk({
   id: `dense-${i}`,
-  title: ["审批配置调整", "验证新版启动", "检查交付结果", "更新使用说明", "整理测试记录"][i % 5] + ` ${i + 1}`,
+  title: i === 0 ? '修复订阅派单归属与失败重试' : i === 1 ? '验证新版启动与跨项目会话列表中超长标题的省略和操作菜单位置' : ["审批配置调整", "验证新版启动", "检查交付结果", "更新使用说明", "整理测试记录"][i % 5] + ` ${i + 1}`,
   title_source: "generated",
   cwd: "/code/Example",
   is_running: i === 1 || i === 2,
@@ -64,7 +64,7 @@ function SidebarExpansionAcceptance() {
   const [newConversations, setNewConversations] = React.useState(0);
   const select = (id: string) => { useChatStore.setState({ draftSession: null }); setCurrent(id); };
   return (
-    <main className={`flex h-screen ${dense ? "w-[272px]" : "w-[360px]"} max-w-full flex-col bg-surface-0 text-gray-200`} aria-label="Sidebar expansion acceptance">
+    <main className={`flex h-screen ${dense ? "w-[262px]" : "w-[360px]"} max-w-full flex-col bg-surface-0 text-gray-200`} aria-label="Sidebar expansion acceptance">
       <ProjectPmEntry sessionId={current} onOpen={select} />
       <SessionSidebar
         currentSessionId={current}
