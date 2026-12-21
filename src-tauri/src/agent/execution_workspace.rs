@@ -637,6 +637,13 @@ fn external_path_str(path: &Path) -> Result<String> {
         .map_err(|_| anyhow!("path is not valid UTF-8: {}", path.display()))
 }
 
+pub(crate) fn untouched_router_workspace(cwd: &Path, branch: &str, base: &str) -> bool {
+    cwd.is_absolute() && cwd.join(".git").exists()
+        && git(cwd, &["symbolic-ref", "--short", "HEAD"]).is_ok_and(|v| v.trim() == branch)
+        && git(cwd, &["rev-parse", "HEAD"]).is_ok_and(|v| v.trim() == base)
+        && git(cwd, &["--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]).is_ok_and(|v| v.is_empty())
+}
+
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     command
