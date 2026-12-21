@@ -372,15 +372,14 @@ async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
         db: db.clone(), id: run.id.clone(), process: run.process.clone(), epoch: run.claim_epoch, released: false,
     }));
     let result = async {
-    let remote = delivery::resolve_delivery_remote(&ctx.cwd, &settings);
-    if let (Some(db), Some(run)) = (ctx.db.as_ref(), durable.as_ref()) {
-        // A foreground re-admission advances the epoch just like a startup
-        // takeover. It must reconcile before the first mutation too.
-        await_delivery_with_lease_heartbeat(db, run,
-            reconcile_foreground_claim(db, run, remote.as_ref())).await??;
-    }
+        let remote = delivery::resolve_delivery_remote(&ctx.cwd, &settings);
+        if let (Some(db), Some(run)) = (ctx.db.as_ref(), durable.as_ref()) {
+            // A foreground re-admission advances the epoch just like a startup
+            // takeover. It must reconcile before the first mutation too.
+            await_delivery_with_lease_heartbeat(db, run,
+                reconcile_foreground_claim(db, run, remote.as_ref())).await??;
+        }
 
-    loop {
         let delivery_future = delivery::deliver(
             &ctx.cwd,
             settings.delivery_ceiling,
@@ -404,17 +403,8 @@ async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
             opts.expected_identity = Some(durable.identity_snapshot());
         }
 
-        if outcome.validate_contract().is_err() {
-            return Ok(tool_output_for_outcome(&outcome));
-        }
-
-        if outcome.final_state != "waiting" {
-            return Ok(tool_output_for_outcome(&outcome));
-        }
-
-        // Waiting is a durable handoff, not an in-flight mutation lease.
-        return Ok(tool_output_for_outcome(&outcome));
-    }
+        // Waiting is a durable handoff, not a retry within this invocation.
+        Ok(tool_output_for_outcome(&outcome))
     }.await;
     if let Some(guard) = lease_guard.as_mut() {
         guard.release("invocation_return").await?;
