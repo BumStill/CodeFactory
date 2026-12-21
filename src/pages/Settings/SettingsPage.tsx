@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import React, { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  ArrowLeft, Plus, Trash2, Eye, EyeOff, Check, AlertCircle, ChevronDown,
+  X, Settings as SettingsIcon, Layers, Activity, Terminal, GitBranch, Shell, Plus, Trash2, Eye, EyeOff, Check, AlertCircle, ChevronDown,
   RefreshCw, Package, LogIn, LogOut, Sparkles, Github, ExternalLink,
   ArrowRight, UserRound, GitPullRequestArrow, Puzzle, ShieldCheck,
   PanelTop,
@@ -606,95 +606,59 @@ export function SettingsPage({
 
   // ── Render ─────────────────────────────────────────────────────────────────
 
-  const tabGroups: {
-    label: string;
-    tabs: { id: Tab; label: string; description: string }[];
-  }[] = [
-    {
-      label: "工作流",
-      tabs: [
+  const allTabs: { id: Tab; label: string; description: string }[] = [
+        { id: "appearance", label: "外观", description: "调整主题、字体和字号。" },
+        { id: "general", label: "通用", description: "设置 shell、并行任务、交付上限、通知、沙箱和数据备份。" },
         { id: "capabilities", label: "功能", description: "管理跨会话能力。当前会话的模型、Git 和检查点仍留在工作区顶栏。" },
         { id: "usage", label: "用量与预算", description: "查看模型调用、Token 成本趋势和预算提醒。" },
-        { id: "general", label: "通用", description: "设置 shell、并行任务、交付上限、通知、沙箱和数据备份。" },
-      ],
-    },
-    {
-      label: "模型与连接",
-      tabs: [
+
         { id: "endpoints", label: "端点", description: "配置模型登录、API 端点和新会话默认路由策略。" },
         { id: "browser", label: "浏览器会话", description: "查看并结束 CodeFactory 创建的受管自动化浏览器。" },
         { id: "hooks", label: "钩子", description: "配置工具、任务和验证事件触发的本地自动化。" },
         { id: "remotes", label: "远程仓库", description: "配置代码交付使用的 GitHub/GitLab 凭据或复用 GitHub CLI。" },
-      ],
-    },
-    {
-      label: "应用",
-      tabs: [
-        { id: "appearance", label: "外观", description: "调整主题、字体和字号。" },
         { id: "about", label: "关于", description: "查看版本、检查更新并打开项目主页。" },
-      ],
-    },
   ];
-  const allTabs = tabGroups.flatMap((group) => group.tabs);
+  const icons = { appearance: Sun, general: SettingsIcon, capabilities: Layers, usage: Activity, endpoints: Package, browser: PanelTop, hooks: Terminal, remotes: GitBranch, about: Shell };
   const activeTab = allTabs.find((t) => t.id === tab) ?? allTabs[0];
 
   return (
     <div className="flex h-full flex-col bg-surface-0 text-gray-200">
-      {/* Header */}
-      <header className="flex items-center gap-3 px-4 py-2.5 border-b border-border bg-surface-1 shrink-0">
-        <button
-          onClick={onBack}
-          className="p-1 rounded text-gray-500 hover:text-gray-300 hover:bg-surface-3 transition-colors"
-        >
-          <ArrowLeft size={14} />
-        </button>
-        <span className="text-body font-semibold">设置</span>
-        <button
-          type="button"
-          onClick={onBack}
-          className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-surface-2 px-2.5 text-label text-gray-400 hover:bg-surface-3 hover:text-gray-200"
-          aria-label="完成并返回工作区"
-        >
-          完成
-        </button>
-      </header>
-
-      {/* Body: left grouped nav + content */}
       <div className="flex min-h-0 flex-1">
         <nav
           aria-label="设置分类"
           role="tablist"
           aria-orientation="vertical"
-          className="w-52 shrink-0 overflow-y-auto border-r border-border bg-surface-1 py-3"
+          className="w-[min(32%,186px)] shrink-0 overflow-y-auto border-r border-border bg-surface-1 px-1 py-5 sm:px-3"
         >
-          {tabGroups.map((group) => (
-            <div key={group.label} className="mb-4">
-              <div className="px-4 pb-1.5 text-caption font-semibold text-gray-500">
-                {group.label}
-              </div>
-              <div className="flex flex-col gap-0.5">
-                {group.tabs.map((t) => (
-                  <button
-                    key={t.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={tab === t.id}
-                    aria-controls={`settings-panel-${t.id}`}
-                    id={`settings-tab-${t.id}`}
-                    onClick={() => setTab(t.id)}
-                    title={t.description}
-                    className={`border-l-2 px-4 py-1.5 text-left text-note transition-colors ${
-                      tab === t.id
-                        ? "border-accent bg-surface-2 text-gray-100"
-                        : "border-transparent text-gray-400 hover:bg-surface-2 hover:text-gray-200"
-                    }`}
-                  >
-                    {t.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ))}
+          <div className="px-2 pb-5 text-title font-semibold">设置</div>
+          {allTabs.map((t, index) => {
+            const Icon = icons[t.id];
+            return (
+              <button
+                key={t.id}
+                type="button"
+                role="tab"
+                aria-selected={tab === t.id}
+                aria-controls={`settings-panel-${t.id}`}
+                id={`settings-tab-${t.id}`}
+                tabIndex={tab === t.id ? 0 : -1}
+                onClick={() => setTab(t.id)}
+                onKeyDown={(event) => {
+                  const count = allTabs.length;
+                  const next = { ArrowDown: (index + 1) % count, ArrowUp: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
+                  if (next === undefined) return;
+                  event.preventDefault();
+                  setTab(allTabs[next].id);
+                  document.getElementById(`settings-tab-${allTabs[next].id}`)?.focus();
+                }}
+                title={t.description}
+                className={`mb-1 flex w-full items-center gap-2.5 rounded-lg px-1 py-2 text-left text-body sm:px-2.5 ${tab === t.id ? "bg-surface-3 font-semibold text-gray-100" : "text-gray-400 hover:bg-surface-2"}`}
+              >
+                <Icon aria-hidden size={16} className="hidden shrink-0 sm:block" />
+                {t.label}
+              </button>
+            );
+          })}
         </nav>
 
         {/* Content */}
@@ -702,12 +666,14 @@ export function SettingsPage({
           id={`settings-panel-${activeTab.id}`}
           role="tabpanel"
           aria-labelledby={`settings-tab-${activeTab.id}`}
-          className="flex-1 overflow-y-auto p-5"
+          key={activeTab.id}
+          className="min-w-0 flex-1 overflow-y-auto px-3 pb-6 sm:px-7"
         >
-          <div className="mb-5">
+          <div className="sticky top-0 z-10 flex items-center justify-between bg-surface-0 py-5">
             <h2 id="settings-page-title" className="text-title font-semibold text-gray-100">{activeTab.label}</h2>
-            <p className="mt-1 text-label leading-5 text-gray-500">{activeTab.description}</p>
+            <button type="button" onClick={onBack} aria-label="完成并返回工作区" title="关闭设置" className="rounded p-1 hover:bg-surface-3"><X size={18} /></button>
           </div>
+          {tab !== "appearance" && <p className="mb-5 text-label leading-5 text-gray-500">{activeTab.description}</p>}
 
         {/* ── Product capabilities moved out of the Workspace toolbar ── */}
         {tab === "capabilities" && (
@@ -1754,7 +1720,8 @@ function AddRemoteForm({
 
 // ── AppearanceTab — theme / font / font-size ─────────────────────────────────
 
-import { Moon, Sun, Monitor } from "lucide-react";
+import { Sun } from "lucide-react";
+
 import {
   FONT_FAMILIES,
   FONT_FAMILY_LABELS,
@@ -1769,34 +1736,26 @@ function AppearanceTab() {
   const { settings, setTheme, setFontFamily, setMonoFontFamily, setFontSize } = useSettingsStore();
   if (!settings) return null;
 
-  const themeOptions: { value: Theme; Icon: React.ElementType; label: string }[] = [
-    { value: "dark",   Icon: Moon,    label: "深色" },
-    { value: "light",  Icon: Sun,     label: "浅色" },
-    { value: "system", Icon: Monitor, label: "跟随系统" },
+  const themeOptions: { value: Theme; label: string }[] = [
+    { value: "light", label: "浅色" },
+    { value: "dark", label: "深色" },
+    { value: "system", label: "跟随系统" },
   ];
 
   return (
-    <div className="max-w-2xl space-y-8">
-
-      {/* Theme */}
-      <div>
-        <h2 className="text-label font-semibold text-gray-400 mb-3">主题</h2>
-        <div className="flex gap-2">
-          {themeOptions.map(({ value, Icon, label }) => (
-            <button
-              key={value}
-              onClick={() => setTheme(value)}
-              className={`flex flex-col items-center gap-1.5 px-4 py-3 rounded-lg border transition-colors text-label font-medium flex-1 ${
-                settings.theme === value
-                  ? "border-accent bg-surface-3 text-accent"
-                  : "border-border bg-surface-2 text-gray-400 hover:border-gray-500 hover:text-gray-300"
-              }`}
-            >
-              <Icon size={16} />
-              {label}
-            </button>
-          ))}
-        </div>
+    <div className="max-w-2xl [&>div:not([role])]:grid [&>div:not([role])]:grid-cols-1 sm:[&>div:not([role])]:grid-cols-[35%_minmax(0,1fr)] [&>div:not([role])]:gap-3 [&>div:not([role])]:border-b [&>div:not([role])]:border-border [&>div:not([role])]:py-4 [&_h2]:mb-0 [&_h2>.ml-2]:ml-0 [&_h2>.ml-2]:block [&_.shrink-0]:max-w-full [&_.shrink-0]:break-words">
+      <div role="group" aria-label="主题" className="grid grid-cols-3 gap-2 pb-3 sm:gap-3.5">
+        {themeOptions.map(({ value, label }) => (
+          <button key={value} type="button" aria-pressed={settings.theme === value}
+            onClick={() => setTheme(value)} className="min-w-0 text-label aria-pressed:text-accent">
+            <span aria-hidden className={`relative mb-2 block h-16 overflow-hidden rounded-xl border border-border sm:h-24 ${settings.theme === value ? "outline outline-2 outline-offset-2 outline-accent" : ""}`}
+              style={{ background: value === "dark" ? "linear-gradient(90deg,#121217 27%,#232326 27%)" : value === "system" ? "linear-gradient(90deg,#ededeb 27%,#fafafa 27% 50%,#232326 50%)" : "linear-gradient(90deg,#ededeb 27%,#fafafa 27%)" }}>
+              <span className="absolute left-[6%] top-3 h-[5px] w-[15%] rounded bg-[#94959b69] shadow-[0_11px_#97979b38,0_22px_#97979b38]" />
+              <span className="absolute left-[38%] right-[10%] top-[17%] h-2.5 rounded bg-[#aaaab344] shadow-[0_17px_#b0b1b426,0_41px_#a2a2b337,0_47px_#a2a2b337]" />
+            </span>
+            {label}
+          </button>
+        ))}
       </div>
 
       {/* Font families — interface and monospace are separate choices. They used
@@ -1866,20 +1825,24 @@ function AppearanceTab() {
         <div className="flex items-center gap-3">
           <span className="text-label text-gray-500 w-6 text-right">{FONT_SIZE_MIN}</span>
           <input
+            aria-label="字号"
             type="range"
             min={FONT_SIZE_MIN}
             max={FONT_SIZE_MAX}
             step={1}
             value={settings.font_size}
             onChange={(e) => setFontSize(Number(e.target.value))}
-            className="flex-1 accent-accent"
+            className="min-w-0 flex-1 accent-accent"
           />
           <span className="text-label text-gray-500 w-6">{FONT_SIZE_MAX}</span>
         </div>
-        <p className="mt-2 text-label text-gray-500" style={{ fontSize: settings.font_size }}>
-          预览：这是 {settings.font_size}px 的正文文字效果
-        </p>
       </div>
+      <section className="pt-4">
+        <h2 className="text-body font-medium">示例</h2>
+        <p className="mt-2 leading-relaxed" style={{ fontSize: settings.font_size }}>
+          会话中断时，贝壳会保留已经完成的操作。
+        </p>
+      </section>
 
     </div>
   );

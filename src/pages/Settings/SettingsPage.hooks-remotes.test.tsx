@@ -279,14 +279,15 @@ describe("SettingsPage Hooks and Remotes tabs", () => {
     }));
   });
 
-  it("exposes settings navigation as grouped tabs with a current-page purpose", async () => {
+  it("exposes settings navigation as flat tabs with a current-page purpose", async () => {
     const user = userEvent.setup();
     render(<SettingsPage onBack={() => {}} />);
 
     const nav = screen.getByRole("tablist", { name: "设置分类" });
     expect(nav).toBeInTheDocument();
-    expect(screen.getByText("工作流")).toBeInTheDocument();
-    expect(screen.getByText("模型与连接")).toBeInTheDocument();
+    expect(nav).toHaveAttribute("aria-orientation", "vertical");
+    expect(nav).not.toHaveTextContent(/工作流|模型与连接/);
+    expect(screen.getAllByRole("tab")[0]).toHaveAccessibleName("外观");
 
     expect(screen.getByRole("tab", { selected: true })).toHaveAccessibleName("端点");
     expect(screen.getByText("配置模型登录、API 端点和新会话默认路由策略。")).toBeInTheDocument();

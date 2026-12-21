@@ -84,12 +84,12 @@ const updaterState = vi.hoisted(() => ({
   install: mocks.updaterInstall,
 }));
 
-vi.mock("../../stores/settings", () => {
+vi.mock("../../stores/settings", async (importOriginal) => {
   function useSettingsStore<T>(selector?: (state: typeof settingsState) => T) {
     return selector ? selector(settingsState) : settingsState;
   }
   useSettingsStore.getState = () => settingsState;
-  return { useSettingsStore };
+  return { ...await importOriginal<typeof import("../../stores/settings")>(), useSettingsStore };
 });
 
 vi.mock("../../stores/chat", () => {
@@ -135,6 +135,24 @@ async function openGeneralTab() {
 }
 
 describe("SettingsPage parallel-task controls", () => {
+  it("keeps the approved category order and supports vertical keyboard navigation", () => {
+    const back = vi.fn();
+    render(<SettingsPage onBack={back} initialTab="appearance" />);
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.map(t => t.textContent)).toEqual(["外观", "通用", "功能", "用量与预算", "端点", "浏览器会话", "钩子", "远程仓库", "关于"]);
+    for (const name of ["浅色", "深色", "跟随系统"]) {
+      expect(screen.getByRole("button", { name })).toHaveAttribute("aria-pressed");
+    }
+    expect(screen.getByRole("slider", { name: "字号" })).toBeInTheDocument();
+    fireEvent.keyDown(tabs[0], { key: "ArrowUp" });
+    expect(tabs[8]).toHaveFocus();
+    expect(tabs[8]).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(tabs[8], { key: "Home" });
+    expect(tabs[0]).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "完成并返回工作区" }));
+    expect(back).toHaveBeenCalledTimes(1);
+  });
+
   it("does not expose a global permissions tab", () => {
     render(<SettingsPage onBack={() => {}} />);
 
