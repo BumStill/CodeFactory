@@ -1106,7 +1106,7 @@ const MessageRow = memo(function MessageRow({
             msg.steerPending ? "opacity-60" : ""
           }`}
         >
-          <div className="prose dark:prose-invert prose-sm max-w-none whitespace-pre-wrap text-[15px] leading-6 text-gray-200 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
+          <div className="prose dark:prose-invert prose-sm max-w-none whitespace-pre-wrap text-reading leading-6 text-gray-200 [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
             <MarkdownContent content={msg.content} onOpenDocument={onOpenDocument} />
           </div>
         </div>
