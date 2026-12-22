@@ -17,6 +17,12 @@ Scenario-Test: CXD-002
 - R2-3：`r2_merge_or_skips_alone_do_not_prove_green`、`r2_same_head_receipt_does_not_infer_ci_or_poll` 证明仅合并不足、同提交短路不追加查询；`r2_proven_merge_replay_preserves_receipt` 核对完整成功回执重放；`r2_mixed_rollup_does_not_claim_all_green` 核对混合检查保留门禁及原结论，不称全绿。
 - R2-4：`r2_incomplete_snapshot_cannot_erase_prior_checks` 验证缺失、null、残缺、空列表时保留先前 ci 并单列观察错误和 PR 状态；`r2_changed_head_or_pending_check_never_inherits_success` 验证换头阻断、新待定检查覆盖旧成功。
 
+## #1304 M285 双平台夹具复验
+
+- 对照 Windows check-rust 157304624203、157305141145：在本机 Unix 合成仓库复现 `tools::delivery_m285_tests::integration::authorized_not_revoked_arms_normally` 原第 364 行失败，期望 Done，实得 Blocked（observation_error：missing PR head）。
+- Unix 与 Windows 的模拟 `gh pr view` 成功响应在查询时通过 `git rev-parse --verify HEAD` 读取临时仓库实际提交，不引用初始化 SHA。保留 Done 和加标签断言，并核对 commit_sha、ci.headRefOid 均等于临时 HEAD。未修改产品实现或授权保护。
+- 本机离线 `--lib delivery_m285_tests::` 11/11 通过，`--lib delivery_thin::` 34/34 通过，含草稿、撤权、标签、换头和不完整证据回归。Windows 夹具仅本机静态覆盖，未在 Windows 执行，远端 CI 待证。
+
 ## 证据范围
 
 程序候选 `96859aa93`：`node scripts/cargo-shared.mjs test --offline --manifest-path src-tauri/Cargo.toml --lib delivery_thin:: --quiet`，34 通过、0 失败。仅本地合成场景，非生产实测、远端 CI、合并或发布证明。此前本机全库 2604 通过、13 忽略、3 失败：电源断言、终端子进程、设备缓存；同环境主线归因待证。本次仅补账本，未重跑全库。
