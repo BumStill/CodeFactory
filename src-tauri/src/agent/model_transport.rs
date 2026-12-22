@@ -536,6 +536,11 @@ pub(super) fn chatgpt_timeout_detail(error: &str) -> Option<(&str, &'static str)
     }
 }
 
+fn subscription_http_interruption(message: &str) -> bool {
+    message.starts_with("HTTP error: error sending request for url (")
+        || message == "HTTP error: error decoding response body"
+}
+
 fn is_replay_safe_stream_interruption(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("provider_stream_interrupted_no_side_effect")
@@ -2671,6 +2676,12 @@ impl ModelTransport for RoutedDesktopModelTransport {
                             Some("MODEL_OUTPUT_STREAM")
                         }
                     }
+                    Err(error) if route.api_style == ApiStyle::Chatgpt
+                        && subscription_http_interruption(error.message())
+                        && !output_started.load(Ordering::SeqCst)
+                        && !round_side_effect_started.load(Ordering::SeqCst)
+                        && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst) =>
+                        Some("MODEL_OUTPUT_STREAM"),
                     Err(error) if !round_side_effect_started.load(Ordering::SeqCst)
                         && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst)
                         && (after_tool || (!output_started.load(Ordering::SeqCst)
@@ -3160,6 +3171,13 @@ pub(crate) mod tests {
             &mut req.messages,
         );
         serde_json::to_value(&req).expect("wire body serializes")
+    }
+
+    #[test]
+    fn dot027f_request_interruption_before_output() {
+        assert!(subscription_http_interruption("HTTP error: error decoding response body"));
+        assert!(!subscription_http_interruption("agent loop stopped: Cancelled"));
+        assert!(subscription_http_interruption("HTTP error: error sending request for url (https://fixture.invalid/responses)"));
     }
 
     #[test]
