@@ -295,6 +295,8 @@ async fn materialize_with_reuse(
         ));
     }
 
+    let generated = crate::session_title::dispatch_title(draft_id, first_message);
+    let source = if generated.is_some() { crate::session_title::TITLE_SOURCE_GENERATED } else { TITLE_SOURCE_PLACEHOLDER };
     let mut tx = pool.begin().await?;
     sqlx::query(
         "INSERT INTO sessions
@@ -302,8 +304,8 @@ async fn materialize_with_reuse(
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'thin')",
     )
     .bind(draft_id)
-    .bind(PLACEHOLDER_TITLE)
-    .bind(TITLE_SOURCE_PLACEHOLDER)
+    .bind(generated.as_deref().unwrap_or(PLACEHOLDER_TITLE))
+    .bind(source)
     .bind(cwd)
     .bind(endpoint_id)
     .bind(model_id)
@@ -512,6 +514,18 @@ pub(super) const LIST_SESSIONS_SQL: &str = "SELECT session.*,
            AND session.kind NOT IN ('project_pm','project_pm_archived')
          ORDER BY session.updated_at DESC LIMIT 200";
 
+async fn load_session_list(pool: &sqlx::SqlitePool) -> sqlx::Result<Vec<SessionListItem>> {
+    let rows = sqlx::query_as::<_, SessionListItem>(LIST_SESSIONS_SQL).fetch_all(pool).await?;
+    let pending: Vec<_> = rows.iter().map(|r| &r.session)
+        .filter(|s| crate::agent::dispatch_subscription_policy::is_pinned(&s.id)
+            && matches!(s.title_source.as_str(), "placeholder" | "fallback"))
+        .map(|s| s.id.as_str()).collect();
+    if !pending.is_empty() && crate::session_title::repair_visible(pool, &pending).await.unwrap_or(false) {
+        return sqlx::query_as::<_, SessionListItem>(LIST_SESSIONS_SQL).fetch_all(pool).await;
+    }
+    Ok(rows)
+}
+
 #[tauri::command]
 pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionListItem>, AppError> {
     // Match `is_chat_running`: a foreground run may exist briefly before (or
@@ -525,9 +539,7 @@ pub async fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionList
         .cloned()
         .collect::<HashSet<_>>();
     let pool = state.db.read().await;
-    let mut sessions = sqlx::query_as::<_, SessionListItem>(LIST_SESSIONS_SQL)
-    .fetch_all(&*pool)
-    .await?;
+    let mut sessions = load_session_list(&pool).await?;
     for session in &mut sessions {
         if crate::agent::thin::is_thin(&pool, &session.session.id).await {
             let derived = crate::agent::thin_derive::refresh(&pool, &session.session.id).await?;
@@ -1734,6 +1746,114 @@ mod tests {
                 "原始首消息".into(),
             )]
         );
+    }
+
+    #[tokio::test]
+    async fn dot043_dispatch_titles_survive_failed_turn_and_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("synthetic.db");
+        let path = path.to_str().unwrap();
+        let pool = crate::storage::db::connect(path).await.unwrap();
+        let prefix = crate::agent::dispatch_subscription_policy::SESSION_PREFIX;
+        let topics = ["登录", "支付", "搜索", "缓存", "上传", "下载", "权限", "数据库", "会话", "通知", "路由", "构建", "部署"];
+        let mut initial = std::collections::HashSet::new();
+        for (i, topic) in topics.iter().enumerate() {
+            let id = format!("{prefix}{i}");
+            let prompt = format!("请修复{topic}超时问题 /Users/private/file token=secret123");
+            let s = materialize_session_and_first_message(&pool, &id, "project", "/synthetic", "chatgpt", "model", "fixed", &format!("m{i}"), &prompt, 123).await.unwrap();
+            initial.insert(s.title);
+            let source = match i { 0 => "manual", 1 => "generated", 2 => "placeholder", _ => "fallback" };
+            sqlx::query("UPDATE sessions SET title='kept', title_source=? WHERE id=?")
+                .bind(source).bind(id).execute(&pool).await.unwrap();
+        }
+        pool.close().await;
+        let db = crate::storage::db::connect_startup(path).await.unwrap();
+        for (i, topic) in topics.iter().enumerate() {
+            let (title, source, time): (String,String,i64) = sqlx::query_as("SELECT title,title_source,updated_at FROM sessions WHERE id=?")
+                .bind(format!("{prefix}{i}")).fetch_one(&db).await.unwrap();
+            assert_eq!(time, 123);
+            if i < 2 { assert_eq!(title, "kept"); continue; }
+            assert_eq!(source, "generated");
+            assert!(title.contains(topic) && title.contains("超时"));
+            assert!(!title.contains(['/', '=']) && !title.contains("secret") && !title.contains("请修复"));
+            assert!(initial.contains(&title));
+        }
+        assert_eq!(initial.len(), 13);
+    }
+
+    #[tokio::test]
+    async fn dot043_task_headings_ignore_ids_and_sensitive_fragments() {
+        let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        create_materialization_schema(&pool).await;
+        let mut titles = HashSet::new();
+        for (i, (prompt, expected)) in [
+            ("CF-DOT-999A｜修复会话中断", "会话中断"),
+            ("CF-DOT-999B 原单续接 授权回执核验", "授权回执"),
+            ("CF-DOT-999A｜修复会话自动命名失效", "命名"),
+            ("修复同步 /tmp/private token=syntheticSecret 故障", "同步"),
+            ("CF-DOT-999A｜继续", ""),
+            ("好的", ""),
+        ].iter().enumerate() {
+            let id = format!("{}{i}", crate::agent::dispatch_subscription_policy::SESSION_PREFIX);
+            let s = materialize_session_and_first_message(&pool, &id, "project", "/synthetic", "chatgpt", "model", "fixed", &format!("m{i}"), prompt, 123).await.unwrap();
+            if expected.is_empty() {
+                assert_eq!(s.title, PLACEHOLDER_TITLE);
+            } else {
+                assert!(s.title.contains(*expected));
+                assert!(s.title.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+                assert!(titles.insert(s.title));
+            }
+        }
+    }
+
+    #[test]
+    fn dot043_semantic_sentences() {
+        let id = format!("{}test", crate::agent::dispatch_subscription_policy::SESSION_PREFIX);
+        for (input, expected) in [
+            ("原单继续。先核最新主线。修复数字人闲聊误派开发", "数字人闲聊误派开发任务修复"),
+            ("原任务续接，请查明假转圈", "虚假加载状态排查"),
+            ("审查 Windows WebView2 缩放", "Windows 内嵌浏览器 缩放 审查"),
+            ("Investigate session timeout", "session timeout"),
+            ("Review network latency /tmp/private", "network latency"),
+            ("修复下载进度先到百分百再归零", "下载进度提前完成后归零修复"),
+            ("任务工作区执行。核对主线。排查上传进度回退", "上传进度回退排查"),
+            ("CF-DOT-999A｜检查支付回执丢失。禁止改动工作区", "支付回执丢失检查"),
+        ] {
+            let title = crate::session_title::dispatch_title(&id, input).expect("missing semantic title");
+            assert!(expected.split_whitespace().all(|term| title.to_lowercase().contains(&term.to_lowercase())));
+            assert!(!title.contains(['/', '=']) && !title.contains("private") && !title.contains("CF-DOT"));
+            assert_eq!(crate::session_title::normalize_generated_title(&title, input).as_deref(), Some(title.as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn dot043_first_list_after_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("restart.db");
+        let path = file.to_str().unwrap();
+        let db = crate::storage::db::connect(path).await.unwrap();
+        let prefix = crate::agent::dispatch_subscription_policy::SESSION_PREFIX;
+        for i in 0..39 {
+            let id = format!("{prefix}{i:02}");
+            materialize_session_and_first_message(&db, &id, "project", "/synthetic", "chatgpt", "model", "fixed", &format!("msg{i}"), "排查上传进度回退", i+1).await.unwrap();
+        }
+        sqlx::query("UPDATE sessions SET title='old',title_source='fallback'").execute(&db).await.unwrap();
+        db.close().await;
+        let db = crate::storage::db::connect_startup(path).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sessions WHERE title='old'").fetch_one(&db).await.unwrap(),23);
+        db.close().await;
+        let db = crate::storage::db::connect_startup(path).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM sessions WHERE title='old'").fetch_one(&db).await.unwrap(),7);
+        let list = load_session_list(&db).await.unwrap();
+        assert_eq!(list.len(),39);
+        for (i,row) in list.iter().enumerate() {
+            assert_eq!(row.session.id,format!("{prefix}{:02}",38-i));
+            assert_eq!(row.session.title,"上传进度回退排查");
+            assert_eq!(row.session.title_source,"generated");
+        }
+        db.close().await;
+        let db = crate::storage::db::connect_startup(path).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT cursor FROM dispatch_title_repair WHERE version=1").fetch_one(&db).await.unwrap(),"");
     }
 
     async fn create_materialization_schema(pool: &sqlx::SqlitePool) {
