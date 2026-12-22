@@ -232,9 +232,9 @@ fn open_pr_title(commands: &mut impl Commands, branch: &str) -> Option<String> {
 /// human already fixed on the open PR. The description comes from that source,
 /// the type from what the whole delivery actually changes. Nothing usable means no
 /// delivery at all.
-fn resolve_title(commands: &mut impl Commands, args: &Value, branch: &str) -> Result<String, String> {
+fn resolve_title(commands: &mut impl Commands, commit_title: Option<&str>, branch: &str) -> Result<String, String> {
     let subjects = recent_subjects(commands);
-    let chosen = args.get("title").and_then(Value::as_str)
+    let chosen = commit_title
         .map(str::trim)
         .filter(|title| usable_title(title, branch))
         .map(str::to_owned)
@@ -252,7 +252,12 @@ fn resolve_title(commands: &mut impl Commands, args: &Value, branch: &str) -> Re
     Ok(retype(&chosen, &kind))
 }
 
+#[cfg(test)]
 fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, excludes: &[String], log: &mut Log) -> Result<Value, String> {
+    run_guarded(commands, args, args["title"].as_str(), ceiling, excludes, log)
+}
+
+fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<&str>, ceiling: DeliveryCeiling, excludes: &[String], log: &mut Log) -> Result<Value, String> {
     if ceiling == DeliveryCeiling::Off { return Ok(json!({"state":"noop"})); }
     let branch = commands.git(&["branch", "--show-current"])?;
     if branch.is_empty() { return Err("detached HEAD cannot be delivered".into()); }
@@ -262,7 +267,7 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
     log.branch = branch.clone();
     // M132: resolve the title first — a delivery that cannot describe itself must
     // not write `fix: <branch>` into the commit history or onto the PR.
-    let title = resolve_title(commands, args, &branch)?;
+    let title = resolve_title(commands, commit_title, &branch)?;
     // M147b: the urgency has to exist before the commit is written. The PR body
     // is rewritable (nobody can stop a later `gh pr edit --body`), the commit
     // message is not — so the trailer is persisted here as the durable copy the
@@ -314,7 +319,7 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
         let number = pr["number"].as_u64().ok_or("PR number missing")?.to_string();
         // F6: preserve remote title/body when reusing an existing PR unless explicitly provided.
         // Title: only update when caller passed a title; still avoid downgrading to a branch-echo.
-        if args.get("title").and_then(Value::as_str).is_some() && args["preserve_remote_title"] != true {
+        if args.get("title").and_then(Value::as_str).is_some() {
             let keep_title = !usable_title(&title, &branch)
                 && pr["title"].as_str().is_some_and(|existing| usable_title(existing, &branch));
             let new_title = if keep_title {
@@ -400,7 +405,7 @@ fn session_release_args(args: &Value, session_urgency: &str) -> Value {
     effective
 }
 
-pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling, excludes: &[String]) -> crate::errors::Result<ToolOutput> {
+pub(super) async fn execute(args: &Value, commit_title: Option<&str>, ctx: &ExecCtx, ceiling: DeliveryCeiling, excludes: &[String]) -> crate::errors::Result<ToolOutput> {
     let mut log = Log::default();
     let mut effective_args = args.clone();
     if let (Some(db), Some(session)) = (&ctx.db, &ctx.session_id) {
@@ -408,7 +413,7 @@ pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeilin
             .bind(session).fetch_one(db).await?;
         effective_args = session_release_args(args, &urgency);
     }
-    let result = run(&mut Local(&ctx.cwd), &effective_args, ceiling, excludes, &mut log);
+    let result = run_guarded(&mut Local(&ctx.cwd), &effective_args, commit_title, ceiling, excludes, &mut log);
     if let (Some(db), Some(session), Some(number)) = (&ctx.db, &ctx.session_id, log.pr_number) {
         let mut tx = crate::storage::db::begin_write(db).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_heads(session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL)")
@@ -871,14 +876,22 @@ mod tests {
         git(&["merge", "--no-edit", "origin/main"]);
         let pr = json!({"title":"fix: maintainer title","body":"existing"});
         for (title, expected) in [("", "fix(core): branch repair"), ("fix(workspace): local repair", "fix(workspace): local repair")] {
-            let args = json!({"title": title, "release_urgency":"default"});
-            let mut guarded = args.clone();
+            let args = json!({"title": title, "release_urgency":"default", "body":"model body",
+                "preserve_remote_title":false, "commit_title":"feat: injected", "clear_stale_blocked":true});
+            let mut guarded = super::super::sanitize_args(&args);
+            for key in ["clear_stale_blocked", "commit_title", "preserve_remote_title"] {
+                assert!(guarded.get(key).is_none());
+            }
             super::super::preserve_remote_fields(&args, &mut guarded, &pr);
+            assert!(guarded.get("title").is_none());
+            assert!(guarded.get("body").is_none());
             let effective = session_release_args(&guarded, "default");
             assert_eq!(effective["release_urgency"], "default");
-            assert_eq!(resolve_title(&mut Local(root), &effective, "topic").unwrap(), expected);
+            assert_eq!(resolve_title(&mut Local(root), args["title"].as_str(), "topic").unwrap(), expected);
             let mut forge = Forge { pr: true, subjects: recent_subjects(&mut Local(root)), pr_title: Some("fix: maintainer title".into()), ..Default::default() };
-            run(&mut forge, &effective, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            run_guarded(&mut forge, &effective, args["title"].as_str(), DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.edited_body, None);
+            assert!(!forge.armed && !forge.dispatched);
             assert_eq!(forge.commit_message.as_deref(), Some(expected));
             assert_eq!(forge.edited_title, None);
         }
@@ -900,7 +913,7 @@ mod tests {
         git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
         git(&["checkout", "-b", "topic"]);
         assert!(recent_subjects(&mut Local(root)).is_empty());
-        let resolve = |args: Value| resolve_title(&mut Local(root), &args, "topic").unwrap();
+        let resolve = |args: Value| resolve_title(&mut Local(root), args["title"].as_str(), "topic").unwrap();
         std::fs::write(&spec, "routine\n").unwrap();
         assert_eq!(resolve(json!({"title":"fix(api)!: explain"})), "docs(api)!: explain");
         std::fs::write(root.join("runtime.rs"), "// repair\n").unwrap();
