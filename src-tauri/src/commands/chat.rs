@@ -114,6 +114,8 @@ async fn resolve_chat_execution_cwd<'a>(
         return Ok(workspace.worktree_path);
     }
     if !crate::agent::execution_workspace::is_git_repository(&source) {
+        let archived: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM execution_workspaces WHERE session_id=? AND state='closed')").bind(session_id).fetch_one(db).await?;
+        if archived { return Err(AppError::Other("MANAGED_WORKSPACE_UNAVAILABLE: 归档后无法验证 Git 项目，未回退到主目录".into())); }
         return Ok(source);
     }
     let app = app();
@@ -2843,6 +2845,12 @@ async fn converge_and_project_aborted_chat_setup(
         let event_name = format!("stream:{session_id}");
         if crate::agent::thin::is_thin(pool, session_id).await {
             if let Some(thin) = crate::agent::thin_state::load(pool, session_id).await? {
+                if thin.state == crate::agent::thin_state::SessionState::Ended {
+                    clear_chat_running_if_current(chat_cancels, session_id, control).await;
+                    emit_chat_turn_settled(app, &event_name, control, Some(&settlement.root_turn_id), Some(&settlement.objective.id), "failed_setup");
+                    crate::agent::turn_view::changed(session_id);
+                    return Ok(());
+                }
                 let reason = thin.question.or(thin.reason).unwrap_or_else(|| "启动等待，系统自动重试/自愈".into());
                 app.emit(&event_name, StreamEvent::TransportRetry {
                     label: "模型使用时段等待".into(), attempt: 0, max_attempts: 0,
@@ -3320,15 +3328,85 @@ async fn admit_persisted_chat_turn_with_origin(
         .await?;
     }
 
-    // The local router coordinates workers; it is not itself a development task.
-    // Upgrade only on fresh human admission, never on startup, replay or wake.
     let mut resolution =
         resolve_open_chat_objective_continuation_in_tx(&mut tx, session_id, &root_turn_id, ordinal)
             .await?;
-    let mut router_chat = false;
-    if fresh_user_message && !cancelled && matches!(origin, crate::agent::objective::TurnOrigin::User)
-        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND kind='project_pm')")
-            .bind(session_id).fetch_one(&mut *tx).await?
+    let archived: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM execution_workspaces WHERE session_id=? AND state='closed')")
+        .bind(session_id).fetch_one(&mut *tx).await?;
+    // Resolve the original router intent before considering any workspace rollover.
+    let router_chat = if fresh_user_message && existing_turn.is_none() && !cancelled
+        && matches!(origin, crate::agent::objective::TurnOrigin::User) {
+        Box::pin(resolve_router_chat(&mut tx, session_id, &root_turn_id, control, now, &mut resolution)).await?
+    } else { false };
+    let mut rollover = false;
+    if archived && !router_chat {
+        let reject = |why: &str| AppError::Other(format!("MANAGED_WORKSPACE_ARCHIVED: {why}；未启动执行"));
+        let candidate = match &resolution {
+            ChatContinuationResolution::Unique { objective_id, .. } => Some(objective_id),
+            ChatContinuationResolution::AlreadyBound { .. } => return Err(reject("请求已有执行绑定")),
+            ChatContinuationResolution::Ambiguous => return Err(reject("历史执行身份不唯一")),
+            ChatContinuationResolution::None => None,
+        };
+        if let Some(id) = candidate {
+            let closed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM execution_workspaces WHERE objective_id=? AND state='closed')").bind(id).fetch_one(&mut *tx).await?;
+            if closed {
+                if !fresh_user_message || existing_turn.is_some() || !origin.is_user() || cancelled || crate::agent::is_contextual_approval(content) {
+                    return Err(reject("无法确认独立的新用户请求"));
+                }
+                let safe: bool = sqlx::query_scalar("SELECT EXISTS(
+                    SELECT 1 FROM objectives o JOIN execution_workspaces w ON w.objective_id=o.id
+                    JOIN sessions s ON s.id=o.session_id AND s.id=w.session_id
+                    WHERE o.id=? AND s.id=? AND w.state='closed' AND s.cwd=w.repo_root
+                    AND s.delivery_mode='thin' AND o.status='active' AND o.side_effect_started=0 AND o.delivery_run_id IS NULL
+                    AND o.lease_owner IS NULL AND o.lease_expires_at IS NULL AND o.remediation_id IS NULL AND o.next_observation_at IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM side_effect_receipts WHERE objective_id=o.id AND status<>'reconciled')
+                    AND NOT EXISTS(SELECT 1 FROM permission_intents WHERE session_id=s.id AND status='pending')
+                    AND NOT EXISTS(SELECT 1 FROM tool_calls k JOIN messages m ON m.id=k.message_id WHERE m.session_id=s.id AND COALESCE(k.status,'') NOT IN ('done','denied','error','blocked'))
+                    AND NOT EXISTS(SELECT 1 FROM session_liveness_leases l WHERE l.session_id=s.id AND l.deadline_at>?
+                        AND NOT EXISTS(SELECT 1 FROM chat_run_controls own WHERE own.session_id=s.id AND own.run_instance_id=? AND own.root_turn_id=?
+                            AND own.status='active' AND own.created_process_instance=l.process_instance AND l.owner_id=own.run_instance_id
+                            AND l.root_turn_id=own.root_turn_id AND l.objective_id IS NULL))
+                    AND NOT EXISTS(SELECT 1 FROM model_route_attempts WHERE session_id=s.id AND (completed_at IS NULL OR side_effect_started=1))
+                    AND w.lease_owner IS NULL AND w.lease_expires_at IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM delivery_runs WHERE objective_id=o.id)
+                    AND NOT EXISTS(SELECT 1 FROM chat_run_controls WHERE session_id=s.id AND run_instance_id<>? AND (status NOT IN ('completed','cancelled') OR settled_at IS NULL))
+                    AND NOT EXISTS(SELECT 1 FROM chat_turn_state WHERE session_id=s.id AND root_turn_id<>? AND (status NOT IN ('completed','finalizing','interrupted','cancelled','failed_setup','failed_internal','superseded') OR completed_at IS NULL OR NULLIF(terminal_reason,'') IS NULL))
+                    AND EXISTS(SELECT 1 FROM chat_turn_state t JOIN chat_task_segments g ON g.id=t.task_segment_id JOIN chat_run_controls c ON c.root_turn_id=t.root_turn_id AND c.session_id=t.session_id WHERE t.objective_id=o.id AND t.session_id=s.id AND g.ordinal=? AND c.objective_id=o.id AND c.objective_revision=o.revision AND c.status='completed' AND c.settled_at IS NOT NULL AND t.status IN ('completed','finalizing','failed_setup','failed_internal'))
+                )").bind(id).bind(session_id).bind(now).bind(&control.run_instance_id).bind(&root_turn_id)
+                    .bind(&control.run_instance_id).bind(&root_turn_id).bind(ordinal-1).fetch_one(&mut *tx).await?;
+                if !safe { return Err(reject("旧执行未确认收尾、项目不匹配或存在副作用风险")); }
+                for (table, query) in [
+                    ("background_tasks", "SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND (status NOT IN ('exited','failed','timed_out','cancelled','stopped') OR wake_state NOT IN ('none','delivered')))"),
+                    ("thin_session_state", "SELECT EXISTS(SELECT 1 FROM thin_session_state WHERE session_id=? AND (state<>'ended' OR failure_signature='round_stopped'))"),
+                    ("thin_external_observations", "SELECT EXISTS(SELECT 1 FROM thin_external_observations WHERE session_id=? AND completed_reason IS NULL)"),
+                ] {
+                    if sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)").bind(table).fetch_one(&mut *tx).await?
+                        && sqlx::query_scalar::<_,bool>(query).bind(session_id).fetch_one(&mut *tx).await? {
+                        return Err(reject("会话仍有后台任务或未结束的等待"));
+                    }
+                }
+                let changed = crate::agent::objective::transition_objective_in_tx(
+                    &mut tx, id, "chat_command", "archived_workspace_new_turn", now,
+                    sqlx::query("UPDATE objectives SET status=?,revision=revision+1,completed_at=?,updated_at=? WHERE id=? AND status='active'")
+                        .bind(crate::agent::objective::ObjectiveStatus::LegacyOrphan.as_str()).bind(now).bind(now).bind(id),
+                ).await?;
+                if changed != 1 { return Err(reject("旧执行归属已变化")); }
+                sqlx::query("UPDATE sessions SET delivery_authorized=0,delivery_ceiling=NULL WHERE id=?").bind(session_id).execute(&mut *tx).await?;
+                rollover = true;
+                resolution = ChatContinuationResolution::None;
+            }
+        }
+    }
+    // The local router coordinates workers; it is not itself a development task.
+    // Upgrade only on fresh human admission, never on startup, replay or wake.
+    async fn resolve_router_chat(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session_id: &str,
+        root_turn_id: &str, control: &crate::ChatRunControl, now: i64,
+        resolution: &mut ChatContinuationResolution,
+    ) -> Result<bool, AppError> {
+        let mut router_chat = false;
+        if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND kind='project_pm')")
+            .bind(session_id).fetch_one(&mut **tx).await?
     {
         router_chat = sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM project_pm_sessions p WHERE session_id=?
@@ -3338,20 +3416,20 @@ async fn admit_persisted_chat_turn_with_origin(
              AND NOT EXISTS(SELECT 1 FROM chat_run_controls WHERE session_id=p.session_id AND run_instance_id<>? AND settled_at IS NULL)
              AND NOT EXISTS(SELECT 1 FROM delivery_runs WHERE session_id=p.session_id)
              AND NOT EXISTS(SELECT 1 FROM permission_intents WHERE session_id=p.session_id AND status IN ('pending','allowed')))")
-            .bind(session_id).bind(&control.run_instance_id).fetch_one(&mut *tx).await?;
-        if router_chat && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='background_tasks')").fetch_one(&mut *tx).await? {
-            router_chat = !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND status='running')").bind(session_id).fetch_one(&mut *tx).await?;
+            .bind(session_id).bind(&control.run_instance_id).fetch_one(&mut **tx).await?;
+        if router_chat && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='background_tasks')").fetch_one(&mut **tx).await? {
+            router_chat = !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND status='running')").bind(session_id).fetch_one(&mut **tx).await?;
         }
         if router_chat {
             let spaces = sqlx::query_as::<_,(String,String,String,String,bool)>(
                 "SELECT objective_id,worktree_path,branch_name,base_sha,coalesce(state='active' AND head_sha=base_sha
                  AND canonical_pr_number IS NULL AND canonical_pr_url IS NULL AND failure_code IS NULL
                  AND lease_expires_at<=?,0) FROM execution_workspaces WHERE session_id=? AND state!='closed' LIMIT 2")
-                .bind(now).bind(session_id).fetch_all(&mut *tx).await?;
-            router_chat = match (spaces.as_slice(), &resolution) {
+                .bind(now).bind(session_id).fetch_all(&mut **tx).await?;
+            router_chat = match (spaces.as_slice(), &*resolution) {
                 ([], _) => true,
                 ([(owner,path,branch,base,true)], ChatContinuationResolution::None) =>
-                    sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM objectives WHERE id=? AND session_id=? AND status='legacy_orphan' AND failure_code='completion_blocker_not_recorded')").bind(owner).bind(session_id).fetch_one(&mut *tx).await?
+                    sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM objectives WHERE id=? AND session_id=? AND status='legacy_orphan' AND failure_code='completion_blocker_not_recorded')").bind(owner).bind(session_id).fetch_one(&mut **tx).await?
                     && crate::agent::execution_workspace::untouched_router_workspace(std::path::Path::new(path), branch, base),
                 ([(owner,path,branch,base,true)], ChatContinuationResolution::Unique { objective_id, .. }) if owner == objective_id =>
                     crate::agent::execution_workspace::untouched_router_workspace(std::path::Path::new(path), branch, base),
@@ -3359,7 +3437,7 @@ async fn admit_persisted_chat_turn_with_origin(
             };
         }
         if router_chat {
-            router_chat = match &resolution {
+            router_chat = match &*resolution {
                 ChatContinuationResolution::None => true,
                 ChatContinuationResolution::Unique { objective_id, .. } => {
                     // This specific legacy wait has no owner or action. Preserve its
@@ -3377,10 +3455,10 @@ async fn admit_persisted_chat_turn_with_origin(
                         AND NOT EXISTS(SELECT 1 FROM delivery_stop_fences WHERE session_id=objectives.session_id)
                         AND NOT EXISTS(SELECT 1 FROM chat_turn_state WHERE objective_id=objectives.id AND objective_revision>objectives.revision)
                         AND EXISTS(SELECT 1 FROM chat_run_controls WHERE objective_id=objectives.id AND status='completed' AND settled_at IS NOT NULL)")
-                        .bind(objective_id).bind(session_id).bind(now).fetch_optional(&mut *tx).await?;
+                        .bind(objective_id).bind(session_id).bind(now).fetch_optional(&mut **tx).await?;
                     if let Some(revision) = eligible {
                         let changed = transition_objective_in_tx(
-                            &mut tx, objective_id, "local_router", "unowned_legacy_chat_wait", now,
+                            tx, objective_id, "local_router", "unowned_legacy_chat_wait", now,
                             sqlx::query("UPDATE objectives SET status=?, revision=revision+1, updated_at=?, completed_at=?
                                 WHERE id=? AND session_id=? AND revision=? AND status='waiting_system'
                                 AND side_effect_started=0 AND NOT EXISTS(SELECT 1 FROM side_effect_receipts WHERE objective_id=objectives.id)")
@@ -3390,7 +3468,7 @@ async fn admit_persisted_chat_turn_with_origin(
                         if changed != 1 {
                             return Err(AppError::Other("local router objective revision conflict".into()));
                         }
-                        settle_superseded_chat_turns_in_tx(&mut tx, objective_id, Some(&root_turn_id),
+                        settle_superseded_chat_turns_in_tx(tx, objective_id, Some(root_turn_id),
                             "superseded_by_user_reprompt", now).await.map_err(|e| AppError::Other(e.to_string()))?;
                         true
                     } else { false }
@@ -3398,11 +3476,13 @@ async fn admit_persisted_chat_turn_with_origin(
                 _ => false,
             };
             if router_chat {
-                resolution = ChatContinuationResolution::None;
+                *resolution = ChatContinuationResolution::None;
                 sqlx::query("UPDATE sessions SET delivery_mode='thin' WHERE id=? AND delivery_mode='legacy'")
-                    .bind(session_id).execute(&mut *tx).await?;
+                    .bind(session_id).execute(&mut **tx).await?;
             }
         }
+    }
+        Ok(router_chat)
     }
     // M129 R3: an ambiguous identity is a system-side bookkeeping condition, not
     // a reason to refuse the human's message. It falls through to a new turn that
@@ -3497,7 +3577,7 @@ async fn admit_persisted_chat_turn_with_origin(
     // Recovery prompts can quote old constraints but cannot change user-owned authority.
     let authority_text = if matches!(origin, crate::agent::objective::TurnOrigin::User) { content } else { "" };
     let (mut contract, delivery_update) = crate::agent::resolve_turn_delivery_authorization(
-        previous_assistant.as_deref(),
+        if rollover { None } else { previous_assistant.as_deref() },
         authority_text,
         crate::agent::TurnIntent {
             structured_read_only,
@@ -6166,7 +6246,7 @@ mod tests {
     async fn dot032b_wait_with_allocated_workspace() {
         use crate::util::no_window::NoWindow;
         use crate::commands::pm_runtime as pm;
-        for case in ["clean", "dirty", "lease", "effect", "task", "approval", "background", "revoked", "conflict"] {
+        for case in ["closed", "closed_effect", "clean", "dirty", "lease", "effect", "task", "approval", "background", "revoked", "conflict"] {
             let repo = tempfile::tempdir().unwrap();
             let git = |args: &[&str]| {
                 let out = std::process::Command::new("git").no_window().current_dir(repo.path()).args(args).output().unwrap();
@@ -6201,8 +6281,17 @@ mod tests {
                 let facts: (String,String,String,i64,i64,i64) = sqlx::query_as("SELECT s.delivery_mode,p.project_identity,c.status,c.settled_at IS NOT NULL,(SELECT count(*) FROM pm_decisions WHERE status='pending'),(SELECT count(*) FROM side_effect_receipts) FROM sessions s JOIN project_pm_sessions p ON s.id=p.session_id JOIN chat_run_controls c ON c.session_id=s.id").fetch_one(&pool).await.unwrap();
                 assert_eq!(facts,("legacy".into(),"local-router".into(),"completed".into(),1,0,0));
             }
+            if case.starts_with("closed") {
+                sqlx::query("UPDATE execution_workspaces SET state='closed',lease_owner=NULL,lease_expires_at=NULL").execute(&pool).await.unwrap();
+                sqlx::query("UPDATE objectives SET side_effect_started=?").bind(case=="closed_effect").execute(&pool).await.unwrap();
+                assert!(admit_persisted_chat_turn(&pool,&crate::ChatRunControl::pending(),&id,Some(&old.root_turn_id),"fixture").await.is_err());
+            }
             let fresh = crate::ChatRunControl::pending();
             let result = admit_persisted_chat_turn(&pool,&fresh,&id,None,"咨询").await;
+            if case=="closed_effect" {
+                assert!(result.unwrap_err().to_string().contains("MANAGED_WORKSPACE_ARCHIVED"));
+                continue;
+            }
             if case == "conflict" {
                 assert!(result.err().unwrap().to_string().contains("revision conflict"));
                 assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM chat_turn_state").fetch_one(&pool).await.unwrap(),1);
@@ -6210,8 +6299,10 @@ mod tests {
                 continue;
             }
             let new = result.unwrap();
-            assert_eq!(old.objective.id != new.objective.id, case=="clean", "{case}");
-            if case == "clean" {
+            let safe_chat = matches!(case,"clean"|"closed");
+            assert_eq!(old.objective.id != new.objective.id, safe_chat, "{case}");
+            if safe_chat {
+                assert_eq!(new.objective.kind,crate::agent::objective::ObjectiveKind::Informational);
                 let reason: String = sqlx::query_scalar("SELECT terminal_reason FROM chat_turn_state WHERE root_turn_id=? AND objective_revision=(SELECT revision FROM objectives WHERE id=?)")
                     .bind(&old.root_turn_id).bind(&old.objective.id).fetch_one(&pool).await.unwrap();
                 assert_eq!(reason, "superseded_by_user_reprompt");
@@ -7377,6 +7468,63 @@ mod tests {
         assert_eq!(wake.contract.capability, crate::agent::TurnCapability::Deliver);
         assert!(crate::agent::fetch_session_delivery_authorized(&pool, &session).await);
         crate::agent::permission_gateway::DesktopPermissionGateway::m310b_ready_permission(pool, &session, &wake.root_turn_id).await;
+    }
+
+    #[tokio::test]
+    async fn archived_workspace_new_request() {
+        use crate::util::no_window::NoWindow;
+        use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("project");
+        std::fs::create_dir(&repo).unwrap();
+        for args in [vec!["init", "-b", "main"], vec!["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "fixture"]] {
+            assert!(std::process::Command::new("git").no_window().current_dir(&repo).args(args).status().unwrap().success());
+        }
+        let url = format!("sqlite://{}?mode=rwc",tmp.path().join("db.sqlite").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('s','fixture',?,'model',1,1,'thin')").bind(repo.to_str().unwrap()).execute(&db).await.unwrap();
+        let request = |objective_id| ExecutionWorkspaceRequest { objective_id, session_id:Some("s".into()), source_cwd:repo.clone(), workspace_container:tmp.path().join("isolated"), process_instance:crate::agent::objective::current_process_instance() };
+        let old = admit_persisted_chat_turn(&db,&crate::ChatRunControl::pending(),"s",Some("old"),"修改模块 A").await.unwrap();
+        let prior = allocate_or_attach(&db,request(old.objective.id.clone())).await.unwrap();
+        sqlx::raw_sql("UPDATE execution_workspaces SET state='closed',lease_owner=NULL,lease_expires_at=NULL; UPDATE chat_turn_state SET status='completed',terminal_reason='completed',completed_at=updated_at; UPDATE chat_run_controls SET status='completed',settled_at=updated_at;").execute(&db).await.unwrap();
+        db.close().await;
+        let db = crate::storage::db::connect_startup(&url).await.unwrap();
+        sqlx::raw_sql("UPDATE sessions SET delivery_authorized=1; INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('log','s','assistant','old answer',2); INSERT INTO tool_calls(id,message_id,tool_name,arguments,result,status,created_at) VALUES ('read','log','read_file','{}','ok','done',2);").execute(&db).await.unwrap();
+        let admit = || async { admit_persisted_chat_turn(&db,&crate::ChatRunControl::pending(),"s",Some("next"),"修改模块 B").await };
+        for (set,reset) in [
+            ("UPDATE objectives SET side_effect_started=1", "UPDATE objectives SET side_effect_started=0"),
+            ("UPDATE tool_calls SET status='pending'", "UPDATE tool_calls SET status='done'"),
+            ("UPDATE chat_turn_state SET completed_at=NULL", "UPDATE chat_turn_state SET completed_at=updated_at"),
+        ] {
+            sqlx::query(set).execute(&db).await.unwrap();
+            assert!(admit().await.unwrap_err().to_string().contains("MANAGED_WORKSPACE_ARCHIVED"));
+            sqlx::query(reset).execute(&db).await.unwrap();
+        }
+        sqlx::raw_sql("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES ('err','log','bash','{}','error',3),('deny','log','bash','{}','denied',4),('blocked','log','deliver_changes','{}','blocked',5);
+            CREATE TABLE IF NOT EXISTS background_tasks(session_id TEXT,status TEXT,wake_state TEXT);
+            INSERT INTO background_tasks(session_id,status,wake_state) VALUES ('s','exited','none'),('s','failed','none'),('s','timed_out','none');
+            INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('past','s','user','first',1),('older','s','user','second',2);
+            UPDATE chat_task_segments SET ordinal=3;
+            INSERT INTO chat_task_segments(id,session_id,ordinal,title,status,goal_root_turn_id,created_at,updated_at) VALUES ('past','s',1,'past','completed','past',1,2),('older','s',2,'older','completed','older',1,2);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,task_segment_id,revision,phase,status,started_at,updated_at,completed_at,terminal_reason)
+            VALUES ('past','s','past',1,'finalizing','interrupted',1,2,2,'restart'),('older','s','older',1,'finalizing','cancelled',1,2,2,'superseded_by_new_input');
+            UPDATE chat_turn_state SET status='finalizing',terminal_reason='failed_setup' WHERE root_turn_id='old';").execute(&db).await.unwrap();
+        let owner = crate::ChatRunControl::pending();
+        sqlx::query("INSERT INTO session_liveness_leases(session_id,root_turn_id,owner_kind,owner_id,process_instance,started_at,heartbeat_at,deadline_at,channel_alive,display_kind,display_summary,updated_at) VALUES ('s','next','model',?,?,1,1,9999999999999,1,'model','test',1)").bind(&owner.run_instance_id).bind(crate::agent::objective::current_process_instance()).execute(&db).await.unwrap();
+        let (a,b) = tokio::join!(admit_persisted_chat_turn(&db,&owner,"s",Some("next"),"修改模块 B"),admit());
+        assert_ne!(a.is_ok(),b.is_ok(),"{a:?} {b:?}");
+        let next = a.or(b).unwrap();
+        assert!(!crate::agent::fetch_session_delivery_authorized(&db,"s").await);
+        assert!(resolve_chat_execution_cwd(||panic!(),&db,&next.objective.id,"s",tmp.path().to_str().unwrap(),crate::agent::TurnCapability::Implement).await.unwrap_err().to_string().contains("未回退"));
+        let fresh = allocate_or_attach(&db,request(next.objective.id.clone())).await.unwrap();
+        assert_ne!(next.objective.id,old.objective.id);
+        assert_ne!(fresh.worktree_path,prior.worktree_path);
+        assert_ne!(fresh.worktree_path,repo);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM messages WHERE session_id='s'").fetch_one(&db).await.unwrap(),5);
+        assert_eq!(sqlx::query_scalar::<_,String>("SELECT state FROM execution_workspaces WHERE objective_id=?").bind(&old.objective.id).fetch_one(&db).await.unwrap(),"closed");
+        assert_eq!(crate::agent::model_transport::tests::fixture_dispatch_round(db.clone(),"s","next",false,false).await.unwrap(),"verified-local-answer");
+        sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=updated_at WHERE root_turn_id='next'").execute(&db).await.unwrap();
+        assert!(admit().await.is_err());
     }
 
     #[tokio::test]
