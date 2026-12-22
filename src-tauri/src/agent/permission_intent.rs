@@ -2683,18 +2683,67 @@ mod tests {
 
     #[tokio::test]
     async fn wal_exact_waits_for_writer_and_consumes_once() {
-        let (_dir, store, key) = wal_allow().await;
-        let writer = store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let first = store.consume_exact_allow(&key, 1101);
-        tokio::pin!(first);
-        assert!(tokio::time::timeout(std::time::Duration::from_millis(60), &mut first).await.is_err(),
-            "consumer exited before the competing writer released its lock");
-        writer.commit().await.unwrap();
-        let (a, b) = tokio::join!(first, store.consume_exact_allow(&key, 1102));
-        assert_ne!(a.unwrap(), b.unwrap());
-        assert!(!store.consume_exact_allow(&key, 1103).await.unwrap());
-        assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Consumed);
-        store.pool.close().await;
+        use std::future::{poll_fn, Future};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::task::Poll;
+        use tracing_subscriber::prelude::*;
+
+        // A timeout on a pinned future neither cancels it nor tells us how
+        // much of its bounded BEGIN IMMEDIATE retry budget remains. Stop
+        // polling at the first actual contention, before the next attempt.
+        struct Contention(std::sync::Arc<AtomicBool>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Contention {
+            fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+                let meta = event.metadata();
+                if !meta.target().ends_with("::storage::write_lock") || *meta.level() != tracing::Level::WARN {
+                    return;
+                }
+                event.record(&mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    if field.name() == "message"
+                        && format!("{value:?}").starts_with("SQLite write lock contended (attempt 1/")
+                    {
+                        self.0.store(true, Ordering::Relaxed);
+                    }
+                });
+            }
+        }
+        async fn wait_for_contention<F: Future>(mut consumer: std::pin::Pin<&mut F>)
+        where
+            F::Output: std::fmt::Debug,
+        {
+            let seen = std::sync::Arc::new(AtomicBool::new(false));
+            let subscriber = tracing_subscriber::registry().with(Contention(seen.clone()));
+            let dispatch = tracing::Dispatch::new(subscriber);
+            poll_fn(|cx| {
+                let result = tracing::dispatcher::with_default(&dispatch, || consumer.as_mut().poll(cx));
+                if let Poll::Ready(result) = result {
+                    panic!("consumer finished while writer held the lock: {result:?}");
+                }
+                if seen.load(Ordering::Relaxed) { Poll::Ready(()) } else { Poll::Pending }
+            }).await;
+        }
+
+        // Watchdog only: elapsed time never establishes lock contention.
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let (_dir, store, key) = wal_allow().await;
+            let writer = store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let first = store.consume_exact_allow(&key, 1101);
+            let second = store.consume_exact_allow(&key, 1102);
+            tokio::pin!(first, second);
+            tokio::join!(
+                wait_for_contention(first.as_mut()),
+                wait_for_contention(second.as_mut()),
+            );
+            assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Allowed);
+            writer.commit().await.unwrap();
+            let (a, b) = tokio::join!(first, second);
+            assert_ne!(a.unwrap(), b.unwrap());
+            assert!(!store.consume_exact_allow(&key, 1103).await.unwrap());
+            assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Consumed);
+            store.pool.close().await;
+        })
+        .await
+        .expect("WAL contention or exact consumption did not complete");
     }
 
     #[tokio::test]
