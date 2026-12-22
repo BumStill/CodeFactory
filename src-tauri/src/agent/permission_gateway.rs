@@ -1139,11 +1139,21 @@ impl DesktopPermissionGateway {
                         .await
                     {
                         Ok(true) => PermissionOutcome::Allow,
-                        Ok(false) | Err(_) => PermissionOutcome::Deny(PermissionDenial {
-                            content: "The recorded permission no longer owns this exact Objective revision. No action was executed.".into(),
-                            reason: PermissionDenialReason::ChannelClosed,
-                            duration_ms,
-                        }),
+                        denied => {
+                            if let Err(error) = denied {
+                                let sqlite_code = error.downcast_ref::<sqlx::Error>()
+                                    .and_then(|e| e.as_database_error())
+                                    .and_then(|e| e.code());
+                                tracing::warn!(?sqlite_code, "permission_consume_storage_error");
+                            } else {
+                                tracing::info!("permission_consume_no_exact_match");
+                            }
+                            PermissionOutcome::Deny(PermissionDenial {
+                                content: "The recorded permission no longer owns this exact Objective revision. No action was executed.".into(),
+                                reason: PermissionDenialReason::ChannelClosed,
+                                duration_ms,
+                            })
+                        }
                     }
                 } else {
                     PermissionOutcome::Allow
