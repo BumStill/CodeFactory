@@ -1222,6 +1222,33 @@ mod delivery_wait_tests {
     }
 
     #[tokio::test]
+    async fn repeated_success_preserves_unattributed_waits() {
+        for (root, what, covered) in [
+            (Some("turn"), "交付 PR / CI", false),
+            (None, "交付 PR / CI", true),
+            (Some("previous"), "等你确认目录", true),
+            (Some("turn"), "等待部署", true),
+        ] {
+            let (db, mut result) = fixture().await;
+            if covered {
+                sqlx::raw_sql("CREATE TABLE background_tasks(session_id,status); INSERT INTO background_tasks VALUES ('s','running')")
+                    .execute(&db).await.unwrap();
+            }
+            sqlx::query("INSERT INTO thin_wait_notes(session_id,root_turn_id,waiting_for,hinted) VALUES ('s',?,?,1)")
+                .bind(root).bind(what).execute(&db).await.unwrap();
+            let original = result.content.clone();
+            for _ in 0..2 {
+                apply_delivery_wait(&db, "s", Some("turn"), &mut result).await.unwrap();
+                assert_eq!(result.content, original);
+                let row: Option<(Option<String>, String, i64)> = sqlx::query_as(
+                    "SELECT root_turn_id,waiting_for,hinted FROM thin_wait_notes WHERE session_id='s'")
+                    .fetch_optional(&db).await.unwrap();
+                assert_eq!(row, Some((root.map(str::to_owned), what.to_owned(), 1)));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn pr_only_preserves_result() {
         let (db, mut result) = fixture().await;
         let original = result.content.clone();
@@ -1346,6 +1373,7 @@ async fn current_pr_only_success(
 async fn apply_delivery_wait(
     db: &sqlx::SqlitePool, session: &str, root: Option<&str>, result: &mut ToolInvocationResult,
 ) -> Result<(), ToolError> {
+    // Wake coverage suppresses a hint; it does not establish ownership of a note.
     if let Some(hint) = super::thin::external_wait_hint(db, session).await {
         if current_pr_only_success(db, session, result).await.unwrap_or(false) {
             return Ok(());
@@ -1357,8 +1385,6 @@ async fn apply_delivery_wait(
             .bind(root).bind(session).bind(root)
             .fetch_optional(db).await.map_err(|error| ToolError { message: error.to_string() })?;
         if hinted.is_some() { result.content.push_str(&format!("\n{hint}")); }
-    } else {
-        let _ = sqlx::query("DELETE FROM thin_wait_notes WHERE session_id=?").bind(session).execute(db).await;
     }
     Ok(())
 }
