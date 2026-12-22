@@ -520,12 +520,19 @@ function dispatchReply(messages: SessionRuntime["messages"]): string | null {
 
 export async function dispatchStatus(input: { sessionId: string }): Promise<DispatchStatusResult> {
   const session = requireSession(input.sessionId);
+  // Like queue-mode send, check ownership even with a cold runtime after restart.
+  const running = await withDeadline(
+    invoke<boolean>("is_chat_running", { sessionId: session.id }),
+    DISPATCH_DELIVERY_TIMEOUT_MS,
+    `session ${session.id}'s run ownership could not be checked`,
+  );
+  if (typeof running !== "boolean") throw new Error("Invalid run ownership response");
   const runtime = runtimeOf(session.id);
   const messages = runtime?.messages ?? [];
   const reference = deliveryReferenceFromMessages(messages);
   const state = sessionTurnState({
-    streaming: runtime?.streaming ?? false,
-    sessionIsRunning: session.is_running === true,
+    streaming: false, // A cached stream cannot override an explicit ownership result.
+    sessionIsRunning: running,
     messages,
     waitingPermission: runtime?.pendingPermission != null,
     contextTokens: runtime?.contextUsage?.used ?? null,
