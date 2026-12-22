@@ -1622,14 +1622,15 @@ impl PermissionIntentStore {
         key: &PermissionPromptKey,
         now: i64,
     ) -> anyhow::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        // Only lock acquisition may retry. Never replay an uncertain commit.
+        let mut tx = crate::storage::write_lock::begin_write(&self.pool).await?;
         let scope = PermissionScope {
             objective_id: key.objective_id.clone(),
             objective_revision: key.objective_revision,
             binding_id: key.binding_id.clone(),
             resource_generation: key.resource_generation,
         };
-        if validate_scope(&mut tx, &scope).await.is_err() {
+        if !scope_is_authoritative(&mut tx, &scope).await? {
             supersede_exact(&mut tx, key, now).await?;
             tx.commit().await?;
             return Ok(false);
@@ -2329,6 +2330,10 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
+        initialize_database(pool).await
+    }
+
+    async fn initialize_database(pool: SqlitePool) -> SqlitePool {
         sqlx::query("PRAGMA foreign_keys=ON")
             .execute(&pool)
             .await
@@ -2648,6 +2653,118 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(registry.len().await, 2);
+    }
+
+    async fn wal_allow() -> (tempfile::TempDir, PermissionIntentStore, PermissionPromptKey) {
+        use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode};
+        let dir = tempfile::tempdir().unwrap();
+        let pool = SqlitePoolOptions::new()
+            .min_connections(3)
+            .max_connections(3)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(dir.path().join("intent.db"))
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal)
+                    .busy_timeout(std::time::Duration::from_millis(30)),
+            )
+            .await
+            .unwrap();
+        let store = PermissionIntentStore::new(initialize_database(pool).await);
+        let key = store
+            .create_pending(&request(OBJECTIVE_ID, BINDING_ID, "wal"), 1000)
+            .await
+            .unwrap()
+            .prompt_key();
+        assert!(!store.consume_exact_allow(&key, 1001).await.unwrap());
+        store.record_user_response(&key, PermissionPromptResponse::Allow, 1100).await.unwrap();
+        (dir, store, key)
+    }
+
+    #[tokio::test]
+    async fn wal_exact_waits_for_writer_and_consumes_once() {
+        let (_dir, store, key) = wal_allow().await;
+        let writer = store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let first = store.consume_exact_allow(&key, 1101);
+        tokio::pin!(first);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(60), &mut first).await.is_err(),
+            "consumer exited before the competing writer released its lock");
+        writer.commit().await.unwrap();
+        let (a, b) = tokio::join!(first, store.consume_exact_allow(&key, 1102));
+        assert_ne!(a.unwrap(), b.unwrap());
+        assert!(!store.consume_exact_allow(&key, 1103).await.unwrap());
+        assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Consumed);
+        store.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn wal_exact_scope_sql_failure_is_not_stale() {
+        let (_dir, store, key) = wal_allow().await;
+        sqlx::query("ALTER TABLE objective_bindings RENAME TO unavailable_bindings")
+            .execute(&store.pool).await.unwrap();
+        assert!(store.consume_exact_allow(&key, 1101).await.is_err());
+        assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Allowed);
+        store.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn wal_exact_rejects_changed_authority_and_action() {
+        let (_dir, store, key) = wal_allow().await;
+        let mut changed = key.clone();
+        changed.action_signature = permission_action_signature(
+            "browser_session",
+            &serde_json::json!({"action":"click","selector":"#other"}),
+            None,
+        );
+        assert!(!store.consume_exact_allow(&changed, 1101).await.unwrap());
+        let mut old = key.clone();
+        old.prompt_generation -= 1;
+        assert!(!store.consume_exact_allow(&old, 1101).await.unwrap());
+        assert!(store.consume_exact_allow(&key, 1102).await.unwrap());
+        store.pool.close().await;
+
+        for change in [
+            "UPDATE objectives SET revision=revision+1",
+            "UPDATE objectives SET status='cancelled'",
+            "UPDATE objective_bindings SET resource_generation=resource_generation+1",
+            "UPDATE objective_bindings SET objective_id=(SELECT id FROM objectives WHERE id<>objective_bindings.objective_id LIMIT 1)",
+        ] {
+            let (_dir, store, key) = wal_allow().await;
+            sqlx::query(change).execute(&store.pool).await.unwrap();
+            assert!(!store.consume_exact_allow(&key, 1102).await.unwrap(), "{change}");
+            store.pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn wal_exact_lock_exhaustion_and_dropped_waiter_fail_closed() {
+        let (_dir, store, key) = wal_allow().await;
+        let writer = store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_millis(10),
+            store.consume_exact_allow(&key, 1101),
+        ).await.is_err());
+        let error = store.consume_exact_allow(&key, 1102).await.unwrap_err();
+        let db = error.downcast_ref::<sqlx::Error>().unwrap().as_database_error().unwrap();
+        assert_eq!(db.code().as_deref(), Some("5"));
+        writer.rollback().await.unwrap();
+        assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Allowed);
+        store.pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn wal_exact_update_and_commit_errors_fail_closed() {
+        for body in ["SELECT RAISE(ABORT, 'update failure')", "INSERT INTO deferred_check VALUES ('absent')"] {
+            let (_dir, store, key) = wal_allow().await;
+            sqlx::raw_sql(&format!(
+                "CREATE TABLE deferred_check (id TEXT REFERENCES objectives(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TRIGGER fail_consume AFTER UPDATE ON permission_intents
+                 WHEN NEW.status='consumed' BEGIN {body}; END;"
+            )).execute(&store.pool).await.unwrap();
+            assert!(store.consume_exact_allow(&key, 1101).await.is_err());
+            assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Allowed);
+            store.pool.close().await;
+        }
     }
 
     #[tokio::test]
