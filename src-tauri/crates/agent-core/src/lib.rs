@@ -6007,18 +6007,8 @@ impl ProgressTracker {
                 self.consecutive_read_only += 1;
                 if self.consecutive_read_only >= self.read_only_limit && !self.read_only_exhausted {
                     self.read_only_exhausted = true;
-                    return Some(if self.mutation_seen {
-                        "The bounded post-change inspection budget is exhausted. Use the evidence \
-already collected to make the smallest corrective edit or run a bounded functional verification \
-now. Continue inspecting only if you can name a specific missing fact that blocks both actions."
-                            .to_owned()
-                    } else {
-                        "The bounded inspection budget is exhausted and no implementation has \
-started. Use the evidence already collected to create the smallest candidate implementation \
-now, then run a real verification. Continue inspecting only if you can name a specific missing \
-fact that blocks implementation."
-                            .to_owned()
-                    });
+                    let phase = if self.mutation_seen { "post-change" } else { "initial" };
+                    return Some(format!("The bounded {phase} inspection budget is exhausted. Stay within the original scope. Stop redundant reads; identify the specific remaining requirement before taking another action."));
                 }
             }
             _ => {
@@ -9337,12 +9327,46 @@ gh pr view --json number,state,title 2>&1 | head -5";
     }
 
     #[test]
+    fn inspection_pressure_preserves_scope_and_evidence() {
+        for (instruction, doc) in [("仅诊断，不写文件", false), ("只更新交接文档", true)] {
+            let mut gate = CompletionGate::new_for_instruction(false, instruction);
+            let mut tracker = ProgressTracker::new(8);
+            if doc {
+                for event in [
+                    command_outcome(1, ToolKind::Mutation, 0, "write_file docs/handoff.md"),
+                    command_outcome(2, ToolKind::Verification, 0, "pnpm test"),
+                ] {
+                    gate.record(&event);
+                    assert!(tracker.record(&event).is_none());
+                }
+            }
+            for i in 1..=8 {
+                let event = command_outcome(i + 2, ToolKind::ReadOnly, 0, "read_file docs/handoff.md");
+                gate.record(&event);
+                assert!(gate.evidence().completed);
+                let prompt = tracker.record(&event);
+                if i < 8 {
+                    assert!(prompt.is_none());
+                } else {
+                    assert!(prompt.unwrap().contains("original scope"));
+                }
+            }
+            if doc {
+                gate.record(&command_outcome(11, ToolKind::Mutation, 0, "edit_file src/lib.rs"));
+                assert!(!gate.evidence().completed);
+                gate.record(&command_outcome(12, ToolKind::Verification, 0, "pnpm test"));
+                assert!(gate.evidence().completed);
+            }
+        }
+    }
+
+    #[test]
     fn progress_tracker_prompts_after_bounded_read_only_exploration() {
         let mut tracker = ProgressTracker::new(3);
         assert!(tracker.record(&outcome(1, ToolKind::ReadOnly, 0)).is_none());
         assert!(tracker.record(&outcome(2, ToolKind::ReadOnly, 0)).is_none());
         let prompt = tracker.record(&outcome(3, ToolKind::ReadOnly, 0)).unwrap();
-        assert!(prompt.contains("candidate implementation"));
+        assert!(prompt.contains("initial inspection"));
         assert!(tracker.read_only_exhausted_before_mutation());
     }
 

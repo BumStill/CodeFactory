@@ -3144,7 +3144,19 @@ pub async fn run_agent_loop(
                 });
                 continue;
             }
-            if let Some(prompt) = progress_prompt {
+            let evidence = completion_gate.evidence();
+            if let Some(mut prompt) = progress_prompt.filter(|_| progress_tracker.read_only_exhausted()) {
+                // The desktop gate can be clear before any requested work has started.
+                let next = if !evidence.completed {
+                    " Resolve only outstanding requirements, including real verification after the latest change where required. Report any blocker honestly."
+                } else if turn_capability == TurnCapability::Deliver && evidence.delivery_artifact.is_none() {
+                    " Continue the authorized delivery if outstanding; local checks alone are not delivery evidence."
+                } else if turn_capability == TurnCapability::ReviewOnly || evidence.last_successful_verification_sequence.is_some() {
+                    " If the evidence covers the entire request, give the final answer now without repeating checks. Otherwise address only the remaining authorized requirement."
+                } else {
+                    " Reads alone do not complete requested work. Take the next bounded authorized action now, or report the supported findings if only analysis was requested."
+                };
+                prompt.push_str(next);
                 messages.push(crate::types::ChatMessage {
                     role: "user".into(),
                     content: crate::types::MessageContent::Text(prompt),
@@ -3154,7 +3166,6 @@ pub async fn run_agent_loop(
                     reasoning_content: None,
                 });
             }
-            let evidence = completion_gate.evidence();
             if crate::policy::completion_ready_applies(finalization)
                 && evidence.completed
                 && evidence.last_successful_verification_sequence != last_completion_nudge_sequence
@@ -6987,6 +6998,67 @@ mod tests {
             .expect("messages")
             .iter()
             .any(|(role, _, _)| role == "user"));
+    }
+
+    #[tokio::test]
+    async fn inspection_respects_original_scope_in_model_request() {
+        for (goal, path, check, failed, again) in [
+            ("交付", Some("src/lib.rs"), true, false, false),
+            ("尚未行动", None, false, false, false),
+            ("只诊断", None, false, false, false),
+            ("只更新文档", Some("docs/handoff.md"), true, false, false),
+            ("实现", Some("src/lib.rs"), true, false, false),
+            ("实现", Some("src/lib.rs"), false, false, false),
+            ("实现", Some("src/lib.rs"), true, true, false),
+            ("实现", Some("src/lib.rs"), true, false, true),
+        ] {
+            let mut calls = vec![];
+            if let Some(path) = path {
+                calls.push(call("write", "write_file", serde_json::json!({"path":path,"content":"one"})));
+            }
+            if check {
+                calls.push(call("check", "bash", serde_json::json!({"command":"cargo test"})));
+            }
+            if again {
+                calls.push(call("edit", "write_file", serde_json::json!({"path":"src/lib.rs","content":"two"})));
+            }
+            for i in 0..8 {
+                calls.push(call(&format!("r{i}"), "read_file", serde_json::json!({"path":format!("note{i}")})));
+            }
+            let mut rounds: Vec<_> = calls.into_iter().enumerate()
+                .map(|(i, c)| response("", vec![c], i as u32)).collect();
+            let n = rounds.len();
+            rounds.push(response("结论", vec![], n as u32));
+            let transport = Arc::new(ScriptedTransport::new(rounds));
+            let mut svc = services(transport.clone(), Arc::new(RecordingPersistence::default()), Arc::new(CollectingEventSink::new()));
+            svc.tools = Arc::new(if failed { CountingTools::failing_first_verification() } else { CountingTools::default() });
+            let mut cfg = config();
+            cfg.max_iterations = 16;
+            cfg.turn_capability = match goal {
+                "只诊断" => TurnCapability::ReviewOnly,
+                "交付" => TurnCapability::Deliver,
+                _ => TurnCapability::Implement,
+            };
+            let mut input = inputs();
+            input.completion_instruction = goal.into();
+            run_agent_loop(input, cfg, svc).await.unwrap();
+            let requests = transport.requests();
+            let advice = requests[n].iter().rev().find_map(|m| match &m.content {
+                MessageContent::Text(t) if m.role == "user" => Some(t),
+                _ => None,
+            }).unwrap();
+            assert!(advice.contains("original scope"), "{goal}: {advice}");
+            assert!(!advice.contains("candidate implementation") && !advice.contains("corrective edit"));
+            let expected = match goal {
+                "交付" => "Continue the authorized delivery",
+                "尚未行动" => "next bounded authorized action",
+                "只诊断" => "final answer",
+                _ if check && !failed && !again => "final answer",
+                _ => "real verification",
+            };
+            assert!(advice.contains(expected), "{goal}: {advice}");
+            assert_eq!(advice.contains("final answer"), expected == "final answer");
+        }
     }
 
     #[tokio::test]
