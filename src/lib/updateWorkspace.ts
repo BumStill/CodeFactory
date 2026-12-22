@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { invoke } from '@tauri-apps/api/core';
 import type { DraftSession } from "../stores/chat";
 
 interface Input {
@@ -30,6 +31,17 @@ interface DeviceWorkspace {
   cancel(generation: string): Promise<void>;
   claim(receiptId: string): Promise<{generation:string; snapshot:Snapshot} | undefined>;
   ack(generation: string, session: string): Promise<void>;
+}
+function nativeWorkspace(): DeviceWorkspace | undefined {
+  if (!macWorkspace() || !('__TAURI_INTERNALS__' in window)) return;
+  let receipt: string | undefined;
+  const call = <T>(op:string,data:unknown) => invoke<T>('update_workspace',{op,data});
+  return {
+    prepare: data=>call<string>('prepare',data),
+    cancel: generation=>call<void>('cancel',{generation}),
+    claim: id=>{receipt=id;return call<{generation:string;snapshot:Snapshot}|undefined>('claim',{receipt});},
+    ack: (generation,session)=>call<void>('ack',{generation,session,receipt}),
+  };
 }
 type Lease = {device: DeviceWorkspace; generation: string};
 let prepared: Lease | undefined;
@@ -122,6 +134,7 @@ export async function discardUpdateWorkspace() {
 export async function saveUpdateWorkspace(version: string, build: string, device?: DeviceWorkspace) {
   if (!editor && !cached) return;
   if (!macWorkspace()) device = undefined;
+  else device ??= nativeWorkspace();
   if (!device && macWorkspace() && !ownedLegacy && window.localStorage.getItem(marker)) {
     throw new Error("pending workspace belongs to a previous install");
   }
@@ -161,7 +174,7 @@ export async function saveUpdateWorkspace(version: string, build: string, device
 }
 
 export async function pendingWorkspace(device?: DeviceWorkspace) {
-  return readPending(device, false);
+  return readPending(device ?? nativeWorkspace(), false);
 }
 
 // Only an explicit legacy recovery action may retry. Never call from polling,

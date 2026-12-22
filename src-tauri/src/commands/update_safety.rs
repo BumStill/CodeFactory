@@ -906,6 +906,10 @@ pub(crate) async fn admit_update_install(
         == 1;
 
     if inserted {
+        #[cfg(target_os = "macos")]
+        if !already_applied {
+            super::update_workspace::bind(&mut tx, &receipt_id, target_version, target_build, now / 1000).await?;
+        }
         let row = sqlx::query(
             "SELECT id, objective_id, target_version, target_build, pre_install_version,
                     pre_install_build, recovery_replay_count, status, observed_at
@@ -2085,6 +2089,24 @@ mod tests {
         let id = queue(true).await.unwrap().unwrap();
         assert_eq!(queue(false).await.unwrap(), Some(id));
         assert_eq!(count_nonterminal_objectives(&pool).await.unwrap(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cf038c_workspace_owner_and_receipt() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        let objective = uuid::Uuid::new_v4().to_string();
+        let permit = claimed_update_permit(&pool, &objective, "fixture-owner", TARGET_VERSION, TARGET_BUILD).await;
+        let g = crate::commands::update_workspace::fixture_prepare(&pool, TARGET_VERSION, TARGET_BUILD).await;
+        let mut wrong = permit.clone();
+        wrong.owner = "other".into();
+        assert!(admit_update_install(&pool, Some(&wrong), TARGET_VERSION,TARGET_BUILD,CURRENT_VERSION,CURRENT_BUILD,1000).await.is_err());
+        let admission = admit_update_install(&pool,Some(&permit),TARGET_VERSION,TARGET_BUILD,CURRENT_VERSION,CURRENT_BUILD,1000).await.unwrap();
+        let UpdateInstallAdmission::InstallPermitted(view) = admission else { panic!("not admitted") };
+        assert_eq!(view.objective_id.as_deref(),Some(objective.as_str()));
+        let row:(String,String) = sqlx::query_as("SELECT generation,phase FROM update_workspace WHERE receipt=?").bind(&view.id).fetch_one(&pool).await.unwrap();
+        assert_eq!(row,(g,"bound".into()));
     }
 
     #[tokio::test]
