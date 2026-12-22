@@ -29,6 +29,14 @@ fn invalid() -> sqlx::Error {
 
 // Preparation precedes objective creation. Bind only under the verified supervisor claim.
 // Generation is private to this process until the receipt commits.
+static FIRST_START: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub(super) fn record_first_start(receipt: &str) {
+    if let Ok(mut first) = FIRST_START.lock() {
+        *first = Some(receipt.to_owned());
+    }
+}
+
 static READY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 // Both components are native random UUIDs, never frontend paths.
 pub(super) async fn bind(
@@ -315,6 +323,20 @@ pub async fn update_workspace(
                 .fetch_optional(&mut *tx)
                 .await?;
             Value::Null
+        }
+        "legacy_eligible" => {
+            let (v,b) = current_app_identity(&app)?;
+            let eligible: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM update_install_receipts WHERE id=? AND status='applied'
+                 AND target_version=? AND target_build=? AND created_at BETWEEN ? AND ?
+                 AND objective_id IS NOT NULL AND NOT EXISTS
+                 (SELECT 1 FROM update_workspace WHERE receipt=update_install_receipts.id)"
+            ).bind(receipt).bind(v).bind(b).bind((now-86400)*1000).bind((now+1)*1000)
+                .fetch_one(&mut *tx).await?;
+            let mut first = FIRST_START.lock().map_err(|_| denied())?;
+            let granted = eligible == 1 && first.as_deref() == Some(receipt);
+            if granted { *first = None; }
+            json!(granted)
         }
         "claim" => {
             let (v, b) = current_app_identity(&app)?;

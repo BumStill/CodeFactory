@@ -983,14 +983,22 @@ pub(crate) async fn observe_latest_update_install(
     let id: String = row.try_get("id")?;
     let state = classify_update_receipt(&row, current_version, current_build)?;
     if state == UpdateInstallState::Applied {
-        sqlx::query(
+        let transition = sqlx::query(
             "UPDATE update_install_receipts
-             SET status='applied', observed_at=? WHERE id=?",
+             SET status='applied', observed_at=? WHERE id=? AND status='install_started'",
         )
         .bind(now)
         .bind(&id)
         .execute(pool)
         .await?;
+        #[cfg(target_os = "macos")]
+        if transition.rows_affected() == 1 {
+            super::update_workspace::record_first_start(&id);
+        }
+        if transition.rows_affected() == 0 {
+            sqlx::query("UPDATE update_install_receipts SET status='applied', observed_at=? WHERE id=?")
+                .bind(now).bind(&id).execute(pool).await?;
+        }
     } else {
         sqlx::query(
             "UPDATE update_install_receipts

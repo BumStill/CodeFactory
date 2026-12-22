@@ -27,6 +27,7 @@ const marker = "cf.updater.checkpoint";
 const migrationAttempt = `${marker}.attempt`;
 const macWorkspace = () => /^Mac/.test(navigator.platform);
 interface DeviceWorkspace {
+  legacyEligible?(receipt: string): Promise<boolean>;
   prepare(snapshot: Snapshot): Promise<string>;
   cancel(generation: string): Promise<void>;
   claim(receiptId: string): Promise<{generation:string; snapshot:Snapshot} | undefined>;
@@ -37,6 +38,7 @@ function nativeWorkspace(): DeviceWorkspace | undefined {
   let receipt: string | undefined;
   const call = <T>(op:string,data:unknown) => invoke<T>('update_workspace',{op,data});
   return {
+    legacyEligible: receipt=>call<boolean>('legacy_eligible',{receipt}),
     prepare: data=>call<string>('prepare',data),
     cancel: generation=>call<void>('cancel',{generation}),
     claim: id=>{receipt=id;return call<{generation:string;snapshot:Snapshot}|undefined>('claim',{receipt});},
@@ -132,13 +134,15 @@ export async function discardUpdateWorkspace() {
 }
 
 export async function saveUpdateWorkspace(version: string, build: string, device?: DeviceWorkspace) {
-  if (!editor && !cached) return;
+  if (!editor && !cached && !macWorkspace()) return;
   if (!macWorkspace()) device = undefined;
   else device ??= nativeWorkspace();
   if (!device && macWorkspace() && !ownedLegacy && window.localStorage.getItem(marker)) {
     throw new Error("pending workspace belongs to a previous install");
   }
   const { useChatStore } = await import("../stores/chat");
+  const initial = useChatStore.getState();
+  if (!editor && !cached && !initial.draftSession && !initial._draftMaterialization) return;
   const snapshot = () => {
     const {draftSession: draft,activeSession: active,activeModel:model,_draftMaterialization} = useChatStore.getState();
     const id = draft?.id ?? active?.id;
@@ -150,7 +154,20 @@ export async function saveUpdateWorkspace(version: string, build: string, device
   const before = snapshot();
   const plaintext = JSON.stringify({...JSON.parse(before), saved:Date.now()});
   if (device) {
-    const generation = await device.prepare(JSON.parse(plaintext));
+    const payload: Snapshot = JSON.parse(plaintext);
+    let generation: string;
+    try {
+      generation = await device.prepare(payload);
+    } catch (error) {
+      // Preserve navigation on supported devices. Never treat unsent work as empty.
+      const {draft,input} = payload;
+      if (draft?.text || draft?.firstMessageId || draft?.cwd ||
+          (draft?.permissionMode && draft.permissionMode !== 'standard') ||
+          input?.text || input?.attachments.length || !input || snapshot() !== before) throw error;
+      if (prepared) await discardUpdateWorkspace();
+      if (snapshot() !== before) throw error;
+      return;
+    }
     if (!generation) throw new Error("missing workspace generation");
     try {
       if (snapshot() !== before) throw new Error("workspace changed before restart");
@@ -212,7 +229,7 @@ async function readPending(device: DeviceWorkspace | undefined, retry: boolean) 
       if (previous !== lastInstall.id || restored) return;
       legacyRead = decode();
     } else if (!legacyRead) {
-      if (previous) return;
+      if (previous || (device?.legacyEligible && !(await device.legacyEligible(lastInstall.id)))) return;
       // Reserve before WebKit can prompt. A denied read must not loop on restart.
       local.setItem(migrationAttempt, lastInstall.id);
       if (local.getItem(migrationAttempt) !== lastInstall.id) return;
@@ -231,16 +248,19 @@ export function stageWorkspace(checkpoint: Snapshot) { restored=checkpoint; }
 export function finishWorkspaceRestore(id: string) {
   if (!restored || id !== restored.id) return;
   const lease = claims.get(restored);
-  const {scrollTop} = restored;
-  restored=undefined;
-  if (scrollTop != null) requestAnimationFrame(()=>{
-    const area=scrollArea();
-    if (area && editor?.id === id) area.scrollTop=scrollTop;
-  });
-  window.dispatchEvent(new Event("beike:update-restored"));
-  if (lease) {
-    void lease.device.ack(lease.generation,id).catch(()=>{});
-  } else {
-    void removeCheckpoint().catch(()=>{});
-  }
+  const checkpoint = restored;
+  const confirm = () => {
+    if (restored !== checkpoint || editor?.id !== id) return;
+    if (checkpoint.scrollTop != null) {
+      const area=scrollArea();
+      if (!area) return;
+      area.scrollTop=checkpoint.scrollTop;
+    }
+    restored=undefined;
+    window.dispatchEvent(new Event("beike:update-restored"));
+    if (lease) void lease.device.ack(lease.generation,id).catch(()=>{});
+    else void removeCheckpoint().catch(()=>{});
+  };
+  if (checkpoint.scrollTop != null) requestAnimationFrame(confirm);
+  else confirm();
 }
