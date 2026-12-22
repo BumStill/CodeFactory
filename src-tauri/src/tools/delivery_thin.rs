@@ -100,8 +100,15 @@ fn usable_title(title: &str, branch: &str) -> bool {
 
 /// The branch's own commits, newest first — the fallback description of the work.
 fn recent_subjects(commands: &mut impl Commands) -> Vec<String> {
+    // Both title fallback and feature intent require branch-owned history.
+    // Skip merge messages, not their non-main ancestors. Never borrow HEAD's
+    // unrestricted history when the two tips have no known common base.
+    let upstream = default_branch(commands);
+    if !matches!(commands.git(&["merge-base", &upstream, "HEAD"]), Ok(base) if !base.trim().is_empty()) {
+        return Vec::new();
+    }
     commands
-        .git(&["log", "--format=%s", "-n", "20"])
+        .git(&["log", "--format=%s", "--no-merges", &format!("{upstream}..HEAD"), "--"])
         .map(|log| {
             log.lines()
                 .map(str::trim)
@@ -118,14 +125,18 @@ fn recent_subjects(commands: &mut impl Commands) -> Vec<String> {
 /// change (#854, #858, #828), so the type now comes from the whole change.
 /// The revision the branch forked from: a branch-scoped range, never `main`'s own
 /// history — a `feat:` commit on main must not turn this branch's repair into one.
-fn base_revision(commands: &mut impl Commands) -> String {
-    let default_branch = commands
+fn default_branch(commands: &mut impl Commands) -> String {
+    commands
         .git(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .and_then(|s| s.rsplit('/').next().map(|b| format!("origin/{b}")))
-        .unwrap_or_else(|| "origin/main".to_string());
+        .unwrap_or_else(|| "origin/main".to_string())
+}
+
+fn base_revision(commands: &mut impl Commands) -> String {
+    let default_branch = default_branch(commands);
     commands
         .git(&["merge-base", &default_branch, "HEAD"])
         .ok()
@@ -850,6 +861,38 @@ mod tests {
         let mut forge = Forge { pushed:true, pr:true, armed:true, ..Default::default() };
         let _ = deliver(&mut forge).unwrap();
         assert!(forge.dispatched, "re-arming an armed PR must dispatch the queue");
+    }
+
+    #[test]
+    fn m171_only_branch_subjects_including_older_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| delivery::git(dir.path(), args).unwrap();
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "fixture"]);
+        git(&["config", "user.email", "fixture@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let commit = |msg: &str| git(&["commit", "-q", "--allow-empty", "-m", msg]);
+        commit("feat: unrelated upstream");
+        let mut local = Local(dir.path());
+        assert!(recent_subjects(&mut local).is_empty(), "no upstream");
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(recent_subjects(&mut local).is_empty(), "no branch title to borrow");
+        git(&["checkout", "-qb", "topic"]);
+        std::fs::write(dir.path().join("runtime.rs"), "fn repair() {}\n").unwrap();
+        git(&["add", "runtime.rs"]);
+        commit("fix: repair runtime");
+        git(&["checkout", "-q", "--detach", "origin/main"]);
+        commit("feat: upstream only");
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-q", "topic"]);
+        git(&["merge", "-q", "-m", "feat: sync only", "origin/main"]);
+        assert_eq!(recent_subjects(&mut local), ["fix: repair runtime"]);
+        assert_eq!(resolve_title(&mut local, &json!({}), "topic").unwrap(), "fix: repair runtime");
+        let args = json!({"title":"test: cover runtime"});
+        assert_eq!(resolve_title(&mut local, &args, "topic").unwrap(), "fix: cover runtime");
+        commit("feat(runtime): add capability");
+        for _ in 0..21 { commit("test: cover runtime"); }
+        assert_eq!(resolve_title(&mut local, &args, "topic").unwrap(), "feat: cover runtime");
     }
 
     #[test]
