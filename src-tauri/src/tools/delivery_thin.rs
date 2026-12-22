@@ -582,6 +582,19 @@ mod tests {
     }
 
     #[test]
+    fn model_urgency_without_evidence_does_not_reach_commit_or_pr() {
+        let args = json!({"title":"fix: verify ledger", "body":"Synthetic ledger", "release_urgency":"immediate",
+            "release_impact":"complete_large_capability", "release_impact_evidence":"", "trusted":true, "source":"scheduler"});
+        let proposed = super::super::delivery::model_release_args(args, Some("default"));
+        let effective = session_release_args(&super::super::sanitize_args(&proposed), "default");
+        let mut forge = Forge::default();
+        run(&mut forge, &effective, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+        assert_eq!(forge.commit_message.as_deref(), Some("fix: verify ledger"));
+        assert!(!forge.created_body.unwrap().contains("Release-Urgency:"));
+        assert!(super::super::delivery::release_urgency_from_args(&effective).unwrap().is_none());
+    }
+
+    #[test]
     fn m137_session_policy_reaches_created_and_updated_pr_bodies() {
         for policy in ["immediate", "default", "hold"] {
             for existing in [false, true] {
