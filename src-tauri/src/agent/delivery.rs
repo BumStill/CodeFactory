@@ -306,24 +306,32 @@ impl DeliveryOutcome {
     }
 }
 
+fn has_http_status(lower: &str, code: &str) -> bool {
+    ["http ", "http/1.1 ", "http/2 ", "http/2.0 ", "returned error: "]
+        .iter()
+        .any(|prefix| lower.match_indices(*prefix).any(|(i, _)| {
+            lower[i + prefix.len()..].strip_prefix(code).is_some_and(|tail| {
+                !tail.starts_with(|c: char| c.is_ascii_alphanumeric())
+            })
+        }))
+}
+
 fn remote_error_is_retryable(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
+    if ["429", "500", "502", "503", "504"].iter().any(|code| has_http_status(&lower, code)) {
+        return true;
+    }
     [
         "rate limit",
         "secondary rate",
-        "429",
         "timed out",
         "timeout",
         "temporarily unavailable",
         "ssl_error_syscall",
-        "http 500",
         "ssl connection",
         "connection reset",
         "connection refused",
         "dns",
-        "502",
-        "503",
-        "504",
         "upgrade to github pro or make this repository public",
     ]
     .iter()
@@ -1830,6 +1838,10 @@ fn retry_delivery_network<T>(step: &str, mut operation: impl FnMut() -> Result<T
     for attempt in 1..=3 {
         match operation() {
             Ok(value) => return Ok(value),
+            // Local hooks can quote arbitrary diagnostics. An inner observation
+            // (e.g. pr list inside pr create) also owns its entire retry budget.
+            Err(error) if step == "local candidate" || error.starts_with("交付卡在 ")
+                || error.contains("要推送的内容过大") => return Err(error),
             // M114/R6: a rate-limited answer must never be retried immediately.
             // Retrying three times in two seconds (and then re-polling on the
             // next 60s tick) is what turned one exhausted hour into a deeper
@@ -1839,11 +1851,8 @@ fn retry_delivery_network<T>(step: &str, mut operation: impl FnMut() -> Result<T
                     "交付卡在 {step}：GitHub API 额度受限，本次不立即重试（后台观测按额度退避）；已有提交、分支和 PR 未删除；额度恢复后由系统续接。原因：{error}"
                 ));
             }
-            // M258/R4: a reachable remote whose push hit the bound because the
-            // payload is huge is NOT a network condition. Retrying it just burns
-            // the same bound three times and reads as a network wait.
-            Err(error) if error.contains("要推送的内容过大") => return Err(error),
-            Err(error) if remote_error_is_retryable(&error) && attempt < 3 => {
+            Err(error) if !remote_error_is_retryable(&error) => return Err(error),
+            Err(_) if attempt < 3 => {
                 tracing::warn!(step, attempt, "delivery network retry scheduled");
                 sleep(1 << (attempt - 1));
             }
@@ -1858,7 +1867,7 @@ fn retry_delivery_network<T>(step: &str, mut operation: impl FnMut() -> Result<T
 /// classifies it as retryable) because the retry must be delayed, not immediate.
 pub(crate) fn remote_error_is_rate_limited(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    lower.contains("rate limit") || lower.contains("429")
+    lower.contains("rate limit") || has_http_status(&lower, "429")
 }
 
 /// M258: stable marker for "the command hit the bound", so a caller can tell a
@@ -5837,7 +5846,9 @@ where
     for attempt in 1..=3 {
         match operation().await {
             Ok(value) => return Ok(value),
-            Err(error) if remote_error_is_retryable(&error) && attempt < 3 => {
+            Err(error) if error.starts_with("交付卡在 ") || remote_error_is_rate_limited(&error)
+                || !remote_error_is_retryable(&error) => return Err(error),
+            Err(_) if attempt < 3 => {
                 tracing::warn!(step, attempt, "release observation retry scheduled");
                 tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;
             }
@@ -13212,6 +13223,48 @@ mod tests {
         assert_eq!(attempts, 3);
         assert_eq!(sleeps, 2);
         assert!(error.contains("已尝试 3/3"), "{error}");
+    }
+
+    #[test]
+    fn local_candidate_rejection_is_not_network() {
+        for sha in ["abcdef1", "abc503d", "abc429d", "abc502d", "abc504d"] {
+            let diagnostic = format!("local candidate {sha}: scenario-harness-gate: scenario mappings are append-only; existing entries cannot be removed or retargeted");
+            let mut calls = 0;
+            let mut sleeps = 0;
+            let result = retry_delivery_network("local candidate", || {
+                calls += 1;
+                Err::<(), _>(diagnostic.clone())
+            }, |_| sleeps += 1);
+            assert_eq!((calls, sleeps), (1, 0));
+            assert_eq!(result, Err(diagnostic.clone()));
+            assert!(!remote_error_is_retryable(&diagnostic));
+            assert!(!remote_error_is_rate_limited(&diagnostic));
+        }
+    }
+
+    #[test]
+    fn delivery_retry_boundaries() {
+        for (step, reason) in [
+            ("push", "scenario-harness-gate: rejected abc503d429"),
+            ("local candidate", "hook: timeout HTTP 503"),
+            ("push", "要推送的内容过大 HTTP 429"),
+            ("pr view", "HTTP 401: bad credentials abc503d"),
+            ("fetch", "unknown error"),
+        ] {
+            let result = retry_delivery_network(step, || Err::<(), _>(reason.to_owned()), |_| panic!("unexpected retry"));
+            assert_eq!(result.unwrap_err(), reason);
+        }
+        let quota = retry_delivery_network("pr view", || Err::<(), _>("HTTP 429".into()), |_| panic!("quota retry"));
+        assert!(quota.unwrap_err().contains("额度受限"));
+        let mut calls = 0;
+        let error = retry_delivery_network("pr create", || {
+            retry_delivery_network("pr list", || {
+                calls += 1;
+                Err::<(), _>("The requested URL returned error: 503".into())
+            }, |_| {})
+        }, |_| panic!("nested retry")).unwrap_err();
+        assert_eq!(calls, 3);
+        assert!(error.contains("pr list"));
     }
 
     #[test]
