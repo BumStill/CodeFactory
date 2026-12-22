@@ -1084,6 +1084,14 @@ impl ActiveRouteState {
         })
     }
 
+    pub(super) fn subscription_cooldown(&self) -> Option<Duration> {
+        let inner = self.inner.lock().expect("active route mutex poisoned");
+        let route = &inner.candidates[inner.current_index];
+        if inner.candidates.len() != 1 || route.api_style != ApiStyle::Chatgpt
+            || inner.failed_indices.contains(&inner.current_index) { return None; }
+        self.health.cooldown_remaining(&route.endpoint_name)
+    }
+
     pub fn record_current_failure(&self, reason: &str) {
         // A recoverable saturation is not an exhausted candidate. The durable
         // provider episode already owns the retry time; keep preflight eligible.

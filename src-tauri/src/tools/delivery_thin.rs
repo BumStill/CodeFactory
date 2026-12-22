@@ -100,8 +100,15 @@ fn usable_title(title: &str, branch: &str) -> bool {
 
 /// The branch's own commits, newest first — the fallback description of the work.
 fn recent_subjects(commands: &mut impl Commands) -> Vec<String> {
+    // Both title fallback and feature intent require branch-owned history.
+    // Skip merge messages, not their non-main ancestors. Never borrow HEAD's
+    // unrestricted history when the two tips have no known common base.
+    let upstream = default_branch(commands);
+    if !matches!(commands.git(&["merge-base", &upstream, "HEAD"]), Ok(base) if !base.trim().is_empty()) {
+        return Vec::new();
+    }
     commands
-        .git(&["log", "--format=%s", "-n", "20"])
+        .git(&["log", "--format=%s", "--no-merges", &format!("{upstream}..HEAD"), "--"])
         .map(|log| {
             log.lines()
                 .map(str::trim)
@@ -118,14 +125,18 @@ fn recent_subjects(commands: &mut impl Commands) -> Vec<String> {
 /// change (#854, #858, #828), so the type now comes from the whole change.
 /// The revision the branch forked from: a branch-scoped range, never `main`'s own
 /// history — a `feat:` commit on main must not turn this branch's repair into one.
-fn base_revision(commands: &mut impl Commands) -> String {
-    let default_branch = commands
+fn default_branch(commands: &mut impl Commands) -> String {
+    commands
         .git(&["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .and_then(|s| s.rsplit('/').next().map(|b| format!("origin/{b}")))
-        .unwrap_or_else(|| "origin/main".to_string());
+        .unwrap_or_else(|| "origin/main".to_string())
+}
+
+fn base_revision(commands: &mut impl Commands) -> String {
+    let default_branch = default_branch(commands);
     commands
         .git(&["merge-base", &default_branch, "HEAD"])
         .ok()
@@ -185,11 +196,11 @@ fn declares_feature(commands: &mut impl Commands, subjects: &[String]) -> bool {
     }
     let base = base_revision(commands);
     commands
-        .git(&["diff", &base])
+        .git(&["diff", "--unified=0", &base, "--", "docs/specs/"])
         .unwrap_or_default()
         .lines()
-        .map(|line| line.trim_start_matches(['+', '-']).trim())
-        .any(|line| line.starts_with("feat:") || line.starts_with("feat("))
+        .filter_map(|line| line.strip_prefix('+'))
+        .any(|line| split_subject(line).is_some_and(|(kind, _, _)| kind == "feat"))
 }
 
 fn derived_kind(commands: &mut impl Commands, subjects: &[String], fallback: &str) -> String {
@@ -231,11 +242,9 @@ fn open_pr_title(commands: &mut impl Commands, branch: &str) -> Option<String> {
 /// human already fixed on the open PR. The description comes from that source,
 /// the type from what the whole delivery actually changes. Nothing usable means no
 /// delivery at all.
-fn resolve_title(commands: &mut impl Commands, args: &Value, branch: &str) -> Result<String, String> {
+fn resolve_title(commands: &mut impl Commands, commit_title: Option<&str>, branch: &str) -> Result<String, String> {
     let subjects = recent_subjects(commands);
-    let chosen = args
-        .get("title")
-        .and_then(Value::as_str)
+    let chosen = commit_title
         .map(str::trim)
         .filter(|title| usable_title(title, branch))
         .map(str::to_owned)
@@ -253,7 +262,12 @@ fn resolve_title(commands: &mut impl Commands, args: &Value, branch: &str) -> Re
     Ok(retype(&chosen, &kind))
 }
 
+#[cfg(test)]
 fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, excludes: &[String], log: &mut Log) -> Result<Value, String> {
+    run_guarded(commands, args, args["title"].as_str(), ceiling, excludes, log)
+}
+
+fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<&str>, ceiling: DeliveryCeiling, excludes: &[String], log: &mut Log) -> Result<Value, String> {
     if ceiling == DeliveryCeiling::Off { return Ok(json!({"state":"noop"})); }
     let branch = commands.git(&["branch", "--show-current"])?;
     if branch.is_empty() { return Err("detached HEAD cannot be delivered".into()); }
@@ -263,7 +277,7 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
     log.branch = branch.clone();
     // M132: resolve the title first — a delivery that cannot describe itself must
     // not write `fix: <branch>` into the commit history or onto the PR.
-    let title = resolve_title(commands, args, &branch)?;
+    let title = resolve_title(commands, commit_title, &branch)?;
     // M147b: the urgency has to exist before the commit is written. The PR body
     // is rewritable (nobody can stop a later `gh pr edit --body`), the commit
     // message is not — so the trailer is persisted here as the durable copy the
@@ -311,6 +325,7 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
         log.step("pr", "already merged");
         return Ok(json!({"state":"delivered", "pr_url":pr["url"], "pr_number":pr["number"], "branch":branch, "commit_sha":sha}));
     }
+    let mut recovered = None;
     let pr = if let Some(pr) = existing {
         let number = pr["number"].as_u64().ok_or("PR number missing")?.to_string();
         // F6: preserve remote title/body when reusing an existing PR unless explicitly provided.
@@ -340,24 +355,56 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
         log.step("pr", "reused");
         pr.clone()
     } else {
-        log.gh(commands, &["pr", "create", "--head", &branch, "--title", &title, "--body", &body])?;
-        let raw = log.gh(commands, &["pr", "view", &branch, "--json", "number,url"])?;
-        log.step("pr", "created");
-        serde_json::from_str(&raw).map_err(|e| e.to_string())?
+        match log.gh(commands, &["pr", "create", "--head", &branch, "--title", &title, "--body", &body]) {
+            Ok(_) => {
+                let raw = log.gh(commands, &["pr", "view", &branch, "--json", "number,url"])?;
+                log.step("pr", "created");
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?
+            }
+            Err(error) => {
+                let message = error.trim_end().to_ascii_lowercase();
+                if delivery::remote_error_is_rate_limited(&error)
+                    || !(message.ends_with(": eof") || message.ends_with("graphql eof")
+                        || message.ends_with("unexpected eof") || message == "eof")
+                {
+                    return Err(error);
+                }
+                let (pr, target) = read_lost_create(commands, log, &branch, &sha).ok_or_else(|| error.clone())?;
+                // Use the normal CI observation as the last identity check before any label write.
+                let number = pr["number"].to_string();
+                let facts = log.gh(commands, &["pr", "view", &number, "--repo", &target, "--json", RECOVERY_FIELDS])
+                    .ok().and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .filter(|facts| facts["state"] == "OPEN" && same_recovered_identity(&pr, facts))
+                    .ok_or(error)?;
+                recovered = Some(target);
+                log.step("pr", "recovered after create EOF");
+                facts
+            }
+        }
     };
     let number = pr["number"].as_u64().ok_or("PR number missing")?;
     log.pr_number = Some(number);
     let number_arg = number.to_string();
     let clear_stale_blocked = args.get("clear_stale_blocked").and_then(Value::as_bool) == Some(true);
-    if clear_stale_blocked {
-        log.gh(commands, &["pr", "edit", &number_arg, "--remove-label", "merge-queue: blocked"])?;
+    let mut scoped = |log: &mut Log, args: &[&str]| {
+        let mut args = args.to_vec();
+        if let Some(target) = recovered.as_deref() { args.extend(["--repo", target]); }
+        log.gh(commands, &args)
+    };
+    // A stale-label decision from before create cannot authorize removal on a newly found PR.
+    if clear_stale_blocked && recovered.is_none() {
+        scoped(log, &["pr", "edit", &number_arg, "--remove-label", "merge-queue: blocked"])?;
         log.step("queue", "stale blocked cleared");
     }
     if ceiling.rank() >= DeliveryCeiling::ThroughMerge.rank() {
-        let raw = log.gh(commands, &["pr", "view", &number_arg, "--json", "labels"])?;
-        let labels: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let labels: Value = if recovered.is_some() {
+            pr.clone()
+        } else {
+            let raw = scoped(log, &["pr", "view", &number_arg, "--json", "labels"])?;
+            serde_json::from_str(&raw).map_err(|e| e.to_string())?
+        };
         if !labels["labels"].as_array().is_some_and(|labels| labels.iter().any(|l| l["name"] == "merge-queue: armed")) {
-            log.gh(commands, &["pr", "edit", &number_arg, "--add-label", "merge-queue: armed"])?;
+            scoped(log, &["pr", "edit", &number_arg, "--add-label", "merge-queue: armed"])?;
             log.step("queue", "armed");
         } else { log.step("queue", "already armed"); }
         // M126: GitHub only emits the `labeled` webhook when a label is NEW, so
@@ -367,22 +414,28 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
         // "armed" means "the queue runs now". Best effort: a token without
         // actions:write keeps the scheduled sweep in charge, and the arm itself
         // already succeeded, so a refused dispatch must not fail delivery.
-        match log.gh(commands, &["workflow", "run", "merge-queue.yml"]) {
+        match scoped(log, &["workflow", "run", "merge-queue.yml"]) {
             Ok(_) => log.step("queue", "dispatched"),
             Err(_) => log.step("queue", "dispatch unavailable"),
         }
     }
-    let ci = log.gh(commands, &["pr", "view", &number_arg, "--json", "state,statusCheckRollup"])?;
-    let ci: Value = serde_json::from_str(&ci).map_err(|e| e.to_string())?;
+    let ci: Value = if recovered.is_some() {
+        pr.clone()
+    } else {
+        let raw = scoped(log, &["pr", "view", &number_arg, "--json", "state,statusCheckRollup"])?;
+        serde_json::from_str(&raw).map_err(|e| e.to_string())?
+    };
     log.step("ci", "observed once");
     let ceiling_note = args.get("ceiling").and_then(Value::as_str)
         .and_then(DeliveryCeiling::from_label)
         .filter(|requested| requested.rank() < ceiling.rank())
         .map(|_| format!("按本会话授权继续交付至 {}，不在较低的请求 ceiling 停止。", ceiling.label()));
-    Ok(json!({"state":"waiting", "pr_url":pr["url"], "pr_number":number,
+    let mut outcome = json!({"state":"waiting", "pr_url":pr["url"], "pr_number":number,
         "effective_ceiling":ceiling.label(), "ceiling_note":ceiling_note,
         "branch":branch,"commit_sha":sha,"ci":ci,
-        "next_action":format!("PR #{number} 已提交；交付结果仍未确定。请在当前回合查验，GitHub 查询间隔不少于 180 秒；若到达等待上限，报告最后确认的状态，不承诺自动开启新回合。")}))
+        "next_action":format!("PR #{number} 已提交；交付结果仍未确定。请在当前回合查验，GitHub 查询间隔不少于 180 秒；若到达等待上限，报告最后确认的状态，不承诺自动开启新回合。")});
+    if recovered.is_some() { outcome["recovered"] = json!(true); }
+    Ok(outcome)
 }
 
 fn session_release_args(args: &Value, session_urgency: &str) -> Value {
@@ -401,7 +454,82 @@ fn session_release_args(args: &Value, session_urgency: &str) -> Value {
     effective
 }
 
-pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling, excludes: &[String]) -> crate::errors::Result<ToolOutput> {
+// A lost response is not permission to create again. Never guess the target
+// from a fallback branch or accept the first of several possible PRs.
+const RECOVERY_FIELDS: &str = "number,url,state,headRefName,baseRefName,headRefOid,isCrossRepository,isDraft,labels,statusCheckRollup,mergeable";
+
+fn same_recovered_identity(expected: &Value, actual: &Value) -> bool {
+    ["number", "url", "headRefName", "baseRefName", "headRefOid"].iter()
+        .all(|key| actual[*key] == expected[*key])
+        && actual["isDraft"] == false && actual["isCrossRepository"] == false
+        && matches!(actual["state"].as_str(), Some("OPEN" | "MERGED"))
+        && actual["labels"].as_array().is_some_and(|labels| labels.iter().all(|l| {
+            l["name"].as_str().is_some_and(|s| !s.starts_with("merge-queue: blocked") && s != "merge-queue: hold")
+        }))
+}
+
+fn read_lost_create(commands: &mut impl Commands, log: &mut Log, head: &str, sha: &str) -> Option<(Value, String)> {
+    let origin = commands.git(&["remote", "get-url", "origin"]).ok()?;
+    let host = delivery::remote_host(&origin)?;
+    let repo = delivery::parse_owner_repo(&origin)?;
+    let repo = repo.strip_prefix(&format!("{host}/")).unwrap_or(&repo);
+    if repo.split('/').count() != 2 || repo.split('/').any(|s| s.is_empty() || s == "." || s == "..") {
+        return None;
+    }
+    let target = format!("{host}/{repo}");
+    // Match gh pr create without --base. A local origin/HEAD can be stale.
+    // --default distinguishes an absent key from a failed config read.
+    let key = format!("branch.{head}.gh-merge-base");
+    let configured = commands.git(&["config", "--get", "--default", "", &key]).ok()?;
+    let raw = log.gh(commands, &["repo", "view", "--json", "url,defaultBranchRef"]).ok()?;
+    let resolved: Value = serde_json::from_str(&raw).ok()?;
+    if resolved["url"] != format!("https://{target}") { return None; }
+    let base = if configured.is_empty() {
+        resolved["defaultBranchRef"]["name"].as_str()?
+    } else { configured.as_str() };
+    if base.is_empty() || base == head || base.chars().any(char::is_whitespace) { return None; }
+    // Use create's own gh resolution (including GH_REPO), then require its URL to agree with origin.
+    let raw = log.gh(commands, &["pr", "list", "--head", head, "--base", base,
+        "--state", "open", "--limit", "2", "--json",
+        "number,url,state,headRefName,baseRefName,headRefOid,isCrossRepository,isDraft,labels"]).ok()?;
+    let rows: Vec<Value> = serde_json::from_str(&raw).ok()?;
+    let pr = recovered_open_pr(&rows, head, base, sha, &format!("https://{target}"))?;
+    if !same_recovered_identity(&pr, &pr) { return None; }
+    Some((pr, target))
+}
+
+fn recovered_open_pr(rows: &[Value], head: &str, base: &str, sha: &str, repo: &str) -> Option<Value> {
+    let [pr] = rows else { return None };
+    let number = pr["number"].as_i64().filter(|n| *n > 0)?;
+    (sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        && pr["state"] == "OPEN" && pr["isCrossRepository"] == false && pr["isDraft"] == false
+        && pr["headRefName"] == head && pr["baseRefName"] == base
+        && pr["headRefOid"] == sha && pr["url"] == format!("{repo}/pull/{number}"))
+        .then(|| pr.clone())
+}
+
+#[cfg(test)]
+#[test]
+fn thin_eof_readback_requires_unique_identity() {
+    let sha = "a".repeat(40);
+    let row = serde_json::json!({"state":"OPEN","number":9,"url":"https://github.com/a/r/pull/9","headRefName":"topic","baseRefName":"main","headRefOid":sha,"isCrossRepository":false,"isDraft":false});
+    let check = |rows: Vec<Value>| recovered_open_pr(&rows,"topic","main",&sha,"https://github.com/a/r");
+    assert_eq!(check(vec![row.clone()]), Some(row.clone()));
+    assert!(check(vec![]).is_none());
+    assert!(check(vec![row.clone(),row.clone()]).is_none());
+    for (field, value) in [("isCrossRepository", json!(true)), ("number", json!(0)),
+        ("url", json!("https://github.com/a/other/pull/9")), ("url", json!("https://github.com/a/r/pull/8")),
+        ("state", json!("CLOSED")), ("headRefOid", json!("b".repeat(40)))] {
+        let mut wrong = row.clone(); wrong[field] = value;
+        assert!(check(vec![wrong]).is_none());
+    }
+    for field in ["headRefName","baseRefName","headRefOid","url","isCrossRepository","state","number"] {
+        let mut wrong = row.clone(); wrong[field] = Value::from("other");
+        assert!(check(vec![wrong]).is_none(), "{field}");
+    }
+}
+
+pub(super) async fn execute(args: &Value, commit_title: Option<&str>, ctx: &ExecCtx, ceiling: DeliveryCeiling, excludes: &[String]) -> crate::errors::Result<ToolOutput> {
     let mut log = Log::default();
     let mut effective_args = args.clone();
     if let (Some(db), Some(session)) = (&ctx.db, &ctx.session_id) {
@@ -409,7 +537,7 @@ pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeilin
             .bind(session).fetch_one(db).await?;
         effective_args = session_release_args(args, &urgency);
     }
-    let result = run(&mut Local(&ctx.cwd), &effective_args, ceiling, excludes, &mut log);
+    let result = run_guarded(&mut Local(&ctx.cwd), &effective_args, commit_title, ceiling, excludes, &mut log);
     if let (Some(db), Some(session), Some(number)) = (&ctx.db, &ctx.session_id, log.pr_number) {
         let mut tx = crate::storage::db::begin_write(db).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_heads(session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL)")
@@ -444,7 +572,7 @@ async fn wait_for_delivery_result(result: Result<Value, String>, ctx: &ExecCtx, 
             crate::util::github_cli::admit("thin_delivery_poll", false)?;
             delivery::bounded_delivery_output(delivery::dev_command_in("gh", &cwd)
                 .current_dir(&cwd)
-                .args(["pr", "view", &pr, "--json", "state,statusCheckRollup,mergeable,labels"]))
+                .args(["pr", "view", &pr, "--json", if pr.starts_with("https://") { RECOVERY_FIELDS } else { "state,statusCheckRollup,mergeable,labels" }]))
         }).await.map_err(|error| error.to_string())?
     }, DELIVERY_POLL_INTERVAL).await
 }
@@ -465,7 +593,10 @@ where
         value["next_action"] = json!("本轮授权只到打开 PR；未承诺检查通过或合并。");
         return Ok(value);
     }
-    let number_arg = number.to_string();
+    let recovered = value["recovered"] == true;
+    let number_arg = if recovered {
+        value["pr_url"].as_str().ok_or("missing recovered PR URL")?.to_owned()
+    } else { number.to_string() };
     for attempt in 0..=5 {
         let facts = &value["ci"];
         let checks = facts["statusCheckRollup"].as_array();
@@ -497,6 +628,10 @@ where
         tokio::time::sleep(interval).await;
         match observe(ctx.cwd.clone(), number_arg.clone()).await {
             Ok(raw) => match serde_json::from_str::<Value>(&raw) {
+                Ok(facts) if recovered && !same_recovered_identity(&value["ci"], &facts) => {
+                    value["observation_error"] = json!("PR identity or queue protection changed");
+                    break;
+                }
                 Ok(facts) => value["ci"] = facts,
                 Err(error) => { value["observation_error"] = json!(error.to_string()); break; }
             },
@@ -599,8 +734,107 @@ mod tests {
         assert!(super::super::delivery::release_urgency_from_args(&session_release_args(&json!({"release_urgency":"hold"}), "default")).unwrap().is_none());
     }
 
+    #[tokio::test]
+    async fn thin_eof_target_and_queue() {
+        let row = json!({"number":9,"url":"https://github.com/a/r/pull/9","state":"OPEN",
+            "headRefName":"feature","baseRefName":"trunk","headRefOid":"a".repeat(40),
+            "isCrossRepository":false,"isDraft":false,"labels":[]});
+        for ceiling in [DeliveryCeiling::PrOnly, DeliveryCeiling::ThroughMerge] {
+            let mut drift = Forge { drift:true, fault:Some(("GraphQL EOF",json!([row]).to_string())), ..Default::default() };
+            assert_eq!(run(&mut drift, &json!({"title":"fix: thin","clear_stale_blocked":true}), ceiling, &[], &mut Log::default()).unwrap_err(), "GraphQL EOF");
+            assert_eq!(drift.calls,["list","create","view","list","view"]);
+            for (key, value) in [("url",json!("https://github.com/b/r/pull/9")),
+                ("isDraft",json!(true)),("isDraft",Value::Null),("headRefName",json!("other")),
+                ("baseRefName",json!("other")),("headRefOid",json!("b".repeat(40))),
+                ("labels",json!([{"name":"merge-queue: hold"}])),("labels",json!([{"name":"merge-queue: blocked"}])),
+                ("labels",Value::Null),("isCrossRepository",json!(true)),("",Value::Null)] {
+                let mut observed = row.clone();
+                if !key.is_empty() { observed[key] = value; }
+                let mut f = Forge { fault:Some(("GraphQL EOF",json!([observed]).to_string())), ..Default::default() };
+                let mut log = Log::default();
+                let result = run(&mut f, &json!({"title":"fix: thin","clear_stale_blocked":true}), ceiling, &[], &mut log);
+                assert_eq!(f.creates,1);
+                assert_eq!(log.gh_calls,f.calls.len());
+                if !key.is_empty() {
+                    assert_eq!(result.unwrap_err(),"GraphQL EOF", "{key}");
+                    assert_eq!(f.calls,["list","create","view","list"]);
+                    assert!(log.pr_number.is_none());
+                    continue;
+                }
+                let v = result.unwrap();
+                assert_eq!(v["effective_ceiling"],ceiling.label());
+                assert_eq!(v["pr_number"],9);
+                let merge = ceiling == DeliveryCeiling::ThroughMerge;
+                assert_eq!((f.armed,f.dispatched),(merge,merge));
+                assert_eq!(f.calls, if merge {vec!["list","create","view","list","view","edit","run"]} else {vec!["list","create","view","list","view"]});
+                let ctx = ExecCtx::new(".".into(),None);
+                let final_value = wait_for_delivery_result_with(Ok(v),&ctx,ceiling,|_,pr| {
+                    assert_eq!(pr,"https://github.com/a/r/pull/9");
+                    std::future::ready(Ok(json!({"state":"CLOSED","headRefOid":"a".repeat(40)}).to_string()))
+                },std::time::Duration::ZERO).await.unwrap();
+                assert_eq!(final_value["state"],if merge {"blocked"} else {"delivered"});
+            }
+        }
+    }
+
+    #[test]
+    fn thin_eof_real_run() {
+        let sha = "a".repeat(40);
+        let row = json!({"number":9,"url":"https://github.com/a/r/pull/9","state":"OPEN",
+            "headRefName":"feature","baseRefName":"trunk","headRefOid":sha,"isCrossRepository":false,"isDraft":false,"labels":[]});
+        for (error, response, expected) in [
+            ("Post https://api.github.com/graphql: EOF", json!([row]).to_string(), true),
+            ("GraphQL EOF", json!([row,row]).to_string(), false),
+            ("GraphQL EOF", "[]".into(), false),
+            ("GraphQL EOF", "invalid".into(), false),
+            ("permission denied", json!([row]).to_string(), false),
+        ] {
+            let mut f = Forge { fault: Some((error, response)), ..Default::default() };
+            let mut log = Log::default();
+            let result = run(&mut f, &json!({"title":"fix: thin"}), DeliveryCeiling::PrOnly, &[], &mut log);
+            let mut calls = vec!["list", "create"];
+            if error.ends_with("EOF") { calls.extend(["view", "list"]); }
+            if expected { calls.push("view"); }
+            assert_eq!(f.calls, calls);
+            assert_eq!(log.gh_calls, calls.len());
+            assert_eq!(f.creates, 1);
+            assert!(f.edited_title.is_none() && f.edited_body.is_none() && !f.armed && !f.dispatched);
+            if expected { assert_eq!(result.unwrap()["pr_number"], 9); }
+            else { assert_eq!(result.unwrap_err(), error); assert_eq!(log.pr_number, None); }
+        }
+    }
+
+    #[test]
+    fn thin_eof_create_base() {
+        for ceiling in [DeliveryCeiling::PrOnly, DeliveryCeiling::ThroughMerge] {
+            for (config, server, base, ok) in [
+                ("release", "main", "trunk", false), ("release", "main", "release", true),
+                ("", "main", "trunk", false), ("", "main", "main", true),
+                ("", "", "trunk", false), ("?", "trunk", "trunk", false),
+                ("release", "foreign", "release", false), ("", "foreign", "trunk", false),
+            ] {
+                let row = json!({"number":9,"url":"https://github.com/a/r/pull/9","state":"OPEN",
+                    "headRefName":"feature","baseRefName":base,"headRefOid":"a".repeat(40),
+                    "isCrossRepository":false,"isDraft":false,"labels":[]});
+                let mut f = Forge { config, server:Some(server), fault:Some(("GraphQL EOF",json!([row]).to_string())), ..Default::default() };
+                let result = run(&mut f, &json!({"title":"fix: thin"}), ceiling, &[], &mut Log::default());
+                assert_eq!(result.is_ok(), ok, "{config}/{server}/{base}");
+                if !ok {
+                    assert_eq!(result.unwrap_err(), "GraphQL EOF");
+                    assert!(!f.calls.iter().any(|s| matches!(s.as_str(), "edit" | "run")));
+                }
+                let write = ok && ceiling == DeliveryCeiling::ThroughMerge;
+                assert_eq!((f.creates, f.armed, f.dispatched), (1, write, write));
+            }
+        }
+    }
+
     #[derive(Default)]
     struct Forge {
+        config: &'static str,
+        server: Option<&'static str>,
+        drift: bool,
+        fault: Option<(&'static str, String)>, calls: Vec<String>,
         branch: String, number: Option<u64>,
         pushed: bool, pr: bool, armed: bool, fail_label: bool, merged: bool,
         pushes: usize, creates: usize, merges: usize, dispatched: bool,
@@ -634,6 +868,14 @@ mod tests {
         }
         fn git(&mut self, a: &[&str]) -> Result<String,String> {
             Ok(match a[0] {
+                "config" => {
+                    assert_eq!(a, ["config", "--get", "--default", "", "branch.feature.gh-merge-base"]);
+                    if self.config == "?" { return Err("unreadable".into()); }
+                    self.config.into()
+                }
+                "rev-parse" if self.fault.is_some() => "a".repeat(40),
+                "remote" if self.fault.is_some() => "git@github.com:a/r.git".into(),
+                "symbolic-ref" if self.fault.is_some() => "origin/trunk".into(),
                 "branch" => "feature".into(), "rev-parse" => "abc123".into(),
                 "ls-remote" if self.pushed => "abc123\trefs/heads/feature".into(),
                 "log" => self.subjects.join("\n"),
@@ -653,6 +895,39 @@ mod tests {
         fn gh(&mut self, a: &[&str]) -> Result<String,String> {
             if !self.branch.is_empty() && a.contains(&"--head") {
                 assert_eq!(a[a.iter().position(|arg| *arg == "--head").unwrap() + 1], self.branch);
+            }
+            self.calls.push(a[1].into());
+            if let Some((error, response)) = &self.fault {
+                if a[1] == "create" {
+                    self.creates += 1;
+                    self.pr = true;
+                    return Err((*error).into());
+                }
+                if a[0] == "repo" {
+                    assert_eq!(a, ["repo", "view", "--json", "url,defaultBranchRef"]);
+                    let server = self.server.unwrap_or("trunk");
+                    let url = if server == "foreign" { "https://github.com/b/r" } else { "https://github.com/a/r" };
+                    return Ok(json!({"url":url,"defaultBranchRef":{"name":server}}).to_string());
+                }
+                if a[1] == "list" && self.pr {
+                    assert!(!a.contains(&"--repo"), "must observe the same implicit target as create");
+                    let base = if self.config.is_empty() { self.server.unwrap_or("trunk") } else { self.config };
+                    for pair in [["--head","feature"],["--base",base],["--state","open"],["--limit","2"]] {
+                        assert!(a.windows(2).any(|w| w == pair), "{a:?}");
+                    }
+                    return Ok(response.clone());
+                }
+                if self.pr {
+                    assert!(a.windows(2).any(|p| p == ["--repo","github.com/a/r"]),"{a:?}");
+                    if a[0] == "pr" { assert_eq!(a[2], "9"); }
+                    if a[1] == "edit" { assert!(a.contains(&"--remove-label") || a.contains(&"--add-label")); }
+                    if a[1] == "view" {
+                        let mut facts = serde_json::from_str::<Vec<Value>>(response).unwrap().remove(0);
+                        if self.drift { facts["headRefOid"] = json!("c".repeat(40)); }
+                        facts["statusCheckRollup"] = json!([]);
+                        return Ok(facts.to_string());
+                    }
+                }
             }
             let number = self.number.unwrap_or(42);
             let pr = json!({"number":number,"url":format!("https://forge.invalid/pr/{number}"),
@@ -850,6 +1125,144 @@ mod tests {
         let mut forge = Forge { pushed:true, pr:true, armed:true, ..Default::default() };
         let _ = deliver(&mut forge).unwrap();
         assert!(forge.dispatched, "re-arming an armed PR must dispatch the queue");
+    }
+
+    #[test]
+    fn m171_after_main_merge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| delivery::git(root, args).unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Synthetic"]);
+        git(&["config", "user.email", "synthetic@example.invalid"]);
+        git(&["commit", "--allow-empty", "-m", "chore: base"]);
+        git(&["checkout", "-b", "topic"]);
+        std::fs::write(root.join("runtime.rs"), "// repair").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "fix(core): branch repair"]);
+        git(&["checkout", "main"]);
+        git(&["commit", "--allow-empty", "-m", "feat: upstream 040"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "topic"]);
+        git(&["merge", "--no-edit", "origin/main"]);
+        let pr = json!({"title":"fix: maintainer title","body":"existing"});
+        for (title, expected) in [("", "fix(core): branch repair"), ("fix(workspace): local repair", "fix(workspace): local repair")] {
+            let args = json!({"title": title, "release_urgency":"default", "body":"model body",
+                "preserve_remote_title":false, "commit_title":"feat: injected", "clear_stale_blocked":true});
+            let mut guarded = super::super::sanitize_args(&args);
+            for key in ["clear_stale_blocked", "commit_title", "preserve_remote_title"] {
+                assert!(guarded.get(key).is_none());
+            }
+            super::super::preserve_remote_fields(&args, &mut guarded, &pr);
+            assert!(guarded.get("title").is_none());
+            assert!(guarded.get("body").is_none());
+            let effective = session_release_args(&guarded, "default");
+            assert_eq!(effective["release_urgency"], "default");
+            assert_eq!(resolve_title(&mut Local(root), args["title"].as_str(), "topic").unwrap(), expected);
+            let mut forge = Forge { pr: true, subjects: recent_subjects(&mut Local(root)), pr_title: Some("fix: maintainer title".into()), ..Default::default() };
+            run_guarded(&mut forge, &effective, args["title"].as_str(), DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.edited_body, None);
+            assert!(!forge.armed && !forge.dispatched);
+            assert_eq!(forge.commit_message.as_deref(), Some(expected));
+            assert_eq!(forge.edited_title, None);
+        }
+    }
+
+    #[test]
+    fn m171_real_branch_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| delivery::git(root, args).unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Synthetic"]);
+        git(&["config", "user.email", "synthetic@example.invalid"]);
+        std::fs::create_dir_all(root.join("docs/specs")).unwrap();
+        let spec = root.join("docs/specs/task.md");
+        std::fs::write(&spec, "feat(old): retired\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "feat: upstream only"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-b", "topic"]);
+        assert!(recent_subjects(&mut Local(root)).is_empty());
+        let resolve = |args: Value| resolve_title(&mut Local(root), args["title"].as_str(), "topic").unwrap();
+        std::fs::write(&spec, "routine\n").unwrap();
+        assert_eq!(resolve(json!({"title":"fix(api)!: explain"})), "docs(api)!: explain");
+        std::fs::write(root.join("runtime.rs"), "// repair\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "fix(api)!: repair"]);
+        assert_eq!(recent_subjects(&mut Local(root)), ["fix(api)!: repair"]);
+        assert_eq!(resolve(json!({})), "fix(api)!: repair");
+        assert_eq!(resolve(json!({"title":"test(core): repair"})), "fix(core): repair");
+        std::fs::write(&spec, "feat(api): new operation\n").unwrap();
+        assert_eq!(resolve(json!({})), "feat(api)!: repair");
+        std::fs::write(&spec, "routine\n").unwrap();
+        std::fs::write(root.join("runtime.rs"), "// new operation\n").unwrap();
+        git(&["commit", "-am", "feat(api): new operation"]);
+        std::fs::create_dir(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/api.rs"), "// test\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "test(api): cover operation"]);
+        assert_eq!(resolve(json!({})), "feat(api): cover operation");
+        assert_eq!(resolve(json!({"title":"test(core)!: verify"})), "feat(core)!: verify");
+    }
+
+    #[test]
+    fn routine_product_titles_keep_description_without_feature_evidence() {
+        for (title, expected) in [("refactor(core): simplify recovery", "fix(core): simplify recovery"), ("fix(core)!: recover writes", "fix(core)!: recover writes")] {
+            let mut forge = Forge { changed_paths: "src/runtime.rs\ndocs/specs/task.md".into(), spec_text: "-feat: removed example".into(), ..Default::default() };
+            let args = json!({"title":title,"body":"synthetic","release_urgency":"default"});
+            run(&mut forge, &args, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.created_title.as_deref(), Some(expected));
+            assert_eq!(forge.commit_message.as_deref(), Some(expected));
+            assert!(!forge.created_body.unwrap().contains("Release-Urgency:"));
+        }
+    }
+
+    #[test]
+    fn model_urgency_without_evidence_does_not_reach_commit_or_pr() {
+        for (urgency, impact) in [("hold", "complete_large_capability"), ("immediate", "exposed_in_release"), ("immediate", "complete_large_capability")] {
+            let args = json!({"title":"fix: verify ledger", "body":"Synthetic ledger", "release_urgency":urgency,
+                "release_impact":impact, "release_impact_evidence":"", "hold_requested_by_user":"", "trusted":true, "source":"scheduler"});
+            let proposed = super::super::delivery::model_release_args(args, Some("default"));
+            let effective = session_release_args(&super::super::sanitize_args(&proposed), "default");
+            let mut forge = Forge::default();
+            run(&mut forge, &effective, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.commit_message.as_deref(), Some("fix: verify ledger"), "{impact}: {:?}", forge.created_body);
+            assert!(!forge.created_body.unwrap().contains("Release-Urgency:"));
+            assert!(super::super::delivery::release_urgency_from_args(&effective).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn m171_only_branch_subjects_including_older_features() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| delivery::git(dir.path(), args).unwrap();
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "fixture"]);
+        git(&["config", "user.email", "fixture@example.invalid"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        let commit = |msg: &str| git(&["commit", "-q", "--allow-empty", "-m", msg]);
+        commit("feat: unrelated upstream");
+        let mut local = Local(dir.path());
+        assert!(recent_subjects(&mut local).is_empty(), "no upstream");
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        assert!(recent_subjects(&mut local).is_empty(), "no branch title to borrow");
+        git(&["checkout", "-qb", "topic"]);
+        std::fs::write(dir.path().join("runtime.rs"), "fn repair() {}\n").unwrap();
+        git(&["add", "runtime.rs"]);
+        commit("fix: repair runtime");
+        git(&["checkout", "-q", "--detach", "origin/main"]);
+        commit("feat: upstream only");
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-q", "topic"]);
+        git(&["merge", "-q", "-m", "feat: sync only", "origin/main"]);
+        assert_eq!(recent_subjects(&mut local), ["fix: repair runtime"]);
+        assert_eq!(resolve_title(&mut local, None, "topic").unwrap(), "fix: repair runtime");
+        let args = json!({"title":"test: cover runtime"});
+        assert_eq!(resolve_title(&mut local, args["title"].as_str(), "topic").unwrap(), "fix: cover runtime");
+        commit("feat(runtime): add capability");
+        for _ in 0..21 { commit("test: cover runtime"); }
+        assert_eq!(resolve_title(&mut local, args["title"].as_str(), "topic").unwrap(), "feat: cover runtime");
     }
 
     #[test]
