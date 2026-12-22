@@ -19,7 +19,7 @@ node scripts/cargo-shared.mjs test --offline --manifest-path src-tauri/Cargo.tom
 
 ## 独审补正：归约与历史等待
 
-- R4：`delivery_thin::execute` 调用 `run` 后先经 `wait_for_delivery_result` 再进 `finish_result`。合成 Forge 连续两次经过这三个实际函数，带有效 PR 号的 PrOnly 在 run 返回 waiting，工具出口均为 Done、无错误，正文与 metadata.delivery 同为 delivered。直接向后端注入 waiting + pr_only 不能证明当前入口能写出这样的旧等待。用户提供的匿名统计与此一致；未读取真实库。
+- R4：`delivery_thin::execute` 调用 `run` 后先经 `wait_for_delivery_result` 再进 `finish_result`。合成 Forge 连续两次经过这三个实际函数，带有效 PR 号的 PrOnly 在 run 返回 waiting，工具出口均为 Done、无错误，正文与 metadata.delivery 同为 delivered。直接向后端注入 waiting + pr_only 不能证明当前入口能写出这样的旧等待。本项仅以可复现的合成路径为证据。
 - R5：后台唤醒覆盖时没有提示，不代表该会话的等待归本次 PR 所有。红测实证无根回合旧记录被删（实得 None）。移除无提示分支按会话删除的语句；重复成功后逐字段断言同根历史等待、无根旧记录、其他根真人确认和部署等待保持不变。不增加表、触发器或迁移。旧记录缺少 PR 和头归属，即使文案相同也保留；仍可能被 settle_final 读取。独立 PR 阻断及历史清理不在本次范围。
 - 验收：上述命令在 `--` 后增加 `pr_only_reduces_before_tool_output`，连同 `delivery_wait_tests` 中的 `repeated_success_preserves_unattributed_waits`，共 11 项通过。测试仅替换外部 Forge，不调用真实 GitHub；后端等待断言使用内存 SQLite。
 
