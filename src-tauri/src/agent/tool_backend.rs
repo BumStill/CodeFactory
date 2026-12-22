@@ -1199,6 +1199,170 @@ fn replay_result(
     }
 }
 
+#[cfg(test)]
+mod delivery_wait_tests {
+    use super::*;
+    use serde_json::json;
+
+    async fn fixture() -> (sqlx::SqlitePool, ToolInvocationResult) {
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("CREATE TABLE thin_delivery_refs(session_id TEXT PRIMARY KEY, branch TEXT, pr_number INTEGER, ceiling TEXT);
+            CREATE TABLE thin_delivery_heads(session_id TEXT PRIMARY KEY, branch TEXT, pr_number INTEGER, head_sha TEXT);
+            INSERT INTO thin_delivery_refs VALUES ('s','topic',17,'PrOnly');
+            INSERT INTO thin_delivery_heads VALUES ('s','topic',17,'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');")
+            .execute(&db).await.unwrap();
+        sqlx::raw_sql(include_str!("../../migrations/0023_thin_wait_notes.sql")).execute(&db).await.unwrap();
+        let delivery = json!({"state":"delivered", "effective_ceiling":"pr_only",
+            "branch":"topic", "commit_sha":"a".repeat(40), "pr_number":17,
+            "pr_url":"https://github.com/example/project/pull/17", "ci":{"state":"OPEN"}});
+        let output = crate::tools::ToolOutput::ok(delivery.to_string())
+            .with_metadata(json!({"delivery_mode":"thin", "delivery":delivery}));
+        (db, invocation_from_output(output, "deliver_changes".into(), ToolKind::Mutation))
+    }
+
+    #[tokio::test]
+    async fn pr_only_preserves_result() {
+        let (db, mut result) = fixture().await;
+        let original = result.content.clone();
+        apply_delivery_wait(&db, "s", Some("turn"), &mut result).await.unwrap();
+        assert_eq!(result.content, original);
+    }
+
+    #[tokio::test]
+    async fn pr_only_does_not_consume_wait_hint() {
+        let (db, mut result) = fixture().await;
+        apply_delivery_wait(&db, "s", Some("turn"), &mut result).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM thin_wait_notes")
+            .fetch_one(&db).await.unwrap(), 0);
+    }
+
+    async fn assert_wait(db: &sqlx::SqlitePool, mut result: ToolInvocationResult) {
+        let original = result.content.clone();
+        apply_delivery_wait(db, "s", Some("turn"), &mut result).await.unwrap();
+        assert!(result.content.starts_with(&original) && result.content[original.len()..].contains("180"));
+        let note: (String, i64) = sqlx::query_as("SELECT root_turn_id,hinted FROM thin_wait_notes WHERE session_id='s'")
+            .fetch_one(db).await.unwrap();
+        assert_eq!(note, ("turn".into(), 1));
+        let once = result.content.clone();
+        apply_delivery_wait(db, "s", Some("turn"), &mut result).await.unwrap();
+        assert_eq!(result.content, once);
+    }
+
+    #[tokio::test]
+    async fn uncertain_or_different_receipts_keep_wait() {
+        for (field, value) in [
+            ("state", json!("waiting")), ("state", json!("blocked")), ("state", json!("failed")),
+            ("state", json!(null)), ("effective_ceiling", json!("off")),
+            ("effective_ceiling", json!("through_ci_green")), ("effective_ceiling", json!("through_merge")),
+            ("effective_ceiling", json!("through_release")), ("effective_ceiling", json!(null)),
+            ("branch", json!("other")), ("commit_sha", json!("b".repeat(40))),
+            ("commit_sha", json!(null)), ("pr_number", json!(18)), ("pr_url", json!(null)),
+            ("pr_url", json!("https://github.com/example/project/pull/18")),
+            ("ci", json!({"state":"CLOSED"})), ("observation_error", json!("timeout")),
+        ] {
+            let (db, mut result) = fixture().await;
+            result.metadata.as_mut().unwrap()["delivery"][field] = value;
+            assert_wait(&db, result).await;
+        }
+        let (db, mut result) = fixture().await;
+        result.metadata = None; // identical JSON in content is not a receipt
+        assert_wait(&db, result).await;
+        for status in [ToolExecutionStatus::Waiting, ToolExecutionStatus::Blocked, ToolExecutionStatus::Error] {
+            let (db, mut result) = fixture().await;
+            result.status = status;
+            assert_wait(&db, result).await;
+        }
+        let (db, mut result) = fixture().await;
+        result.is_error = true;
+        assert_wait(&db, result).await;
+    }
+
+    #[tokio::test]
+    async fn other_work_and_missing_identity_keep_wait() {
+        for sql in [
+            "UPDATE thin_delivery_heads SET session_id='elsewhere'",
+            "UPDATE thin_delivery_heads SET pr_number=19",
+            "UPDATE thin_delivery_refs SET ceiling='ThroughMerge'",
+            "DROP TABLE thin_delivery_heads",
+            "CREATE TABLE thin_external_observations(session_id,pr_number,completed_reason,closeout_queued); INSERT INTO thin_external_observations VALUES ('s',19,NULL,0)",
+            "CREATE TABLE thin_external_observations(session_id,pr_number,completed_reason,closeout_queued); INSERT INTO thin_external_observations VALUES ('s',17,'failed',0)",
+        ] {
+            let (db, result) = fixture().await;
+            sqlx::raw_sql(sql).execute(&db).await.unwrap();
+            assert_wait(&db, result).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn real_pending_with_background_cover_keeps_wake_source() {
+        let (db, mut result) = fixture().await;
+        sqlx::raw_sql("CREATE TABLE background_tasks(session_id,status); INSERT INTO background_tasks VALUES ('s','running')")
+            .execute(&db).await.unwrap();
+        result.status = ToolExecutionStatus::Waiting;
+        let original = result.content.clone();
+        apply_delivery_wait(&db, "s", Some("turn"), &mut result).await.unwrap();
+        assert_eq!(result.content, original);
+        assert_eq!(crate::agent::background_tasks::wake_source_cover(&db, "s").await.running_tasks, 1);
+    }
+}
+
+// Thin writes refs and heads before returning. Neither alone proves success;
+// the current native receipt must agree with both. Never infer it from content.
+async fn current_pr_only_success(
+    db: &sqlx::SqlitePool, session: &str, result: &ToolInvocationResult,
+) -> sqlx::Result<bool> {
+    let Some(meta) = result.metadata.as_ref() else { return Ok(false) };
+    let delivery = &meta["delivery"];
+    if result.is_error || result.status != ToolExecutionStatus::Done || result.error.is_some()
+        || meta["delivery_mode"] != "thin" || delivery["state"] != "delivered"
+        || delivery["effective_ceiling"] != "pr_only" || session.trim().is_empty()
+        || delivery["ci"]["state"] == "CLOSED" || !delivery["observation_error"].is_null()
+    { return Ok(false); }
+    let (Some(branch), Some(sha), Some(number), Some(url)) = (
+        delivery["branch"].as_str(), delivery["commit_sha"].as_str(),
+        delivery["pr_number"].as_i64(), delivery["pr_url"].as_str(),
+    ) else { return Ok(false) };
+    let Ok(url) = reqwest::Url::parse(url) else { return Ok(false) };
+    let path: Vec<_> = url.path().split('/').collect();
+    if branch.trim().is_empty() || number <= 0 || sha.len() != 40
+        || !sha.bytes().all(|b| b.is_ascii_hexdigit()) || sha.bytes().all(|b| b == b'0')
+        || url.scheme() != "https" || path.len() != 5 || path[1].is_empty() || path[2].is_empty()
+        || path[3] != "pull" || path[4] != number.to_string()
+    { return Ok(false); }
+    // A separate observation (including failed or unfinished closeout) must
+    // still go through the ordinary wait and wake-source logic.
+    let observations: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_external_observations')")
+        .fetch_one(db).await?;
+    if observations && sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM thin_external_observations WHERE session_id=?)",
+    ).bind(session).fetch_one(db).await? { return Ok(false); }
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_delivery_refs r
+        JOIN thin_delivery_heads h USING(session_id,branch,pr_number)
+        WHERE r.session_id=? AND r.branch=? AND r.pr_number=? AND h.head_sha=? AND r.ceiling='PrOnly')")
+        .bind(session).bind(branch).bind(number).bind(sha).fetch_one(db).await
+}
+
+async fn apply_delivery_wait(
+    db: &sqlx::SqlitePool, session: &str, root: Option<&str>, result: &mut ToolInvocationResult,
+) -> Result<(), ToolError> {
+    if let Some(hint) = super::thin::external_wait_hint(db, session).await {
+        if current_pr_only_success(db, session, result).await.unwrap_or(false) {
+            return Ok(());
+        }
+        super::thin::record_unwatched_wait(db, session, "交付 PR / CI").await
+            .map_err(|error| ToolError { message: error.to_string() })?;
+        let hinted: Option<i64> = sqlx::query_scalar(
+            "UPDATE thin_wait_notes SET hinted=1,root_turn_id=? WHERE session_id=? AND (hinted=0 OR root_turn_id IS NOT ?) RETURNING hinted")
+            .bind(root).bind(session).bind(root)
+            .fetch_optional(db).await.map_err(|error| ToolError { message: error.to_string() })?;
+        if hinted.is_some() { result.content.push_str(&format!("\n{hint}")); }
+    } else {
+        let _ = sqlx::query("DELETE FROM thin_wait_notes WHERE session_id=?").bind(session).execute(db).await;
+    }
+    Ok(())
+}
+
 fn invocation_from_output(
     output: crate::tools::ToolOutput,
     command: String,
@@ -2845,17 +3009,7 @@ impl ToolBackend for DesktopToolBackend {
         }
         if let Some(session) = ctx.session_id.as_deref() {
             if super::thin::is_thin(&self.db, session).await && call.function.name == "deliver_changes" {
-                if let Some(hint) = super::thin::external_wait_hint(&self.db, session).await {
-                    super::thin::record_unwatched_wait(&self.db, session, "交付 PR / CI").await
-                        .map_err(|error| ToolError { message: error.to_string() })?;
-                    let hinted: Option<i64> = sqlx::query_scalar(
-                        "UPDATE thin_wait_notes SET hinted=1,root_turn_id=? WHERE session_id=? AND (hinted=0 OR root_turn_id IS NOT ?) RETURNING hinted")
-                        .bind(ctx.root_turn_id.as_deref()).bind(session).bind(ctx.root_turn_id.as_deref())
-                        .fetch_optional(&self.db).await.map_err(|error| ToolError { message: error.to_string() })?;
-                    if hinted.is_some() { result.content.push_str(&format!("\n{hint}")); }
-                } else {
-                    let _ = sqlx::query("DELETE FROM thin_wait_notes WHERE session_id=?").bind(session).execute(&self.db).await;
-                }
+                apply_delivery_wait(&self.db, session, ctx.root_turn_id.as_deref(), &mut result).await?;
             }
         }
         if let Some(receipt_id) = receipt_id.as_deref() {
