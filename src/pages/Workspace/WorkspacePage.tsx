@@ -448,6 +448,7 @@ export function WorkspacePage({
       ? "browser"
       : null;
   const auxiliaryPaneKind = requestedAuxiliaryPane ?? passiveAuxiliaryPane;
+  const [infoHost, setInfoHost] = useState<HTMLDivElement | null>(null);
   const [detailSelection, setDetailSelection] = useState(false);
   const auxiliaryPaneHasContent = auxiliaryPaneKind !== "tasks"
     ? auxiliaryPaneKind !== "evidence" || messages.some((message) => message.id === evidenceId)
@@ -638,7 +639,7 @@ export function WorkspacePage({
     if (auxiliaryFocusRequest > handledAuxiliaryFocusRequestRef.current) {
       handledAuxiliaryFocusRequestRef.current = auxiliaryFocusRequest;
       requestAnimationFrame(() => {
-        const target = dialog?.querySelector<HTMLElement>("[data-auxiliary-initial-focus], [data-dialog-initial-focus]") ?? dialog;
+        const target = dialog?.querySelector<HTMLElement>('[data-usage-detail]') ?? dialog?.querySelector<HTMLElement>("[data-auxiliary-initial-focus], [data-dialog-initial-focus]") ?? dialog;
         target?.focus();
       });
     }
@@ -999,6 +1000,8 @@ export function WorkspacePage({
                   <ContextUsageBar
                     sessionId={activeSession.id}
                     onOpenInfo={isProjectSession ? (button) => openAuxiliaryPane("info", button) : undefined}
+                    infoHost={infoHost}
+                    onCloseInfo={collapseAuxiliaryPane}
                     infoOpen={auxiliaryPaneOpen && auxiliaryPaneKind === "info"}
                     onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
                   />
@@ -1153,7 +1156,7 @@ export function WorkspacePage({
                   ].map(([label, value]) => value && <div key={label} className="flex justify-between gap-3 border-b border-border py-3">
                     <dt className="shrink-0 text-gray-500">{label}</dt><dd className="min-w-0 break-all text-right">{value}</dd>
                   </div>)}</dl>
-                  {activeSession && <div className="flex items-center justify-between py-2">上下文占用<ContextUsageBar sessionId={activeSession.id} onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined} /></div>}
+                  <div ref={setInfoHost} />
                 </section>
               ) : auxiliaryPaneKind === "delivery" ? (
                 <WorkspaceDeliveryStatus
