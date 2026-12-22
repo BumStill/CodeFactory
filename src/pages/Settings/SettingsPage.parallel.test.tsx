@@ -135,6 +135,16 @@ async function openGeneralTab() {
 }
 
 describe("SettingsPage parallel-task controls", () => {
+  it("returns from endpoint settings using the first header button", () => {
+    const back = vi.fn();
+    render(<SettingsPage onBack={back} initialTab="endpoints" />);
+    expect(screen.getByText("API 端点")).toBeInTheDocument();
+    const button = screen.getByRole("button", { name: "完成并返回工作区" });
+    expect(document.querySelector("header button")).toBe(button);
+    fireEvent.click(button);
+    expect(back).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps the approved category order and supports vertical keyboard navigation", () => {
     const back = vi.fn();
     render(<SettingsPage onBack={back} initialTab="appearance" />);

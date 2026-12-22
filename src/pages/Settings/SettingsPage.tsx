@@ -669,10 +669,10 @@ export function SettingsPage({
           key={activeTab.id}
           className="min-w-0 flex-1 overflow-y-auto px-3 pb-6 sm:px-7"
         >
-          <div className="sticky top-0 z-10 flex items-center justify-between bg-surface-0 py-5">
+          <header className="sticky top-0 z-10 flex items-center justify-between bg-surface-0 py-5">
             <h2 id="settings-page-title" className="text-title font-semibold text-gray-100">{activeTab.label}</h2>
-            <button type="button" onClick={onBack} aria-label="完成并返回工作区" title="关闭设置" className="rounded p-1 hover:bg-surface-3"><X size={18} /></button>
-          </div>
+            <button type="button" onClick={onBack} aria-label="完成并返回工作区" title="关闭设置" className="rounded p-1 hover:bg-surface-3"><X size={16} /></button>
+          </header>
           {tab !== "appearance" && <p className="mb-5 text-label leading-5 text-gray-500">{activeTab.description}</p>}
 
         {/* ── Product capabilities moved out of the Workspace toolbar ── */}
