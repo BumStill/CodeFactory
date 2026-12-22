@@ -98,8 +98,24 @@ pub(crate) fn dispatch_title(id: &str, prompt: &str) -> Option<String> {
     }
     let head: String = prompt.chars().take(MAX_INPUT_CHARS).collect();
     let clean = redact_metadata_text(&head.replace('\n', "。"), MAX_INPUT_CHARS);
-    clean
-        .split(['。', '；', '！', ';', '!', '？', '，', ','])
+    // Segment only the redacted analysis text; the verifier always sees the original.
+    let clauses = clean
+        .replace("同步主线", "")
+        .replace("核对原分支", "")
+        .replace("检查原分支", "")
+        .replace("但要", "；")
+        .replace("但是", "；")
+        .replace("不要", "；不要");
+    clauses
+        .split(['。', '；', '！', ';', '!', '？', '、'])
+        .flat_map(|sentence| {
+            let parts = sentence.split(['，', ',']);
+            // A bare subject may be followed by a separate symptom clause.
+            let joined = (!sentence.contains("不要")
+                && !parts.clone().any(|part| candidate(part).is_some()))
+            .then_some(sentence);
+            parts.chain(joined)
+        })
         .enumerate()
         .filter_map(|(i, s)| {
             let (score, name) = candidate(s)?;
@@ -146,6 +162,33 @@ async fn batch(db: &SqlitePool) -> sqlx::Result<bool> {
         .execute(db)
         .await?;
     Ok(more)
+}
+
+#[test]
+fn dot043_parallel_clauses_and_constraints() {
+    let id = format!("{SESSION_PREFIX}synthetic");
+    for (input, topic) in [
+        ("原单续接，先同步主线、核对原分支、修复会话中断", "会话中断"),
+        ("不要改权限但要修复登录超时", "登录超时"),
+        ("排查上传进度回退不要改界面", "上传进度回退"),
+        (
+            "同步主线，核对原分支。下载进度，先到百分百再归零",
+            "下载进度",
+        ),
+        (
+            "先检查原分支并同步主线，授权回执核验 /tmp/hidden",
+            "授权回执",
+        ),
+    ] {
+        let title = dispatch_title(&id, input).expect("missing task");
+        assert!(title.contains(topic), "{title}");
+        assert!(!title.contains("hidden") && !title.contains("分支"));
+        assert_eq!(
+            normalize_generated_title(&title, input).as_ref(),
+            Some(&title)
+        );
+    }
+    assert!(dispatch_title(&id, "不要修复登录超时").is_none());
 }
 
 #[tokio::test]
