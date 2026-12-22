@@ -83,10 +83,7 @@ jobs:
       # without node_modules they would each fail for the same uninformative
       # reason. The Rust gates need only the toolchain, so they stay
       # independent of anything above them.
-      - name: Type-check frontend
-        if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
-        run: pnpm exec tsc --noEmit
-
+      # Type-check and Vitest share the frozen install, not a success verdict.
       # Frontend regression tests (Vitest + jsdom + React Testing Library).
       # Currently covers the stick-to-bottom scroll hook, which shipped
       # broken in v0.3.7 and v0.3.9 before tests existed.
@@ -94,7 +91,18 @@ jobs:
         if: ${{ !cancelled() && steps.deps.outcome == 'success' }}
         # Quarantined flaky tests (docs/testing/flaky-quarantine.json) get one
         # automatic re-run inside this same job; everything else fails as usual.
-        run: python tools/governance/run_flaky_retry.py --job check-frontend -- pnpm test
+        shell: bash
+        run: |
+          pnpm exec tsc --noEmit &
+          types_pid=$!
+          python tools/governance/run_flaky_retry.py --job check-frontend -- pnpm test &
+          tests_pid=$!
+          types=0
+          tests=0
+          wait "$types_pid" || types=$?
+          wait "$tests_pid" || tests=$?
+          echo "tsc=$types vitest=$tests"
+          [[ $types == 0 && $tests == 0 ]]
 
       - name: Release workflow contract tests
         if: ${{ !cancelled() }}

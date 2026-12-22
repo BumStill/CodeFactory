@@ -321,8 +321,8 @@ class ReleaseWorkflowTests(unittest.TestCase):
         workflow = (REPO_ROOT / ".github/workflows/release.yml").read_text(
             encoding="utf-8"
         )
-        changelog = workflow.split("\n  changelog:\n", 1)[1].split(
-            "\n  prepare-release:\n", 1
+        changelog = workflow.split("\n  prepare-release:\n", 1)[1].split(
+            "ref: ${{ steps.authorize.outputs.authorized_tag_sha }}", 1
         )[0]
 
         self.assertIn("Resolve previous published release for notes", changelog)
@@ -400,12 +400,12 @@ class ReleaseWorkflowTests(unittest.TestCase):
 
         self.assertIn("prepare-release:", workflow)
         self.assertEqual(
-            workflow.count("needs: [changelog, prepare-release]"),
+            workflow.count("needs: [prepare-release]"),
             2,
             "Windows and macOS must share the same prerequisites",
         )
         self.assertIn(
-            "needs: [changelog, prepare-release, build-windows, build-macos]",
+            "needs: [prepare-release, build-windows, build-macos]",
             workflow,
         )
         self.assertIn("gh release create", workflow)
@@ -441,9 +441,9 @@ class ReleaseWorkflowTests(unittest.TestCase):
         )[0]
         self.assertIn("required: false", expected_input)
         self.assertIn('default: ""', expected_input)
-        self.assertIn(
-            "authorized_tag_sha: ${{ steps.authorize.outputs.authorized_tag_sha }}",
-            workflow,
+        self.assertEqual(
+            workflow.count("AUTHORIZED_TAG_SHA: ${{ steps.authorize.outputs.authorized_tag_sha }}"),
+            4,
         )
         self.assertIn(
             'echo "authorized_tag_sha=$AUTHORIZED_TAG_SHA" >> "$GITHUB_OUTPUT"',
@@ -454,7 +454,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
             4,
             "prepare/build/finalize/published verification must checkout the frozen commit, not a mutable tag",
         )
-        self.assertNotIn("ref: ${{ inputs.tag }}", workflow.split("prepare-release:", 1)[1])
+        self.assertNotIn("ref: ${{ inputs.tag }}", workflow.split("id: authorize", 1)[1])
         self.assertGreaterEqual(
             workflow.count("Require remote release tag to remain authorized"),
             4,
@@ -1026,7 +1026,7 @@ python3() {
         )
 
         self.assertIn(
-            "needs: [changelog, prepare-release, build-windows, build-macos]",
+            "needs: [prepare-release, build-windows, build-macos]",
             workflow,
             "a failed post-upload recheck must keep the draft unpublished: only "
             "finalize publishes, and it may not run unless both builds passed",
@@ -1051,7 +1051,7 @@ python3() {
             "\n  verify-published-macos:\n", 1
         )[0]
         self.assertIn(
-            "needs: [changelog, prepare-release, build-windows, build-macos]",
+            "needs: [prepare-release, build-windows, build-macos]",
             finalize,
         )
         self.assertIn(
