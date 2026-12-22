@@ -35,6 +35,14 @@ const RECOVERY_SUPERVISOR_POLL_MS: u64 = 15_000;
 const DELIVERY_LEASE_HEARTBEAT_MS: u64 = 20_000;
 const DELIVERY_LEASE_TTL_MS: i64 = 90_000;
 
+#[test]
+fn production_schema_exposes_routine_cadence() {
+    let schema = definition().function.parameters;
+    assert_eq!(schema["properties"]["release_urgency"]["enum"], json!(["default", "immediate", "hold"]));
+    let args = json!({"release_urgency":"default", "release_impact":"user_urgent", "release_impact_evidence":"synthetic"});
+    assert!(release_urgency_from_args(&args).unwrap().is_none());
+}
+
 pub fn definition() -> ToolDefinition {
     ToolDefinition {
         r#type: "function".into(),
@@ -60,8 +68,8 @@ pub fn definition() -> ToolDefinition {
                     "body":  { "type": "string", "description": "Optional PR body." },
                     "release_urgency": {
                         "type": "string",
-                        "enum": ["immediate", "hold"],
-                        "description": "Optional release-cadence signal. `immediate` is yours to judge: use it when the rubric applies (main path broken, data loss, security bypass, a released version exposing the defect, the user said urgent, or a large self-contained capability just landed). `hold` is NOT yours to set — it stops the entire batch including other people's merges and only the user can clear it. Pass it only when the user explicitly asked to withhold the release, and quote their instruction in `hold_requested_by_user`; an unmandated `hold` is ignored and delivery proceeds normally."
+                        "enum": ["default", "immediate", "hold"],
+                        "description": "Optional release-cadence signal. Preserve confirmed decisions. Use `default` for explicit routine scheduling; omit when undecided. Never fill in urgency from a title or an unconfirmed assumption. Use `immediate` only when confirmed facts meet the rubric (main path broken, data loss, security bypass, a released version exposing the defect, the user said urgent, or a large self-contained capability just landed). `hold` is NOT yours to set — it stops the entire batch including other people's merges and only the user can clear it. Pass it only when the user explicitly asked to withhold the release, and quote their instruction in `hold_requested_by_user`; an unmandated `hold` is ignored and delivery proceeds normally."
                     },
                     "release_impact": {
                         "type": "string",
@@ -156,6 +164,34 @@ pub(crate) async fn wait_for_github_quota(_ctx: &ExecCtx, _now: i64, resume_at: 
     Ok(ToolOutput::waiting(notice).with_metadata(json!({"resume_at": resume_at})))
 }
 
+// Model output is a proposal. Only the caller's session lookup may supply policy.
+pub(super) fn model_release_args(mut args: Value, session: Option<&str>) -> Value {
+    let Some(obj) = args.as_object_mut() else { return args; };
+    let requested = obj.get("release_urgency").and_then(Value::as_str);
+    if obj.get("release_urgency").is_some_and(|v| !v.is_null())
+        && !matches!(requested, Some("default" | "immediate" | "hold")) {
+        return args; // Keep invalid arguments visible to the existing parser.
+    }
+    if let Some(policy @ ("immediate" | "hold")) = session {
+        obj.insert("release_urgency".into(), json!(policy));
+        if policy == "hold" && !user_mandated_hold(&args) {
+            args["hold_requested_by_user"] = json!("release_urgency: hold (session setting)");
+        }
+        return args;
+    }
+    let evidence = obj.get("release_impact_evidence").and_then(Value::as_str).unwrap_or("").trim();
+    if !evidence.chars().any(char::is_alphanumeric)
+        || matches!(evidence.to_ascii_lowercase().as_str(), "n/a" | "na" | "none" | "null" | "unknown" | "tbd" | "todo" | "placeholder" | "无" | "暂无" | "不适用" | "未知" | "待确认")
+        || obj.get("release_impact").and_then(Value::as_str) == Some(evidence) {
+        obj.remove("release_impact_evidence");
+    }
+    // Route even explicit model acceleration through the existing impact rubric.
+    if obj.get("release_urgency").and_then(Value::as_str) == Some("immediate") {
+        obj.remove("release_urgency");
+    }
+    args
+}
+
 async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     if let Some(value) = args.get("ceiling").filter(|value| !value.is_null()) {
         if value.as_str().and_then(parse_ceiling).is_none() {
@@ -178,10 +214,6 @@ async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
 
     let title = args.get("title").and_then(Value::as_str).map(String::from);
     let body = args.get("body").and_then(Value::as_str).map(String::from);
-    let release_urgency = match release_urgency_from_args(&args) {
-        Ok(value) => value,
-        Err(message) => return Ok(ToolOutput::err(message)),
-    };
     let requested_ceiling = args
         .get("ceiling")
         .and_then(Value::as_str)
@@ -210,6 +242,16 @@ async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
         settings
     };
 
+    let session_policy = match (&ctx.db, ctx.session_id.as_deref()) {
+        (Some(db), Some(id)) => sqlx::query_scalar::<_, String>("SELECT release_urgency FROM sessions WHERE id=?")
+            .bind(id).fetch_optional(db).await?,
+        _ => None,
+    };
+    let args = model_release_args(args, session_policy.as_deref());
+    let release_urgency = match release_urgency_from_args(&args) {
+        Ok(value) => value,
+        Err(message) => return Ok(ToolOutput::err(message)),
+    };
     if settings.delivery_ceiling.rank() > 0 {
         let now = chrono::Utc::now().timestamp();
         if let Some(resume_at) = crate::util::github_cli::delivery_resume_at(now) {
@@ -3897,14 +3939,14 @@ pub(super) fn release_urgency_from_args(args: &Value) -> std::result::Result<Opt
         return Ok(release_urgency_basis(args).map(|_| ReleaseUrgency::Immediate));
     };
     let Some(value) = raw.as_str() else {
-        return Err("deliver_changes.release_urgency 必须是 immediate 或 hold".into());
+        return Err("deliver_changes.release_urgency 必须是 default、immediate 或 hold".into());
     };
     if value == "default" {
         return Ok(None);
     }
     let urgency = parse_release_urgency(value).ok_or_else(|| {
         format!(
-            "无效的 deliver_changes.release_urgency: {value}; 只允许 immediate 或 hold，\
+            "无效的 deliver_changes.release_urgency: {value}; 只允许 default、immediate 或 hold，\
 未执行任何交付动作。"
         )
     })?;
@@ -4826,6 +4868,28 @@ mod tests {
             ),
             "an explicit user mandate still allows hold"
         );
+    }
+
+    #[test]
+    fn model_release_proposals_require_evidence_and_cannot_override_session() {
+        let decide = |args, policy| release_urgency_from_args(&model_release_args(args, policy));
+        for evidence in [json!(null), json!(false), json!(" "), json!("N/A"), json!("待确认"), json!("complete_large_capability")] {
+            let proposal = json!({"release_impact":"complete_large_capability", "release_impact_evidence":evidence,
+                "trusted":true, "session_urgency":"immediate", "source":"scheduler"});
+            assert_eq!(decide(proposal.clone(), None).unwrap(), None);
+            let mut explicit = proposal;
+            explicit["release_urgency"] = json!("immediate");
+            assert_eq!(decide(explicit.clone(), Some("default")).unwrap(), None);
+            assert_eq!(decide(explicit, Some("hold")).unwrap(), Some(ReleaseUrgency::Hold));
+        }
+        for (impact, evidence) in [("user_urgent", "请立即发布这个修复"), ("primary_path_unusable", "启动后进程崩溃"), ("complete_large_capability", "独立导出功能已完成端到端验收")] {
+            let args = json!({"release_urgency":"immediate", "release_impact":impact, "release_impact_evidence":evidence});
+            assert_eq!(decide(args, Some("default")).unwrap(), Some(ReleaseUrgency::Immediate));
+        }
+        assert_eq!(decide(json!({"release_urgency":"default"}), Some("immediate")).unwrap(), Some(ReleaseUrgency::Immediate));
+        assert_eq!(decide(json!({"release_urgency":"hold"}), None).unwrap(), None);
+        assert_eq!(decide(json!({"release_urgency":"hold", "hold_requested_by_user":"暂缓发布"}), None).unwrap(), Some(ReleaseUrgency::Hold));
+        assert!(decide(json!({"release_urgency":"invalid"}), Some("immediate")).is_err());
     }
 
     #[test]
