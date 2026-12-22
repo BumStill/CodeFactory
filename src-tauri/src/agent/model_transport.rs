@@ -2523,6 +2523,33 @@ impl ModelTransport for RoutedDesktopModelTransport {
             } else {
                 self.route_state.admit_usage_window(self.cancel.as_deref(), super::usage_windows::session_ignores_windows(&self.session_id), Some(self.events.as_ref())).await
             };
+            if is_thin && !pinned && !self.anonymous && self.mutation_permit.is_none()
+                && admission.as_ref().is_err_and(|s| super::failover::ModelUnavailable::parse(s).is_some())
+                && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst)
+                && !self.turn_uncommitted_output.load(Ordering::SeqCst)
+            {
+                if let Some(delay) = self.route_state.subscription_cooldown() {
+                    if stream_interruption_retries >= STREAM_INTERRUPTION_RETRY_LIMIT as usize {
+                        return Err(TransportError::Fatal("MODEL_OUTPUT_STREAM: endpoint cooldown exhausted".into()));
+                    }
+                    stream_interruption_retries += 1;
+                    self.events.emit(StreamEvent::TransportRetry {
+                        label: "端点冷却".into(), attempt: stream_interruption_retries as u32,
+                        max_attempts: STREAM_INTERRUPTION_RETRY_LIMIT, delay_ms: delay.as_millis() as u64,
+                        reason: "模型连接中断，系统自动重试/自愈".into(),
+                    });
+                    let until = tokio::time::Instant::now() + delay;
+                    loop {
+                        if self.cancel.as_ref().is_some_and(|c| c.load(Ordering::SeqCst)) {
+                            return Ok(ModelResponse::default());
+                        }
+                        let remaining = until.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() { break; }
+                        tokio::time::sleep(remaining.min(std::time::Duration::from_millis(100))).await;
+                    }
+                    continue;
+                }
+            }
             if let Some(change) = admission.map_err(|reason| {
                 if is_thin && super::failover::ModelUnavailable::parse(&reason).is_some() {
                     TransportError::Fatal(self.route_state.model_wait_error(""))
@@ -2693,7 +2720,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
                 };
                 if let Some(code) = failure {
                     if stream_interruption_retries >= STREAM_INTERRUPTION_RETRY_LIMIT as usize {
-                        self.route_state.record_current_failure(code);
+                        let reason = result.as_ref().err().map(|e| e.message())
+                            .filter(|s| route.api_style == ApiStyle::Chatgpt && subscription_http_interruption(s));
+                        self.route_state.record_current_failure(reason.unwrap_or(code));
                         return Err(TransportError::Fatal(format!("{code}: retry budget exhausted")));
                     }
                     recovering_route = Some((route.endpoint_name.clone(), route.model_id.clone(), route.base_url.clone()));
@@ -5160,6 +5189,67 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
                 }
             } else { assert!(reply.is_err(),"{name}"); }
         }
+    }
+
+    #[tokio::test]
+    async fn dot027f_shared_subscription() {
+        use super::super::failover::{EndpointHealthRegistry, RouteCandidatePlan};
+        use std::time::Duration;
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let health = EndpointHealthRegistry::new(Duration::from_millis(600));
+        let mut routes = Vec::new();
+        for id in ["a", "b", "c"] {
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES (?,'fixture','/synthetic','fixture','chatgpt','fixed',1,1,'thin')").bind(id).execute(&pool).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES (?,?,'user','test',2)").bind(id).bind(id).execute(&pool).await.unwrap();
+            let mut t = fixture_chatgpt_transport(pool.clone(), id, id, false);
+            t.route_state = ActiveRouteState::from_plan_with_health(RouteCandidatePlan::new(t.route_state.current()), health.clone());
+            t.route_state.attach_usage_settings(Arc::new(tokio::sync::RwLock::new(crate::config::settings::Settings::default())));
+            routes.push(t);
+        }
+        let ok = ("200 OK", "text/event-stream", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n");
+        let mut opts = RoundOptions { tool_outcomes_so_far: 1, ..Default::default() };
+        let call = ToolCall { id:"once".into(), r#type:"function".into(), function: FunctionCall { name:"read_file".into(), arguments:"{}".into() }};
+        opts.completed_tools.remember(&call, &json!({}));
+        let mut assistant = cm("assistant", "");
+        assistant.tool_calls = Some(vec![call]);
+        let history = [cm("user", "test"), assistant, tool_cm("once", "SAVED_RESULT")];
+        let tools = [deepseek_tool()];
+        let duplicate = ("200 OK", "text/event-stream", "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"new\",\"name\":\"read_file\",\"arguments\":\"{}\"}}\n\ndata: {\"type\":\"response.completed\"}\n\n");
+        let a = &routes[0];
+        let (url, hits) = serve_responses(vec![("hold-stream", "", ""), duplicate, ok]);
+        let answer = LOCAL_IDLE.scope(Duration::from_millis(100), LOCAL_RESPONSES.scope(url, a.complete(&history, &tools, &opts))).await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(answer.text, "ok");
+        assert!(answer.tool_calls.is_empty() && answer.route_change.is_none());
+        let (url, hits) = serve_responses(vec![("hold-stream", "", ""); 2]);
+        let run = |i: usize| LOCAL_IDLE.scope(Duration::from_millis(100), LOCAL_RESPONSES.scope(url.clone(), routes[i].complete(&history, &tools, &opts)));
+        let (a,b) = tokio::join!(run(0), run(1));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+        for outcome in [a,b] {
+            let err = outcome.unwrap_err();
+            assert_eq!(err.message(), "MODEL_OUTPUT_STREAM: retry budget exhausted");
+        }
+        assert!(health.cooldown_remaining("chatgpt").is_some(), "connection failure lost on exhaustion");
+        let (url, hits) = serve_responses(vec![ok]);
+        let c = &mut routes[2];
+        let cancel = Arc::new(AtomicBool::new(false));
+        c.cancel = Some(cancel.clone());
+        let events = Arc::new(super::super::events::CollectingEventSink::new());
+        c.events = events.clone();
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.store(true, Ordering::SeqCst);
+        };
+        let empty = RoundOptions::default();
+        let (stopped, _) = tokio::join!(LOCAL_RESPONSES.scope(url.clone(), c.complete(&[], &tools, &empty)), stop);
+        assert!(stopped.unwrap().tool_calls.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(events.events().iter().any(|e| matches!(e, StreamEvent::TransportRetry {label, ..} if label == "端点冷却")));
+        c.cancel = None;
+        let reply = LOCAL_RESPONSES.scope(url, c.complete(&[], &tools, &RoundOptions::default())).await;
+        assert!(c.route_state.attempt_snapshots(false).iter().any(|r| r.status == "skipped" && r.failure_code.as_deref().unwrap_or_default().starts_with("endpoint_cooldown:")));
+        assert_eq!(reply.unwrap().text, "ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
