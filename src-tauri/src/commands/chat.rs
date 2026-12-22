@@ -7472,12 +7472,13 @@ mod tests {
 
     #[tokio::test]
     async fn archived_workspace_new_request() {
+        use crate::util::no_window::NoWindow;
         use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path().canonicalize().unwrap().join("project");
         std::fs::create_dir(&repo).unwrap();
         for args in [vec!["init", "-b", "main"], vec!["-c", "user.name=test", "-c", "user.email=test@example.org", "commit", "--allow-empty", "-m", "fixture"]] {
-            assert!(std::process::Command::new("git").current_dir(&repo).args(args).status().unwrap().success());
+            assert!(std::process::Command::new("git").no_window().current_dir(&repo).args(args).status().unwrap().success());
         }
         let url = format!("sqlite://{}?mode=rwc",tmp.path().join("db.sqlite").display());
         let db = crate::storage::db::connect(&url).await.unwrap();
