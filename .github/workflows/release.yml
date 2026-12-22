@@ -31,11 +31,14 @@ jobs:
   # We install git-cliff from its prebuilt binary (taiki-e/install-action)
   # instead of running orhun/git-cliff-action, whose Docker base image
   # (Debian buster) is EOL and breaks the apt-get build.
-  changelog:
+  prepare-release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       content: ${{ steps.cliff.outputs.content }}
-      authorized_tag_sha: ${{ steps.authorize.outputs.authorized_tag_sha }}
+      tag_sha: ${{ steps.prepare.outputs.tag_sha }}
+      scenario_base_tag: ${{ steps.scenario_base.outputs.base_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -107,21 +110,10 @@ jobs:
           echo "---- preview ----"
           cat RELEASE_NOTES.md
 
-  # Create or reuse one draft before either platform uploads assets. Keeping
-  # this separate lets Windows and macOS build in parallel without racing to
-  # create the release.
-  prepare-release:
-    runs-on: ubuntu-latest
-    needs: changelog
-    outputs:
-      tag_sha: ${{ steps.prepare.outputs.tag_sha }}
-      scenario_base_tag: ${{ steps.scenario_base.outputs.base_tag }}
-    permissions:
-      contents: write
-    steps:
+      # Clean the notes worktree and pin preparation to the authorized commit.
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.changelog.outputs.authorized_tag_sha }}
+          ref: ${{ steps.authorize.outputs.authorized_tag_sha }}
           fetch-depth: 0
 
       - name: Checkout trusted default-branch scenario policy
@@ -135,7 +127,7 @@ jobs:
       - name: Require remote release tag to remain authorized
         env:
           TAG: ${{ inputs.tag }}
-          AUTHORIZED_TAG_SHA: ${{ needs.changelog.outputs.authorized_tag_sha }}
+          AUTHORIZED_TAG_SHA: ${{ steps.authorize.outputs.authorized_tag_sha }}
         run: tools/release/require_authorized_tag.sh "$TAG" "$AUTHORIZED_TAG_SHA" "create the draft release"
 
       - name: Resolve previous released tag for scenario impact
@@ -144,7 +136,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          AUTHORIZED_TAG_SHA: ${{ needs.changelog.outputs.authorized_tag_sha }}
+          AUTHORIZED_TAG_SHA: ${{ steps.authorize.outputs.authorized_tag_sha }}
         run: |
           set -euo pipefail
           RELEASES=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 \
@@ -183,8 +175,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
-          NOTES: ${{ needs.changelog.outputs.content }}
-          AUTHORIZED_TAG_SHA: ${{ needs.changelog.outputs.authorized_tag_sha }}
+          NOTES: ${{ steps.cliff.outputs.content }}
+          AUTHORIZED_TAG_SHA: ${{ steps.authorize.outputs.authorized_tag_sha }}
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -228,7 +220,7 @@ jobs:
   # ── Step 2: build Windows installer ───────────────────────────────────────
   build-windows:
     runs-on: windows-latest
-    needs: [changelog, prepare-release]
+    needs: [prepare-release]
     # tauri-action needs contents:write to upload assets to the prepared draft.
     # Keep the permission explicit on each platform job.
     permissions:
@@ -587,7 +579,7 @@ jobs:
   # hardening track and must not block this established compatibility release.
   build-macos:
     runs-on: macos-latest          # macos-latest is Apple Silicon (arm64)
-    needs: [changelog, prepare-release]
+    needs: [prepare-release]
     permissions:
       contents: write
     steps:
@@ -756,7 +748,7 @@ jobs:
   # publish point, after every asset is in place.
   finalize:
     runs-on: ubuntu-latest
-    needs: [changelog, prepare-release, build-windows, build-macos]
+    needs: [prepare-release, build-windows, build-macos]
     permissions:
       contents: write
     steps:
@@ -776,7 +768,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           TAG: ${{ inputs.tag }}
-          NOTES: ${{ needs.changelog.outputs.content }}
+          NOTES: ${{ needs.prepare-release.outputs.content }}
           BUILD_GIT_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
           AUTHORIZED_TAG_SHA: ${{ needs.prepare-release.outputs.tag_sha }}
         run: |
