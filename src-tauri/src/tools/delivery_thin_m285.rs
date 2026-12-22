@@ -200,12 +200,19 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
         }
         return Err(crate::errors::AppError::ToolArgument(reason));
     }
+    preserve_remote_fields(args, &mut guarded, &pr);
+    Ok((guarded, true))
+}
+
+fn preserve_remote_fields(args: &Value, guarded: &mut Value, pr: &Value) {
     if pr["title"].as_str().is_some() || pr["body"].as_str().is_some() {
         // F6/F7: default to preserving remote title/body on PR reuse.
         let explicit_update = args
             .get("update_pr_body")
             .and_then(Value::as_str)
             .is_some_and(|mode| matches!(mode, "append" | "replace"));
+        // Keep title for commit resolution; protect the remote title at the edit site.
+        guarded["preserve_remote_title"] = Value::Bool(true);
         if explicit_update {
             // Allow an explicit evidence update: append or replace the body while keeping the title.
             if let Some(obj) = guarded.as_object_mut() {
@@ -219,16 +226,13 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
                     };
                     obj.insert("body".into(), Value::String(merged));
                 }
-                // Never change an existing title here; let legacy path improve only unusable titles.
-                obj.remove("title");
+
             }
         } else if let Some(obj) = guarded.as_object_mut() {
-            // No explicit update requested: strip both fields so the legacy path does not overwrite maintainer edits.
-            obj.remove("title");
+            // Preserve the maintainer's body unless explicitly updating it.
             obj.remove("body");
         }
     }
-    Ok((guarded, true))
 }
 
 #[cfg(test)]

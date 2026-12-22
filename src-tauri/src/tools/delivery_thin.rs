@@ -314,7 +314,7 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
         let number = pr["number"].as_u64().ok_or("PR number missing")?.to_string();
         // F6: preserve remote title/body when reusing an existing PR unless explicitly provided.
         // Title: only update when caller passed a title; still avoid downgrading to a branch-echo.
-        if args.get("title").and_then(Value::as_str).is_some() {
+        if args.get("title").and_then(Value::as_str).is_some() && args["preserve_remote_title"] != true {
             let keep_title = !usable_title(&title, &branch)
                 && pr["title"].as_str().is_some_and(|existing| usable_title(existing, &branch));
             let new_title = if keep_title {
@@ -849,6 +849,39 @@ mod tests {
         let mut forge = Forge { pushed:true, pr:true, armed:true, ..Default::default() };
         let _ = deliver(&mut forge).unwrap();
         assert!(forge.dispatched, "re-arming an armed PR must dispatch the queue");
+    }
+
+    #[test]
+    fn m171_after_main_merge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| delivery::git(root, args).unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Synthetic"]);
+        git(&["config", "user.email", "synthetic@example.invalid"]);
+        git(&["commit", "--allow-empty", "-m", "chore: base"]);
+        git(&["checkout", "-b", "topic"]);
+        std::fs::write(root.join("runtime.rs"), "// repair").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "fix(core): branch repair"]);
+        git(&["checkout", "main"]);
+        git(&["commit", "--allow-empty", "-m", "feat: upstream 040"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "topic"]);
+        git(&["merge", "--no-edit", "origin/main"]);
+        let pr = json!({"title":"fix: maintainer title","body":"existing"});
+        for (title, expected) in [("", "fix(core): branch repair"), ("fix(workspace): local repair", "fix(workspace): local repair")] {
+            let args = json!({"title": title, "release_urgency":"default"});
+            let mut guarded = args.clone();
+            super::super::preserve_remote_fields(&args, &mut guarded, &pr);
+            let effective = session_release_args(&guarded, "default");
+            assert_eq!(effective["release_urgency"], "default");
+            assert_eq!(resolve_title(&mut Local(root), &effective, "topic").unwrap(), expected);
+            let mut forge = Forge { pr: true, subjects: recent_subjects(&mut Local(root)), pr_title: Some("fix: maintainer title".into()), ..Default::default() };
+            run(&mut forge, &effective, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.commit_message.as_deref(), Some(expected));
+            assert_eq!(forge.edited_title, None);
+        }
     }
 
     #[test]
