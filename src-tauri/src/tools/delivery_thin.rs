@@ -196,11 +196,11 @@ fn declares_feature(commands: &mut impl Commands, subjects: &[String]) -> bool {
     }
     let base = base_revision(commands);
     commands
-        .git(&["diff", &base])
+        .git(&["diff", "--unified=0", &base, "--", "docs/specs/"])
         .unwrap_or_default()
         .lines()
-        .map(|line| line.trim_start_matches(['+', '-']).trim())
-        .any(|line| line.starts_with("feat:") || line.starts_with("feat("))
+        .filter_map(|line| line.strip_prefix('+'))
+        .any(|line| split_subject(line).is_some_and(|(kind, _, _)| kind == "feat"))
 }
 
 fn derived_kind(commands: &mut impl Commands, subjects: &[String], fallback: &str) -> String {
@@ -242,11 +242,9 @@ fn open_pr_title(commands: &mut impl Commands, branch: &str) -> Option<String> {
 /// human already fixed on the open PR. The description comes from that source,
 /// the type from what the whole delivery actually changes. Nothing usable means no
 /// delivery at all.
-fn resolve_title(commands: &mut impl Commands, args: &Value, branch: &str) -> Result<String, String> {
+fn resolve_title(commands: &mut impl Commands, commit_title: Option<&str>, branch: &str) -> Result<String, String> {
     let subjects = recent_subjects(commands);
-    let chosen = args
-        .get("title")
-        .and_then(Value::as_str)
+    let chosen = commit_title
         .map(str::trim)
         .filter(|title| usable_title(title, branch))
         .map(str::to_owned)
@@ -264,7 +262,12 @@ fn resolve_title(commands: &mut impl Commands, args: &Value, branch: &str) -> Re
     Ok(retype(&chosen, &kind))
 }
 
+#[cfg(test)]
 fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, excludes: &[String], log: &mut Log) -> Result<Value, String> {
+    run_guarded(commands, args, args["title"].as_str(), ceiling, excludes, log)
+}
+
+fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<&str>, ceiling: DeliveryCeiling, excludes: &[String], log: &mut Log) -> Result<Value, String> {
     if ceiling == DeliveryCeiling::Off { return Ok(json!({"state":"noop"})); }
     let branch = commands.git(&["branch", "--show-current"])?;
     if branch.is_empty() { return Err("detached HEAD cannot be delivered".into()); }
@@ -274,7 +277,7 @@ fn run(commands: &mut impl Commands, args: &Value, ceiling: DeliveryCeiling, exc
     log.branch = branch.clone();
     // M132: resolve the title first — a delivery that cannot describe itself must
     // not write `fix: <branch>` into the commit history or onto the PR.
-    let title = resolve_title(commands, args, &branch)?;
+    let title = resolve_title(commands, commit_title, &branch)?;
     // M147b: the urgency has to exist before the commit is written. The PR body
     // is rewritable (nobody can stop a later `gh pr edit --body`), the commit
     // message is not — so the trailer is persisted here as the durable copy the
@@ -412,7 +415,7 @@ fn session_release_args(args: &Value, session_urgency: &str) -> Value {
     effective
 }
 
-pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling, excludes: &[String]) -> crate::errors::Result<ToolOutput> {
+pub(super) async fn execute(args: &Value, commit_title: Option<&str>, ctx: &ExecCtx, ceiling: DeliveryCeiling, excludes: &[String]) -> crate::errors::Result<ToolOutput> {
     let mut log = Log::default();
     let mut effective_args = args.clone();
     if let (Some(db), Some(session)) = (&ctx.db, &ctx.session_id) {
@@ -420,7 +423,7 @@ pub(super) async fn execute(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeilin
             .bind(session).fetch_one(db).await?;
         effective_args = session_release_args(args, &urgency);
     }
-    let result = run(&mut Local(&ctx.cwd), &effective_args, ceiling, excludes, &mut log);
+    let result = run_guarded(&mut Local(&ctx.cwd), &effective_args, commit_title, ceiling, excludes, &mut log);
     if let (Some(db), Some(session), Some(number)) = (&ctx.db, &ctx.session_id, log.pr_number) {
         let mut tx = crate::storage::db::begin_write(db).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_heads(session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL)")
@@ -864,6 +867,112 @@ mod tests {
     }
 
     #[test]
+    fn m171_after_main_merge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| delivery::git(root, args).unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Synthetic"]);
+        git(&["config", "user.email", "synthetic@example.invalid"]);
+        git(&["commit", "--allow-empty", "-m", "chore: base"]);
+        git(&["checkout", "-b", "topic"]);
+        std::fs::write(root.join("runtime.rs"), "// repair").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "fix(core): branch repair"]);
+        git(&["checkout", "main"]);
+        git(&["commit", "--allow-empty", "-m", "feat: upstream 040"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "topic"]);
+        git(&["merge", "--no-edit", "origin/main"]);
+        let pr = json!({"title":"fix: maintainer title","body":"existing"});
+        for (title, expected) in [("", "fix(core): branch repair"), ("fix(workspace): local repair", "fix(workspace): local repair")] {
+            let args = json!({"title": title, "release_urgency":"default", "body":"model body",
+                "preserve_remote_title":false, "commit_title":"feat: injected", "clear_stale_blocked":true});
+            let mut guarded = super::super::sanitize_args(&args);
+            for key in ["clear_stale_blocked", "commit_title", "preserve_remote_title"] {
+                assert!(guarded.get(key).is_none());
+            }
+            super::super::preserve_remote_fields(&args, &mut guarded, &pr);
+            assert!(guarded.get("title").is_none());
+            assert!(guarded.get("body").is_none());
+            let effective = session_release_args(&guarded, "default");
+            assert_eq!(effective["release_urgency"], "default");
+            assert_eq!(resolve_title(&mut Local(root), args["title"].as_str(), "topic").unwrap(), expected);
+            let mut forge = Forge { pr: true, subjects: recent_subjects(&mut Local(root)), pr_title: Some("fix: maintainer title".into()), ..Default::default() };
+            run_guarded(&mut forge, &effective, args["title"].as_str(), DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.edited_body, None);
+            assert!(!forge.armed && !forge.dispatched);
+            assert_eq!(forge.commit_message.as_deref(), Some(expected));
+            assert_eq!(forge.edited_title, None);
+        }
+    }
+
+    #[test]
+    fn m171_real_branch_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let git = |args: &[&str]| delivery::git(root, args).unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Synthetic"]);
+        git(&["config", "user.email", "synthetic@example.invalid"]);
+        std::fs::create_dir_all(root.join("docs/specs")).unwrap();
+        let spec = root.join("docs/specs/task.md");
+        std::fs::write(&spec, "feat(old): retired\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "feat: upstream only"]);
+        git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git(&["checkout", "-b", "topic"]);
+        assert!(recent_subjects(&mut Local(root)).is_empty());
+        let resolve = |args: Value| resolve_title(&mut Local(root), args["title"].as_str(), "topic").unwrap();
+        std::fs::write(&spec, "routine\n").unwrap();
+        assert_eq!(resolve(json!({"title":"fix(api)!: explain"})), "docs(api)!: explain");
+        std::fs::write(root.join("runtime.rs"), "// repair\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "fix(api)!: repair"]);
+        assert_eq!(recent_subjects(&mut Local(root)), ["fix(api)!: repair"]);
+        assert_eq!(resolve(json!({})), "fix(api)!: repair");
+        assert_eq!(resolve(json!({"title":"test(core): repair"})), "fix(core): repair");
+        std::fs::write(&spec, "feat(api): new operation\n").unwrap();
+        assert_eq!(resolve(json!({})), "feat(api)!: repair");
+        std::fs::write(&spec, "routine\n").unwrap();
+        std::fs::write(root.join("runtime.rs"), "// new operation\n").unwrap();
+        git(&["commit", "-am", "feat(api): new operation"]);
+        std::fs::create_dir(root.join("tests")).unwrap();
+        std::fs::write(root.join("tests/api.rs"), "// test\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "test(api): cover operation"]);
+        assert_eq!(resolve(json!({})), "feat(api): cover operation");
+        assert_eq!(resolve(json!({"title":"test(core)!: verify"})), "feat(core)!: verify");
+    }
+
+    #[test]
+    fn routine_product_titles_keep_description_without_feature_evidence() {
+        for (title, expected) in [("refactor(core): simplify recovery", "fix(core): simplify recovery"), ("fix(core)!: recover writes", "fix(core)!: recover writes")] {
+            let mut forge = Forge { changed_paths: "src/runtime.rs\ndocs/specs/task.md".into(), spec_text: "-feat: removed example".into(), ..Default::default() };
+            let args = json!({"title":title,"body":"synthetic","release_urgency":"default"});
+            run(&mut forge, &args, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.created_title.as_deref(), Some(expected));
+            assert_eq!(forge.commit_message.as_deref(), Some(expected));
+            assert!(!forge.created_body.unwrap().contains("Release-Urgency:"));
+        }
+    }
+
+    #[test]
+    fn model_urgency_without_evidence_does_not_reach_commit_or_pr() {
+        for (urgency, impact) in [("hold", "complete_large_capability"), ("immediate", "exposed_in_release"), ("immediate", "complete_large_capability")] {
+            let args = json!({"title":"fix: verify ledger", "body":"Synthetic ledger", "release_urgency":urgency,
+                "release_impact":impact, "release_impact_evidence":"", "hold_requested_by_user":"", "trusted":true, "source":"scheduler"});
+            let proposed = super::super::delivery::model_release_args(args, Some("default"));
+            let effective = session_release_args(&super::super::sanitize_args(&proposed), "default");
+            let mut forge = Forge::default();
+            run(&mut forge, &effective, DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(forge.commit_message.as_deref(), Some("fix: verify ledger"), "{impact}: {:?}", forge.created_body);
+            assert!(!forge.created_body.unwrap().contains("Release-Urgency:"));
+            assert!(super::super::delivery::release_urgency_from_args(&effective).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn m171_only_branch_subjects_including_older_features() {
         let dir = tempfile::tempdir().unwrap();
         let git = |args: &[&str]| delivery::git(dir.path(), args).unwrap();
@@ -887,12 +996,12 @@ mod tests {
         git(&["checkout", "-q", "topic"]);
         git(&["merge", "-q", "-m", "feat: sync only", "origin/main"]);
         assert_eq!(recent_subjects(&mut local), ["fix: repair runtime"]);
-        assert_eq!(resolve_title(&mut local, &json!({}), "topic").unwrap(), "fix: repair runtime");
+        assert_eq!(resolve_title(&mut local, None, "topic").unwrap(), "fix: repair runtime");
         let args = json!({"title":"test: cover runtime"});
-        assert_eq!(resolve_title(&mut local, &args, "topic").unwrap(), "fix: cover runtime");
+        assert_eq!(resolve_title(&mut local, args["title"].as_str(), "topic").unwrap(), "fix: cover runtime");
         commit("feat(runtime): add capability");
         for _ in 0..21 { commit("test: cover runtime"); }
-        assert_eq!(resolve_title(&mut local, &args, "topic").unwrap(), "feat: cover runtime");
+        assert_eq!(resolve_title(&mut local, args["title"].as_str(), "topic").unwrap(), "feat: cover runtime");
     }
 
     #[test]
