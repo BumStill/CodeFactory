@@ -403,6 +403,9 @@ pub(crate) fn title_from_model_output(
     })
 }
 
+mod dispatch;
+pub(crate) use dispatch::{dispatch_title, repair_dispatch_titles, repair_visible};
+
 fn safe_local_fallback(prompt: &str) -> String {
     // Preserve the first message's topic only after the metadata privacy filter.
     let redacted = redact_metadata_text(prompt, MAX_INPUT_CHARS);
@@ -618,6 +621,16 @@ pub(crate) async fn apply_local_title_fallback(
     user_message: &str,
     failure_code: &'static str,
 ) {
+    // Both admission and failed-turn callers reach here. Never downgrade a
+    // pinned title or persist a prompt excerpt for low-information dispatches.
+    if crate::agent::dispatch_subscription_policy::is_pinned(session_id) {
+        if let Some(title) = dispatch_title(session_id, user_message) {
+            if matches!(compare_and_set_title(db, session_id, &title, TITLE_SOURCE_GENERATED).await, Ok(true)) {
+                emit_updated_title(app, db, session_id).await;
+            }
+        }
+        return;
+    }
     let attempt_id = uuid::Uuid::new_v4().to_string();
     let started_at = Instant::now();
     let title = safe_local_fallback(user_message);
