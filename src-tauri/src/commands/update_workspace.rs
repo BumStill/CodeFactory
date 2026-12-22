@@ -37,6 +37,13 @@ pub(super) fn record_first_start(receipt: &str) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn take_first_start_for_test(id: &str) -> bool {
+    let mut first = FIRST_START.lock().unwrap();
+    if first.as_deref() != Some(id) { return false; }
+    first.take().is_some()
+}
+
 static READY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 // Both components are native random UUIDs, never frontend paths.
 pub(super) async fn bind(

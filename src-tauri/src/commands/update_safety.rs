@@ -962,6 +962,30 @@ pub(crate) async fn admit_update_install(
     Ok(admission_from_observation(view, state))
 }
 
+// Serialize the durable transition and publication of the one-shot permission.
+// Dropping a UI waiter must not cancel the task between these two operations.
+#[cfg(target_os = "macos")]
+fn publish_applied(pool: &sqlx::SqlitePool, id: &str, now: i64, refresh: bool)
+    -> tokio::task::JoinHandle<Result<(), sqlx::Error>>
+{
+    static GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let pool = pool.clone();
+    let id = id.to_owned();
+    tokio::spawn(async move {
+        let _guard = GATE.lock().await;
+        let changed = sqlx::query("UPDATE update_install_receipts SET status='applied', observed_at=? WHERE id=? AND status='install_started'")
+            .bind(now).bind(&id).execute(&pool).await?;
+        if changed.rows_affected() == 1 {
+            super::update_workspace::record_first_start(&id);
+        } else if refresh || sqlx::query_scalar::<_,String>("SELECT status FROM update_install_receipts WHERE id=?")
+            .bind(&id).fetch_one(&pool).await? != "applied" {
+            sqlx::query("UPDATE update_install_receipts SET status='applied', observed_at=? WHERE id=? RETURNING id")
+                .bind(now).bind(&id).fetch_one(&pool).await?;
+        }
+        Ok(())
+    })
+}
+
 pub(crate) async fn observe_latest_update_install(
     pool: &sqlx::SqlitePool,
     current_version: &str,
@@ -983,22 +1007,11 @@ pub(crate) async fn observe_latest_update_install(
     let id: String = row.try_get("id")?;
     let state = classify_update_receipt(&row, current_version, current_build)?;
     if state == UpdateInstallState::Applied {
-        let transition = sqlx::query(
-            "UPDATE update_install_receipts
-             SET status='applied', observed_at=? WHERE id=? AND status='install_started'",
-        )
-        .bind(now)
-        .bind(&id)
-        .execute(pool)
-        .await?;
         #[cfg(target_os = "macos")]
-        if transition.rows_affected() == 1 {
-            super::update_workspace::record_first_start(&id);
-        }
-        if transition.rows_affected() == 0 {
-            sqlx::query("UPDATE update_install_receipts SET status='applied', observed_at=? WHERE id=?")
-                .bind(now).bind(&id).execute(pool).await?;
-        }
+        publish_applied(pool, &id, now, true).await.map_err(|e| sqlx::Error::Protocol(e.to_string()))??;
+        #[cfg(not(target_os = "macos"))]
+        sqlx::query("UPDATE update_install_receipts SET status='applied', observed_at=? WHERE id=?")
+            .bind(now).bind(&id).execute(pool).await?;
     } else {
         sqlx::query(
             "UPDATE update_install_receipts
@@ -1709,6 +1722,15 @@ async fn read_update_install(
     .await?;
     let Some(row) = row else { return Ok(None) };
     let state = classify_update_receipt(&row, current_version, current_build)?;
+    #[cfg(target_os = "macos")]
+    if state == UpdateInstallState::Applied {
+        let id: String = row.try_get("id")?;
+        publish_applied(pool, &id, chrono::Utc::now().timestamp_millis(), false)
+            .await.map_err(|e| sqlx::Error::Protocol(e.to_string()))??;
+        let committed = sqlx::query("SELECT * FROM update_install_receipts WHERE id=? AND status='applied' AND target_version=? AND target_build=?")
+            .bind(id).bind(current_version).bind(current_build).fetch_one(pool).await?;
+        return update_receipt_view(&committed, state).map(Some);
+    }
     let state = if state != UpdateInstallState::Applied
         && row.try_get::<String, _>("status")? == "install_started"
     {
@@ -2097,6 +2119,46 @@ mod tests {
         let id = queue(true).await.unwrap().unwrap();
         assert_eq!(queue(false).await.unwrap(), Some(id));
         assert_eq!(count_nonterminal_objectives(&pool).await.unwrap(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cf038c_first_read_waits_for_persisted_applied() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        super::ensure_update_receipt_schema(&pool).await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO update_install_receipts(id,objective_id,target_version,target_build,status,created_at,observed_at) VALUES(?, 'fixture', ?, ?, 'install_started', 1000, 1000)")
+            .bind(&id).bind(TARGET_VERSION).bind(TARGET_BUILD).execute(&pool).await.unwrap();
+        let read = || super::read_update_install(&pool, TARGET_VERSION, TARGET_BUILD);
+        let (one,two) = tokio::join!(read(),read());
+        for result in [one,two] {
+            let view = result.unwrap().unwrap();
+            assert_eq!(view.state, UpdateInstallState::Applied);
+            assert_eq!(view.id,id);
+        }
+        let status:String = sqlx::query_scalar("SELECT status FROM update_install_receipts WHERE id=?")
+            .bind(&id).fetch_one(&pool).await.unwrap();
+        assert_eq!(status,"applied", "UI must not outrun the durable transition");
+        use crate::commands::update_workspace::take_first_start_for_test as take;
+        assert!(take(&id));
+        let (ui, background) = tokio::join!(read(), observe_latest_update_install(&pool, TARGET_VERSION, TARGET_BUILD, 2000));
+        assert_eq!(ui.unwrap().unwrap().id, background.unwrap().unwrap().id);
+        assert!(!take(&id), "ordinary restart must not renew eligibility");
+
+        // Hold the sole SQLite connection while dropping the caller's waiter.
+        let next = uuid::Uuid::new_v4().to_string();
+        sqlx::query("UPDATE update_install_receipts SET id=?,status='install_started'")
+            .bind(&next).execute(&pool).await.unwrap();
+        let held = pool.acquire().await.unwrap();
+        drop(super::publish_applied(&pool, &next, 3000, false));
+        tokio::task::yield_now().await;
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !take(&next) { tokio::task::yield_now().await; }
+        }).await.expect("cancelled waiter must not cancel publication");
+        assert_eq!(read().await.unwrap().unwrap().id, next);
+        assert!(!take(&next));
     }
 
     #[cfg(target_os = "macos")]
