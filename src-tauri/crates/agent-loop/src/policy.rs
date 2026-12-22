@@ -2190,10 +2190,10 @@ pub fn inspection_budget_denial(
     Some(BudgetDenial {
         rule: "inspection_budget".to_owned(),
         reason: if mutation_seen {
-            "post-change inspection is exhausted; make the smallest corrective edit, run a bounded functional verification, or batch a specifically justified read with that action"
+            "post-change inspection is exhausted; stay within the original scope and address only outstanding requirements using existing evidence"
                 .to_owned()
         } else {
-            "initial inspection is exhausted; batch any remaining reads with the first implementation or begin the smallest candidate implementation now"
+            "initial inspection is exhausted; stop repeated reads and advance only the requested task within the original scope"
                 .to_owned()
         },
     })
