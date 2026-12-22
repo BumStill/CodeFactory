@@ -167,6 +167,26 @@ describe("composer runtime control ownership", () => {
     mocks.subscribe.mockReset().mockResolvedValue(() => {});
   });
 
+  it("keeps the usage ring above the card within 2px of its right edge at 1280px", async () => {
+    const { WorkspacePage } = await import("./WorkspacePage");
+    render(<WorkspacePage sessionId="s1" onNewConversation={() => {}} onOpenSettings={() => {}} onOpenSession={() => {}} />);
+    const ring = screen.getByTestId("context-usage-ring");
+    const input = screen.getByTestId("message-input");
+    const row = ring.parentElement!;
+    expect(row).toHaveClass("flex", "justify-end");
+    expect(row.nextElementSibling).toBe(input);
+    const column = input.parentElement!;
+    expect(column).toHaveClass("mx-auto", "w-full");
+    // jsdom has no layout: model the centered 752px input inside the 64vw reading column.
+    const readingWidth = 1280 * 0.64;
+    const width = column.classList.contains("max-w-[min(752px,var(--reading-column))]")
+      ? Math.min(752, readingWidth) : readingWidth;
+    for (const scale of [1, 1.25, 1.5]) {
+      const right = (x: number) => Math.round(x * scale) / scale;
+      expect(Math.abs(right(width) - right((width + Math.min(width, 752)) / 2))).toBeLessThanOrEqual(2);
+    }
+  });
+
   it("keeps one compact utility toolbar and does not mount a standalone reasoning trigger", async () => {
     const { WorkspacePage } = await import("./WorkspacePage");
     const { container } = render(

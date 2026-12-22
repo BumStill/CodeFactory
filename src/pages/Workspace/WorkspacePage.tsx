@@ -968,7 +968,7 @@ export function WorkspacePage({
             externalJobs={externalJobs}
           />
           <div data-testid="workspace-composer-shell" className="shrink-0 bg-surface-2 px-3 pb-3 pt-2">
-            <div className="mx-auto w-full max-w-[var(--reading-column)]">
+            <div className="mx-auto w-full max-w-[min(752px,var(--reading-column))]">
               {queue.length > 0 && (
                 <QueueBadge queue={queue} onRemove={removeFromQueue} />
               )}
