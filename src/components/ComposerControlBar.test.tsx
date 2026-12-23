@@ -35,6 +35,17 @@ describe("ComposerControlBar", () => {
     ).toEqual(["right-aligned-child"]);
   });
 
+  it("leaves navigation keys to native effort selection", async () => {
+    const user = userEvent.setup();
+    render(<ComposerControlBar><button>模型</button><select aria-label="强度"><option>低</option><option>中</option></select></ComposerControlBar>);
+    const select = screen.getByRole("combobox");
+    select.focus();
+    await user.keyboard("{Home}");
+    expect(select).toHaveFocus();
+    await user.keyboard("{ArrowLeft}");
+    expect(select).toHaveFocus();
+  });
+
   it("implements toolbar arrow-key navigation without removing Tab reachability", async () => {
     const user = userEvent.setup();
     render(

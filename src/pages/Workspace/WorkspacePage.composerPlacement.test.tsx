@@ -63,14 +63,13 @@ vi.mock("../../components/ModelPicker", () => ({
   ModelPicker: () => (
     <div>
       <button aria-label="选择下一回合模型">模型</button>
-      <span data-testid="model-panel-reasoning-owner" />
     </div>
   ),
 }));
 vi.mock("../../components/ReasoningEffortPicker", () => ({
   ReasoningEffortPicker: () => (
     <select aria-label="下一回合思考强度" defaultValue="medium">
-      <option value="medium">思考·中</option>
+      <option value="medium">中</option>
     </select>
   ),
 }));
@@ -167,27 +166,21 @@ describe("composer runtime control ownership", () => {
     mocks.subscribe.mockReset().mockResolvedValue(() => {});
   });
 
-  it("keeps the usage ring above the card within 2px of its right edge at 1280px", async () => {
+  it("places a single usage ring between model and effort in the centered V6 toolbar", async () => {
     const { WorkspacePage } = await import("./WorkspacePage");
     render(<WorkspacePage sessionId="s1" onNewConversation={() => {}} onOpenSettings={() => {}} onOpenSession={() => {}} />);
-    const ring = screen.getByTestId("context-usage-ring");
     const input = screen.getByTestId("message-input");
-    const row = ring.parentElement!;
-    expect(row).toHaveClass("flex", "justify-end");
-    expect(row.nextElementSibling).toBe(input);
-    const column = input.parentElement!;
-    expect(column).toHaveClass("mx-auto", "w-full");
-    // jsdom has no layout: model the centered 752px input inside the 64vw reading column.
-    const readingWidth = 1280 * 0.64;
-    const width = column.classList.contains("max-w-[min(752px,var(--reading-column))]")
-      ? Math.min(752, readingWidth) : readingWidth;
-    for (const scale of [1, 1.25, 1.5]) {
-      const right = (x: number) => Math.round(x * scale) / scale;
-      expect(Math.abs(right(width) - right((width + Math.min(width, 752)) / 2))).toBeLessThanOrEqual(2);
-    }
+    expect(input.parentElement).toHaveClass("mx-auto", "w-full", "max-w-[752px]");
+    const toolbar = within(input).getByRole("toolbar");
+    const ring = screen.getByTestId("context-usage-ring");
+    expect(toolbar).toContainElement(ring);
+    const model = within(toolbar).getByRole("button", { name: "选择下一回合模型" });
+    const effort = within(toolbar).getByRole("combobox", { name: "下一回合思考强度" });
+    expect(model.compareDocumentPosition(ring) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(ring.compareDocumentPosition(effort) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("keeps one compact utility toolbar and does not mount a standalone reasoning trigger", async () => {
+  it("keeps one compact utility toolbar with a single effort control", async () => {
     const { WorkspacePage } = await import("./WorkspacePage");
     const { container } = render(
       <WorkspacePage
@@ -207,8 +200,7 @@ describe("composer runtime control ownership", () => {
     expect(toolbar).toHaveClass("min-w-0", "max-w-full", "flex-wrap");
     expect(toolbar.className).toMatch(/overflow-(?:x-)?(?:hidden|clip)/);
     expect(within(toolbar).getByRole("button", { name: "选择下一回合模型" })).toBeInTheDocument();
-    expect(composer.queryByRole("combobox", { name: "下一回合思考强度" })).not.toBeInTheDocument();
-    expect(composer.getByTestId("model-panel-reasoning-owner")).toBeInTheDocument();
+    expect(within(toolbar).getByRole("combobox", { name: "下一回合思考强度" })).toHaveDisplayValue("中");
     expect(composer.getByRole("combobox", { name: "会话权限" })).toBeInTheDocument();
     expect(composer.getByRole("button", { name: "打开上下文与用量详情" })).toBeInTheDocument();
 
@@ -216,7 +208,7 @@ describe("composer runtime control ownership", () => {
     expect(header.queryByRole("combobox", { name: "下一回合思考强度" })).not.toBeInTheDocument();
     expect(header.queryByRole("combobox", { name: "会话权限" })).not.toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "选择下一回合模型" })).toHaveLength(1);
-    expect(screen.queryByRole("combobox", { name: "下一回合思考强度" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("combobox", { name: "下一回合思考强度" })).toHaveLength(1);
     expect(screen.getAllByRole("combobox", { name: "会话权限" })).toHaveLength(1);
   });
 

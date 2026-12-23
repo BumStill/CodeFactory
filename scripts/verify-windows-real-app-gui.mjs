@@ -197,10 +197,14 @@ async function verifyComposerRing(session, url, theme) {
       const hint = document.querySelector('${shell} [data-testid="composer-shortcut-hint"]');
       const r = document.querySelector('${ring}').getBoundingClientRect();
       const card = document.querySelector('${shell} [data-testid="message-input-control-row"]').getBoundingClientRect();
+      const bar = document.querySelector('${shell} [data-testid="composer-utility-toolbar"]');
+      const model = bar.querySelector('button[aria-label^="选择下一回合模型"]').getBoundingClientRect();
+      const centerDelta = Math.abs((r.top + r.bottom - model.top - model.bottom) / 2);
       return { width: innerWidth, dpr: devicePixelRatio, hidden: getComputedStyle(hint).display === 'none',
-        above: r.bottom <= card.top + 1 && Math.abs(r.right - card.right) <= 2 };
+        inside: bar.contains(document.querySelector('${ring}')) && r.top >= card.top && r.bottom <= card.bottom &&
+          r.left >= model.right && r.right <= card.right && centerDelta <= 2, centerDelta };
     `);
-    assert(geometry.hidden && geometry.above, `cf031 ${theme}: ${JSON.stringify(geometry)}`);
+    assert(geometry.hidden && geometry.inside, `cf031 ${theme}: ${JSON.stringify(geometry)}`);
     await screenshot(session, `cf031-${theme}-${width}-focused`);
     const point = await clickPoint(ring);
     await openAndDismiss(`${width}-center`);
@@ -213,7 +217,12 @@ async function verifyComposerRing(session, url, theme) {
   for (const [label, key] of [['enter', '\uE007'], ['space', '\uE00D']]) {
     await clickPoint(input);
     await checkFocus(input);
-    await keys('\uE008', '\uE004'); // Shift+Tab from the textarea
+    // Follow the real V6 toolbar order from the editor without programmatically focusing the ring.
+    for (const next of ['button[aria-label="附加文件"]', 'button[aria-label^="选择下一回合模型"]']) {
+      await keys('\uE004');
+      await checkFocus(`${shell} ${next}`);
+    }
+    await keys('\uE004');
     await checkFocus(ring);
     await keys(key);
     await openAndDismiss(label);
