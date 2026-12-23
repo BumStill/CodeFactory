@@ -1,0 +1,91 @@
+/* CF-DOT-046 v2. The ordinary workspace and the native window chrome stay unchanged. */
+.pm-workspace {
+  --pm-bg:#fbfbfa; --pm-side:#f3f3f1; --pm-ink:#212124; --pm-muted:#727279;
+  --pm-hair:#e5e5e2; --pm-paper:white; --pm-bubble:#eaeae8; --pm-brand:#5148ed;
+  --pm-tint:#eeefff; --pm-send:#242427; --pm-stroke:#ccccc9; --pm-pad:41px;
+  font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;
+  -webkit-font-smoothing:antialiased; color:var(--pm-ink); background:var(--pm-bg);
+}
+[data-theme=dark] .pm-workspace {
+  --pm-search:var(--panel); --pm-bg:var(--panel); --pm-side:var(--side); --pm-ink:var(--ink); --pm-muted:var(--ink2);
+  --pm-hair:var(--line); --pm-paper:var(--side); --pm-bubble:var(--sel); --pm-brand:var(--acc);
+  --pm-tint:var(--sel); --pm-send:var(--ink); --pm-stroke:var(--line);
+}
+.pm-workspace #workspace-session-sidebar {width:264px;max-width:89vw;background:var(--pm-side);border-color:var(--pm-hair);padding:0 11px}
+.pm-rail-actions {height:51px;display:flex;gap:8px;align-items:center;justify-content:flex-end;padding:0 7px;flex:none}
+.pm-rail-actions button {color:var(--pm-muted);padding:6px;border-radius:8px}
+.pm-rail-actions svg,.pm-rail-footer svg,.pm-reply-tools svg,.pm-workspace .ui3-toolbar svg,.pm-scope svg {width:17px;height:17px;stroke-width:1.65}
+.pm-rail-actions button:hover,.pm-rail-footer button:hover,.pm-reply-tools button:hover {background:#8881}
+.pm-workspace #workspace-session-sidebar > .p-3 {padding:2px 0 0}
+.pm-workspace #workspace-session-sidebar > .p-3 > .group {border:none;height:41px;background:var(--pm-tint);color:var(--pm-ink)}
+.pm-workspace #workspace-session-sidebar button[aria-current=true] {padding-left:13px;font-size:14px;font-weight:600;line-height:1.6}
+.pm-workspace #workspace-session-sidebar button[aria-current=true] svg {color:var(--pm-brand)}
+.pm-workspace #workspace-session-sidebar [aria-label=编辑数字人] {padding:6px;color:var(--pm-muted);opacity:1;margin-right:10px}
+.pm-workspace #workspace-session-sidebar > .flex-1 {font-family:inherit;background:transparent;color:inherit}
+.pm-workspace #workspace-session-sidebar > .flex-1 > .border-b {padding:18px 1px 9px;border:0}
+.pm-workspace #workspace-session-sidebar label {height:34px;background:var(--pm-search,#fafaf9);padding:0 9px;gap:9px;border-radius:8px;border-color:var(--pm-hair);color:var(--pm-muted)}
+.pm-workspace #workspace-session-sidebar label svg {width:17px;height:17px;stroke-width:1.65}
+.pm-workspace #workspace-session-sidebar input[type=search] {font-family:inherit;padding:1px 2px;height:auto;line-height:1.6;color:var(--pm-ink);font-size:13px}
+.pm-workspace #workspace-session-sidebar input[type=search]::placeholder {color:var(--pm-muted)}
+.pm-workspace #workspace-session-sidebar .overflow-y-auto {padding:0}
+.pm-workspace #workspace-session-sidebar li {margin:0}
+.pm-workspace [data-session-row] {height:40px;padding:0 12px}
+.pm-workspace [data-session-title]{font-size:14px;color:var(--pm-ink)}
+.pm-rail-footer {padding:9px 0 12px;border-top:1px solid var(--pm-hair)}
+.pm-rail-footer button {display:flex;gap:9px;align-items:center;height:36px;padding:0 10px;font-size:13px;width:100%;border-radius:8px}
+.pm-rail-footer svg {width:15px;height:15px}
+.pm-workspace main[aria-label=会话窗口] {background:var(--pm-bg)}
+.pm-workspace main > .ui3-toolbar {height:51px;min-height:51px;background:var(--pm-bg);border-color:var(--pm-hair);padding:0 21px;gap:10px;flex-wrap:nowrap;box-shadow:none}
+.pm-workspace .ui3-toolbar > .flex-1 > div {font:600 14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif;color:var(--pm-ink)}
+.pm-workspace .ui3-toolbar > button[aria-label=任务] {height:auto;line-height:1.6;font-size:13px;font-weight:400;color:var(--pm-muted);padding:5px 10px;gap:6px;border:1px solid var(--pm-hair);border-radius:8px}
+.pm-workspace .ui3-toolbar > button[aria-label=任务][aria-expanded=true] {background:var(--pm-tint);color:var(--pm-brand);border-color:transparent}
+.pm-workspace .ui3-toolbar > button[aria-label=任务] svg {width:16px;height:17px}
+.pm-workspace .ui3-toolbar > button[aria-label=任务] span {background:#e49422;margin-left:2px}
+.pm-workspace .ui3-toolbar > details > summary {margin:0 -4px;width:29px;height:29px;background:none;color:var(--pm-muted);border:0;box-shadow:none}
+.pm-workspace [data-conversation-scroll] {padding:45px var(--pm-pad) 36px}
+.pm-workspace [data-message-role=user] > div > div {background:var(--pm-bubble);padding:11px 17px;border-radius:18px;max-width:90%}
+.pm-workspace [data-message-role=user] .prose,.pm-workspace [data-message-role=user] .prose p {font-size:15px;line-height:1.6;color:var(--pm-ink);margin:0}
+.pm-workspace [data-message-flow=turn-start]:not(:first-child) {margin-top:36px}
+.pm-byline {display:flex;align-items:center;gap:10px;font-size:14px;line-height:1.6;margin-bottom:13px}
+.pm-byline b {font-weight:600}
+.pm-workspace [data-message-role=assistant] {padding-left:31px}
+.pm-workspace [data-message-role=assistant] .pm-byline {margin-left:-31px}
+.pm-workspace [data-message-role=assistant] > .group {max-width:550px;font-size:15px;color:var(--pm-ink);line-height:1.85}
+.pm-workspace [data-message-role=assistant] .prose,.pm-workspace [data-message-role=assistant] .prose p {font-size:15px;line-height:1.85;color:var(--pm-ink)}
+.pm-workspace [data-message-role=assistant] .pm-task-card {margin-top:16px}
+.pm-reply-tools {display:flex;margin-top:17px;color:var(--pm-muted);gap:16px;align-items:center;font-size:12px}
+.pm-reply-tools summary {list-style:none;cursor:pointer}
+.pm-reply-tools summary::-webkit-details-marker {display:none}
+.pm-reply-tools details {position:relative}
+.pm-reply-tools details button {position:absolute;z-index:2;white-space:nowrap;padding:6px 12px;background:var(--pm-paper);border:1px solid var(--pm-hair);border-radius:8px}
+.pm-reply-tools svg {width:15px;height:15px}
+.pm-workspace [data-testid=workspace-composer-shell] {padding:0 var(--pm-pad) 25px;background:var(--pm-bg)}
+.pm-workspace [data-testid=workspace-composer-shell] > div {max-width:720px}
+.pm-scope {display:flex;width:fit-content;position:relative;align-items:center;gap:9px;font-size:12px;color:var(--pm-muted);line-height:1.6;margin:0 5px 9px}
+.pm-scope svg {width:14px;height:14px}
+.pm-scope select {position:absolute;inset:0;width:100%;opacity:0;cursor:pointer}
+.pm-scope:focus-within {outline:2px solid var(--pm-brand)}
+.pm-workspace .composer-card {padding:14px 14px 10px;background:var(--pm-paper);border:1px solid var(--pm-stroke);border-radius:16px;box-shadow:0 2px 5px #2f333908}
+.pm-workspace .composer-card > div:first-child {padding:0 0 6px}
+.pm-workspace .composer-card textarea.composer-text {min-height:55px;padding:2px;color:var(--pm-ink);font:400 14px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif}
+.pm-workspace .composer-card textarea::placeholder {color:#aaa}
+.pm-workspace [data-testid=composer-utility-toolbar]{padding:0;gap:13px;min-height:30px;color:var(--pm-muted);font-size:12px;overflow:visible}
+.pm-workspace .composer-card .composer-control,.pm-workspace .composer-card select {min-width:0;width:auto;height:30px;min-height:30px;font-size:12px;font-weight:400;padding:0;background:none;color:var(--pm-muted);border:0;gap:4px}
+.pm-workspace .composer-control svg {width:14px;height:14px;stroke-width:1.65}
+.pm-workspace .composer-control svg:last-child:not(:only-child) {width:12px;height:12px}
+.pm-workspace .composer-card button[aria-label=发送] {width:30px;height:30px;border-radius:50%;background:var(--pm-send);color:var(--pm-paper);opacity:1}
+.pm-workspace .composer-card button[aria-label=发送] svg {width:17px;height:17px}
+@media(max-width:1120px){.pm-workspace{--pm-pad:24px}.pm-workspace #workspace-session-sidebar{width:238px}}
+@media(max-width:650px){.pm-workspace{--pm-pad:18px}.pm-workspace #workspace-session-sidebar{width:285px}.pm-workspace [data-message-role=assistant]{padding-left:0}.pm-workspace [data-message-role=assistant] .pm-byline {margin-left:0}.pm-workspace main > .ui3-toolbar {padding:0 15px}.pm-workspace [data-testid=composer-utility-toolbar]{gap:6px}}
+
+.pm-effort {position:relative;display:flex;align-items:center;gap:4px;line-height:1.6;white-space:nowrap}
+.pm-workspace .composer-card .pm-effort select {position:absolute;inset:0;opacity:0;width:100%;height:100%;cursor:pointer}
+.pm-effort:focus-within {outline:2px solid var(--pm-brand)}
+.pm-workspace #workspace-session-sidebar label svg {flex:none}
+.pm-workspace #workspace-session-sidebar input[type=search]::placeholder {color:var(--pm-placeholder,#757575)}
+.pm-workspace #workspace-session-sidebar [aria-label=编辑数字人] svg {width:15px;height:15px;stroke-width:1.95}
+.pm-workspace #workspace-session-sidebar [aria-current=true] svg {stroke-width:1.95}
+.pm-workspace [data-session-slot]:has(svg.animate-spin) {width:11px;height:11px;border-radius:50%;border:2.1px solid #1673e2;border-right-color:transparent;animation:spin 1s linear infinite}
+.pm-workspace [data-session-slot] svg.animate-spin {display:none}
+@media(prefers-reduced-motion:reduce){.pm-workspace [data-session-slot]:has(svg.animate-spin){animation:none}}
+[data-theme=dark] .pm-workspace {--pm-placeholder:var(--ink2)}

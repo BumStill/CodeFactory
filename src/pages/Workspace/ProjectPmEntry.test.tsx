@@ -164,10 +164,12 @@ describe("machine-local digital human", () => {
     const renamed = screen.getByRole('button', {name:'改过名'});
     expect(renamed).toHaveAttribute('aria-current','true');
     expect(renamed.parentElement).toHaveClass('h-10','rounded-[10px]','border','bg-[#e2edff]');
-    expect(renamed.querySelector('svg')).toHaveAttribute('width','22');
+    expect(renamed.querySelector('svg')).toHaveAttribute('width','21');
+    expect(renamed.querySelector('svg')).toHaveAttribute('height','21');
     context.activeSession = {id:'a',kind:'project',title:'项目数字人'};
     ui.rerender(view('a'));
     expect(entry()).not.toHaveAttribute('aria-current','true');
+    expect(entry().querySelector('svg')).toHaveAttribute('width','22');
     expect(entry().parentElement).toHaveClass('bg-[color:var(--panel)]');
   });
 

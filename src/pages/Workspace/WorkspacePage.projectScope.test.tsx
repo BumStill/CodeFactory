@@ -8,7 +8,7 @@
 // called selectSession directly, loading history and leaving the shell's idea
 // of "the open session" pointing somewhere else entirely.
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 
 const mocks = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -68,7 +68,7 @@ vi.mock("../../lib/tauri", async (orig) => ({
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: mocks.openDialog }));
 
 import { WorkspacePage } from "./WorkspacePage";
-import { useChatStore, openSessionId } from "../../stores/chat";
+import { freshRuntime, useChatStore, openSessionId } from "../../stores/chat";
 
 const projectSession = {
   id: "s-old",
@@ -220,5 +220,177 @@ describe("picking a project never opens its history", () => {
     expect(state.draftSession).toBeNull();
     // The shell's session id is derived, so it cannot drift from the chat pane.
     expect(openSessionId(state)).toBe(projectSession.id);
+  });
+});
+
+describe("CF-DOT-046 小贝的统一任务面板", () => {
+  const router = { ...projectSession, kind: "project_pm" as const, title: "小贝" };
+  const schedule = {
+    ack_message_id: "a", frequency: "weekdays", time: "09:00", timezone: "Asia/Shanghai",
+    next_at: Date.UTC(2026, 11, 24, 1), enabled: true,
+    records: [{ at: Date.UTC(2026, 11, 23, 1), delivered: true, report: "合成周报正文" }],
+  };
+  const report = { id: "r", title: "每周进展", status: "pending", detail: "等待下次执行", schedule, worker_session_id: null };
+  const once = { id: "o", title: "检查安装包", status: "running", detail: "校验签名", project: "示例项目", schedule: null, worker_session_id: "worker" };
+  const exec = vi.fn();
+  const opened = vi.fn();
+  function mount(session: typeof router | typeof projectSession = router, placeholder = false) {
+    useChatStore.setState({
+      sessions: [session], activeSession: session, draftSession: null, activeModel: "m",
+      runtime: { [session.id]: freshRuntime([
+        { id: "u", role: "user", content: "工作日 9 点发周报", createdAt: 1 },
+        placeholder ? { id: "placeholder", role: "assistant", rootTurnId: "u", content: "", createdAt: 2, turnSettledAt: 3 }
+          : { id: "a", role: "assistant", content: "已设置周报，每个工作日推送。", createdAt: 2, completionState: "final" },
+      ]) },
+    });
+    return render(<WorkspacePage sessionId={session.id} onOpenSession={opened} onOpenSettings={() => {}} onNewConversation={() => {}} />);
+  }
+  beforeEach(() => {
+    exec.mockReset().mockResolvedValue([once, report]);
+    opened.mockReset();
+    mocks.invoke.mockReset().mockImplementation(async (cmd: string, args?: unknown) => {
+      if (cmd === "list_sessions") return [useChatStore.getState().activeSession];
+      if (cmd === "pm_task_list" || cmd === "pm_task_change") return exec(cmd, args);
+      return null;
+    });
+  });
+  const button = (name: string | RegExp) => screen.getByRole("button", { name });
+  const pane = () => within(screen.getByTestId("workspace-auxiliary-pane"));
+
+  it("does not expose the PM panel or fetch PM data from a project session", () => {
+    mount(projectSession);
+    expect(screen.queryByRole("button", { name: "任务" })).not.toBeInTheDocument();
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it("combines status and type, returns to filtered rows and opens the worker", async () => {
+    exec.mockResolvedValue([once, { ...report, status: "running" }]);
+    mount();
+    fireEvent.click(button("任务"));
+    await pane().findByText("检查安装包");
+    expect(exec).toHaveBeenCalledWith("pm_task_list", { sessionId: router.id });
+    fireEvent.click(button("进行中"));
+    fireEvent.change(screen.getByLabelText("任务类型"), { target: { value: "scheduled" } });
+    expect(pane().queryByText("检查安装包")).toBeNull();
+    expect(pane().getAllByText("每周进展")).toHaveLength(1);
+    fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: "进展" } });
+    fireEvent.click(pane().getByText("每周进展"));
+    fireEvent.click(button("全部任务"));
+    expect(screen.getByLabelText("搜索任务")).toHaveValue("进展");
+    expect(screen.getByLabelText("任务类型")).toHaveValue("scheduled");
+    expect(button("进行中")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.change(screen.getByLabelText("任务类型"), { target: { value: "all" } });
+    fireEvent.change(screen.getByLabelText("搜索任务"), { target: { value: "" } });
+    fireEvent.click(pane().getByText("检查安装包"));
+    expect(pane().getByText("所属项目")).toBeVisible();
+    expect(pane().getByText("示例项目")).toBeVisible();
+    expect(pane().getByText("负责人")).toBeVisible();
+    expect(pane().getByText("当前进度")).toBeVisible();
+    fireEvent.click(button("查看执行会话"));
+    expect(opened).toHaveBeenCalledWith("worker");
+  });
+
+  it("opens a schedule from chat, shows only confirmed state, edits and reads the saved report", async () => {
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /每周进展/ }));
+    expect(pane().getByText("每个工作日 09:00")).toBeInTheDocument();
+    exec.mockRejectedValueOnce(new Error("write failed"));
+    fireEvent.click(button("暂停计划"));
+    await pane().findByRole("alert");
+    expect(button("暂停计划")).toBeEnabled();
+    fireEvent.click(button("修改计划"));
+    fireEvent.change(screen.getByLabelText("执行时间"), { target: { value: "10:15" } });
+    exec.mockResolvedValue([{ ...report, schedule: { ...schedule, time: "10:15" } }]);
+    fireEvent.click(button("保存修改"));
+    await pane().findByText("每个工作日 10:15");
+    expect(exec).toHaveBeenCalledWith("pm_task_change", {
+      sessionId: router.id, taskId: "r", action: "edit", frequency: "weekdays", time: "10:15",
+    });
+    fireEvent.click(button("查看全部"));
+    fireEvent.click(pane().getByText("已送达本对话"));
+    expect(pane().getByText("已汇总本周进展")).toBeVisible();
+    expect(pane().getByText("已生成报告")).toBeVisible();
+    fireEvent.click(button("查看报告"));
+    expect(pane().getByText("合成周报正文")).toBeVisible();
+  });
+
+  it("hydrates only the matching durable acknowledgment and report once, even after refresh", async () => {
+    const plan = { ...schedule, ack_message_id: "ack", records: [
+      { at: 4, message_id: "delivered", delivered: true, report: "不可拿列表字段拼接消息" },
+    ] };
+    exec.mockResolvedValue([{ ...report, schedule: plan }]);
+    mocks.invoke.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "pm_task_list") return exec(cmd, args);
+      if (cmd === "list_sessions") return [router];
+      if (cmd === "get_message_page") return { messages: [
+        { id: "ignore", session_id: router.id, role: "assistant", content: "已设置周报，旧确认", created_at: 1 },
+        { id: "u", session_id: router.id, role: "user", content: "工作日 9 点发周报", created_at: 1 },
+        { id: "ack", session_id: router.id, role: "assistant", content: "已设置周报，最新确认", created_at: 3 },
+        { id: "delivered", session_id: router.id, role: "system", completion_state: "turn_notice", content: "数据库中的周报", created_at: 4 },
+      ] };
+      return null;
+    });
+    mount(router, true);
+    await screen.findByText("数据库中的周报");
+    expect(screen.getByText("已设置周报，最新确认")).toBeVisible();
+    expect(screen.queryByText("已设置周报，旧确认")).toBeNull();
+    expect(screen.queryByText("不可拿列表字段拼接消息")).toBeNull();
+    expect(screen.getAllByRole("button", { name: /每周进展/ })).toHaveLength(1);
+    fireEvent.click(button("任务"));
+    await waitFor(() => expect(exec.mock.calls.length).toBeGreaterThan(1));
+    expect(useChatStore.getState().runtime[router.id].messages.map(m => m.id)).toEqual(["u", "ack", "delivered"]);
+  });
+
+  it("distinguishes failed delivery from an inactive plan and resends only on request", async () => {
+    const plan = { ...schedule, records: [{ delivered: false, at: schedule.next_at, report: "", message_id: "" }] };
+    exec.mockResolvedValue([{ ...report, status: "attention", detail: "本次周报未送达", schedule: plan }]);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /每周进展/ }));
+    expect(pane().getByText("本次周报未送达")).toBeVisible();
+    expect(pane().queryByText("重新设置")).toBeNull();
+    exec.mockResolvedValue([report]);
+    fireEvent.click(button("补发本次"));
+    await pane().findByText("已送达本对话");
+    expect(exec.mock.calls.filter(([cmd]) => cmd === "pm_task_change")).toEqual([
+      ["pm_task_change", { sessionId: router.id, taskId: report.id, action: "resend", frequency: null, time: null }],
+    ]);
+  });
+
+  it("preserves a pause on edit and does not start a second plan", async () => {
+    const paused = { ...report, status: "paused", schedule: { ...schedule, enabled: false, next_at: null } };
+    exec.mockResolvedValue([paused]);
+    mount();
+    fireEvent.click(await screen.findByRole("button", { name: /每周进展/ }));
+    fireEvent.click(button("修改计划"));
+    fireEvent.change(screen.getByLabelText("执行时间"), { target: { value: "11:00" } });
+    exec.mockResolvedValue([{ ...paused, schedule: { ...paused.schedule, time: "11:00" } }]);
+    fireEvent.click(button("保存修改"));
+    await pane().findByText("每个工作日 11:00");
+    expect(button("恢复计划")).toBeEnabled();
+    expect(exec.mock.calls.filter(([cmd]) => cmd === "pm_task_change")).toEqual([
+      ["pm_task_change", { sessionId: router.id, taskId: report.id, action: "edit", frequency: "weekdays", time: "11:00" }],
+    ]);
+  });
+
+  it("ignores an old PM response after opening an ordinary session", async () => {
+    let resolvePage!: (page: unknown) => void;
+    const page = new Promise(resolve => { resolvePage = resolve; });
+    mocks.invoke.mockImplementation(async (cmd: string, args: unknown) => {
+      if (cmd === "pm_task_list") return exec(cmd, args);
+      if (cmd === "get_message_page") return page;
+      if (cmd === "list_sessions") return [router, projectSession];
+      return null;
+    });
+    exec.mockResolvedValue([{ ...report, schedule: { ...schedule, ack_message_id: "later" } }]);
+    mount();
+    await waitFor(() => expect(mocks.invoke).toHaveBeenCalledWith("get_message_page", expect.objectContaining({ sessionId: router.id })));
+    await act(async () => {
+      useChatStore.setState({ activeSession: { ...projectSession, id: "worker" }, _selectionRequestId: 1 });
+      resolvePage({ messages: [{ id: "later", session_id: router.id, role: "assistant", content: "不可串入", created_at: 3 }] });
+      await page;
+    });
+    expect(screen.queryByText("不可串入")).toBeNull();
+    expect(screen.queryByRole("button", { name: "任务" })).toBeNull();
+    expect(useChatStore.getState().runtime[router.id].messages.some(m => m.id === "later")).toBe(false);
   });
 });

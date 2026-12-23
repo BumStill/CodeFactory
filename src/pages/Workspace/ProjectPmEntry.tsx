@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PmIcon } from "./PmIcon";
 import { useLayoutEffect, useRef, useState } from "react";
 import { Settings } from 'lucide-react';
 import { Avatar, initialProfile, ProfileDialog, readProfile, saveProfile, type Profile } from './PmProfile';
@@ -116,7 +117,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
           }
         }}
         className="flex h-full min-w-0 flex-1 items-center gap-[9px] px-[10px] text-reading font-[550]">
-        <Avatar index={profile?.avatar ?? 0}/><span className="truncate">{name}</span>
+        <Avatar index={profile?.avatar ?? 0} placement={selected?"chat":"entry"}/><span className="truncate">{name}</span>
       </button>
       <button type="button" ref={gear} aria-label="编辑数字人" title="编辑数字人" disabled={busy}
         className="rounded-lg p-2 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
@@ -124,7 +125,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
           setError('');
           if (!legacy && !profile && !created.current) { void open(undefined, true); return; }
           setMode('edit');
-        }}><Settings size={16}/></button>
+        }}>{selected ? <PmIcon name="more"/> : <Settings size={16}/>}</button>
       </div>
       {mode && <ProfileDialog first={mode === 'first'} busy={busy} error={error}
         value={profile ?? (legacy ? {...initialProfile,name} : initialProfile)}

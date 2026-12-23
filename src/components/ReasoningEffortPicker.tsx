@@ -72,7 +72,7 @@ function effectiveEffort(
   return supported[0] ?? requested;
 }
 
-export function ReasoningEffortPicker({ embedded = false }: { embedded?: boolean } = {}) {
+export function ReasoningEffortPicker({ embedded = false, compact = false }: { embedded?: boolean; compact?: boolean } = {}) {
   const settings = useSettingsStore((s) => s.settings);
   const activeSession = useChatStore((s) => s.activeSession);
   const setEffort = useChatStore((s) => s.updateActiveSessionReasoningEffort);
@@ -105,6 +105,13 @@ export function ReasoningEffortPicker({ embedded = false }: { embedded?: boolean
         </option>
       ))}
     </select>
+  );
+  if (compact) return (
+    <label className="pm-effort">
+      思考 · {LABELS[effort]}
+      <svg viewBox="0 0 24 24" width="12" height="12" aria-hidden="true" stroke="currentColor" strokeWidth="1.65" fill="none" strokeLinecap="round" strokeLinejoin="round"><path d="M6 9l6 6 6-6"/></svg>
+      {select}
+    </label>
   );
   if (!embedded) return select;
   return (

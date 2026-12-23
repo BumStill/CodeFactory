@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PmIcon } from "../pages/Workspace/PmIcon";
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ShieldCheck } from "lucide-react";
+import { Check, ShieldCheck, ChevronDown } from "lucide-react";
 import { useChatStore } from "../stores/chat";
 import { invoke, type PermissionMode } from "../lib/tauri";
 
@@ -12,8 +13,10 @@ const OPTIONS: Array<{ id: PermissionMode; label: string; description: string }>
 ];
 
 export function PermissionModePicker({
+  showLabel = false,
   onChangeForAcceptance,
 }: {
+  showLabel?: boolean;
   onChangeForAcceptance?: (mode: PermissionMode) => void;
 } = {}) {
   const activeSession = useChatStore((s) => s.activeSession);
@@ -119,8 +122,9 @@ export function PermissionModePicker({
         title={`会话权限：${current.description}；下一次权限判断生效`}
         className="composer-control flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-label text-gray-500 transition-colors hover:bg-surface-3 hover:text-gray-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px] lg:min-w-[36px]"
       >
-        <ShieldCheck size={14} aria-hidden="true" />
-        {visibleRisk && <span>{current.label}</span>}
+        {showLabel ? <PmIcon name="shield"/> : <ShieldCheck size={14} aria-hidden="true" />}
+        {(visibleRisk || showLabel) && <span>{current.label}</span>}
+        {showLabel && <ChevronDown size={12}/>}
       </button>
       {open && typeof document !== "undefined" && createPortal(
         <div

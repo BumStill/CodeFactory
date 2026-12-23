@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PmIcon } from "../pages/Workspace/PmIcon";
 //
 // The default rail preserves recent order across receipt changes.
 // Project navigation remains available through the toolbar toggle.
@@ -68,6 +69,7 @@ function sidebarTitle(session: Session, messages: UIMessage[]) {
 const SESSION_ACTIVITY_REFRESH_MS = 2_000;
 
 interface SessionSidebarProps {
+  pmProject?: string;
   /** The conversation currently open in the workspace (highlighted). */
   currentSessionId: string;
   /** Open an existing conversation (in-place; no Home round-trip). */
@@ -81,6 +83,7 @@ interface SessionSidebarProps {
 }
 
 export function SessionSidebar({
+  pmProject,
   currentSessionId,
   onOpenSession,
   onNewConversation,
@@ -143,14 +146,15 @@ export function SessionSidebar({
   const [projectView, setProjectView] = useState(false);
   const filteredSessions = useMemo(() => {
     const normalized = query.trim().toLocaleLowerCase();
-    const visible = sessions.filter((session) => session.kind !== "anonymous");
+    const visible = sessions.filter((session) => session.kind !== "anonymous" &&
+      (pmProject === undefined || (session.kind !== "project_pm" && (!pmProject || session.cwd === pmProject))));
     if (!normalized) return visible;
     return visible.filter((session) =>
       `${sidebarTitle(session, runtime?.[session.id]?.messages ?? [])}\n${session.title ?? ""}\n${session.cwd ?? ""}`
         .toLocaleLowerCase()
         .includes(normalized),
     );
-  }, [query, sessions, runtime]);
+  }, [query, sessions, runtime, pmProject]);
   const recent = useMemo(() => [...filteredSessions].sort((a, b) => b.updated_at - a.updated_at), [filteredSessions]);
   const rail = useMemo(() => buildSessionRail(filteredSessions), [filteredSessions]);
   const draftActive = draftSession?.id === currentSessionId;
@@ -186,7 +190,7 @@ export function SessionSidebar({
     <div className="flex min-h-0 flex-1 flex-col bg-[color:var(--side)] text-[var(--ink)] [font-family:var(--font)]">
       {/* ── Toolbar: one unambiguous "new blank conversation" action. ──── */}
       <div className="shrink-0 border-b border-border/80 px-2 pb-2">
-        <div className="flex h-11 items-center justify-between px-1">
+        {pmProject === undefined && <div className="flex h-11 items-center justify-between px-1">
           <div className="flex min-w-0 items-center gap-1">
             <span className="text-note font-semibold text-[color:var(--ink)]">会话</span>
             {onCollapse && (
@@ -222,9 +226,9 @@ export function SessionSidebar({
             <Plus size={16} />
           </button>
           </div>
-        </div>
+        </div>}
         <label className="flex h-8 items-center gap-2 rounded-[var(--r-s)] border border-[color:var(--line)] bg-[color:var(--side)] px-2 text-[color:var(--ink)] focus-within:border-[color:var(--acc)]">
-          <Search size={14} aria-hidden="true" className="shrink-0" />
+          {pmProject !== undefined ? <PmIcon name="search"/> : <Search size={14} aria-hidden="true" className="shrink-0" />}
           <span className="sr-only">搜索会话</span>
           <input
             type="search"
@@ -264,7 +268,7 @@ export function SessionSidebar({
               {query ? "试试标题或项目路径" : "点右上角「＋」开始"}
             </span>
           </p>
-        ) : !projectView ? (
+        ) : !projectView || pmProject !== undefined ? (
           <ul>
                 {recent.map((session) => (
                   <SessionRow

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PmIcon } from "../pages/Workspace/PmIcon";
 import { registerUpdateEditor, updateInput, finishWorkspaceRestore } from "../lib/updateWorkspace";
 import { useLayoutEffect, forwardRef, useRef, useState, useEffect, useId, useImperativeHandle, KeyboardEvent, ClipboardEvent, type ReactNode } from "react";
 import { recallHistory, pushHistory } from "./messageHistory";
-import { Send, Square, Paperclip, X, Loader2, Check } from "lucide-react";
+import { Send, Plus, Square, Paperclip, X, Loader2, Check } from "lucide-react";
 import {
   filterSlashCommandSuggestions,
   parseSlashCommand,
@@ -62,6 +63,7 @@ function attachmentImageMarkdown(name: string, path: string): string {
 }
 
 interface Props {
+  pmLayout?: boolean;
   onSend: (text: string) => void;
   /** Route the primary input as an autonomous-run interjection instead of a chat turn. */
   onGuide?: (text: string) => Promise<void | { delivery: { status: "delivered" | "queued"; into?: "new_turn" | "current_run" } }>;
@@ -130,7 +132,7 @@ export function readComposerText(
   return stateValue.trim();
 }
 
-export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ checkpointForUpdate, loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
+export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ pmLayout, checkpointForUpdate, loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
   const [value, setValue] = useState(() => !checkpointForUpdate || loginSaveReply ? "" : updateInput(sessionId)?.text ?? "");
   const stopDescriptionId = useId();
   const shortcutId = useId();
@@ -750,7 +752,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
               ? "当前步骤结束后读取…"
               : disabled
               ? "选择项目，或输入 /cwd <path>"
-              : "描述任务或继续对话…"
+              : pmLayout ? "输入消息，或拖入文件" : "描述任务或继续对话…"
           }
           className="composer-text min-h-8 max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-1 text-reading leading-6 outline-none disabled:opacity-40"
         />
@@ -764,7 +766,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
           className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
           title="附加文件（图片 / pptx / docx / pdf / xlsx）"
         >
-          <Paperclip size={16} />
+          {pmLayout ? <Plus size={17}/> : <Paperclip size={16} />}
         </button>
         {toolbar}
         {/* Keep the buttons anchored at the bottom right when help wraps. */}
@@ -796,7 +798,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
           ) : guidanceState.kind === "pending" ? (
             <Loader2 size={16} className="animate-spin motion-reduce:animate-none" />
           ) : (
-            <Send size={16} />
+            pmLayout ? <PmIcon name="up"/> : <Send size={16} />
           )}
         </button>
         {windows && <span

@@ -1,6 +1,16 @@
 {
   "schema_version": 1,
   "mappings": [
+    { "pattern": "src/pages/Workspace/PmWorkspace.css", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/PmIcon.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/ProjectPmEntry.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/PmProfile.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/components/ReasoningEffortPicker.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/components/PermissionModePicker.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/PmTasks.css", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/PmTasks.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/usePmTasks.ts", "scenario_id": "UI-005" },
+    { "pattern": "src/pages/Workspace/usePmTasks.ts", "scenario_id": "UI-006" },
     { "pattern": "scripts/managed-headless.test.mjs", "scenario_id": "UI-001" },
     { "pattern": "scripts/headless-policy.mjs", "scenario_id": "RTE-002" },
     { "pattern": "scripts/headless-policy.mjs", "scenario_id": "UI-001" },
@@ -215,6 +225,8 @@
     { "pattern": "src-tauri/crates/device-cache/Cargo.toml", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/update_recovery.rs", "scenario_id": "UI-005" },
     { "pattern": "src/components/UpdatePanel.css", "scenario_id": "UI-005" },
-    { "pattern": "src/lib/updateWorkspace.ts", "scenario_id": "UI-005" }
+    { "pattern": "src/lib/updateWorkspace.ts", "scenario_id": "UI-005" },
+    { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "CXD-002" },
+    { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "HLT-001" }
   ]
 }
