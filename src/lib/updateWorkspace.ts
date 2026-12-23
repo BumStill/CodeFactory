@@ -25,9 +25,10 @@ interface Envelope {
 }
 const marker = "cf.updater.checkpoint";
 const migrationAttempt = `${marker}.attempt`;
+const legacyReceipt = `${marker}.receipt`;
 const macWorkspace = () => /^Mac/.test(navigator.platform);
 interface DeviceWorkspace {
-  legacyEligible?(receipt: string): Promise<boolean>;
+  legacyRecovery?(receipt: string, deferred: boolean): Promise<"defer" | "requested" | null>;
   prepare(snapshot: Snapshot): Promise<string>;
   cancel(generation: string): Promise<void>;
   claim(receiptId: string): Promise<{generation:string; snapshot:Snapshot} | undefined>;
@@ -38,7 +39,7 @@ function nativeWorkspace(): DeviceWorkspace | undefined {
   let receipt: string | undefined;
   const call = <T>(op:string,data:unknown) => invoke<T>('update_workspace',{op,data});
   return {
-    legacyEligible: receipt=>call<boolean>('legacy_eligible',{receipt}),
+    legacyRecovery: (receipt,deferred)=>call<"defer" | "requested" | null>('legacy_recovery',{receipt,deferred}),
     prepare: data=>call<string>('prepare',data),
     cancel: generation=>call<void>('cancel',{generation}),
     claim: id=>{receipt=id;return call<{generation:string;snapshot:Snapshot}|undefined>('claim',{receipt});},
@@ -116,7 +117,10 @@ async function decode() {
 async function removeCheckpoint() {
   await storage("remove");
   window.localStorage.removeItem(marker);
-  if (macWorkspace()) window.localStorage.removeItem(migrationAttempt);
+  if (macWorkspace()) {
+    window.localStorage.removeItem(migrationAttempt);
+    window.localStorage.removeItem(legacyReceipt);
+  }
   ownedLegacy = false;
   legacyRead = undefined;
 }
@@ -153,17 +157,19 @@ export async function saveUpdateWorkspace(version: string, build: string, device
   };
   const before = snapshot();
   const plaintext = JSON.stringify({...JSON.parse(before), saved:Date.now()});
-  if (device) {
+  if (macWorkspace()) {
     const payload: Snapshot = JSON.parse(plaintext);
     let generation: string;
     try {
+      if (!device) throw new Error("native workspace unavailable");
       generation = await device.prepare(payload);
     } catch (error) {
       // Preserve navigation on supported devices. Never treat unsent work as empty.
       const {draft,input} = payload;
       if (draft?.text || draft?.firstMessageId || draft?.cwd ||
           (draft?.permissionMode && draft.permissionMode !== 'standard') ||
-          input?.text || input?.attachments.length || !input || snapshot() !== before) throw error;
+          input?.text || input?.attachments.length ||
+          (!input && (!draft || editor || cached)) || snapshot() !== before) throw error;
       if (prepared) await discardUpdateWorkspace();
       if (snapshot() !== before) throw error;
       return;
@@ -191,17 +197,12 @@ export async function saveUpdateWorkspace(version: string, build: string, device
 }
 
 export async function pendingWorkspace(device?: DeviceWorkspace) {
-  return readPending(device ?? nativeWorkspace(), false);
-}
-
-// Only an explicit legacy recovery action may retry. Never call from polling,
-// automatic startup retries, or install retry.
-export async function retryLegacyWorkspace() {
-  if (!macWorkspace()) return;
-  return readPending(undefined, true);
-}
-
-async function readPending(device: DeviceWorkspace | undefined, retry: boolean) {
+  if (macWorkspace()) {
+    device ??= nativeWorkspace();
+    if (!device) return;
+  } else {
+    device = undefined;
+  }
   const legacy = window.localStorage?.getItem(marker);
   if (!legacy && !device) return;
   const {useUpdaterStore} = await import("../stores/updater");
@@ -222,18 +223,22 @@ async function readPending(device: DeviceWorkspace | undefined, retry: boolean) 
         return claim.snapshot;
       }
     }
-    if (!legacy || ownedLegacy) return;
+    if (!legacy || ownedLegacy || !device?.legacyRecovery || restored) return;
     const local = window.localStorage;
-    const previous = local.getItem(migrationAttempt);
-    if (retry) {
-      if (previous !== lastInstall.id || restored) return;
-      legacyRead = decode();
-    } else if (!legacyRead) {
-      if (previous || (device?.legacyEligible && !(await device.legacyEligible(lastInstall.id)))) return;
-      // Reserve before WebKit can prompt. A denied read must not loop on restart.
+    // Old WebKit CryptoKeys can prompt merely by being deserialized. Normal
+    // startup may bind the receipt, but only an explicit native launch can read.
+    if (!legacyRead) {
+      const prior = local.getItem(legacyReceipt) ?? local.getItem(migrationAttempt);
+      if (prior && prior !== lastInstall.id) return;
+      const decision = await device.legacyRecovery(lastInstall.id, prior === lastInstall.id);
+      if (decision === "defer") {
+        local.setItem(legacyReceipt, lastInstall.id);
+        return;
+      }
+      if (decision !== "requested") return;
       local.setItem(migrationAttempt, lastInstall.id);
       if (local.getItem(migrationAttempt) !== lastInstall.id) return;
-      legacyRead = decode();
+      legacyRead ??= decode();
     }
   }
   const checkpoint = await (mac ? legacyRead : decode());

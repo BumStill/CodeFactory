@@ -20,7 +20,9 @@ it.each(['denied','error','beforeAck'])('isolates old data after %s',async mode=
   });
   vi.stubGlobal('indexedDB',{open});
   const initial=await import('./updateWorkspace');
-  const result=await initial.pendingWorkspace().catch(()=>undefined);
+  const legacyDevice={claim:vi.fn(),prepare:vi.fn(),cancel:vi.fn(),ack:vi.fn(),
+    legacyRecovery:vi.fn().mockResolvedValue('requested')};
+  const result=await initial.pendingWorkspace(legacyDevice).catch(()=>undefined);
   expect(result).toEqual(mode==='beforeAck'?old:undefined);
   first=false;
   vi.resetModules();
@@ -35,6 +37,6 @@ it.each(['denied','error','beforeAck'])('isolates old data after %s',async mode=
   expect(device.cancel).toHaveBeenCalledWith('generation');
   expect(open).toHaveBeenCalledTimes(1);
   expect(kv.get(marker)).toBe('1');
-  expect(await w.retryLegacyWorkspace()).toEqual(old);
+  expect(await w.pendingWorkspace(legacyDevice)).toEqual(old);
   expect(kv.get(marker)).toBe('1');
 });

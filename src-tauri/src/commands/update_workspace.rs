@@ -40,8 +40,27 @@ pub(super) fn record_first_start(receipt: &str) {
 #[cfg(test)]
 pub(super) fn take_first_start_for_test(id: &str) -> bool {
     let mut first = FIRST_START.lock().unwrap();
-    if first.as_deref() != Some(id) { return false; }
+    if first.as_deref() != Some(id) {
+        return false;
+    }
     first.take().is_some()
+}
+
+// A normal startup can bind a legacy marker to the fresh receipt, but may
+// never touch its WebKit CryptoKey. Only an explicit process launch opts in.
+fn legacy_decision(
+    eligible: bool,
+    first: bool,
+    deferred: bool,
+    requested: bool,
+) -> Option<&'static str> {
+    if !eligible {
+        return None;
+    }
+    if requested && (first || deferred) {
+        return Some("requested");
+    }
+    first.then_some("defer")
 }
 
 static READY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -108,8 +127,7 @@ fn private(meta: &fs::Metadata, dir: bool) -> bool {
             meta.is_file() && meta.nlink() == 1 && meta.len() <= 100000
         }
 }
-fn root(app: &AppHandle) -> Result<PathBuf, AppError> {
-    let base = app.path().app_data_dir().map_err(|_| denied())?;
+fn root(base: &std::path::Path) -> Result<PathBuf, AppError> {
     if base.canonicalize().map_err(|_| denied())? != base {
         return Err(denied());
     }
@@ -124,25 +142,25 @@ fn root(app: &AppHandle) -> Result<PathBuf, AppError> {
     }
     Ok(root)
 }
-fn path(app: &AppHandle, g: &str) -> Result<PathBuf, AppError> {
+fn path(base: &std::path::Path, g: &str) -> Result<PathBuf, AppError> {
     let (owner, id) = g.split_once('.').ok_or_else(denied)?;
     for part in [owner, id] {
         if Uuid::parse_str(part).map_err(|_| denied())?.to_string() != part {
             return Err(denied());
         }
     }
-    Ok(root(app)?.join(g))
+    Ok(root(base)?.join(g))
 }
 fn label(g: &str, v: &str, b: &str) -> Vec<u8> {
     json!(["CodeFactory/update-workspace/v2", g, v, b])
         .to_string()
         .into_bytes()
 }
-fn load(app: &AppHandle, g: &str, v: &str, b: &str) -> Result<Value, AppError> {
+fn load(base: &std::path::Path, g: &str, v: &str, b: &str) -> Result<Value, AppError> {
     let f = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path(app, g)?)
+        .open(path(base, g)?)
         .map_err(|_| denied())?;
     if !private(&f.metadata().map_err(|_| denied())?, false) {
         return Err(denied());
@@ -166,12 +184,12 @@ fn load(app: &AppHandle, g: &str, v: &str, b: &str) -> Result<Value, AppError> {
         .ok_or_else(denied)?;
     serde_json::from_slice(&plain).map_err(|_| denied())
 }
-fn seal(app: &AppHandle, g: &str, v: &str, b: &str, s: &Value) -> Result<(), AppError> {
+fn seal(base: &std::path::Path, g: &str, v: &str, b: &str, s: &Value) -> Result<(), AppError> {
     let mut blob = vec![];
     let cipher =
         codefactory_device_cache::crypt(&label(g, v, b), s.to_string().as_bytes(), &mut blob)
             .ok_or_else(denied)?;
-    let mut f = tempfile::NamedTempFile::new_in(root(app)?).map_err(|_| denied())?;
+    let mut f = tempfile::NamedTempFile::new_in(root(base)?).map_err(|_| denied())?;
     if !private(&f.as_file().metadata().map_err(|_| denied())?, false) {
         return Err(denied());
     }
@@ -180,11 +198,11 @@ fn seal(app: &AppHandle, g: &str, v: &str, b: &str, s: &Value) -> Result<(), App
         .and_then(|_| f.write_all(&cipher))
         .and_then(|_| f.as_file().sync_all())
         .map_err(|_| denied())?;
-    f.persist_noclobber(path(app, g)?).map_err(|_| denied())?;
-    fs::File::open(root(app)?)
+    f.persist_noclobber(path(base, g)?).map_err(|_| denied())?;
+    fs::File::open(root(base)?)
         .and_then(|d| d.sync_all())
         .map_err(|_| denied())?;
-    if load(app, g, v, b)? != *s {
+    if load(base, g, v, b)? != *s {
         return Err(denied());
     }
     Ok(())
@@ -236,9 +254,19 @@ fn allowed(s: &Value) -> bool {
 }
 #[cfg(test)]
 pub(super) async fn fixture_prepare(pool: &sqlx::SqlitePool, v: &str, b: &str) -> String {
-    sqlx::raw_sql(statement("schema")).execute(pool).await.unwrap();
+    sqlx::raw_sql(statement("schema"))
+        .execute(pool)
+        .await
+        .unwrap();
     let g = format!("{}.{}", Uuid::new_v4(), Uuid::new_v4());
-    sqlx::query(statement("reserve")).bind(&g).bind(v).bind(b).bind(86401_i64).execute(pool).await.unwrap();
+    sqlx::query(statement("reserve"))
+        .bind(&g)
+        .bind(v)
+        .bind(b)
+        .bind(86401_i64)
+        .execute(pool)
+        .await
+        .unwrap();
     *READY.lock().unwrap() = Some(g.clone());
     g
 }
@@ -268,6 +296,7 @@ pub async fn update_workspace(
     if url.scheme() != "tauri" || url.host_str() != Some("localhost") {
         return Err(denied());
     }
+    let base = app.path().app_data_dir().map_err(|_| denied())?;
     let _admission = state.update_restart_admission.lock().await;
     let db = state.db.read().await;
     let now = chrono::Utc::now().timestamp();
@@ -321,7 +350,7 @@ pub async fn update_workspace(
                 .bind(now + 86400)
                 .fetch_one(&mut *tx)
                 .await?;
-            seal(&app, &g, v, b, &data)?;
+            seal(&base, &g, v, b, &data)?;
             json!(g)
         }
         "cancel" => {
@@ -331,19 +360,34 @@ pub async fn update_workspace(
                 .await?;
             Value::Null
         }
-        "legacy_eligible" => {
-            let (v,b) = current_app_identity(&app)?;
+        "legacy_recovery" => {
+            let (v, b) = current_app_identity(&app)?;
             let eligible: i64 = sqlx::query_scalar(
                 "SELECT count(*) FROM update_install_receipts WHERE id=? AND status='applied'
                  AND target_version=? AND target_build=? AND created_at BETWEEN ? AND ?
                  AND objective_id IS NOT NULL AND NOT EXISTS
-                 (SELECT 1 FROM update_workspace WHERE receipt=update_install_receipts.id)"
-            ).bind(receipt).bind(v).bind(b).bind((now-86400)*1000).bind((now+1)*1000)
-                .fetch_one(&mut *tx).await?;
+                 (SELECT 1 FROM update_workspace WHERE receipt=update_install_receipts.id)",
+            )
+            .bind(receipt)
+            .bind(v)
+            .bind(b)
+            .bind((now - 86400) * 1000)
+            .bind((now + 1) * 1000)
+            .fetch_one(&mut *tx)
+            .await?;
             let mut first = FIRST_START.lock().map_err(|_| denied())?;
-            let granted = eligible == 1 && first.as_deref() == Some(receipt);
-            if granted { *first = None; }
-            json!(granted)
+            let decision = legacy_decision(
+                eligible == 1,
+                first.as_deref() == Some(receipt),
+                data["deferred"].as_bool() == Some(true),
+                std::env::args_os()
+                    .skip(1)
+                    .any(|a| a == "--restore-legacy-workspace"),
+            );
+            if decision.is_some() && first.as_deref() == Some(receipt) {
+                *first = None;
+            }
+            json!(decision)
         }
         "claim" => {
             let (v, b) = current_app_identity(&app)?;
@@ -355,7 +399,7 @@ pub async fn update_workspace(
                 .fetch_optional(&mut *tx)
                 .await?;
             if let Some(g) = g {
-                let s = load(&app, &g, &v, &b)?;
+                let s = load(&base, &g, &v, &b)?;
                 if !allowed(&s) {
                     return Err(denied());
                 }
@@ -373,7 +417,7 @@ pub async fn update_workspace(
                 .bind(now)
                 .fetch_one(&mut *tx)
                 .await?;
-            if g != generation || load(&app, &g, &v, &b)?["id"] != data["session"] {
+            if g != generation || load(&base, &g, &v, &b)?["id"] != data["session"] {
                 return Err(denied());
             }
             cleanup = Some(
@@ -398,9 +442,83 @@ pub async fn update_workspace(
         }
     }
     if let Some(g) = cleanup {
-        if let Ok(p) = path(&app, &g) {
+        if let Ok(p) = path(&base, &g) {
             let _ = fs::remove_file(p);
         }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cf038c_legacy_needs_both_explicit_request_and_bound_receipt() {
+        for requested in [false, true] {
+            for first in [false, true] {
+                for deferred in [false, true] {
+                    assert_eq!(legacy_decision(false, first, deferred, requested), None);
+                    let result = legacy_decision(true, first, deferred, requested);
+                    assert_eq!(
+                        result == Some("requested"),
+                        requested && (first || deferred)
+                    );
+                    assert_eq!(result == Some("defer"), !requested && first);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cf038c_private_files_reject_aliases_and_unsafe_directories() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let slot = root(&base).unwrap();
+        assert_eq!(slot.metadata().unwrap().mode() & 0o777, 0o700);
+        assert!(path(&base, "../escaped").is_err());
+        let f = tempfile::NamedTempFile::new_in(&slot).unwrap();
+        assert!(private(&f.as_file().metadata().unwrap(), false));
+        fs::hard_link(f.path(), slot.join("alias")).unwrap();
+        assert!(!private(&f.as_file().metadata().unwrap(), false));
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&base, &alias).unwrap();
+        assert!(root(&alias).is_err());
+    }
+
+    // Hosted macOS runners may have no Secure Enclave. In that case the
+    // independent hardware check must be run with the explicit requirement.
+    #[test]
+    fn cf038c_native_device_roundtrip() {
+        let d = tempfile::tempdir().unwrap();
+        let base = d.path().canonicalize().unwrap();
+        let g = format!("{}.{}", Uuid::new_v4(), Uuid::new_v4());
+        let (v, b) = ("2.0.0", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        let s = json!({"id":"session","model":"fixture","draft":null,"input":{"text":"private-synthetic-message","attachments":[]},"version":v,"build":b,"saved":1});
+        assert!(allowed(&s));
+        if codefactory_device_cache::crypt(&label(&g, v, b), b"fixture", &mut vec![]).is_none() {
+            assert!(seal(&base, &g, v, b, &s).is_err());
+            assert!(!path(&base, &g).unwrap().exists());
+            assert!(
+                std::env::var_os("CF038C_REQUIRE_DEVICE").is_none(),
+                "device unavailable"
+            );
+            eprintln!("device unavailable, only fail-closed behavior verified");
+            return;
+        }
+        seal(&base, &g, v, b, &s).unwrap();
+        assert_eq!(load(&base, &g, v, b).unwrap(), s);
+        for (version, build) in [("other", b), (v, "other")] {
+            assert!(load(&base, &g, version, build).is_err());
+        }
+        let p = path(&base, &g).unwrap();
+        let mut bytes = fs::read(&p).unwrap();
+        assert!(!bytes
+            .windows(b"private-synthetic-message".len())
+            .any(|s| s == b"private-synthetic-message"));
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&p, bytes).unwrap();
+        assert!(load(&base, &g, v, b).is_err());
+        eprintln!("device roundtrip and negative controls passed");
+    }
 }

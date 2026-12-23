@@ -43,3 +43,37 @@ it('only ACKs after applying scroll to the matching editor',async()=>{
   w.finishWorkspaceRestore('s');expect(invoke).toHaveBeenCalledTimes(1);
   frame.mock.calls[0][0]();expect(area.scrollTop).toBe(41);expect(invoke).toHaveBeenCalledTimes(2);area.remove();
 });
+
+it('never opens a macOS WebKit key for an eligible first boot without explicit legacy recovery',async()=>{
+  const w=await setup();
+  invoke.mockImplementation(async (_, {op}) => op === 'legacy_recovery' ? 'defer' : null);
+  await w.pendingWorkspace().catch(()=>undefined);
+  expect(indexedDB.open).not.toHaveBeenCalled();
+  expect(window.localStorage.getItem('cf.updater.checkpoint')).toBe('1');
+  expect(window.localStorage.getItem('cf.updater.checkpoint.attempt')).toBeNull();
+  expect(window.localStorage.getItem('cf.updater.checkpoint.receipt')).toBe('r');
+});
+
+it('never writes a macOS WebKit key when the native bridge is absent', async()=>{
+  const w=await setup();
+  vi.stubGlobal('window',{localStorage:{getItem:()=>null}});
+  const generateKey=vi.fn(()=>{throw Error('unexpected WebKit key')});
+  vi.stubGlobal('crypto',{subtle:{generateKey}});
+  state.draftSession=null;
+  state.activeSession={id:'s'};
+  w.registerUpdateEditor('s',()=>({text:'do not drop',attachments:[]}));
+  await expect(w.saveUpdateWorkspace('2','B')).rejects.toThrow();
+  expect(generateKey).not.toHaveBeenCalled();
+  expect(indexedDB.open).not.toHaveBeenCalled();
+});
+
+it('can update an unmounted blank draft without any key while retaining nonempty work',async()=>{
+  const w=await setup();
+  state.activeSession=null;
+  state.draftSession={id:'s',cwd:null,anonymous:false,permissionMode:'standard',modelId:'m',text:''};
+  invoke.mockRejectedValue(Error('unavailable'));
+  await expect(w.saveUpdateWorkspace('2','B')).resolves.toBeUndefined();
+  state.draftSession.text=' ';
+  await expect(w.saveUpdateWorkspace('2','B')).rejects.toThrow('unavailable');
+  expect(indexedDB.open).not.toHaveBeenCalled();
+});

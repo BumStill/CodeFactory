@@ -18,7 +18,7 @@ it('does not repeat legacy authorization after restart or on a subsequent receip
     vi.resetModules();
     await (await import('./updateWorkspace')).pendingWorkspace().catch(()=>undefined);
   }
-  expect(open).toHaveBeenCalledTimes(1);
+  expect(open).not.toHaveBeenCalled();
   expect(items.get('cf.updater.checkpoint')).toBe('1');
 });
 it('cancel and a subsequent save cannot delete or overwrite a previous writer',async()=>{
@@ -29,4 +29,23 @@ it('cancel and a subsequent save cannot delete or overwrite a previous writer',a
   w.registerUpdateEditor('s',()=>({text:'new',attachments:[]}));
   await expect(w.saveUpdateWorkspace('3','C')).rejects.toThrow();
   expect(open).not.toHaveBeenCalled();
+});
+
+it('defers a first eligible receipt and only requests migration on the same receipt',async()=>{
+  const {items,open}=setup();
+  const legacyRecovery=vi.fn().mockResolvedValueOnce('defer').mockResolvedValueOnce('requested');
+  const device={legacyRecovery,claim:vi.fn(),prepare:vi.fn(),cancel:vi.fn(),ack:vi.fn()};
+  state.lastInstall.id='r1';
+  const w=await import('./updateWorkspace');
+  await w.pendingWorkspace(device);
+  expect(open).not.toHaveBeenCalled();
+  expect(items.get('cf.updater.checkpoint.receipt')).toBe('r1');
+  state.lastInstall.id='r2';
+  await w.pendingWorkspace(device);
+  expect(legacyRecovery).toHaveBeenCalledTimes(1);
+  state.lastInstall.id='r1';
+  await expect(w.pendingWorkspace(device)).rejects.toThrow('denied');
+  expect(legacyRecovery).toHaveBeenLastCalledWith('r1',true);
+  expect(open).toHaveBeenCalledTimes(1);
+  expect(items.get('cf.updater.checkpoint')).toBe('1');
 });
