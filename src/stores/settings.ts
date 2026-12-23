@@ -138,7 +138,7 @@ interface SettingsStore {
   setFontFamily: (family: string) => Promise<void>;
   setMonoFontFamily: (family: string) => Promise<void>;
   setFontSize: (size: number) => Promise<void>;
-  saveApiKey: (keyRef: string, value: string) => Promise<void>;
+  saveApiKey: (keyRef: string, value: string, endpointName: string, baseUrl: string) => Promise<void>;
 }
 
 export const useSettingsStore = create<SettingsStore>((set, get) => ({
@@ -197,7 +197,7 @@ export const useSettingsStore = create<SettingsStore>((set, get) => ({
     await save({ ...settings, font_size });
   },
 
-  saveApiKey: async (keyRef, value) => {
-    await invoke("save_api_key", { keyRef, value });
+  saveApiKey: async (keyRef, value, endpointName, baseUrl) => {
+    await invoke("save_api_key", { keyRef, value, endpointName, baseUrl });
   },
 }));

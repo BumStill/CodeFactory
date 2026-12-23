@@ -508,7 +508,7 @@ export function SettingsPage({
     const keyRef =
       draft.key_ref ?? (replacementApiKey ? `codefactory.endpoint.${draft.key}` : undefined);
     if (replacementApiKey && keyRef) {
-      await saveApiKey(keyRef, replacementApiKey);
+      await saveApiKey(keyRef, replacementApiKey, draft.key, draft.base_url);
     }
 
     // Rebuild endpoints map.
