@@ -355,7 +355,7 @@ fn get_key_normal(account: &str, _official: bool) -> crate::errors::Result<Optio
 }
 
 pub fn set_key(account: &str, value: &str) -> crate::errors::Result<()> {
-    set_scoped_key(account, value, false)
+    crate::desktop_context::write_secret(|| set_key_normal(account, value, false))
 }
 
 pub(crate) fn set_scoped_key(account: &str, value: &str, official: bool) -> crate::errors::Result<()> {
