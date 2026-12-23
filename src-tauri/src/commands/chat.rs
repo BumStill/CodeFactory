@@ -454,28 +454,19 @@ async fn resolve_route_plan_with_sticky(
         plan.push_fallback(fallback);
     }
 
-    // CF-QUOTA: GPT stays the preference, but a subscription endpoint that has
-    // already burned its configured share of the current metering window hands
-    // this turn to the next usable candidate — leaving the user their own
-    // headroom. The endpoint is NOT marked unhealthy: the next turn's plan is
-    // rebuilt from a fresh ledger read, so the moment the window resets
-    // CodeFactory returns to it on its own.
+    // Only an exhausted provider window can hand a subscription turn to a
+    // fallback. Fixed sessions keep their route and wait at request admission.
     if policy != "fixed" {
         let now_ms = chrono::Utc::now().timestamp_millis();
         let ledger = crate::agent::quota_cap::shared_quota_ledger();
-        let budget = crate::agent::quota_cap::SubscriptionBudget::default();
         let candidates = plan.candidates().to_vec();
         for (index, candidate) in candidates.iter().enumerate() {
             if !settings.endpoint_is_subscription(&candidate.endpoint_name) {
                 continue;
             }
-            let cap = settings.quota_cap_for(&candidate.endpoint_name);
-            // The transport records server readings and locally-observed tokens
-            // under the route's base URL; a settings- or test-driven writer may
-            // use the endpoint name. Try both keys.
-            let Some(breach) = ledger
-                .evaluate(&candidate.endpoint_name, cap, budget, now_ms)
-                .or_else(|| ledger.evaluate(&candidate.base_url, cap, budget, now_ms))
+            let Some(breach) = ledger.subscription_exhaustion(
+                &candidate.endpoint_name, &candidate.base_url, now_ms,
+            )
             else {
                 continue;
             };
@@ -497,11 +488,7 @@ async fn resolve_route_plan_with_sticky(
                 if !settings.endpoint_is_subscription(&later.endpoint_name) {
                     return true;
                 }
-                let later_cap = settings.quota_cap_for(&later.endpoint_name);
-                ledger
-                    .evaluate(&later.endpoint_name, later_cap, budget, now_ms)
-                    .or_else(|| ledger.evaluate(&later.base_url, later_cap, budget, now_ms))
-                    .is_none()
+                ledger.subscription_exhaustion(&later.endpoint_name, &later.base_url, now_ms).is_none()
             });
             let Some(alternative) = alternative else {
                 // M164：无可用备选时交给 POST 前准入，持久等待而不是继续使用 GPT。
@@ -10042,6 +10029,17 @@ mod tests {
         };
 
         ledger.record_server_usage(QUOTA_TEST_BASE, server(0.85));
+        for policy in ["prefer", "fixed"] {
+            let (preferred, _) = resolve_route_plan(&settings, "gpt-5.5", policy, false).await.unwrap();
+            assert!(preferred.quota_notice("quota-chatgpt").is_none(), "85% is not exhaustion");
+            let active = ActiveRouteState::from_plan_with_health(
+                preferred, EndpointHealthRegistry::new(Duration::from_secs(120)),
+            );
+            assert_eq!(active.current().endpoint_name, "quota-chatgpt");
+            assert!(active.take_initial_route_change().is_none());
+        }
+
+        ledger.record_server_usage(QUOTA_TEST_BASE, server(1.0));
         let (plan, _) = resolve_route_plan(&settings, "gpt-5.5", "prefer", false)
             .await
             .expect("plan builds");
@@ -10054,7 +10052,7 @@ mod tests {
             .take_initial_route_change()
             .expect("quota handover is announced");
         assert_eq!(change.kind, crate::agent::failover::RouteChangeKind::QuotaCap);
-        assert!(change.notice().contains("已用 85%"), "{}", change.notice());
+        assert!(change.notice().contains("已用 100%"), "{}", change.notice());
         assert!(change.notice().contains("DeepSeek"), "{}", change.notice());
 
         // Window reset → the very next plan comes back to the subscription

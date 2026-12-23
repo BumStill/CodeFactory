@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! CF-QUOTA: keep a subscription endpoint from eating the user's whole quota.
-//!
-//! ChatGPT Plus is metered by a rolling 5-hour window plus a weekly ceiling,
-//! denominated in tokens. On 2026-10-10 CodeFactory burned two whole windows
-//! (≈27–32M input tokens each) and left the user with nothing on their own
-//! ChatGPT/Codex. U33 already hands over *after* the quota is gone; this
-//! module hands over *before* — at a configurable share (default 80%) of each
-//! window — and hands back once the window resets.
+//! CF-QUOTA: subscription admission follows the provider's metering windows.
+//! Stored percentage preferences are retained for compatibility. A scheduler
+//! that reserves quota for other tasks must do that outside model admission.
 //!
 //! Two things are deliberately kept apart here:
 //!
@@ -22,9 +17,8 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-/// Default share of the 5-hour window CodeFactory may consume.
+/// Legacy setting defaults, never used to admit or redirect model requests.
 pub const DEFAULT_FIVE_HOUR_CAP_PERCENT: u8 = 80;
-/// Default share of the weekly window CodeFactory may consume.
 pub const DEFAULT_WEEKLY_CAP_PERCENT: u8 = 80;
 
 /// Production evidence (2026-10-10): one exhausted 5-hour window absorbed
@@ -117,12 +111,17 @@ impl WindowUsage {
     }
 
     pub fn used_percent(&self, now_ms: i64) -> u8 {
-        (self.effective_ratio(now_ms) * 100.0).round().clamp(0.0, 100.0) as u8
+        let ratio = self.effective_ratio(now_ms);
+        if ratio == 1.0 {
+            100
+        } else {
+            (ratio * 100.0).round().min(99.0) as u8
+        }
     }
 }
 
 /// M267/R2：服务读数超过这个年龄就不再是"当前用量"的直接证据。
-/// 与后台实时刷新（300s）同量级：刷新失败一个周期后，读数必须靠本地增量补足。
+/// 与后台实时刷新（300s）同量级。记录读数年龄，不能用本地估算改写官方读数。
 pub const SERVER_READING_MAX_AGE_MS: i64 = 300_000;
 
 /// 判定日志的滚动上限：超过就把当前文件留作 `.1` 并重新开始（M267/R3）。
@@ -261,13 +260,6 @@ impl QuotaCap {
             weekly_percent: self.weekly_percent.min(100),
         }
     }
-
-    pub fn for_window(&self, kind: QuotaWindowKind) -> u8 {
-        match kind {
-            QuotaWindowKind::FiveHour => self.five_hour_percent,
-            QuotaWindowKind::Weekly => self.weekly_percent,
-        }
-    }
 }
 
 /// The binding window that has reached its cap.
@@ -282,9 +274,9 @@ pub struct CapBreach {
 }
 
 impl CapBreach {
-    /// M164：用户设定的上限就是硬上限，不再把 100% 以下视为软偏好。
+    /// A client-side preference never establishes provider exhaustion.
     pub fn is_hard_exhausted(&self) -> bool {
-        self.used_percent >= self.cap_percent
+        !self.source.is_estimate() && self.used_percent == 100
     }
 
     /// "周窗口" / "五小时窗口" — the window name the user sees in notices.
@@ -341,27 +333,21 @@ pub fn format_reset_hint(resets_at_ms: i64) -> Option<String> {
     Some(format!("约 {} 恢复", dt.format("%H:%M")))
 }
 
-/// Decide whether `quota` has reached `cap` as of `now_ms`.
-///
-/// Returns the *binding* breach: when both windows are at their cap, the one
-/// that frees up soonest wins, because that is the one that tells the user when
-/// CodeFactory will hand the work back to the subscription.
-pub fn evaluate_cap(quota: &EndpointQuota, cap: QuotaCap, now_ms: i64) -> Option<CapBreach> {
-    let cap = cap.clamped();
+/// Only the provider can report exhaustion. Compare the raw fraction before
+/// rounding for display. An expired window cannot authorize or reject a call.
+fn service_exhaustion(quota: &EndpointQuota, now_ms: i64) -> Option<CapBreach> {
+    if quota.source.is_estimate() {
+        return None;
+    }
     let mut breaches: Vec<CapBreach> = [QuotaWindowKind::FiveHour, QuotaWindowKind::Weekly]
         .into_iter()
         .filter_map(|kind| {
             let window = quota.window(kind);
-            let cap_percent = cap.for_window(kind);
-            let used_percent = if window.has_reset(now_ms) && quota.source != UsageSource::Estimated {
-                // A reset timestamp is not evidence of available subscription quota.
-                100
-            } else { window.used_percent(now_ms) };
-            if used_percent >= cap_percent {
+            if !window.has_reset(now_ms) && window.used_ratio == 1.0 {
                 Some(CapBreach {
                     window: kind,
-                    cap_percent,
-                    used_percent,
+                    cap_percent: 100,
+                    used_percent: 100,
                     source: quota.source,
                     resets_at_ms: window.resets_at_ms.filter(|reset| *reset > now_ms),
                 })
@@ -398,18 +384,9 @@ where
     let read_percent = |prefix: &str, by_name: &HashMap<String, String>| -> Option<f64> {
         let raw = by_name.get(&format!("x-codex-{prefix}-used-percent"))?;
         let value: f64 = raw.parse().ok()?;
-        if !value.is_finite() {
-            return None;
-        }
-        // The header is a percentage (Codex CLI renders it as-is). Accept a
-        // 0..1 ratio too, since some gateways normalise, without ever letting
-        // a real 100% reading collapse to 1%.
-        let percent = if value <= 1.0 && raw.contains('.') {
-            value * 100.0
-        } else {
-            value
-        };
-        Some(percent.clamp(0.0, 100.0))
+        // The documented unit is percent. Treating "1.0" as a fraction
+        // would falsely exhaust a subscription at one percent usage.
+        (0.0..=100.0).contains(&value).then_some(value)
     };
 
     let mut five_hour: Option<WindowUsage> = None;
@@ -425,9 +402,7 @@ where
         let reset_after_secs = by_name
             .get(&format!("x-codex-{prefix}-reset-after-seconds"))
             .and_then(|raw| raw.parse::<i64>().ok());
-        // M244: a plan without this window still sends the header set, zeroed.
-        // Kept, it reads as a window that already reset, which the cap treats
-        // as fully used.
+        // M244: a plan without this window can send a zeroed placeholder.
         if window_minutes.is_some_and(|minutes| minutes <= 0)
             || reset_after_secs.is_some_and(|secs| secs <= 0)
         {
@@ -442,7 +417,7 @@ where
             None => QuotaWindowKind::Weekly,
         };
         let usage = WindowUsage {
-            used_ratio: (percent / 100.0).clamp(0.0, 1.0),
+            used_ratio: percent / 100.0,
             resets_at_ms: reset_after_secs.map(|secs| now_ms + secs.max(0) * 1000),
         };
         match kind {
@@ -562,9 +537,6 @@ struct EndpointLedger {
     server: Option<EndpointQuota>,
     five_hour: LocalWindow,
     weekly: LocalWindow,
-    /// M267/R2：最近一次服务读数之后本地观测到的加权用量（按窗口）。
-    /// 读数只描述它被观测到的那一刻；之后的调用必须继续计入同一窗口。
-    since_reading: [f64; 2],
 }
 
 /// Process-wide ledger of subscription usage, keyed by endpoint name.
@@ -650,7 +622,6 @@ impl QuotaLedger {
                 server: None,
                 five_hour: LocalWindow::fresh(now_ms, QuotaWindowKind::FiveHour),
                 weekly: LocalWindow::fresh(now_ms, QuotaWindowKind::Weekly),
-                since_reading: [0.0, 0.0],
             });
         f(entry)
     }
@@ -659,9 +630,11 @@ impl QuotaLedger {
     pub fn record_server_usage(&self, endpoint: &str, quota: EndpointQuota) {
         let now_ms = quota.observed_at_ms;
         self.with_entry(endpoint, now_ms, |entry| {
-            // M267/R2：这条读数已经包含此前的全部调用，"读数之后"的增量清零；
-            // 之后的调用再从零开始累加，而不是被读数永久覆盖。
-            entry.since_reading = [0.0, 0.0];
+            if quota.source.is_estimate()
+                || entry.server.is_some_and(|old| old.observed_at_ms > now_ms)
+            {
+                return;
+            }
             // 本地窗口跟随服务窗口的重置点，估算与真实窗口才对得上（R5）。
             for kind in [QuotaWindowKind::FiveHour, QuotaWindowKind::Weekly] {
                 if let Some(reset) = quota.window(kind).resets_at_ms.filter(|reset| *reset > now_ms) {
@@ -683,14 +656,11 @@ impl QuotaLedger {
                 .five_hour
                 .observe(QuotaWindowKind::FiveHour, units, now_ms);
             entry.weekly.observe(QuotaWindowKind::Weekly, units, now_ms);
-            entry.since_reading[0] += units.max(0.0);
-            entry.since_reading[1] += units.max(0.0);
         });
     }
 
-    /// The best snapshot we have: the service reading when it is still inside
-    /// its own window, otherwise the local estimate. Never fabricates a
-    /// server reading from an estimate.
+    /// Preserve official readings unchanged, including reset times for UI and audit.
+    /// Use a labelled estimate only if no official reading exists.
     pub fn snapshot(
         &self,
         endpoint: &str,
@@ -698,33 +668,10 @@ impl QuotaLedger {
         now_ms: i64,
     ) -> Option<EndpointQuota> {
         self.with_entry(endpoint, now_ms, |entry| {
-            let had_reading = entry.server.is_some();
-            if let Some(mut server) = entry.server {
-                // M267/R2：读数是一个时间点，不是一张长期通行证。服务端没刷新时，
-                // 期间真实发生的调用按本地加权用量累加到同一窗口；否则一条 48% 的
-                // 旧读数会让连续调用一路放行到 89% 才被下一次成功刷新拦下。
-                // 只对真实读数做叠加：估算本身已经包含这些调用。
-                if server.source != UsageSource::Estimated {
-                    let five_hour_delta = entry.since_reading[0]
-                        / budget.units_for(QuotaWindowKind::FiveHour);
-                    let weekly_delta =
-                        entry.since_reading[1] / budget.units_for(QuotaWindowKind::Weekly);
-                    server.five_hour.used_ratio =
-                        (server.five_hour.used_ratio + five_hour_delta).clamp(0.0, 1.0);
-                    server.weekly.used_ratio =
-                        (server.weekly.used_ratio + weekly_delta).clamp(0.0, 1.0);
-                }
-                // Keep stale server evidence for conservative routing; display labels
-                // distinguish expired windows until a successful refresh arrives.
+            if let Some(server) = entry.server {
                 return Some(server);
             }
-            // No reading and no locally-observed usage: we know nothing, which
-            // is not the same as "zero used". Saying so lets the caller try its
-            // next key instead of treating silence as a 0% reading. A stale
-            // reading whose windows have all reset is different — those windows
-            // are genuinely back to zero, and that is what we report.
-            if !had_reading && entry.five_hour.consumed_units <= 0.0 && entry.weekly.consumed_units <= 0.0
-            {
+            if entry.five_hour.consumed_units <= 0.0 && entry.weekly.consumed_units <= 0.0 {
                 return None;
             }
             Some(EndpointQuota {
@@ -740,33 +687,35 @@ impl QuotaLedger {
         })
     }
 
-    /// Evaluate the cap for one endpoint as of `now_ms`.
-    pub fn evaluate(
+    /// The live query writes both keys. Response headers update only the URL.
+    /// A stale alias or a local estimate must not override a newer service reading.
+    pub fn subscription_status(
         &self,
         endpoint: &str,
-        cap: QuotaCap,
-        budget: SubscriptionBudget,
+        base_url: &str,
         now_ms: i64,
-    ) -> Option<CapBreach> {
-        let tracked = self
-            .inner
-            .lock()
-            .map(|guard| guard.contains_key(endpoint))
-            .unwrap_or(false);
-        let snapshot = self.snapshot(endpoint, budget, now_ms);
-        let breach = snapshot
-            .as_ref()
-            .and_then(|quota| evaluate_cap(quota, cap, now_ms));
-        // M267/R3：每个判定都留下"当时按什么数据得出的什么结论"。
-        if snapshot.is_some() || tracked {
+    ) -> (Option<EndpointQuota>, Option<CapBreach>) {
+        let budget = SubscriptionBudget::default();
+        let snapshot = [endpoint, base_url]
+            .into_iter()
+            .filter_map(|key| self.snapshot(key, budget, now_ms))
+            .max_by_key(|q| (!q.source.is_estimate(), q.observed_at_ms));
+        let breach = snapshot.as_ref().and_then(|q| service_exhaustion(q, now_ms));
+        if snapshot.is_some() {
             self.record_decision(QuotaDecision::from_evaluation(
-                endpoint,
-                snapshot.as_ref(),
-                breach.as_ref(),
-                now_ms,
+                endpoint, snapshot.as_ref(), breach.as_ref(), now_ms,
             ));
         }
-        breach
+        (snapshot, breach)
+    }
+
+    pub fn subscription_exhaustion(
+        &self,
+        endpoint: &str,
+        base_url: &str,
+        now_ms: i64,
+    ) -> Option<CapBreach> {
+        self.subscription_status(endpoint, base_url, now_ms).1
     }
 
     /// Forget everything we know about `endpoint` (test seam).
@@ -895,7 +844,7 @@ mod tests {
         let quota = parse_codex_usage_headers(headers, NOW).unwrap();
         assert_eq!(quota.five_hour, WindowUsage::empty());
         assert_eq!(quota.weekly.used_percent(NOW), 32);
-        assert!(evaluate_cap(&quota, QuotaCap::new(80, 50), NOW + 1_000).is_none());
+        assert!(service_exhaustion(&quota, NOW + 1_000).is_none());
     }
 
     #[test]
@@ -910,13 +859,31 @@ mod tests {
         ];
         let quota = parse_codex_usage_headers(headers, NOW).unwrap();
         assert_eq!(quota.five_hour, WindowUsage::empty());
-        assert!(evaluate_cap(&quota, QuotaCap::new(80, 50), NOW + 1_000).is_none());
+        assert!(service_exhaustion(&quota, NOW + 1_000).is_none());
     }
 
     #[test]
-    fn a_real_header_reading_over_the_cap_still_blocks() {
+    fn codex_header_decimal_percent_is_not_a_fraction() {
+        for (value, ratio) in [("1.0", 0.01), ("0.5", 0.005), ("99.9", 0.999)] {
+            let headers = [("x-codex-primary-used-percent", value)];
+            let quota = parse_codex_usage_headers(headers, NOW).unwrap();
+            assert!((quota.five_hour.used_ratio - ratio).abs() < 1e-9, "{value}");
+            assert!(service_exhaustion(&quota, NOW).is_none());
+        }
+    }
+
+    #[test]
+    fn invalid_header_percent_is_not_proof_of_exhaustion() {
+        for value in ["101", "-1", "NaN", "inf"] {
+            let headers = [("x-codex-primary-used-percent", value)];
+            assert!(parse_codex_usage_headers(headers, NOW).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_real_header_reading_at_exhaustion_still_blocks() {
         let headers = vec![
-            ("x-codex-primary-used-percent", "50"),
+            ("x-codex-primary-used-percent", "100"),
             ("x-codex-primary-window-minutes", "10080"),
             ("x-codex-primary-reset-after-seconds", "530000"),
             ("x-codex-secondary-used-percent", "0"),
@@ -924,7 +891,7 @@ mod tests {
             ("x-codex-secondary-reset-after-seconds", "0"),
         ];
         let quota = parse_codex_usage_headers(headers, NOW).unwrap();
-        let breach = evaluate_cap(&quota, QuotaCap::new(80, 50), NOW + 1_000).unwrap();
+        let breach = service_exhaustion(&quota, NOW + 1_000).unwrap();
         assert_eq!(breach.window, QuotaWindowKind::Weekly);
     }
 
@@ -946,40 +913,36 @@ mod tests {
         assert!(!is_codex_usage_header("content-type"));
     }
 
-    // CF-QUOTA-R3 / test matrix: 79% / 80% / 95% / 100%.
     #[test]
-    fn cap_boundary_is_inclusive_at_the_configured_share() {
-        let cap = QuotaCap::default();
-        assert!(evaluate_cap(&server_quota(0.79, 0.10), cap, NOW).is_none());
-        let at_cap = evaluate_cap(&server_quota(0.80, 0.10), cap, NOW).expect("80% is at the cap");
-        assert_eq!(at_cap.window, QuotaWindowKind::FiveHour);
-        assert_eq!(at_cap.used_percent, 80);
-        assert_eq!(at_cap.cap_percent, 80);
-        assert!(evaluate_cap(&server_quota(0.95, 0.10), cap, NOW).is_some());
-        let full = evaluate_cap(&server_quota(1.0, 0.10), cap, NOW).unwrap();
+    fn admission_requires_full_unrounded_service_usage() {
+        for ratio in [0.79, 0.80, 0.95, 0.999] {
+            let quota = server_quota(ratio, 0.10);
+            assert!(service_exhaustion(&quota, NOW).is_none());
+            assert!(quota.five_hour.used_percent(NOW) < 100);
+        }
+        let full = service_exhaustion(&server_quota(1.0, 0.10), NOW).unwrap();
+        assert_eq!(full.window, QuotaWindowKind::FiveHour);
         assert_eq!(full.used_percent, 100);
+        assert_eq!(full.cap_percent, 100);
     }
 
     // CF-QUOTA-R3: the weekly window binds independently of the 5-hour window.
     #[test]
     fn weekly_cap_binds_even_when_the_five_hour_window_is_low() {
-        let breach = evaluate_cap(&server_quota(0.05, 0.85), QuotaCap::default(), NOW)
+        let breach = service_exhaustion(&server_quota(0.05, 1.0), NOW)
             .expect("weekly cap binds");
         assert_eq!(breach.window, QuotaWindowKind::Weekly);
-        assert_eq!(breach.used_percent, 85);
+        assert_eq!(breach.used_percent, 100);
     }
 
-    // CF-QUOTA-R3 live repair: reset time alone cannot authorize requests.
     #[test]
-    fn a_reset_window_requires_a_fresh_reading_before_clearing_the_breach() {
+    fn reset_window_no_longer_blocks_provider_admission() {
         let mut quota = server_quota(1.0, 0.5);
         quota.five_hour.resets_at_ms = Some(NOW - 1);
-        let breach = evaluate_cap(&quota, QuotaCap::default(), NOW)
-            .expect("expired reading must not silently authorize subscription use");
-        assert_eq!(breach.window, QuotaWindowKind::FiveHour);
+        assert!(service_exhaustion(&quota, NOW).is_none());
         let mut refreshed = server_quota(0.05, 0.5);
         refreshed.source = UsageSource::LiveQuery;
-        assert!(evaluate_cap(&refreshed, QuotaCap::default(), NOW).is_none());
+        assert!(service_exhaustion(&refreshed, NOW).is_none());
     }
 
     // CF-QUOTA-R2: caps are configurable and clamped.
@@ -988,8 +951,8 @@ mod tests {
         let cap = QuotaCap::new(50, 120);
         assert_eq!(cap.five_hour_percent, 50);
         assert_eq!(cap.weekly_percent, 100);
-        // A lower cap makes 79% already a breach.
-        assert!(evaluate_cap(&server_quota(0.79, 0.0), cap, NOW).is_some());
+        // Legacy preferences do not change service exhaustion.
+        assert!(service_exhaustion(&server_quota(0.79, 0.0), NOW).is_none());
     }
 
     // CF-QUOTA-R1: the estimate weights token kinds per the official rate card.
@@ -1025,9 +988,9 @@ mod tests {
         assert_eq!(quota.source, UsageSource::Estimated);
         assert!(quota.source.is_estimate());
         assert!((quota.five_hour.used_ratio - 0.5).abs() < 1e-9);
-        assert!(evaluate_cap(&quota, QuotaCap::default(), NOW).is_none());
+        assert!(service_exhaustion(&quota, NOW).is_none());
 
-        // Cross 80% of the 5-hour budget → the ledger reports a breach.
+        // Estimates are visible, even above the former 80% threshold.
         ledger.record_local_usage(
             "chatgpt",
             TokenUsage {
@@ -1037,16 +1000,11 @@ mod tests {
             },
             NOW,
         );
-        let breach = ledger
-            .evaluate(
-                "chatgpt",
-                QuotaCap::default(),
-                SubscriptionBudget::default(),
-                NOW,
-            )
-            .expect("estimated usage crosses the cap");
-        assert_eq!(breach.used_percent, 83);
-        assert!(breach.source.is_estimate());
+        let (snapshot, breach) = ledger.subscription_status("chatgpt", "url", NOW);
+        let estimate = snapshot.unwrap();
+        assert_eq!(estimate.five_hour.used_percent(NOW), 83);
+        assert!(estimate.source.is_estimate());
+        assert!(breach.is_none());
     }
 
     // CF-QUOTA-R1: a server reading wins while it is still inside its window.
@@ -1069,9 +1027,8 @@ mod tests {
         assert!((quota.five_hour.used_ratio - 0.85).abs() < 1e-9);
     }
 
-    // CF-QUOTA-R9: retain expired evidence and block until refreshed.
     #[test]
-    fn a_fully_reset_server_snapshot_remains_blocked_until_refreshed() {
+    fn expired_evidence_is_retained_but_does_not_block() {
         let ledger = QuotaLedger::new();
         let mut stale = server_quota(0.9, 0.9);
         stale.five_hour.resets_at_ms = Some(NOW - 10);
@@ -1081,11 +1038,11 @@ mod tests {
             .snapshot("chatgpt", SubscriptionBudget::default(), NOW)
             .unwrap();
         assert_eq!(quota.source, UsageSource::ServerReported);
-        assert!(evaluate_cap(&quota, QuotaCap::default(), NOW).is_some());
+        assert!(service_exhaustion(&quota, NOW).is_none());
         let mut fresh = server_quota(0.12, 0.24);
         fresh.source = UsageSource::LiveQuery;
         ledger.record_server_usage("chatgpt", fresh);
-        assert!(ledger.evaluate("chatgpt", QuotaCap::default(), SubscriptionBudget::default(), NOW).is_none());
+        assert!(ledger.subscription_exhaustion("chatgpt", "url", NOW).is_none());
     }
 
     // CF-QUOTA-R5: only the subscription endpoint carries quota; a pay-per-token
@@ -1093,77 +1050,38 @@ mod tests {
     #[test]
     fn an_endpoint_with_no_usage_is_never_over_cap() {
         let ledger = QuotaLedger::new();
-        assert!(ledger
-            .evaluate(
-                "deepseek",
-                QuotaCap::default(),
-                SubscriptionBudget::default(),
-                NOW
-            )
-            .is_none());
+        assert!(ledger.subscription_exhaustion("deepseek", "url", NOW).is_none());
     }
 
-    // CF-QUOTA-R4: the handover sentence is plain language, carries the reset
-    // time, and labels an estimate.
     #[test]
     fn handover_notice_names_the_window_the_share_and_the_reset_time() {
-        let breach = evaluate_cap(&server_quota(0.80, 0.10), QuotaCap::default(), NOW).unwrap();
+        let breach = service_exhaustion(&server_quota(1.0, 0.10), NOW).unwrap();
         let notice = breach.handover_notice("DeepSeek", NOW);
-        assert!(notice.contains("已用 80%"), "{notice}");
+        assert!(notice.contains("已用 100%"), "{notice}");
         assert!(notice.contains("已切到 DeepSeek"), "{notice}");
         assert!(notice.contains("约 ") && notice.contains(" 恢复"), "{notice}");
         assert!(!notice.contains("（本地估算）"), "{notice}");
 
-        let mut estimated = server_quota(0.90, 0.10);
+        let mut estimated = server_quota(1.0, 1.0);
         estimated.source = UsageSource::Estimated;
-        let estimate_breach = evaluate_cap(&estimated, QuotaCap::default(), NOW).unwrap();
-        assert!(estimate_breach
-            .handover_notice("DeepSeek", NOW)
-            .contains("（本地估算）"));
+        assert!(service_exhaustion(&estimated, NOW).is_none());
     }
 
-    // M267/R2 复现：07:28 的服务读数是周窗口 48%。此后一小时内 131 次调用
-    // 都在推进同一个窗口，后台实时刷新却一直失败，于是没有任何新读数到达。
-    // 旧实现把这条读到的数字当成永久状态，实际用量涨到 89% 时仍然放行。
     #[test]
-    fn m267_calls_after_the_last_reading_still_cross_the_cap() {
+    fn m267_calls_after_a_reading_never_inflate_official_percentages() {
         let ledger = QuotaLedger::new();
-        let mut reading = server_quota(0.10, 0.48);
-        reading.observed_at_ms = NOW;
+        let reading = server_quota(0.10, 0.48);
         ledger.record_server_usage("chatgpt", reading);
-
-        let cap = QuotaCap::new(80, 50);
-        let budget = SubscriptionBudget::default();
-        assert!(
-            ledger.evaluate("chatgpt", cap, budget, NOW).is_none(),
-            "48% is below the 50% weekly cap"
-        );
-
-        // Each call: 5M weighted input units = 2% of the 250M weekly budget.
-        let call = TokenUsage {
-            input_tokens: 5_000_000,
-            ..Default::default()
-        };
+        let call = TokenUsage { input_tokens: 5_000_000, ..Default::default() };
         for minute in 1..=20 {
             let now = NOW + minute * 60_000;
             ledger.record_local_usage("chatgpt", call, now);
-            let breach = ledger.evaluate("chatgpt", cap, budget, now);
-            if minute >= 1 {
-                let breach = breach.unwrap_or_else(|| {
-                    panic!(
-                        "call #{minute} pushed weekly usage past the cap but the ledger still allowed it"
-                    )
-                });
-                assert_eq!(breach.window, QuotaWindowKind::Weekly);
-                assert!(breach.used_percent >= 50, "{breach:?}");
-                assert_eq!(breach.cap_percent, 50);
-            }
+            let (snapshot, breach) = ledger.subscription_status("chatgpt", "url", now);
+            assert_eq!(snapshot, Some(reading));
+            assert!(breach.is_none());
         }
-        let final_breach = ledger.evaluate("chatgpt", cap, budget, NOW + 20 * 60_000).unwrap();
-        assert_eq!(final_breach.used_percent, 88, "48% + 20 calls × 2%");
     }
 
-    // M267/R3：每次判定都能查到时点、来源、读数时间、用量、上限和结论。
     #[test]
     fn m267_every_decision_is_recorded_with_its_evidence() {
         let ledger = QuotaLedger::new();
@@ -1179,32 +1097,18 @@ mod tests {
         reading.observed_at_ms = NOW;
         ledger.record_server_usage("chatgpt", reading);
 
-        assert!(ledger.evaluate("chatgpt", QuotaCap::new(80, 50), SubscriptionBudget::default(), NOW).is_none());
-        ledger.record_local_usage(
-            "chatgpt",
-            TokenUsage {
-                input_tokens: 10_000_000,
-                ..Default::default()
-            },
-            NOW + 60_000,
-        );
-        let breach = ledger
-            .evaluate(
-                "chatgpt",
-                QuotaCap::new(80, 50),
-                SubscriptionBudget::default(),
-                NOW + 60_000,
-            )
-            .expect("52% is past the 50% cap");
-        assert_eq!(breach.used_percent, 52);
+        assert!(ledger.subscription_exhaustion("chatgpt", "url", NOW).is_none());
+        ledger.record_server_usage("chatgpt", server_quota(0.10, 1.0));
+        let breach = ledger.subscription_exhaustion("chatgpt", "url", NOW + 60_000).unwrap();
+        assert_eq!(breach.used_percent, 100);
 
         let decisions = ledger.recent_decisions();
         let last = decisions.last().expect("a decision was recorded");
         assert_eq!(last.conclusion, "block");
         assert_eq!(last.endpoint, "chatgpt");
         assert_eq!(last.window.as_deref(), Some("Weekly"));
-        assert_eq!(last.used_percent, Some(52));
-        assert_eq!(last.cap_percent, Some(50));
+        assert_eq!(last.used_percent, Some(100));
+        assert_eq!(last.cap_percent, Some(100));
         assert_eq!(last.observed_at_ms, Some(NOW));
         assert_eq!(last.reading_age_ms, Some(60_000));
         assert!(last.source.is_some());
@@ -1213,14 +1117,12 @@ mod tests {
         let audit = std::fs::read_to_string(&path).expect("audit log was written");
         let last_line = audit.lines().last().expect("at least one line");
         assert!(last_line.contains("\"conclusion\":\"block\""), "{last_line}");
-        assert!(last_line.contains("\"used_percent\":52"), "{last_line}");
+        assert!(last_line.contains("\"used_percent\":100"), "{last_line}");
         let _ = std::fs::remove_file(&path);
     }
 
-    // M267/R2：读数超过时限就不再是“当前用量”。连续调用继续累加，
-    // 判定记录里也标出这条读数的年龄，方便事后解释为什么拦住。
     #[test]
-    fn m267_a_stale_reading_still_binds_through_local_accrual() {
+    fn m267_a_stale_reading_remains_identifiable_without_local_accrual() {
         let ledger = QuotaLedger::new();
         let mut reading = server_quota(0.05, 0.45);
         reading.observed_at_ms = NOW;
@@ -1238,16 +1140,9 @@ mod tests {
                 NOW + minute * 60_000,
             );
         }
-        let breach = ledger
-            .evaluate(
-                "chatgpt",
-                QuotaCap::new(80, 50),
-                SubscriptionBudget::default(),
-                stale_now,
-            )
-            .expect("local accrual past the cap must block even with a stale reading");
-        assert_eq!(breach.window, QuotaWindowKind::Weekly);
-        assert_eq!(breach.used_percent, 75);
+        let (snapshot, breach) = ledger.subscription_status("chatgpt", "url", stale_now);
+        assert_eq!(snapshot, Some(reading));
+        assert!(breach.is_none());
 
         let last = ledger.recent_decisions().last().cloned().expect("recorded");
         assert!(last.stale, "the reading is older than the freshness horizon");
@@ -1256,23 +1151,23 @@ mod tests {
 
     #[test]
     fn m267_handover_notice_states_the_cap() {
-        let quota = server_quota(0.10, 0.89);
-        let breach = evaluate_cap(&quota, QuotaCap::new(80, 50), NOW).expect("89% > 50%");
+        let quota = server_quota(0.10, 1.0);
+        let breach = service_exhaustion(&quota, NOW).expect("weekly service exhaustion");
         let notice = breach.handover_notice("DeepSeek", NOW);
         assert!(notice.contains("周窗口"), "{notice}");
-        assert!(notice.contains("89%"), "{notice}");
-        assert!(notice.contains("上限 50%"), "{notice}");
+        assert!(notice.contains("100%"), "{notice}");
+        assert!(notice.contains("上限 100%"), "{notice}");
         assert!(notice.contains("恢复"), "{notice}");
     }
 
     #[test]
     fn reset_hint_is_absent_once_the_window_has_passed() {
-        let mut quota = server_quota(0.9, 0.9);
+        let mut quota = server_quota(1.0, 1.0);
         quota.five_hour.resets_at_ms = Some(NOW - 5);
-        // The five-hour window has reset (and would fault), so the still-open
+        // The five-hour window has reset, so the still-open
         // weekly window is the one that binds.
         assert_eq!(
-            evaluate_cap(&quota, QuotaCap::default(), NOW).unwrap().window,
+            service_exhaustion(&quota, NOW).unwrap().window,
             QuotaWindowKind::Weekly
         );
         let breach = CapBreach {

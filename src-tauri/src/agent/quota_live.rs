@@ -35,7 +35,7 @@ const WEEKLY_WINDOW_MIN_SECONDS: i64 = 86_400;
 
 /// Windows are told apart by their length, because a plan may report only a
 /// weekly limit in `primary_window`. A reading with no weekly window stays
-/// unreadable, which the route gate treats as over the cap.
+/// unreadable and cannot establish provider exhaustion.
 pub fn parse_usage(value: &serde_json::Value, now_ms: i64) -> Option<EndpointQuota> {
     let limits = value.get("rate_limit")?;
     let read = |v: &serde_json::Value| -> Option<WindowUsage> {
@@ -223,9 +223,10 @@ mod tests {
         eprintln!("M4 fresh-cache route gate elapsed_ms={}", started.elapsed().as_millis());
         assert!(result.is_ok(), "fresh quota must not wait behind background network I/O");
         assert_eq!(result.unwrap(), None);
-        assert!(super::super::quota_cap::shared_quota_ledger().evaluate(name,
-            Default::default(), Default::default(), now).is_some(),
-            "fast path must preserve the above-cap reading");
+        let (reading, blocked) = super::super::quota_cap::shared_quota_ledger()
+            .subscription_status(name, "https://synthetic.invalid/m4", now);
+        assert_eq!(reading.unwrap().weekly.used_percent(now), 90);
+        assert!(blocked.is_none(), "a fast-path reading below 100% must not block");
     }
 
     #[tokio::test]

@@ -45,10 +45,7 @@ impl RouteCandidate {
             .map(|rule| rule.evaluate(now)).filter(|status| !status.available && !ignore_windows);
         let quota = if config.endpoint_is_subscription(&self.endpoint_name) {
             let ledger = super::quota_cap::shared_quota_ledger();
-            let cap = config.quota_cap_for(&self.endpoint_name);
-            let budget = super::quota_cap::SubscriptionBudget::default();
-            ledger.evaluate(&self.endpoint_name, cap, budget, now)
-                .or_else(|| ledger.evaluate(&self.base_url, cap, budget, now))
+            ledger.subscription_exhaustion(&self.endpoint_name, &self.base_url, now)
         } else { None };
         let spend = config.endpoint_daily_spend_cap(&self.endpoint_name)
             .and_then(|cap| super::quota_cap::daily_spend::cap_wait_cause(&cap, &self.endpoint_name, now));
@@ -840,10 +837,7 @@ impl ActiveRouteState {
                                 // M267/R5：写明是哪个窗口、多少用量、上限多少、什么时候重置，
                                 // 不要只留一句“已达订阅用量上限”——那样用户无法判断该等到何时。
                                 let ledger = super::quota_cap::shared_quota_ledger();
-                                let cap = config.quota_cap_for(&route.endpoint_name);
-                                let budget = super::quota_cap::SubscriptionBudget::default();
-                                let breach = ledger.evaluate(&route.endpoint_name, cap, budget, now)
-                                    .or_else(|| ledger.evaluate(&route.base_url, cap, budget, now));
+                                let breach = ledger.subscription_exhaustion(&route.endpoint_name, &route.base_url, now);
                                 let reset = cause
                                     .until_ms
                                     .and_then(chrono::DateTime::from_timestamp_millis)
@@ -1924,7 +1918,7 @@ mod tests {
         let ledger = super::super::quota_cap::shared_quota_ledger();
         ledger.record_server_usage(&primary.base_url, super::super::quota_cap::EndpointQuota {
             source: super::super::quota_cap::UsageSource::ServerReported,
-            five_hour: super::super::quota_cap::WindowUsage { used_ratio: 0.9, resets_at_ms: Some(clock("23")) },
+            five_hour: super::super::quota_cap::WindowUsage { used_ratio: 1.0, resets_at_ms: Some(clock("23")) },
             weekly: super::super::quota_cap::WindowUsage::empty(), observed_at_ms: clock("17"),
         });
         assert!(state.advance_after_failure("HTTP 429 quota exhausted").is_none());
@@ -2640,7 +2634,7 @@ mod tests {
             },
             observed_at_ms: now,
         };
-        ledger.record_server_usage(&primary.base_url, quota(0.85));
+        ledger.record_server_usage(&primary.base_url, quota(1.0));
         ledger.record_server_usage(&fallback.base_url, quota(1.0));
         interleave();
 
@@ -2664,6 +2658,45 @@ mod tests {
 
         ledger.clear(&primary.base_url);
         ledger.clear(&fallback.base_url);
+    }
+
+    #[test]
+    fn subscription_admission_ignores_local_limits_and_estimates() {
+        use super::super::quota_cap::{shared_quota_ledger, EndpointQuota, TokenUsage, UsageSource, WindowUsage};
+        use crate::config::settings::{Endpoint, QuotaCapConfig, Settings};
+
+        let mut gpt = route("subscription-only", "gpt");
+        gpt.base_url = "https://subscription-only.example".into();
+        gpt.api_style = ApiStyle::Chatgpt;
+        let mut config = Settings::default();
+        config.endpoints.insert(gpt.endpoint_name.clone(), Endpoint {
+            base_url: gpt.base_url.clone(), key_ref: None, api_style: ApiStyle::Chatgpt,
+            custom_models: vec![], active_model: None,
+        });
+        config.subscription_quota_caps.insert(gpt.endpoint_name.clone(),
+            QuotaCapConfig { five_hour_percent: 10, weekly_percent: 80 });
+        let ledger = shared_quota_ledger();
+        let now = 1_800_000_000_000;
+        let usage = TokenUsage { input_tokens: 400_000_000, ..Default::default() };
+        ledger.record_local_usage(&gpt.base_url, usage, now);
+        assert!(gpt.unavailable_cause(&config, now, false).is_none(), "estimates cannot reject a subscription");
+        let report = |used_ratio, observed_at_ms| EndpointQuota {
+            source: UsageSource::LiveQuery,
+            five_hour: WindowUsage::empty(),
+            weekly: WindowUsage { used_ratio, resets_at_ms: Some(now + 10000) },
+            observed_at_ms,
+        };
+        ledger.record_server_usage(&gpt.base_url, report(0.81, now));
+        ledger.record_local_usage(&gpt.base_url, usage, now + 1);
+        assert!(gpt.unavailable_cause(&config, now + 2, false).is_none(), "an estimate must not inflate a service reading");
+        ledger.record_server_usage(&gpt.endpoint_name, report(1.0, now + 3));
+        assert!(gpt.unavailable_cause(&config, now + 4, true).is_some(), "service exhaustion must bind even when bypassing schedules");
+        ledger.record_server_usage(&gpt.base_url, report(0.999, now + 5));
+        assert!(gpt.unavailable_cause(&config, now + 6, false).is_none(), "rounding and an older alias must not block");
+        ledger.record_server_usage(&gpt.base_url, report(1.0, now + 7));
+        assert!(gpt.unavailable_cause(&config, now + 10000, false).is_none(), "an expired window is not exhausted");
+        ledger.clear(&gpt.endpoint_name);
+        ledger.clear(&gpt.base_url);
     }
 
     #[tokio::test]
@@ -2690,7 +2723,11 @@ mod tests {
         config.model_usage_windows.insert(super::super::usage_windows::model_key("deepseek", "pro"), super::super::usage_windows::presets().remove("deepseek_off_peak").unwrap());
         state.attach_usage_settings(Arc::new(tokio::sync::RwLock::new(config)));
         let ledger = super::super::quota_cap::shared_quota_ledger();
-        for (five, week, blocked) in [(0.81, 0.1, true), (0.80, 0.1, true), (0.79, 0.1, false), (0.21, 0.83, true), (0.37, 0.23, false)] {
+        for (five, week, blocked) in [
+            (0.81, 0.1, false), (0.80, 0.1, false), (0.79, 0.1, false),
+            (0.21, 0.83, false), (0.37, 0.23, false), (0.999, 0.999, false),
+            (1.0, 0.1, true), (0.21, 1.0, true),
+        ] {
             ledger.record_server_usage(&gpt.base_url, super::super::quota_cap::EndpointQuota {
                 source: super::super::quota_cap::UsageSource::ServerReported,
                 five_hour: super::super::quota_cap::WindowUsage { used_ratio: five, resets_at_ms: Some(clock("14:00")) },
@@ -2708,7 +2745,7 @@ mod tests {
         }
         ledger.record_server_usage(&gpt.base_url, super::super::quota_cap::EndpointQuota {
             source: super::super::quota_cap::UsageSource::ServerReported,
-            five_hour: super::super::quota_cap::WindowUsage { used_ratio: 0.81, resets_at_ms: Some(clock("14:00")) },
+            five_hour: super::super::quota_cap::WindowUsage { used_ratio: 1.0, resets_at_ms: Some(clock("14:00")) },
             weekly: super::super::quota_cap::WindowUsage::empty(), observed_at_ms: now,
         });
         // 忽略时段只放行 DeepSeek，绝不能放行已达硬上限的 GPT。
