@@ -1,0 +1,27 @@
+import {expect,it,vi} from 'vitest';
+const invoke=vi.hoisted(()=>vi.fn());
+vi.mock('@tauri-apps/api/core',()=>({invoke}));
+vi.mock('../stores/chat',()=>({useChatStore:{getState:()=>({activeSession:{id:'session'},activeModel:'m',draftSession:null})}}));
+vi.mock('../stores/updater',()=>({useUpdaterStore:{getState:()=>({initialize:async()=>{},currentVersion:'2',lastInstall:{id:'r',state:'applied',target_version:'2',target_build:'B'}})}}));
+it('default Mac route prepares, claims and consumes only the bound workspace',async()=>{
+  vi.stubGlobal('navigator',{platform:'MacIntel'});
+  vi.stubGlobal('indexedDB',{open:vi.fn(()=>{throw Error('unexpected IDB')})});
+  const kv = new Map<string,string>();
+  vi.stubGlobal('window',{__TAURI_INTERNALS__:{},dispatchEvent:vi.fn(),localStorage:{setItem:(k:string,v:string)=>kv.set(k,v),getItem:(k:string)=>kv.get(k)??null,removeItem:(k:string)=>kv.delete(k)}});
+  window.localStorage.setItem('cf.updater.checkpoint','1');
+  const w=await import('./updateWorkspace');
+  w.registerUpdateEditor('session',()=>({text:'next',attachments:[]}));
+  invoke.mockResolvedValueOnce('g');
+  await w.saveUpdateWorkspace('2','B');
+  const snapshot=invoke.mock.calls[0][1].data;
+  expect(snapshot.input.text).toBe('next');
+  invoke.mockResolvedValueOnce({generation:'g',snapshot});
+  const saved=await w.pendingWorkspace();
+  expect(saved).toEqual(snapshot);
+  invoke.mockResolvedValueOnce(null);
+  w.stageWorkspace(saved!); w.finishWorkspaceRestore('session');
+  await vi.waitFor(()=>expect(invoke).toHaveBeenCalledWith('update_workspace',{op:'ack',data:{generation:'g',session:'session',receipt:'r'}}));
+  expect(indexedDB.open).not.toHaveBeenCalled();
+  expect(window.localStorage.getItem('cf.updater.checkpoint')).toBe('1');
+  vi.unstubAllGlobals();
+});

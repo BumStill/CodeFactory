@@ -2960,6 +2960,8 @@ pub fn run() {
             commands::update_safety::preview_update_install,
             commands::update_safety::reserve_update_install,
             commands::update_safety::retry_update_install,
+            #[cfg(target_os = "macos")]
+            commands::update_workspace::update_workspace,
             commands::update_safety::observe_update_install,
             commands::update_safety::release_update_install_reservation,
             commands::update_safety::force_update_install,

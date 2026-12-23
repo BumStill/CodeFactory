@@ -4728,7 +4728,54 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    // CF-DOT-036R：只复用真实 Git 生成的初始字节，不共享可写目录或硬链接。
+    // 四个慢测试合计 37 次准备；每个测试进程只做一次初始建库、提交和推送。
+    // 原模板随初始化结束删除。每例重新绑定两个 origin，场景内 Git 和数据库照常执行。
     fn init_repo() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        struct Entry {
+            path: PathBuf,
+            file: Option<(Vec<u8>, std::fs::Permissions)>,
+        }
+        static TEMPLATE: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+        let entries = TEMPLATE.get_or_init(|| {
+            let template = build_repo_template();
+            walkdir::WalkDir::new(template.path())
+                .min_depth(1)
+                .into_iter()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    let path = entry.path().strip_prefix(template.path()).unwrap().to_owned();
+                    let file = (!entry.file_type().is_dir()).then(|| {
+                        assert!(entry.file_type().is_file(), "unexpected fixture: {path:?}");
+                        (
+                            std::fs::read(entry.path()).unwrap(),
+                            entry.metadata().unwrap().permissions(),
+                        )
+                    });
+                    Entry { path, file }
+                })
+                .collect()
+        });
+        let temp = tempfile::tempdir().unwrap();
+        for entry in entries {
+            let path = temp.path().join(&entry.path);
+            if let Some((bytes, permissions)) = &entry.file {
+                std::fs::write(&path, bytes).unwrap();
+                std::fs::set_permissions(path, permissions.clone()).unwrap();
+            } else {
+                std::fs::create_dir(path).unwrap();
+            }
+        }
+        let root = temp.path().join("root");
+        let remote = temp.path().join("remote.git");
+        for repo in [&root, &temp.path().join("seed")] {
+            git(repo, &["remote", "set-url", "origin", remote.to_str().unwrap()]);
+        }
+        let container = temp.path().join("managed");
+        (temp, root, remote, container)
+    }
+
+    fn build_repo_template() -> tempfile::TempDir {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("root");
         let remote = temp.path().join("remote.git");
@@ -4773,8 +4820,25 @@ mod tests {
         git(&root, &["add", "old.txt"]);
         git(&root, &["commit", "-m", "old branch commit"]);
         std::fs::write(root.join("user-dirty.txt"), "preserve me\n").unwrap();
-        let container = temp.path().join("managed");
-        (temp, root, remote, container)
+        temp
+    }
+
+    #[test]
+    fn repo_copies_isolate_seed_push_and_dirty_files() {
+        let (first, root, remote, _) = init_repo();
+        let (_second, other, other_remote, _) = init_repo();
+        let original = git(&other_remote, &["rev-parse", "main"]);
+        let seed = first.path().join("seed");
+        git(&seed, &["commit", "--allow-empty", "-m", "only here"]);
+        git(&seed, &["push", "origin", "main"]);
+        git(&root, &["fetch", "origin"]);
+        let pushed = git(&seed, &["rev-parse", "HEAD"]);
+        assert_ne!(pushed, original);
+        assert_eq!(git(&remote, &["rev-parse", "main"]), pushed);
+        assert_eq!(git(&root, &["rev-parse", "origin/main"]), pushed);
+        assert_eq!(git(&other_remote, &["rev-parse", "main"]), original);
+        std::fs::write(root.join("user-dirty.txt"), "changed").unwrap();
+        assert_eq!(std::fs::read(other.join("user-dirty.txt")).unwrap(), b"preserve me\n");
     }
 
     /// M114/R3: successive scripted polls must advance the clock. Before the
