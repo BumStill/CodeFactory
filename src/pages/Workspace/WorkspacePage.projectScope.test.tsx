@@ -341,7 +341,18 @@ describe("CF-DOT-046 小贝的统一任务面板", () => {
     expect(useChatStore.getState().runtime[router.id].messages.map(m => m.id)).toEqual(["u", "ack", "delivered"]);
   });
 
-  it("distinguishes failed delivery from an inactive plan and resends only on request", async () => {
+  it("recovers a transient list failure without a user action", async () => {
+    exec.mockRejectedValue(new Error("offline"));
+    mount();
+    fireEvent.click(button("任务"));
+    await pane().findByRole("alert");
+    expect(pane().queryByRole("button", { name: "重试" })).toBeNull();
+    exec.mockResolvedValue([report]);
+    await pane().findByText("每周进展", {}, { timeout: 3000 });
+    expect(exec.mock.calls.every(([cmd]) => cmd === "pm_task_list")).toBe(true);
+  });
+
+  it("can advance a due delivery without creating another plan", async () => {
     const plan = { ...schedule, records: [{ delivered: false, at: schedule.next_at, report: "", message_id: "" }] };
     exec.mockResolvedValue([{ ...report, status: "attention", detail: "本次周报未送达", schedule: plan }]);
     mount();
@@ -352,7 +363,7 @@ describe("CF-DOT-046 小贝的统一任务面板", () => {
     fireEvent.click(button("补发本次"));
     await pane().findByText("已送达本对话");
     expect(exec.mock.calls.filter(([cmd]) => cmd === "pm_task_change")).toEqual([
-      ["pm_task_change", { sessionId: router.id, taskId: report.id, action: "resend", frequency: null, time: null }],
+      ["pm_task_change", { sessionId: router.id, taskId: report.id, action: "deliver_due", frequency: null, time: null }],
     ]);
   });
 

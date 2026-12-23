@@ -28,11 +28,11 @@ export interface PmTask {
   worker_session_id: string | null;
   schedule: PmSchedule | null;
 }
-type Action = "pause" | "resume" | "retry" | "resend" | "edit";
+type Action = "pause" | "resume" | "deliver_due" | "edit";
 interface Snapshot {
   sessionId: string;
   tasks?: PmTask[];
-  loadFailed?: boolean;
+  loadFailures?: number;
 }
 
 // Scheduled deliveries and locally handled requests do not stream model text.
@@ -103,7 +103,10 @@ export function usePmTasks(sessionId: string | null, open: boolean, streaming: b
       if (!Array.isArray(tasks)) throw new Error();
       if (sequence.current === request) setSnapshot({ sessionId, tasks });
     } catch {
-      if (sequence.current === request) setSnapshot({ sessionId, loadFailed: true });
+      if (sequence.current === request) setSnapshot(previous => ({
+        sessionId,
+        loadFailures: (previous?.sessionId === sessionId ? previous.loadFailures ?? 0 : 0) + 1,
+      }));
     }
   }, [sessionId]);
 
@@ -131,6 +134,14 @@ export function usePmTasks(sessionId: string | null, open: boolean, streaming: b
       stop?.();
     };
   }, [sessionId, refresh]);
+
+  useEffect(() => {
+    if (!current?.loadFailures) return;
+    // Recover the read only. Never repeat a write after an ambiguous response.
+    const delay = Math.min(60000, 1000 * 2 ** (current.loadFailures - 1));
+    const timer = window.setTimeout(() => { if (!document.hidden) void refresh(); }, delay);
+    return () => window.clearTimeout(timer);
+  }, [current, refresh]);
 
   useEffect(() => {
     if (!sessionId || !open) return;
@@ -161,6 +172,9 @@ export function usePmTasks(sessionId: string | null, open: boolean, streaming: b
       setSnapshot({ sessionId, tasks });
       return true;
     } catch {
+      if (sequence.current === request) setSnapshot(previous => ({ sessionId,
+        tasks: previous?.sessionId === sessionId ? previous.tasks : undefined, loadFailures: 1,
+      }));
       return false;
     } finally {
       if (sequence.current === request) {
@@ -169,5 +183,5 @@ export function usePmTasks(sessionId: string | null, open: boolean, streaming: b
       }
     }
   };
-  return { tasks: current?.tasks, loadFailed: current?.loadFailed, schedule, refresh, writing, change };
+  return { tasks: current?.tasks, loadFailed: Boolean(current?.loadFailures), schedule, writing, change };
 }

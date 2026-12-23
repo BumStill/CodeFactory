@@ -382,7 +382,7 @@ async fn sweep(db: &SqlitePool, at: i64) -> Result<(), AppError> {
     for id in ids {
         if tick(db, &id, at).await.is_err() {
             tracing::warn!("pm report delivery rolled back");
-            sqlx::query("UPDATE pm_report_plans SET last_error='本次周报未送达，可重试',updated_at=? WHERE session_id=? AND enabled=1 AND next_at<=?")
+            sqlx::query("UPDATE pm_report_plans SET last_error='本次周报未送达。系统将在五分钟后自动核对送达记录并补发。',updated_at=? WHERE session_id=? AND enabled=1 AND next_at<=?")
                 .bind(at).bind(&id).bind(at).execute(db).await?;
             crate::agent::turn_view::changed(&id);
         }
@@ -571,12 +571,12 @@ async fn change(
                 pause(&mut tx, id, at).await?;
             }
         }
-        "retry" | "resend" if failed && enabled => {
+        "deliver_due" if failed && enabled => {
             tx.rollback().await?;
             tick(db, id, at).await?;
             return Ok(());
         }
-        _ => return Err(AppError::Other("请刷新任务后重试".into())),
+        _ => return Err(AppError::Other("计划状态已变化".into())),
     }
     tx.commit().await?;
     crate::agent::turn_view::changed(id);
@@ -772,10 +772,21 @@ mod tests {
             .execute(&db)
             .await
             .unwrap();
-        change(&db, &id, "resend", None, None, at + 1)
-            .await
-            .unwrap();
-        assert!(change(&db, &id, "resend", None, None, at + 2)
+        // The timer recovers without a user message or button click.
+        sweep(&db, at + 299_999).await.unwrap();
+        assert_eq!(
+            list(&db, &id, &Default::default()).await.unwrap()[0].status,
+            "attention"
+        );
+        sweep(&db, at + 300_000).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM pm_report_deliveries")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(change(&db, &id, "deliver_due", None, None, at + 300_001)
             .await
             .is_err());
         change(&db, &id, "pause", None, None, at + 3).await.unwrap();

@@ -154,7 +154,7 @@ function TaskDetails({ task, owner, model, close, back, openSession }: {
       <b>{heading}</b>
     </Header>
     <div key={view} className="body">
-      {failed && <div role="alert" className="note callout">操作未确认，请核对任务状态后重试。</div>}
+      {failed && <div role="alert" className="note callout">操作未确认，正在核对任务状态。</div>}
       {p && view === "edit" && <ScheduleForm schedule={p} title={task.title} busy={writing} save={(f, t) => void apply("edit", f, t)} cancel={() => show("info")} />}
       {p && view === "history" && <>
         <h1>{task.title}</h1><small>{rule(p)} · {zoneName(p)}</small>
@@ -176,7 +176,7 @@ function TaskDetails({ task, owner, model, close, back, openSession }: {
           <Step done={record.delivered} title={record.delivered ? "发送完成" : "发送失败"} detail={record.delivered ? "已收到送达回执" : task.detail} />
         </div>
         {record.delivered ? <button type="button" className="btn" onClick={() => show("report")}>查看报告</button>
-            : broken && <button type="button" className="btn primary" disabled={writing} onClick={() => void apply("resend")}>补发本次</button>}
+            : broken && <button type="button" className="btn primary" disabled={writing} onClick={() => void apply("deliver_due")}>补发本次</button>}
       </>}
       {view === "report" && <><h1>本周工作进展</h1>{record?.report.split("\n").map((line, i) => {
         const divider = line.indexOf("：");
@@ -218,7 +218,7 @@ function TaskDetails({ task, owner, model, close, back, openSession }: {
           <div className={broken ? "note callout" : "note"}>{task.detail}</div>)}
         <div className="actions">
           {p && <>
-            {broken ? <button className="btn primary" type="button" disabled={writing} onClick={() => void apply(missing ? "retry" : "resend")}>{missing ? "重新设置" : "补发本次"}</button>
+            {broken ? <button className="btn primary" type="button" disabled={writing} onClick={() => missing ? show("edit") : void apply("deliver_due")}>{missing ? "重新设置" : "补发本次"}</button>
               : <button className="btn" type="button" disabled={writing} onClick={() => void apply(p.enabled ? "pause" : "resume")}>{p.enabled ? "暂停计划" : "恢复计划"}</button>}
             {!missing && <button className="btn" type="button" disabled={writing} onClick={() => show("edit")}>修改计划</button>}
           </>}
@@ -256,7 +256,7 @@ export function PmTasks({ owner, model, selected, select, close, openSession }: 
   const [filter, setFilter] = useState<Status | "all">("all");
   const scroll = useRef(0);
   const list = useRef<HTMLDivElement>(null);
-  const { tasks, loadFailed, refresh } = model;
+  const { tasks, loadFailed } = model;
   const task = tasks?.find(t => t.id === selected);
   useLayoutEffect(() => {
     if (!task && list.current) list.current.scrollTop = scroll.current;
@@ -291,7 +291,7 @@ export function PmTasks({ owner, model, selected, select, close, openSession }: 
       </button>)}
     </div>
     <div ref={list} className="tasks overflow-auto" onScroll={e => { scroll.current = e.currentTarget.scrollTop; }}>
-      {loadFailed ? <div role="alert" className="empty">无法加载任务<button type="button" className="link" onClick={() => void refresh()}>重试</button></div>
+      {loadFailed ? <div role="alert" className="empty">任务暂时无法加载，正在自动恢复。</div>
         : !tasks ? <div role="status" className="empty">正在加载任务</div>
         : !results.length ? <div className="empty">没有符合条件的任务{tasks.length > 0 &&
           <button type="button" className="link" onClick={() => { setFilter("all"); setKind("all"); setQuery(""); }}>清除筛选</button>}
