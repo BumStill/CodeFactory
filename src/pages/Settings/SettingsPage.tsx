@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
-  X, Settings as SettingsIcon, Layers, Activity, Terminal, GitBranch, Shell, Plus, Trash2, Eye, EyeOff, Check, AlertCircle, ChevronDown,
-  RefreshCw, Package, LogIn, LogOut, Sparkles, Github, ExternalLink,
+  SlidersHorizontal, Layers, ChartNoAxesColumn, Terminal, GitBranch, Info, Plus, Trash2, Eye, EyeOff, Check, AlertCircle, Ellipsis, Plug, Square, Contrast,
+  RefreshCw, Package, LogIn, PanelLeft, MessageSquare, Github, ExternalLink,
   ArrowRight, UserRound, GitPullRequestArrow, Puzzle, ShieldCheck,
   PanelTop,
 } from "lucide-react";
@@ -57,6 +57,32 @@ interface Props {
 }
 
 type Tab = SettingsTab;
+
+const tabGroups: { name: string; tabs: { id: Tab; label: string; description: string; icon: typeof Layers; tone: string }[] }[] = [
+  { name: "应用", tabs: [
+    { id: "general", label: "通用", description: "设置终端、任务执行与通知。", icon: SlidersHorizontal, tone: "#59647a" },
+    { id: "appearance", label: "外观", description: "调整主题、字体和正文字号。", icon: Contrast, tone: "#8657bc" },
+    { id: "capabilities", label: "功能", description: "管理跨会话使用的工具和技能。", icon: Layers, tone: "#5064b3" },
+    { id: "about", label: "关于", description: "查看版本与应用更新。", icon: Info, tone: "#677289" },
+  ] },
+  { name: "模型", tabs: [
+    { id: "endpoints", label: "端点", description: "管理模型登录、API 端点和新会话的默认连接。", icon: Plug, tone: "#4b60bf" },
+    { id: "usage", label: "用量与预算", description: "查看模型调用、Token 用量和预算提醒。", icon: ChartNoAxesColumn, tone: "#217c65" },
+  ] },
+  { name: "开发工具", tabs: [
+    { id: "browser", label: "浏览器会话", description: "查看并结束受管的自动化浏览器会话。", icon: PanelTop, tone: "#2b779d" },
+    { id: "remotes", label: "远程仓库", description: "配置代码交付使用的 GitHub/GitLab 凭据或复用 GitHub CLI。", icon: GitBranch, tone: "#397772" },
+    { id: "hooks", label: "钩子", description: "配置工具、任务和验证事件触发的本地自动化。", icon: Terminal, tone: "#64697a" },
+  ] },
+];
+const allTabs = tabGroups.flatMap(group => group.tabs);
+const elevation = "transition-shadow motion-reduce:transition-none hover:shadow-[0_1px_3px_#1a26461c,0_3px_10px_#1a264611] focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1";
+const control = `rounded-lg bg-[var(--panel)] px-3 py-1.5 text-note text-[color:var(--ink)] shadow-[0_2px_7px_#232c490a,0_1px_2px_#232c4906] ${elevation}`;
+const card = "rounded-[14px] bg-[var(--settings-soft)] px-3 sm:px-[18px]";
+const row = "flex min-h-[69px] flex-wrap items-center gap-3 py-[11px]";
+const mark = "hidden h-[35px] w-[35px] shrink-0 place-items-center rounded-[10px] bg-[var(--panel)] text-[color:var(--muted)] min-[751px]:grid";
+const sectionTitle = "mb-[11px] mt-[23px] text-body font-semibold";
+
 const SHELL_OPTIONS =
   typeof navigator !== "undefined" && /Mac|Linux/.test(navigator.platform)
     ? ["zsh", "bash", "powershell", "cmd"]
@@ -118,7 +144,8 @@ function CustomModelsEditor({
       <button
         type="button"
         onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center justify-between text-caption text-gray-500 hover:text-gray-300"
+        aria-expanded={expanded}
+        className={`flex w-full items-center rounded-lg p-1 text-label text-gray-500 hover:bg-[var(--panel)] ${elevation}`}
       >
         <span>
           自定义模型
@@ -126,10 +153,6 @@ function CustomModelsEditor({
             <span className="ml-1.5 text-caption text-gray-600">({models.length})</span>
           )}
         </span>
-        <ChevronDown
-          size={14}
-          className={`transition-transform ${expanded ? "rotate-180" : ""}`}
-        />
       </button>
 
       {expanded && (
@@ -193,6 +216,9 @@ function EndpointCard({
   onDelete: () => void;
 }) {
   const [local, setLocal] = useState(draft);
+  const [editing, setEditing] = useState(false);
+  const editorId = useId();
+  const EndpointIcon = draft.key.toLowerCase() === "openai" ? Square : draft.custom_models.length ? Terminal : Layers;
   const [showKey, setShowKey] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -218,110 +244,114 @@ function EndpointCard({
   };
 
   return (
-    <div
-      className={`rounded-lg border p-3 space-y-2.5 ${
-        isDefault ? "border-accent/40 bg-surface-2" : "border-border bg-surface-1"
-      }`}
-    >
-      <div className="flex items-center justify-between">
-        <span className="text-label font-medium text-gray-200">{local.key}</span>
+    <div className="relative min-w-0 [&+&]:border-t [&+&]:border-[var(--line2)]">
+      <div className={row}>
+        <span className={mark}><EndpointIcon aria-hidden size={16} /></span>
+        <div className="min-w-0 flex-1 basis-[120px] break-all">
+          <p className="text-body font-medium">{local.key}</p>
+          <p className="text-label text-[color:var(--muted)]">
+            {local.api_style === "openai" ? "OpenAI 兼容" : "Anthropic Messages"}
+            {local.custom_models.length > 0 ? ` · ${local.custom_models.length} 个自定义模型` : hasSavedKeyRef ? " · 已配置密钥" : ""}
+          </p>
+        </div>
         <div className="flex items-center gap-2">
           {isDefault ? (
-            <span className="text-caption px-1.5 py-0.5 rounded bg-accent/20 text-accent">
-              默认
-            </span>
+            <span className="rounded bg-status-success-soft px-1.5 py-0.5 text-label text-status-success">默认</span>
           ) : (
-            <button
-              onClick={onSetDefault}
-              className="text-caption px-1.5 py-0.5 rounded border border-border text-gray-500 hover:text-gray-300 hover:border-gray-500 transition-colors"
-            >
-              设为默认
-            </button>
+            <button type="button" onClick={onSetDefault} className={control}>设为默认</button>
           )}
           <button
-            onClick={onDelete}
-            className="p-0.5 text-gray-600 hover:text-red-400 transition-colors"
+            type="button"
+            aria-label={`编辑端点 ${local.key}`}
+            aria-expanded={editing}
+            aria-controls={editorId}
+            onClick={() => { setEditing(!editing); setShowKey(false); }}
+            className={`grid h-8 w-8 place-items-center rounded-lg text-[color:var(--muted)] hover:bg-[var(--panel)] ${elevation}`}
           >
+            <Ellipsis size={16} />
+          </button>
+        </div>
+      </div>
+      <div id={editorId} hidden={!editing} className="space-y-2.5 pb-4 [&_input]:min-w-0">
+        {/* Base URL */}
+        <div className="space-y-1">
+          <label className="text-caption text-gray-500">基础 URL</label>
+          <input
+            value={local.base_url}
+            onChange={(e) => setLocal({ ...local, base_url: e.target.value })}
+            placeholder="https://openrouter.ai/api/v1"
+            className="w-full bg-surface-3 border border-border rounded px-2 py-1 text-label text-gray-200 placeholder-gray-600 outline-none focus:border-accent/40"
+          />
+        </div>
+
+        {/* API Key */}
+        <div className="space-y-1">
+          <label className="text-caption text-gray-500">API 密钥</label>
+          <div className="flex gap-1">
+            <input
+              type={showKey ? "text" : "password"}
+              value={local.api_key}
+              onChange={(e) => setLocal({ ...local, api_key: e.target.value })}
+              placeholder={hasSavedKeyRef ? "已保存，输入新密钥以替换" : "sk-…"}
+              className="flex-1 bg-surface-3 border border-border rounded px-2 py-1 text-label text-gray-200 placeholder-gray-600 outline-none focus:border-accent/40"
+            />
+            <button
+              onClick={() => setShowKey((v) => !v)}
+              disabled={local.api_key.length === 0}
+              className="p-1 rounded border border-border text-gray-500 hover:text-gray-300 disabled:opacity-40 disabled:hover:text-gray-500"
+              title="显示/隐藏本次输入的密钥"
+            >
+              {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
+            </button>
+          </div>
+          <p className="text-caption leading-4 text-gray-600">
+            {hasSavedKeyRef
+              ? "已保存。输入新密钥可替换。"
+              : "默认保存到系统凭据库，不包含在设置备份中。"}
+          </p>
+        </div>
+
+        {/* API Style */}
+        <div className="space-y-1">
+          <label className="text-caption text-gray-500">API 风格</label>
+          <div className="flex flex-wrap gap-3">
+            {(["openai", "anthropic"] as ApiStyle[]).map((style) => (
+              <label key={style} className="flex items-center gap-1.5 cursor-pointer">
+                <input
+                  type="radio"
+                  name={`style-${local.key}`}
+                  checked={local.api_style === style}
+                  onChange={() => setLocal({ ...local, api_style: style })}
+                />
+                <span className="text-label text-gray-300">
+                  {style === "openai" ? "OpenAI 兼容" : "Anthropic Messages"}
+                </span>
+              </label>
+            ))}
+          </div>
+        </div>
+
+        {/* Custom Models */}
+        <CustomModelsEditor
+          models={local.custom_models}
+          onChange={(custom_models) => setLocal({ ...local, custom_models })}
+        />
+
+        <div className="flex items-center justify-between">
+          <button type="button" aria-label={`删除端点 ${local.key}`} onClick={onDelete} className="rounded p-1.5 text-gray-500 hover:text-red-400">
             <Trash2 size={14} />
           </button>
+          {dirty && (
+            <button
+              onClick={handleSave}
+              disabled={saving}
+              className="flex items-center gap-1 px-3 py-1 rounded bg-accent hover:bg-accent-hover text-label text-white transition-colors disabled:opacity-50"
+            >
+              {saved ? <><Check size={14} /> 已保存</> : saving ? "保存中…" : "保存"}
+            </button>
+          )}
         </div>
       </div>
-
-      {/* Base URL */}
-      <div className="space-y-1">
-        <label className="text-caption text-gray-500">基础 URL</label>
-        <input
-          value={local.base_url}
-          onChange={(e) => setLocal({ ...local, base_url: e.target.value })}
-          placeholder="https://openrouter.ai/api/v1"
-          className="w-full bg-surface-3 border border-border rounded px-2 py-1 text-label text-gray-200 placeholder-gray-600 outline-none focus:border-accent/40"
-        />
-      </div>
-
-      {/* API Key */}
-      <div className="space-y-1">
-        <label className="text-caption text-gray-500">API 密钥</label>
-        <div className="flex gap-1">
-          <input
-            type={showKey ? "text" : "password"}
-            value={local.api_key}
-            onChange={(e) => setLocal({ ...local, api_key: e.target.value })}
-            placeholder={hasSavedKeyRef ? "已保存，输入新密钥以替换" : "sk-…"}
-            className="flex-1 bg-surface-3 border border-border rounded px-2 py-1 text-label text-gray-200 placeholder-gray-600 outline-none focus:border-accent/40"
-          />
-          <button
-            onClick={() => setShowKey((v) => !v)}
-            disabled={local.api_key.length === 0}
-            className="p-1 rounded border border-border text-gray-500 hover:text-gray-300 disabled:opacity-40 disabled:hover:text-gray-500"
-            title="显示/隐藏本次输入的密钥"
-          >
-            {showKey ? <EyeOff size={14} /> : <Eye size={14} />}
-          </button>
-        </div>
-        <p className="text-caption leading-4 text-gray-600">
-          {hasSavedKeyRef
-            ? "已保存。输入新密钥可替换。"
-            : "默认保存到系统凭据库，不包含在设置备份中。"}
-        </p>
-      </div>
-
-      {/* API Style */}
-      <div className="space-y-1">
-        <label className="text-caption text-gray-500">API 风格</label>
-        <div className="flex gap-3">
-          {(["openai", "anthropic"] as ApiStyle[]).map((style) => (
-            <label key={style} className="flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="radio"
-                name={`style-${local.key}`}
-                checked={local.api_style === style}
-                onChange={() => setLocal({ ...local, api_style: style })}
-              />
-              <span className="text-label text-gray-300">
-                {style === "openai" ? "OpenAI 兼容" : "Anthropic Messages"}
-              </span>
-            </label>
-          ))}
-        </div>
-      </div>
-
-      {/* Custom Models */}
-      <CustomModelsEditor
-        models={local.custom_models}
-        onChange={(custom_models) => setLocal({ ...local, custom_models })}
-      />
-
-      {dirty && (
-        <div className="flex justify-end">
-          <button
-            onClick={handleSave}
-            disabled={saving}
-            className="flex items-center gap-1 px-3 py-1 rounded bg-accent hover:bg-accent-hover text-label text-white transition-colors disabled:opacity-50"
-          >
-            {saved ? <><Check size={14} /> 已保存</> : saving ? "保存中…" : "保存"}
-          </button>
-        </div>
-      )}
     </div>
   );
 }
@@ -427,6 +457,7 @@ export function SettingsPage({
   onOpenControlPlane,
 }: Props) {
   const { settings, load, save, saveApiKey } = useSettingsStore();
+  const [sidebarOpen, setSidebarOpen] = useState(true);
   const [tab, setTab] = useState<Tab>((initialTab as Tab | undefined) ?? "endpoints");
   const [endpointDrafts, setEndpointDrafts] = useState<EndpointDraft[]>([]);
   const [showAddEp, setShowAddEp] = useState(false);
@@ -606,74 +637,84 @@ export function SettingsPage({
 
   // ── Render ─────────────────────────────────────────────────────────────────
 
-  const allTabs: { id: Tab; label: string; description: string }[] = [
-        { id: "appearance", label: "外观", description: "调整主题、字体和字号。" },
-        { id: "general", label: "通用", description: "设置 shell、并行任务、交付上限、通知、沙箱和数据备份。" },
-        { id: "capabilities", label: "功能", description: "管理跨会话能力。当前会话的模型、Git 和检查点仍留在工作区顶栏。" },
-        { id: "usage", label: "用量与预算", description: "查看模型调用、Token 成本趋势和预算提醒。" },
-
-        { id: "endpoints", label: "端点", description: "配置模型登录、API 端点和新会话默认路由策略。" },
-        { id: "browser", label: "浏览器会话", description: "查看并结束 CodeFactory 创建的受管自动化浏览器。" },
-        { id: "hooks", label: "钩子", description: "配置工具、任务和验证事件触发的本地自动化。" },
-        { id: "remotes", label: "远程仓库", description: "配置代码交付使用的 GitHub/GitLab 凭据或复用 GitHub CLI。" },
-        { id: "about", label: "关于", description: "查看版本、检查更新并打开项目主页。" },
-  ];
-  const icons = { appearance: Sun, general: SettingsIcon, capabilities: Layers, usage: Activity, endpoints: Package, browser: PanelTop, hooks: Terminal, remotes: GitBranch, about: Shell };
   const activeTab = allTabs.find((t) => t.id === tab) ?? allTabs[0];
 
   return (
-    <div className="flex h-full flex-col bg-surface-0 text-gray-200">
-      <div className="flex min-h-0 flex-1">
-        <nav
-          aria-label="设置分类"
-          role="tablist"
-          aria-orientation="vertical"
-          className="w-[min(32%,186px)] shrink-0 overflow-y-auto border-r border-border bg-surface-1 px-1 py-5 sm:px-3"
-        >
-          <div className="px-2 pb-5 text-title font-semibold">设置</div>
-          {allTabs.map((t, index) => {
-            const Icon = icons[t.id];
-            return (
-              <button
-                key={t.id}
-                type="button"
-                role="tab"
-                aria-selected={tab === t.id}
-                aria-controls={`settings-panel-${t.id}`}
-                id={`settings-tab-${t.id}`}
-                tabIndex={tab === t.id ? 0 : -1}
-                onClick={() => setTab(t.id)}
-                onKeyDown={(event) => {
-                  const count = allTabs.length;
-                  const next = { ArrowDown: (index + 1) % count, ArrowUp: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
-                  if (next === undefined) return;
-                  event.preventDefault();
-                  setTab(allTabs[next].id);
-                  document.getElementById(`settings-tab-${allTabs[next].id}`)?.focus();
-                }}
-                title={t.description}
-                className={`mb-1 flex w-full items-center gap-2.5 rounded-lg px-1 py-2 text-left text-body sm:px-2.5 ${tab === t.id ? "bg-surface-3 font-semibold text-gray-100" : "text-gray-400 hover:bg-surface-2"}`}
-              >
-                <Icon aria-hidden size={16} className="hidden shrink-0 sm:block" />
-                {t.label}
-              </button>
-            );
-          })}
-        </nav>
-
-        {/* Content */}
+    <div className="relative flex h-full min-h-0 bg-[#f2f3f6] text-[color:var(--ink)] [--settings-soft:#f6f7f9] dark:bg-[var(--side)] dark:[--settings-soft:var(--sel)]">
+      <button
+        type="button"
+        aria-label={sidebarOpen ? "收起设置侧栏" : "展开设置侧栏"}
+        aria-expanded={sidebarOpen}
+        aria-controls="settings-sidebar"
+        onClick={event => { setSidebarOpen(!sidebarOpen); event.currentTarget.focus(); }}
+        className={`absolute top-4 z-10 grid h-8 w-8 place-items-center rounded-lg text-[color:var(--muted)] hover:bg-[var(--panel)] ${elevation} ${sidebarOpen ? "left-[calc(min(32%,238px)-45px)] min-[1121px]:left-[219px]" : "left-4"}`}
+      >
+        <PanelLeft size={16} />
+      </button>
+      <aside id="settings-sidebar" hidden={!sidebarOpen} className={`${sidebarOpen ? "flex" : "hidden"} w-[min(32%,238px)] shrink-0 flex-col px-1 sm:px-3 min-[1121px]:w-[264px]`}>
+        <div className="min-h-0 flex-1 overflow-y-auto pt-[63px]">
+          <h1 className="px-1 pb-[21px] pt-[3px] text-display font-semibold sm:px-[13px]">设置</h1>
+          <nav aria-label="设置分类" role="tablist" aria-orientation="vertical" className="space-y-6">
+            {tabGroups.map(group => (
+              <div key={group.name} role="group" aria-label={group.name}>
+                <h2 className="mb-1.5 flex h-[18px] items-center px-1 text-caption font-normal text-[color:var(--muted)] sm:px-[13px]">{group.name}</h2>
+                {group.tabs.map(t => {
+                  const Icon = t.icon;
+                  const selected = t.id === tab;
+                  return (
+                    <button
+                      key={t.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={selected}
+                      aria-controls={`settings-panel-${t.id}`}
+                      id={`settings-tab-${t.id}`}
+                      tabIndex={selected ? 0 : -1}
+                      onClick={() => setTab(t.id)}
+                      onKeyDown={(event) => {
+                        const index = allTabs.indexOf(t);
+                        const count = allTabs.length;
+                        const next = { ArrowDown: (index + 1) % count, ArrowUp: (index + count - 1) % count, Home: 0, End: count - 1 }[event.key];
+                        if (next === undefined) return;
+                        event.preventDefault();
+                        setTab(allTabs[next].id);
+                        document.getElementById(`settings-tab-${allTabs[next].id}`)?.focus();
+                      }}
+                      title={t.description}
+                      className={`my-0.5 flex min-h-[43px] w-full items-center gap-[11px] rounded-[11px] px-1 text-left text-reading hover:bg-[var(--panel)] sm:px-[11px] ${elevation} ${selected ? "bg-[var(--panel)] font-semibold shadow-[0_2px_7px_#232c490a,0_1px_2px_#232c4906]" : "font-normal"}`}
+                    >
+                      <span
+                        className="hidden h-6 w-6 shrink-0 place-items-center rounded-[7px] sm:grid"
+                        style={selected
+                          ? { background: "#5850df", color: "white" }
+                          : { background: `color-mix(in srgb, ${t.tone} 10%, transparent)`, color: `color-mix(in srgb, ${t.tone} 75%, var(--ink))` }}
+                      >
+                        <Icon aria-hidden size={16} strokeWidth={1.8} />
+                      </span>
+                      {t.label}
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </nav>
+        </div>
+        <button type="button" onClick={onBack} className={`mb-4 mt-2.5 min-h-[38px] rounded-[10px] px-1 text-left text-body hover:bg-[var(--panel)] sm:px-3 ${elevation}`}>返回工作区</button>
+      </aside>
+      <div className="my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[19px] bg-white shadow-[0_3px_18px_#222c4305,0_1px_4px_#222c4304] dark:bg-[var(--bg)]">
+        <header className="flex min-h-[49px] shrink-0 items-center justify-end px-4 sm:px-6">
+          <button type="button" onClick={onBack} aria-label="完成并返回工作区" className={`rounded-[10px] bg-[var(--settings-soft)] px-4 py-1.5 text-note ${elevation}`}>完成</button>
+        </header>
         <div
           id={`settings-panel-${activeTab.id}`}
           role="tabpanel"
           aria-labelledby={`settings-tab-${activeTab.id}`}
           key={activeTab.id}
-          className="min-w-0 flex-1 overflow-y-auto px-3 pb-6 sm:px-7"
+          className="min-w-0 flex-1 overflow-y-auto px-3 pb-6 pt-[9px] sm:px-6 [&_select]:max-w-full [&_select]:cursor-pointer [&_select]:appearance-none [&_select]:rounded-lg [&_select]:border-transparent [&_select]:bg-[var(--panel)] [&_select]:px-3.5 [&_select]:text-center [&_select]:shadow-sm [&_select:focus-visible]:outline [&_select:focus-visible]:outline-2 [&_select:focus-visible]:outline-accent [&_select:hover]:shadow-md"
         >
-          <header className="sticky top-0 z-10 flex items-center justify-between bg-surface-0 py-5">
-            <h2 id="settings-page-title" className="text-title font-semibold text-gray-100">{activeTab.label}</h2>
-            <button type="button" onClick={onBack} aria-label="完成并返回工作区" title="关闭设置" className="rounded p-1 hover:bg-surface-3"><X size={16} /></button>
-          </header>
-          {tab !== "appearance" && <p className="mb-5 text-label leading-5 text-gray-500">{activeTab.description}</p>}
+          <div className="mx-auto max-w-[752px] [&>.max-w-2xl]:max-w-none">
+            <h2 id="settings-page-title" className="mb-2 text-display font-semibold">{activeTab.label}</h2>
+            <p className="mb-[22px] text-body text-[color:var(--muted)]">{activeTab.description}</p>
 
         {/* ── Product capabilities moved out of the Workspace toolbar ── */}
         {tab === "capabilities" && (
@@ -720,16 +761,15 @@ export function SettingsPage({
 
         {/* ── Endpoints ── */}
         {tab === "endpoints" && (
-          <div className="max-w-2xl space-y-3">
+          <div>
+            <h3 className={sectionTitle}>模型登录</h3>
             <ChatGptLoginCard />
-
-            <div className="rounded-lg border border-border bg-surface-1 p-3">
-              <label className="flex items-center justify-between gap-4">
-                <span>
-                  <span className="block text-body text-gray-200">新会话默认策略</span>
-                  <span className="mt-1 block text-label leading-5 text-gray-500">
-                    只影响之后创建的会话；已有会话继续使用自己的策略。
-                  </span>
+            <h3 className={sectionTitle}>新会话</h3>
+            <div className={card}>
+              <label className={row}>
+                <span className="min-w-0 flex-1">
+                  <span className="block text-body font-medium">默认模型策略</span>
+                  <span className="mt-0.5 block text-label text-[color:var(--muted)]">对话中可以手动选择模型。</span>
                 </span>
                 <select
                   aria-label="新会话默认策略"
@@ -743,7 +783,7 @@ export function SettingsPage({
                         | "auto",
                     });
                   }}
-                  className="shrink-0 rounded border border-border bg-surface-3 px-2 py-1.5 text-label text-gray-200 outline-none focus:border-accent/50"
+                  className={control}
                 >
                   <option value="fixed">固定</option>
                   <option value="prefer">首选</option>
@@ -752,39 +792,39 @@ export function SettingsPage({
               </label>
             </div>
 
-            <div className="flex items-center justify-between mb-1">
-              <h2 className="text-label font-semibold text-gray-400">
-                API 端点
-              </h2>
+            <div className={`flex flex-wrap items-center justify-between gap-1 ${sectionTitle}`}>
+              <h3>API 端点</h3>
               <button
+                type="button"
                 onClick={() => setShowAddEp(true)}
-                className="flex items-center gap-1 px-2 py-1 rounded text-label text-gray-500 hover:text-gray-300 hover:bg-surface-3 transition-colors border border-border"
+                className={`flex items-center gap-1 rounded-lg text-note font-medium text-[color:var(--acc)] ${elevation}`}
               >
                 <Plus size={14} /> 添加端点
               </button>
             </div>
+            <div className={card}>
+              {/* The ChatGPT (OAuth) endpoint is managed by ChatGptLoginCard
+                  above — hide it from the editable list so its base_url / API
+                  key / API-style fields aren't shown (and so a card "Save" can't
+                  clobber its api_style back to "openai"). */}
+              {endpointDrafts
+                .filter((d) => d.key !== CHATGPT_ENDPOINT_KEY)
+                .map((d) => (
+                  <EndpointCard
+                    key={d.key}
+                    draft={d}
+                    isDefault={settings.default_endpoint === d.key}
+                    onSetDefault={() => handleSetDefault(d.key)}
+                    onSave={handleSaveEndpoint}
+                    onDelete={() => handleDeleteEndpoint(d.key)}
+                  />
+                ))}
 
-            {/* The ChatGPT (OAuth) endpoint is managed by ChatGptLoginCard
-                above — hide it from the editable list so its base_url / API
-                key / API-style fields aren't shown (and so a card "Save" can't
-                clobber its api_style back to "openai"). */}
-            {endpointDrafts
-              .filter((d) => d.key !== CHATGPT_ENDPOINT_KEY)
-              .map((d) => (
-                <EndpointCard
-                  key={d.key}
-                  draft={d}
-                  isDefault={settings.default_endpoint === d.key}
-                  onSetDefault={() => handleSetDefault(d.key)}
-                  onSave={handleSaveEndpoint}
-                  onDelete={() => handleDeleteEndpoint(d.key)}
-                />
-              ))}
+              {endpointDrafts.filter((d) => d.key !== CHATGPT_ENDPOINT_KEY).length === 0 && (
+                <p className="text-label text-gray-600">尚未配置自定义 API 端点。</p>
+              )}
 
-            {endpointDrafts.filter((d) => d.key !== CHATGPT_ENDPOINT_KEY).length === 0 && (
-              <p className="text-label text-gray-600">尚未配置自定义 API 端点。</p>
-            )}
-
+            </div>
             {showAddEp && (
               <AddEndpointModal
                 existing={endpointDrafts.map((d) => d.key)}
@@ -1202,6 +1242,7 @@ export function SettingsPage({
 
         {/* ── About ── */}
         {tab === "about" && <AboutTab />}
+          </div>
 
         </div>
       </div>
@@ -1720,7 +1761,7 @@ function AddRemoteForm({
 
 // ── AppearanceTab — theme / font / font-size ─────────────────────────────────
 
-import { Sun } from "lucide-react";
+
 
 import {
   FONT_FAMILIES,
@@ -2301,138 +2342,136 @@ function ChatGptLoginCard() {
   const flowActive = flow?.status === "waiting" || flow?.status === "exchanging";
 
   return (
-    <div className="space-y-2.5 rounded-lg border border-border bg-surface-1 p-3">
-      <div className="flex items-center justify-between gap-3">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent">
-            <Sparkles size={16} />
-          </div>
-          <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <p className="text-body text-gray-200">使用 ChatGPT 登录</p>
-              <span
-                className="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-caption text-amber-700 dark:text-amber-400"
-                title="OpenAI 未提供第三方应用使用 ChatGPT 订阅的官方通道"
-              >
-                非官方通道
-              </span>
+    <>
+      <div className={card}>
+        <div className={row}>
+          <div className="flex min-w-0 flex-1 basis-[205px] items-center gap-3">
+            <div className={mark}>
+              <MessageSquare size={16} />
             </div>
-            {account === undefined ? (
-              <p className="text-label text-gray-600">检查登录状态…</p>
-            ) : loggedIn ? (
-              <p className="truncate text-label text-gray-500">
-                已登录{account.email ? `：${account.email}` : ""}
-                {account.plan ? ` · ${account.plan}` : ""}
-              </p>
-            ) : (
-              <p className="text-label text-gray-600">
-                用 ChatGPT Plus/Pro 订阅，免去手动填 API Key
-              </p>
-            )}
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-body font-medium">ChatGPT</p>
+                <span
+                  className="shrink-0 rounded bg-status-warning-soft px-2 py-0.5 text-label text-status-warning"
+                  title="OpenAI 未提供第三方应用使用 ChatGPT 订阅的官方通道"
+                >
+                  非官方通道
+                </span>
+              </div>
+              {account === undefined ? (
+                <p className="text-label text-gray-600">检查登录状态…</p>
+              ) : loggedIn ? (
+                <p className="truncate text-label text-gray-500">
+                  已登录{account.email ? `：${account.email}` : ""}
+                  {account.plan ? ` · ${account.plan}` : ""}
+                </p>
+              ) : (
+                <p className="text-label text-gray-600">
+                  用 ChatGPT Plus/Pro 订阅，免去手动填 API Key
+                </p>
+              )}
+            </div>
           </div>
-        </div>
 
-        {account === undefined ? null : loggedIn ? (
-          <div className="flex shrink-0 items-center gap-2">
-            {isDefault ? (
-              <span
-                className="rounded-full bg-accent/15 px-2 py-0.5 text-caption text-accent"
-                title="当前模型请求走 ChatGPT 订阅"
-              >
-                默认
-              </span>
-            ) : (
+          {account === undefined ? null : loggedIn ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {isDefault ? (
+                <span
+                  className="rounded bg-status-success-soft px-1.5 py-0.5 text-label text-status-success"
+                  title="当前模型请求走 ChatGPT 订阅"
+                >
+                  默认
+                </span>
+              ) : (
+                <button
+                  onClick={handleSetDefault}
+                  disabled={busy}
+                  className={`${control} disabled:opacity-50`}
+                  title="把模型请求切到 ChatGPT 订阅"
+                >
+                  设为默认
+                </button>
+              )}
               <button
-                onClick={handleSetDefault}
+                onClick={handleLogout}
                 disabled={busy}
-                className="rounded border border-border px-2.5 py-1 text-label text-gray-300 transition-colors hover:bg-surface-3 disabled:opacity-50"
-                title="把模型请求切到 ChatGPT 订阅"
+                className={`rounded-lg px-2 py-1.5 text-note text-[color:var(--muted)] hover:bg-[var(--panel)] disabled:opacity-50 ${elevation}`}
               >
-                设为默认
+                退出登录
               </button>
-            )}
+            </div>
+          ) : flowActive ? null : (
             <button
-              onClick={handleLogout}
+              onClick={handleLogin}
               disabled={busy}
-              className="flex items-center gap-1.5 rounded border border-border px-2.5 py-1 text-label text-gray-400 transition-colors hover:bg-surface-3 disabled:opacity-50"
+              className="flex shrink-0 items-center gap-1.5 rounded bg-accent px-2.5 py-1 text-label text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
             >
-              <LogOut size={14} /> 退出登录
+              {busy ? <RefreshCw size={14} className="animate-spin" /> : <LogIn size={14} />}
+              {busy ? "正在准备验证…" : flow?.status === "expired" ? "生成新的验证链接" : "登录"}
             </button>
-          </div>
-        ) : flowActive ? null : (
-          <button
-            onClick={handleLogin}
-            disabled={busy}
-            className="flex shrink-0 items-center gap-1.5 rounded bg-accent px-2.5 py-1 text-label text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
-          >
-            {busy ? <RefreshCw size={14} className="animate-spin" /> : <LogIn size={14} />}
-            {busy ? "正在准备验证…" : flow?.status === "expired" ? "生成新的验证链接" : "登录"}
-          </button>
-        )}
-      </div>
-
-      {flowActive && !loggedIn && (
-        <div role="status" aria-live="polite" className="space-y-2 rounded-lg border border-border/70 bg-surface-2 p-2.5">
-          <div>
-            <p className="text-label font-medium text-gray-200">
-              {flow.status === "exchanging" ? "正在完成 ChatGPT 验证" : "在浏览器中完成 ChatGPT 验证"}
-            </p>
-            <p className="mt-1 text-label leading-5 text-gray-500">
-              若浏览器没有自动打开，可手动打开或复制同一条验证链接。
-            </p>
-            {flow.browser_open_error && (
-              <p className="mt-1 text-label leading-5 text-amber-700 dark:text-amber-300">
-                自动打开失败：{flow.browser_open_error}
-              </p>
-            )}
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button
-              type="button"
-              onClick={() => void handleOpenLogin()}
-              disabled={flow.status === "exchanging"}
-              className="rounded bg-accent px-2.5 py-1.5 text-label text-white disabled:opacity-50"
-            >
-              打开验证页面
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleCopyLogin()}
-              className="rounded border border-border px-2.5 py-1.5 text-label text-gray-300 hover:bg-surface-3"
-            >
-              {copied ? "已复制" : "复制链接"}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleCancelLogin()}
-              disabled={busy || flow.status === "exchanging"}
-              className="rounded px-2.5 py-1.5 text-label text-gray-500 hover:bg-surface-3 hover:text-gray-300 disabled:opacity-50"
-            >
-              取消
-            </button>
-          </div>
+          )}
         </div>
-      )}
-      {error && (
-        <p className="flex items-start gap-1.5 text-label leading-5 text-rose-500">
-          <AlertCircle size={14} className="mt-0.5 shrink-0" /> {error}
-        </p>
-      )}
 
-      {/* Honest labelling: OpenAI documents "Sign in with ChatGPT" for its own
-          Codex surfaces (CLI, web, IDE extension, app) and offers no sanctioned
-          path for third-party apps to spend a user's subscription. This login
-          works, but it is not a supported channel and can stop working without
-          notice — say so where the user decides, not in a changelog. */}
-      <p className="flex items-start gap-1.5 border-t border-border/70 pt-2 text-caption leading-5 text-gray-500">
-        <AlertCircle size={14} className="mt-0.5 shrink-0 text-amber-600 dark:text-amber-500" />
-        <span>
-          这是<span className="text-gray-400">非官方通道</span>：OpenAI 只为自家 Codex
-          客户端提供订阅登录，未开放给第三方应用。用量记在你自己的 ChatGPT
-          订阅上，通道可能随时失效。要稳定长期使用，请改用 API Key 或其他端点。
-        </span>
+        {flowActive && !loggedIn && (
+          <div role="status" aria-live="polite" className="space-y-2 rounded-lg border border-border/70 bg-surface-2 p-2.5">
+            <div>
+              <p className="text-label font-medium text-gray-200">
+                {flow.status === "exchanging" ? "正在完成 ChatGPT 验证" : "在浏览器中完成 ChatGPT 验证"}
+              </p>
+              <p className="mt-1 text-label leading-5 text-gray-500">
+                若浏览器没有自动打开，可手动打开或复制同一条验证链接。
+              </p>
+              {flow.browser_open_error && (
+                <p className="mt-1 text-label leading-5 text-amber-700 dark:text-amber-300">
+                  自动打开失败：{flow.browser_open_error}
+                </p>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => void handleOpenLogin()}
+                disabled={flow.status === "exchanging"}
+                className="rounded bg-accent px-2.5 py-1.5 text-label text-white disabled:opacity-50"
+              >
+                打开验证页面
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCopyLogin()}
+                className="rounded border border-border px-2.5 py-1.5 text-label text-gray-300 hover:bg-surface-3"
+              >
+                {copied ? "已复制" : "复制链接"}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCancelLogin()}
+                disabled={busy || flow.status === "exchanging"}
+                className="rounded px-2.5 py-1.5 text-label text-gray-500 hover:bg-surface-3 hover:text-gray-300 disabled:opacity-50"
+              >
+                取消
+              </button>
+            </div>
+          </div>
+        )}
+        {error && (
+          <p className="flex items-start gap-1.5 text-label leading-5 text-rose-500">
+            <AlertCircle size={14} className="mt-0.5 shrink-0" /> {error}
+          </p>
+        )}
+
+        {/* Honest labelling: OpenAI documents "Sign in with ChatGPT" for its own
+            Codex surfaces (CLI, web, IDE extension, app) and offers no sanctioned
+            path for third-party apps to spend a user's subscription. This login
+            works, but it is not a supported channel and can stop working without
+            notice — say so where the user decides, not in a changelog. */}
+      </div>
+      <p className="mt-3 flex items-start gap-2 px-1 text-label leading-5 text-[color:var(--muted)]">
+        <ShieldCheck size={14} className="mt-0.5 shrink-0" />
+        订阅登录使用非官方通道，连接可能中断。也可以使用 API 密钥连接模型。
       </p>
-    </div>
+    </>
   );
 }
 

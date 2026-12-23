@@ -279,7 +279,7 @@ describe("SettingsPage Hooks and Remotes tabs", () => {
     }));
   });
 
-  it("exposes settings navigation as flat tabs with a current-page purpose", async () => {
+  it("exposes settings navigation as grouped tabs with a current-page purpose", async () => {
     const user = userEvent.setup();
     render(<SettingsPage onBack={() => {}} />);
 
@@ -287,10 +287,13 @@ describe("SettingsPage Hooks and Remotes tabs", () => {
     expect(nav).toBeInTheDocument();
     expect(nav).toHaveAttribute("aria-orientation", "vertical");
     expect(nav).not.toHaveTextContent(/工作流|模型与连接/);
-    expect(screen.getAllByRole("tab")[0]).toHaveAccessibleName("外观");
+    expect(screen.getAllByRole("tab")[0]).toHaveAccessibleName("通用");
+    for (const [group, count] of [["应用", 4], ["模型", 2], ["开发工具", 3]] as const) {
+      expect(screen.getByRole("group", { name: group }).querySelectorAll('[role="tab"]')).toHaveLength(count);
+    }
 
     expect(screen.getByRole("tab", { selected: true })).toHaveAccessibleName("端点");
-    expect(screen.getByText("配置模型登录、API 端点和新会话默认路由策略。")).toBeInTheDocument();
+    expect(screen.getByText("管理模型登录、API 端点和新会话的默认连接。")).toBeInTheDocument();
 
     await user.click(screen.getByRole("tab", { name: "远程仓库" }));
     expect(screen.getByRole("tab", { selected: true })).toHaveAccessibleName("远程仓库");
