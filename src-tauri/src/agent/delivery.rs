@@ -1928,22 +1928,77 @@ fn bounded_delivery_bytes(
     else { Err(String::from_utf8_lossy(&stderr).trim().into()) }
 }
 
-/// M258/R4: is the remote answering at all? One short, un-retried probe — this
-/// is diagnosis, not a delivery attempt, so it must never sleep through the
-/// network retry budget.
-fn remote_is_reachable(cwd: &Path, remote: &str) -> bool {
-    let mut probe = dev_command("git");
-    probe
-        .arg("-C")
-        .arg(cwd)
-        .args(["ls-remote", "--heads", remote]);
-    bounded_delivery_output_with_timeout(&mut probe, DELIVERY_REACHABILITY_TIMEOUT).is_ok()
+/// A timeout ends the write attempt. Only read-only observations may retry.
+fn push_candidate(
+    repo: &RepoContext,
+    candidate: &str,
+    mut send: impl FnMut() -> Result<String, String>,
+) -> Result<(), String> {
+    let timeout = retry_delivery_network(
+        "push",
+        || match send() {
+            Ok(_) => Ok(None),
+            Err(e) if delivery_error_is_timeout(&e) => Ok(Some(e)),
+            Err(e) => Err(e),
+        },
+        |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds)),
+    )?;
+    let Some(error) = timeout else { return Ok(()) };
+    let Some(url) = repo.remote_url.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(error);
+    };
+    // Never accept evidence from a different fetch endpoint or multiple push URLs.
+    for args in [
+        &["remote", "get-url", &repo.remote][..],
+        &["remote", "get-url", "--push", "--all", &repo.remote][..],
+    ] {
+        if git(&repo.root, args).as_deref() != Ok(url) {
+            return Err(error);
+        }
+    }
+    let reference = format!("refs/heads/{}", repo.branch);
+    let observed = retry_delivery_network(
+        "ls-remote",
+        || {
+            let mut probe = dev_command("git");
+            probe.arg("-C").arg(&repo.root).args(["ls-remote", "--heads", &repo.remote, &reference]);
+            bounded_delivery_output_with_timeout(&mut probe, DELIVERY_REACHABILITY_TIMEOUT)
+        },
+        |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds)),
+    );
+    reconcile_push_timeout(repo, candidate, &reference, observed, error)
+}
+
+fn reconcile_push_timeout(
+    repo: &RepoContext,
+    candidate: &str,
+    reference: &str,
+    observed: Result<String, String>,
+    error: String,
+) -> Result<(), String> {
+    let Ok(output) = observed else {
+        return Err(format!("{error}；{}", push_timeout_message(false, 0, 0)));
+    };
+    if !matches!(candidate.len(), 40 | 64) || !candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(error);
+    }
+    if output == format!("{candidate}\t{reference}") {
+        return Ok(());
+    }
+    // A different head or malformed reply is uncertainty, not a size signal.
+    if output.is_empty() {
+        let (files, lines) = candidate_commit_size(&repo.root, candidate);
+        if files > DELIVERY_MAX_CHANGED_FILES || lines > DELIVERY_MAX_CHANGED_LINES {
+            return Err(push_timeout_message(true, files, lines));
+        }
+    }
+    Err(error)
 }
 
 /// The size of the commit a push is trying to send. Read locally so it is
 /// bounded by disk speed, not by the stalled network.
-fn head_commit_size(cwd: &Path) -> (usize, u64) {
-    let numstat = git(cwd, &["show", "--numstat", "--format=", "HEAD"]).unwrap_or_default();
+fn candidate_commit_size(cwd: &Path, candidate: &str) -> (usize, u64) {
+    let numstat = git(cwd, &["show", "--numstat", "--format=", candidate]).unwrap_or_default();
     let mut files = 0usize;
     let mut lines = 0u64;
     for line in numstat.lines() {
@@ -1980,29 +2035,18 @@ fn push_timeout_message(reachable: bool, files: usize, changed_lines: u64) -> St
     }
 }
 
-fn explain_push_timeout(cwd: &Path, remote: &str, timeout_error: &str) -> String {
-    if !remote_is_reachable(cwd, remote) {
-        return format!("{timeout_error}；{}", push_timeout_message(false, 0, 0));
-    }
-    let (files, lines) = head_commit_size(cwd);
-    push_timeout_message(true, files, lines)
-}
-
 pub(crate) fn git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let network = matches!(args.first(), Some(&"fetch" | &"push" | &"ls-remote"));
+    let network = matches!(args.first(), Some(&"fetch" | &"ls-remote"));
     let step = args.first().copied().unwrap_or("git");
-    let remote = args.get(2).copied().unwrap_or("origin");
-    let mut operation = || {
-        let result = bounded_delivery_output(dev_command("git").arg("-C").arg(cwd).args(args));
-        match result {
-            // M258/R4: a push that hit the bound is diagnosed before anything
-            // calls it a network problem.
-            Err(error) if step == "push" && delivery_error_is_timeout(&error) => {
-                Err(explain_push_timeout(cwd, remote, &error))
-            }
-            other => other,
+    let operation = || bounded_delivery_output(dev_command("git").arg("-C").arg(cwd).args(args));
+    // Thin delivery sends HEAD to a fully qualified ref, without a durable permit.
+    if let ["push", "--set-upstream", remote, target] = args {
+        let repo = resolve_repo(cwd, None)?;
+        if *remote == repo.remote && *target == format!("HEAD:refs/heads/{}", repo.branch) {
+            let candidate = git(cwd, &["rev-parse", "HEAD"])?;
+            return push_candidate(&repo, &candidate, operation).map(|()| String::new());
         }
-    };
+    }
     if network {
         retry_delivery_network(step, operation, |seconds| std::thread::sleep(std::time::Duration::from_secs(seconds)))
     } else { operation() }
@@ -6548,7 +6592,9 @@ pub async fn deliver<R: DeliveryRemote>(
         // The durable result was positively observed above. Continue to the
         // next rung without replaying `git push`.
     } else {
-        match git(&repo.root, &["push", "-u", &repo.remote, &repo.branch]) {
+        match push_candidate(&repo, &push_sha, || {
+            git(&repo.root, &["push", "-u", &repo.remote, &repo.branch])
+        }) {
             Ok(_) => {
                 match observe_remote_branch_head(&repo) {
                     Ok(Some(observed_head)) if observed_head == push_sha => {}
@@ -13979,6 +14025,98 @@ mod tests {
             other => panic!("allow_large_change must provide a way through, got {other:?}"),
         };
         assert!(note.contains("allow_large_change"), "{note}");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn push_timeout_thin_transport_preserves_exact_result() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = feature_branch_repo("thin-push-timeout");
+        let hook = root.join(".git/hooks/pre-push");
+        let args = ["push", "--set-upstream", "origin", "HEAD:refs/heads/feat/x"];
+        for arrived in [false, true] {
+            // The bare fixture already has the same object on main. Simulate
+            // acceptance before loss of the transport response.
+            let receive = if arrived {
+                "git --git-dir=../origin.git update-ref refs/heads/feat/x $(git rev-parse HEAD) || exit 2"
+            } else { ":" };
+            std::fs::write(&hook, format!(
+                "#!/bin/sh\necho send >> .git/attempts\n{receive}\necho '{DELIVERY_TIMEOUT_MARKER}' >&2\nexit 1\n"
+            )).unwrap();
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let result = git(&root, &args);
+            assert_eq!(result.is_ok(), arrived, "{result:?}");
+            assert_eq!(std::fs::read_to_string(root.join(".git/attempts")).unwrap().lines().count(), if arrived { 2 } else { 1 });
+        }
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn small_push_timeout_is_not_size_evidence() {
+        let root = feature_branch_repo("small-push-timeout");
+        for (name, count) in [("a", 36), ("b", 36), ("c", 37)] {
+            std::fs::write(root.join(name), "line\n".repeat(count)).unwrap();
+        }
+        git(&root, &["add", "a", "b", "c"]).unwrap();
+        git(&root, &["commit", "-qm", "three texts"]).unwrap();
+        let repo = resolve_delivery_repo(&root, Some("main"), Some("feat/x")).unwrap().0;
+        let sha = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(candidate_commit_size(&root, &sha), (3, 109));
+        let mut writes = 0;
+        let error = push_candidate(&repo, &sha, || {
+            writes += 1;
+            Err(DELIVERY_TIMEOUT_MARKER.into())
+        }).unwrap_err();
+        assert_eq!(writes, 1);
+        assert!(delivery_error_is_timeout(&error));
+        assert!(!error.contains("内容过大"), "{error}");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn push_timeout_only_reuses_exact_remote_candidate() {
+        let root = feature_branch_repo("push-timeout-receipt");
+        let repo = resolve_delivery_repo(&root, Some("main"), Some("feat/x")).unwrap().0;
+        let old = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        git(&root, &["add", "feature.rs"]).unwrap();
+        git(&root, &["commit", "-qm", "candidate"]).unwrap();
+        let sha = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        let mut writes = 0;
+        push_candidate(&repo, &sha, || {
+            writes += 1;
+            git(&root, &["push", "-u", "origin", "feat/x"])?;
+            Err(DELIVERY_TIMEOUT_MARKER.into())
+        }).unwrap();
+        assert_eq!(writes, 1);
+        assert!(push_candidate(&repo, &old, || Err(DELIVERY_TIMEOUT_MARKER.into())).is_err());
+        let reference = "refs/heads/feat/x";
+        for reply in [
+            Ok(format!("{sha}\trefs/heads/other")),
+            Ok(format!("{sha}\t{reference}\n{sha}\t{reference}")),
+            Ok(sha.clone()),
+            Err("offline".into()),
+        ] {
+            let offline = reply.is_err();
+            let e = reconcile_push_timeout(&repo, &sha, reference, reply, DELIVERY_TIMEOUT_MARKER.into()).unwrap_err();
+            assert_eq!(e.contains("等待网络"), offline);
+            assert!(delivery_error_is_timeout(&e));
+        }
+        git(&root, &["remote", "set-url", "--push", "origin", "../different.git"]).unwrap();
+        assert!(push_candidate(&repo, &sha, || Err(DELIVERY_TIMEOUT_MARKER.into())).is_err());
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    #[test]
+    fn push_timeout_large_candidate_requires_local_evidence() {
+        let root = feature_branch_repo("push-timeout-large");
+        let repo = resolve_delivery_repo(&root, Some("main"), Some("feat/x")).unwrap().0;
+        std::fs::write(root.join("feature.rs"), "// source\n".repeat(200_001)).unwrap();
+        git(&root, &["add", "feature.rs"]).unwrap();
+        git(&root, &["commit", "-qm", "large"]).unwrap();
+        let sha = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        let e = push_candidate(&repo, &sha, || Err(DELIVERY_TIMEOUT_MARKER.into())).unwrap_err();
+        assert!(e.contains("内容过大"), "{e}");
         let _ = std::fs::remove_dir_all(root.parent().unwrap());
     }
 
