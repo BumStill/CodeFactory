@@ -59,11 +59,11 @@ describe("ReasoningEffortPicker model capabilities", () => {
     expect(picker).toHaveClass("min-h-[44px]", "lg:min-h-[36px]");
     expect(picker).toHaveValue("max");
     expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-      "思考·低",
-      "思考·中",
-      "思考·高",
-      "思考·超高",
-      "思考·最大",
+      "低",
+      "中",
+      "高",
+      "超高",
+      "最大",
     ]);
 
     await user.selectOptions(picker, "high");
@@ -109,8 +109,8 @@ describe("ReasoningEffortPicker model capabilities", () => {
     const picker = screen.getByRole("combobox", { name: "下一回合思考强度" });
     expect(picker).toHaveValue("max");
     expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
-      "思考·最简",
-      "思考·最大",
+      "最简",
+      "最大",
     ]);
   });
 });

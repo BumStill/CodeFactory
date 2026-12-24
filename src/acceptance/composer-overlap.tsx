@@ -12,6 +12,17 @@ import { createRoot } from "react-dom/client";
 
 import "../styles/globals.css";
 import { MessageList } from "../components/MessageList";
+import { useChatStore } from "../stores/chat";
+
+// V6 collapses each prompt to one line. Use the full three-row resume list
+// to keep both existing short-window tests exercising real overflow.
+useChatStore.setState({
+  sessions: [1, 2, 3].map((index) => ({
+    id: `recent-${index}`, title: `历史会话 ${index}`, kind: "project" as const,
+    cwd: "/synthetic/project", model_id: "synthetic",
+    created_at: index, updated_at: index, total_input_tokens: 0, total_output_tokens: 0,
+  })),
+});
 
 function AcceptanceApp() {
   return (
@@ -23,6 +34,8 @@ function AcceptanceApp() {
         >
           <MessageList
             messages={[]}
+            workspace
+            onOpenSession={() => {}}
             streaming={false}
             turnActive={false}
             cwd={null}
