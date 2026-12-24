@@ -150,18 +150,48 @@ pub async fn unrecovered_steers(
     Ok(rows.iter().map(row_to_interjection).collect())
 }
 
-/// Hand-over confirmation: the text is now part of the session's model history.
-pub async fn mark_steer_delivered(db: &SqlitePool, id: &str) -> Result<(), AppError> {
-    ensure_steer_schema(db).await?;
-    sqlx::query(
+/// A memory copy is only a hint. Only the winner of the durable transition
+/// may hand the message to chat or to the scheduler.
+async fn claim_steer(db: &SqlitePool, session: &str, id: &str) -> Result<bool, AppError> {
+    let result = sqlx::query(
         "UPDATE pending_steer_messages SET status='delivered', delivered_at=? \
-         WHERE id=? AND status='pending'",
+         WHERE session_id=? AND id=? AND status='pending'",
     )
     .bind(chrono::Utc::now().timestamp_millis())
+    .bind(session)
     .bind(id)
     .execute(db)
     .await?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
+}
+
+pub(crate) async fn take_steers(
+    db: &SqlitePool,
+    queue: &InterjectionQueue,
+    session: &str,
+) -> Vec<Interjection> {
+    let memory = drain_for_session(queue, session).await;
+    let mut candidates = unrecovered_steers(db, session).await.unwrap_or_else(|error| {
+        tracing::warn!(%error, "steer recovery failed; pending rows remain retryable");
+        Vec::new()
+    });
+    // Durable entries (including late or stale copies) are sourced only from SQLite.
+    candidates.extend(memory.into_iter().filter(|item| item.id.is_empty()));
+    let mut claimed = Vec::new();
+    for item in candidates {
+        if !item.id.is_empty() {
+            match claim_steer(db, session, &item.id).await {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, "steer claim failed; leaving pending for retry");
+                    continue;
+                }
+            }
+        }
+        claimed.push(item);
+    }
+    claimed
 }
 
 /// `true` = queued, `false` = this exact client message was already accepted
@@ -291,32 +321,11 @@ pub struct SessionSteerInbox {
 #[async_trait::async_trait]
 impl codefactory_agent_loop::services::SteerInbox for SessionSteerInbox {
     async fn drain(&self) -> Vec<String> {
-        let mut texts: Vec<(String, String)> = Vec::new();
-        if let Some(db) = &self.db {
-            match unrecovered_steers(db, &self.session_id).await {
-                Ok(rows) => texts.extend(rows.into_iter().map(|row| (row.id, row.message))),
-                Err(error) => tracing::warn!(
-                    "steer recovery failed for session {}: {}",
-                    self.session_id,
-                    error
-                ),
-            }
-        }
-        for item in drain_for_session(&self.queue, &self.session_id).await {
-            if item.id.is_empty() || !texts.iter().any(|(id, _)| *id == item.id) {
-                texts.push((item.id, item.message));
-            }
-        }
-        if let Some(db) = &self.db {
-            for (id, _) in &texts {
-                if !id.is_empty() {
-                    if let Err(error) = mark_steer_delivered(db, id).await {
-                        tracing::warn!("steer {} delivered but not marked: {}", id, error);
-                    }
-                }
-            }
-        }
-        texts.into_iter().map(|(_, message)| message).collect()
+        let items = match &self.db {
+            Some(db) => take_steers(db, &self.queue, &self.session_id).await,
+            None => drain_for_session(&self.queue, &self.session_id).await,
+        };
+        items.into_iter().map(|item| item.message).collect()
     }
 
     fn capability_override(
@@ -425,6 +434,38 @@ mod tests {
     /// 而队列只在回合顶部被读。这一回合没走到顶部，消息就没有任何记录——
     /// 停止后再发才通。这里断言：接受到的消息先落库，新的 inbox 能把它捡回来，
     /// 且只交付一次。
+    #[tokio::test]
+    async fn recovered_delivery_cannot_reenter_through_a_stale_queue() {
+        use codefactory_agent_loop::services::SteerInbox;
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        let live = SessionSteerInbox {
+            queue: Default::default(), session_id: "a".into(),
+            delivery_authorized: false, db: Some(db.clone()),
+        };
+        let fresh = |session: &str| SessionSteerInbox {
+            queue: Default::default(), session_id: session.into(),
+            delivery_authorized: false, db: Some(db.clone()),
+        };
+        for (session, id) in [("a", "1"), ("a", "2"), ("b", "1")] {
+            assert!(enqueue_durable_steer(&db, &live.queue, session, "same", Some(id)).await.unwrap());
+        }
+        let recovered = fresh("a");
+        assert_eq!(recovered.drain().await, ["same", "same"]);
+        assert!(!enqueue_durable_steer(&db, &live.queue, "a", "same", Some("1")).await.unwrap());
+        assert!(live.drain().await.is_empty());
+        drain_for_session(&live.queue, "b").await;
+        let other = fresh("b");
+        let rival = fresh("b");
+        let (mut first, second) = tokio::join!(
+            other.drain(),
+            take_steers(&db, &rival.queue, "b")
+        );
+        first.extend(second.into_iter().map(|item| item.message));
+        assert_eq!(first, ["same"]);
+        assert!(fresh("b").drain().await.is_empty());
+    }
+
     #[tokio::test]
     async fn a_steer_survives_the_round_that_never_read_it() {
         use codefactory_agent_loop::services::SteerInbox;
