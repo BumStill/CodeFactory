@@ -3627,13 +3627,20 @@ async fn admit_persisted_chat_turn_with_origin(
         crate::agent::DeliveryAuthorizationUpdate::Unchanged => {}
     }
 
-    let objective_kind = if router_chat {
+    // A calendar instruction is independent of other workers. Never consume
+    // an existing objective, a system wake, or an untrusted worker transition.
+    let local_ack = if fresh_user_message && existing_turn.is_none() && !cancelled
+        && origin.is_user()
+        && setup.continuation_root_turn_id.is_none() && setup.expected_objective_id.is_none() {
+        Box::pin(super::pm_tasks::configure(&mut tx, session_id, content, now)).await?
+    } else { None };
+    let objective_kind = if router_chat || local_ack.is_some() {
         crate::agent::objective::ObjectiveKind::Informational
     } else {
         chat_objective_kind(contract.capability, content)
     };
     let store = crate::agent::objective::ObjectiveStore::new(pool.clone());
-    let objective = store
+    let mut objective = store
         .ensure_or_continue_chat_objective_in_tx_with_origin(
             &mut tx,
             session_id,
@@ -3730,7 +3737,7 @@ async fn admit_persisted_chat_turn_with_origin(
             .bind(&control.run_instance_id)
             .fetch_one(&mut *tx)
             .await?;
-    let already_settled = existing_turn
+    let mut already_settled = existing_turn
         .as_ref()
         .is_some_and(|(_, _, status)| matches!(status.as_str(), "completed" | "cancelled"));
     // R6: only a newly admitted user turn may reopen a stopped thin session.
@@ -3754,7 +3761,17 @@ async fn admit_persisted_chat_turn_with_origin(
         sqlx::query("UPDATE queued_dispatch_messages SET status='delivered', delivered_at=?, updated_at=?, failure_reason=NULL WHERE session_id=? AND root_turn_id=? AND content=? AND status IN ('queued','delivering')")
             .bind(now).bind(now).bind(session_id).bind(&root_turn_id).bind(content).execute(&mut *tx).await?;
     }
+    if let Some(ack) = local_ack {
+        if control_status != "active" || control.cancel.load(Ordering::SeqCst) {
+            return Err(AppError::Other("周报设置已取消".into()));
+        }
+        Box::pin(super::pm_tasks::acknowledge(&mut tx, session_id, &root_turn_id, &mut objective, &ack, now)).await?;
+        already_settled = true;
+    }
     tx.commit().await?;
+    if already_settled {
+        crate::agent::turn_view::changed(session_id);
+    }
     Ok(ChatAdmissionReceipt {
         root_turn_id,
         objective,
@@ -6240,6 +6257,45 @@ mod tests {
         assert_eq!(run_status, "active");
         assert_eq!(crate::agent::thin_state::load(&pool, "m304b-wake").await.unwrap().unwrap().state,
             crate::agent::thin_state::SessionState::Running);
+    }
+
+    #[tokio::test]
+    async fn dot046_local_schedule_is_settled_without_model_or_worker() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let pm = crate::commands::pm_runtime::ensure_project_pm(&db, "/synthetic", "offline", "standard", 2).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let admission = admit_persisted_chat_turn_with_origin(
+            &db, &control, &pm.session_id, None, "每个工作日早上9点发一份周报",
+            crate::agent::objective::TurnOrigin::User
+        ).await.unwrap();
+        assert!(admission.already_settled, "scheduling must not enter the model or dispatch a worker");
+        assert_eq!(admission.objective.status, crate::agent::objective::ObjectiveStatus::Completed);
+        let (plans, workers, replies): (i64,i64,i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM pm_report_plans WHERE frequency='weekdays' AND enabled=1 AND next_at>0),
+                    (SELECT count(*) FROM pm_work_items),
+                    (SELECT count(*) FROM messages WHERE role='assistant' AND content = '已安排好。每个工作日 09:00 我会把周报发到这个对话里。')"
+        ).fetch_one(&db).await.unwrap();
+        assert_eq!((plans, workers, replies), (1, 0, 1));
+        settle_chat_run_control(&db, &control.run_instance_id).await.unwrap();
+        let edit = crate::ChatRunControl::pending();
+        let follow_up = admit_persisted_chat_turn_with_origin(
+            &db, &edit, &pm.session_id, None, "每周一 08:30 发周报",
+            crate::agent::objective::TurnOrigin::Orchestrator
+        ).await.unwrap();
+        assert!(follow_up.already_settled);
+        let saved: (String, String, String) = sqlx::query_as(
+            "SELECT p.frequency,p.time,m.role FROM pm_report_plans p JOIN messages m ON m.id=p.ack_message_id WHERE p.session_id=?"
+        ).bind(&pm.session_id).fetch_one(&db).await.unwrap();
+        assert_eq!(saved, ("monday".into(), "08:30".into(), "assistant".into()));
+        settle_chat_run_control(&db, &edit.run_instance_id).await.unwrap();
+        let wake = crate::ChatRunControl::pending();
+        let ignored = admit_persisted_chat_turn_with_origin(
+            &db, &wake, &pm.session_id, None, "每天上午10点发周报",
+            crate::agent::objective::TurnOrigin::SystemWake
+        ).await;
+        assert!(matches!(ignored,Err(AppError::Other(msg)) if msg.contains("no unfinished objective")));
+        let count:i64=sqlx::query_scalar("SELECT count(*) FROM pm_report_plans WHERE frequency='monday'").fetch_one(&db).await.unwrap();
+        assert_eq!(count,1);
     }
 
     #[tokio::test]

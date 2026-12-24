@@ -226,6 +226,18 @@
     { "pattern": "src/pages/ExtensionPage.css", "scenario_id": "UI-010" },
     { "pattern": "src/pages/ExtensionPage.css", "scenario_id": "UI-013" },
     { "pattern": "src/pages/ExtensionPage.css", "scenario_id": "HLT-001" },
-    { "pattern": "src/pages/Profile/ProfilePage.tsx", "scenario_id": "UI-010" }
+    { "pattern": "src/pages/Profile/ProfilePage.tsx", "scenario_id": "UI-010" },
+    { "pattern": "src/pages/Workspace/PmWorkspace.css", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/PmIcon.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/ProjectPmEntry.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/PmProfile.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/components/ReasoningEffortPicker.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/components/PermissionModePicker.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/PmTasks.css", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/PmTasks.tsx", "scenario_id": "UI-006" },
+    { "pattern": "src/pages/Workspace/usePmTasks.ts", "scenario_id": "UI-005" },
+    { "pattern": "src/pages/Workspace/usePmTasks.ts", "scenario_id": "UI-006" },
+    { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "CXD-002" },
+    { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "HLT-001" }
   ]
 }
