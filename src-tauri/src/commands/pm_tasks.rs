@@ -716,6 +716,78 @@ mod tests {
             assert!(next_due("daily", time, fri).is_err());
         }
     }
+    // Re-enter only this libtest case, never the desktop executable.
+    #[tokio::test]
+    async fn dot046_scheduler_process_restart() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let child_phase = std::env::var("DOT046_PHASE").ok();
+        let root = if child_phase.is_some() {
+            std::env::current_dir().unwrap()
+        } else {
+            dir.path().to_owned()
+        };
+        let url = format!("sqlite://{}?mode=rwc", root.join("isolated-046.db").display());
+        if let Some(phase) = child_phase {
+            assert!(matches!(phase.as_str(), "seed" | "restart" | "replay"));
+            assert!(root.join("fixture-046").is_file());
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            if phase == "seed" {
+                let id = seed(&db, now()).await;
+                let mut tx = crate::storage::db::begin_write(&db).await.unwrap();
+                set(&mut tx, &id, "daily", "00:00", now() - DAY).await.unwrap();
+                tx.commit().await.unwrap();
+                db.close().await;
+                std::fs::write(root.join("seeded"), id).unwrap();
+                return;
+            }
+            let id = std::fs::read_to_string(root.join("seeded")).unwrap();
+            let due: i64 = sqlx::query_scalar("SELECT next_at FROM pm_report_plans WHERE session_id=?")
+                .bind(&id).fetch_one(&db).await.unwrap();
+            assert!(due <= now());
+            // Exercise the production scheduler, not a direct tick or sweep.
+            super::start(db.clone());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let next: i64 = sqlx::query_scalar("SELECT next_at FROM pm_report_plans WHERE session_id=?")
+                        .bind(&id).fetch_one(&db).await.unwrap();
+                    if next > due {
+                        assert_eq!(next, due + DAY);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("automatic scheduler never advanced the due slot");
+            db.close().await;
+            std::fs::write(root.join(phase), due.to_string()).unwrap();
+            return;
+        }
+        std::fs::write(root.join("fixture-046"), b"synthetic").unwrap();
+        let run = |phase: &str| {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&root).env("DOT046_PHASE", phase)
+                .args(["--exact", "commands::pm_tasks::tests::dot046_scheduler_process_restart", "--nocapture"])
+                .status().unwrap();
+            assert!(status.success(), "child {phase} failed");
+        };
+        run("seed");
+        let id = std::fs::read_to_string(root.join("seeded")).unwrap();
+        for phase in ["restart", "replay"] {
+            run(phase);
+            let due: i64 = std::fs::read_to_string(root.join(phase)).unwrap().parse().unwrap();
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            let counts: (i64,i64,i64) = sqlx::query_as("SELECT (SELECT count(*) FROM messages WHERE completion_state='turn_notice'), (SELECT count(*) FROM pm_report_deliveries), (SELECT count(*) FROM pm_report_deliveries d JOIN messages m ON m.id=d.message_id AND m.session_id=d.session_id WHERE d.session_id=? AND d.day=? AND m.role='system' AND m.completion_state='turn_notice' AND m.created_at=d.sent_at AND d.sent_at>=?)")
+                .bind(&id).bind(local(due).unwrap().date_naive()).bind(due).fetch_one(&db).await.unwrap();
+            assert_eq!(counts, (1,1,1));
+            if phase == "restart" {
+                // Re-present the same due slot; a skipped startup must not pass.
+                sqlx::query("UPDATE pm_report_plans SET next_at=? WHERE session_id=?")
+                    .bind(due).bind(&id).execute(&db).await.unwrap();
+            }
+            db.close().await;
+        }
+    }
+
     #[tokio::test]
     async fn dot046_restart_two_ticks_one_delivery_and_no_weekend() {
         let dir = tempfile::tempdir().unwrap();
