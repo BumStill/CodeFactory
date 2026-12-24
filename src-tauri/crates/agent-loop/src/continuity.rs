@@ -259,13 +259,22 @@ impl Facts {
                     self.record("unknown", &source, "unconfirmed; do not replay");
                 } else if call.function.name == "update_plan" {
                     // Never quote waiting_reason; emit only state and a strict numeric job reference.
+                    let note = crate::policy::note_revision(output.trim());
                     if let Some(revision) = output
                         .trim()
                         .strip_prefix("Plan revision ")
                         .and_then(|s| s.strip_suffix(" saved."))
                         .and_then(|s| s.parse::<u32>().ok())
+                        .map(i64::from)
+                        .or(note)
                     {
-                        let mut status = format!("Plan revision {revision} saved.");
+                        let mut status = if note.is_some() {
+                            format!(
+                                "Plan revision {revision}: explanation recorded; no work progress."
+                            )
+                        } else {
+                            format!("Plan revision {revision} saved.")
+                        };
                         if let Ok(plan) =
                             serde_json::from_str::<serde_json::Value>(&call.function.arguments)
                         {
@@ -279,6 +288,11 @@ impl Facts {
                                 {
                                     status.push_str(&format!(" on job {job}"));
                                 }
+                            }
+                            if let Some(owner @ ("system" | "user" | "external")) =
+                                plan["next_action_owner"].as_str()
+                            {
+                                status.push_str(&format!("; owner={owner}"));
                             }
                         }
                         self.record("plan", &source, &status);

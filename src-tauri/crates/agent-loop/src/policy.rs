@@ -19,8 +19,7 @@ use crate::types::{StreamEvent, ToolDefinition};
 use codefactory_agent_core::{
     build_completion_recovery_prompt, classify_command,
     evaluate_budget_command_with_time_in_directory, CompletionBlocker, CompletionEvidence,
-    CompletionGate, DeliveryArtifact,
-    PolicyDecision, ProgressTracker, ToolKind, ToolOutcome,
+    CompletionGate, DeliveryArtifact, PolicyDecision, ProgressTracker, ToolKind, ToolOutcome,
 };
 use std::path::Path;
 
@@ -29,6 +28,26 @@ use std::path::Path;
 /// (keystone slice 4.6b) with its `tools::ToolOutput` param flattened to
 /// `(content, is_error)` — the only two fields it ever read — so it carries no
 /// bin type. Timestamps stay 0 and `return_code` still derives from `is_error`.
+pub(crate) fn note_revision(output: &str) -> Option<i64> {
+    let (number, rest) = output
+        .strip_prefix("Plan revision ")?
+        .split_once(": explanation recorded; no work progress. ")?;
+    let action =
+        rest.strip_suffix(" Please do not repeat update_plan just to rephrase the explanation.")?;
+    if !matches!(
+        action,
+        "Wait for the indicated action before resuming."
+            | "Report the verified result."
+            | "Continue the current step or start the next pending step."
+    ) {
+        return None;
+    }
+    number
+        .parse::<i64>()
+        .ok()
+        .filter(|n| *n > 0 && n.to_string() == number)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn record_completion_outcome(
     gate: &mut CompletionGate,
@@ -82,6 +101,16 @@ pub fn record_completion_outcome(
         semantic_failure: false,
     }
     .with_detected_semantic_failure();
+    // A committed plan annotation is successful control state, not work evidence.
+    if result.command.split_whitespace().next() == Some("update_plan")
+        && outcome.succeeded()
+        && note_revision(&result.content).is_some()
+    {
+        return CompletionRecord {
+            progress_prompt: None,
+            succeeded: true,
+        };
+    }
     let succeeded = outcome.succeeded();
     gate.record(&outcome);
     if result.command.starts_with("deliver_changes") {
@@ -305,10 +334,7 @@ fn delivered_reference(evidence: &CompletionEvidence) -> Option<String> {
 /// session had just reported a completed task with an open PR and a green full
 /// suite when the gate ruled it incomplete three times and then told the user
 /// nothing had been achieved.
-pub fn delivered_but_unverified_summary(
-    evidence: &CompletionEvidence,
-    delivered: &str,
-) -> String {
+pub fn delivered_but_unverified_summary(evidence: &CompletionEvidence, delivered: &str) -> String {
     let mut summary = format!(
         "改动已交付到{delivered}；系统未能确认以下检查已按要求重跑并通过，因此本轮的自动验收没有闭环："
     );
@@ -477,10 +503,7 @@ pub fn completion_recovery_attempts_after_tool_batch(
 /// so a model that keeps re-answering without doing any work is bounded exactly
 /// as before; progress can never reach the limit by itself, which is what the
 /// spec's "有进展的多轮不触发 exhausted" requires.
-pub fn completion_recovery_attempts_after_rejection(
-    attempts: u32,
-    material_progress: bool,
-) -> u32 {
+pub fn completion_recovery_attempts_after_rejection(attempts: u32, material_progress: bool) -> u32 {
     if material_progress {
         attempts
     } else {
@@ -636,8 +659,13 @@ mod m138_tests {
     use super::*;
 
     fn denial(command: &str) -> Option<String> {
-        capability_denial(TurnCapability::ReviewOnly, "bash", command,
-            &ToolKind::Mutation, &serde_json::json!({"command": command}))
+        capability_denial(
+            TurnCapability::ReviewOnly,
+            "bash",
+            command,
+            &ToolKind::Mutation,
+            &serde_json::json!({"command": command}),
+        )
     }
 
     #[test]
@@ -656,15 +684,34 @@ mod m138_tests {
     #[test]
     fn m138_explicit_side_effects_are_denied() {
         for command in [
-            "git status; git commit -m x", "cat a > b", "ls >> /tmp/m138-output",
-            "unknown-query > output", "ps | tee output", "git branch -D synthetic",
-            "git -C repo push", "gh pr create", "gh workflow run ci", "npm install x",
-            "curl -X POST https://example.invalid", "curl -XPUT https://example.invalid",
-            "find . -delete", "find . -exec rm {} \\;", "chmod +x a", "touch a",
-            "env rm a", "bash -c 'git status; rm a'", "echo $(touch a)",
-            "(git status; rm a)", "bash -c 'touch a'", "gem install x",
-            "cat a 1>output", "ls >| output", "curl --request=DELETE https://example.invalid",
-            "git status && mkdir a", "git status || cp a b", "git status\nmv a b",
+            "git status; git commit -m x",
+            "cat a > b",
+            "ls >> /tmp/m138-output",
+            "unknown-query > output",
+            "ps | tee output",
+            "git branch -D synthetic",
+            "git -C repo push",
+            "gh pr create",
+            "gh workflow run ci",
+            "npm install x",
+            "curl -X POST https://example.invalid",
+            "curl -XPUT https://example.invalid",
+            "find . -delete",
+            "find . -exec rm {} \\;",
+            "chmod +x a",
+            "touch a",
+            "env rm a",
+            "bash -c 'git status; rm a'",
+            "echo $(touch a)",
+            "(git status; rm a)",
+            "bash -c 'touch a'",
+            "gem install x",
+            "cat a 1>output",
+            "ls >| output",
+            "curl --request=DELETE https://example.invalid",
+            "git status && mkdir a",
+            "git status || cp a b",
+            "git status\nmv a b",
         ] {
             assert!(denial(command).is_some(), "{command}");
         }
@@ -675,7 +722,10 @@ mod m138_tests {
         let denial = denial("git status; git commit -m x").unwrap();
         assert!(denial.contains("git commit -m x"), "{denial}");
         assert!(!denial.contains("git status"), "{denial}");
-        assert!(denial.contains("写入") || denial.contains("副作用"), "{denial}");
+        assert!(
+            denial.contains("写入") || denial.contains("副作用"),
+            "{denial}"
+        );
         assert!(denial.chars().count() < 160, "{denial}");
         assert!(!denial.contains("high-risk"), "{denial}");
     }
@@ -687,23 +737,55 @@ mod m130_tests {
 
     #[test]
     fn m130_remote_classification_handles_flags_and_keeps_queries_local() {
-        for command in ["git -C repo push origin HEAD", "git.exe push", "glab mr create", "gh api repos/example/project/pulls -X POST", "git\tpush origin HEAD"] {
+        for command in [
+            "git -C repo push origin HEAD",
+            "git.exe push",
+            "glab mr create",
+            "gh api repos/example/project/pulls -X POST",
+            "git\tpush origin HEAD",
+        ] {
             assert!(is_delivery_command(command), "{command}");
             assert!(capability_denial(TurnCapability::ReviewOnly, "bash", command,
                 &ToolKind::ReadOnly, &serde_json::json!({})).is_some(), "read-only must reject remote writes even if backend classification is stale: {command}");
         }
-        for command in ["git commit -m synthetic", "git switch -c synthetic", "git stash", "git status --short", "gh pr view 7 --json state", "grep -n 'git push' README.md"] {
+        for command in [
+            "git commit -m synthetic",
+            "git switch -c synthetic",
+            "git stash",
+            "git status --short",
+            "gh pr view 7 --json state",
+            "grep -n 'git push' README.md",
+        ] {
             assert!(!is_delivery_command(command), "{command}");
         }
     }
 
     #[test]
     fn m130_local_git_writes_follow_write_permission() {
-        for command in ["git commit -m synthetic", "git switch -c synthetic", "git stash"] {
-            assert!(capability_denial(TurnCapability::Implement, "bash", command,
-                &ToolKind::Mutation, &serde_json::json!({"command": command})).is_none(), "{command}");
-            assert!(capability_denial(TurnCapability::ReviewOnly, "bash", command,
-                &ToolKind::Mutation, &serde_json::json!({"command": command})).is_some());
+        for command in [
+            "git commit -m synthetic",
+            "git switch -c synthetic",
+            "git stash",
+        ] {
+            assert!(
+                capability_denial(
+                    TurnCapability::Implement,
+                    "bash",
+                    command,
+                    &ToolKind::Mutation,
+                    &serde_json::json!({"command": command})
+                )
+                .is_none(),
+                "{command}"
+            );
+            assert!(capability_denial(
+                TurnCapability::ReviewOnly,
+                "bash",
+                command,
+                &ToolKind::Mutation,
+                &serde_json::json!({"command": command})
+            )
+            .is_some());
         }
     }
 
@@ -711,9 +793,23 @@ mod m130_tests {
     fn m130_remote_actions_reach_shared_permission_gateway() {
         for capability in [TurnCapability::Implement, TurnCapability::Deliver] {
             assert!(tool_visible_for_capability(capability, "deliver_changes"));
-            for command in ["git push origin HEAD", "gh pr create", "glab mr create", "git tag v-test"] {
-                assert!(capability_denial(capability, "bash", command,
-                    &ToolKind::Mutation, &serde_json::json!({"command": command})).is_none(), "{capability:?}: {command}");
+            for command in [
+                "git push origin HEAD",
+                "gh pr create",
+                "glab mr create",
+                "git tag v-test",
+            ] {
+                assert!(
+                    capability_denial(
+                        capability,
+                        "bash",
+                        command,
+                        &ToolKind::Mutation,
+                        &serde_json::json!({"command": command})
+                    )
+                    .is_none(),
+                    "{capability:?}: {command}"
+                );
             }
         }
     }
@@ -721,13 +817,17 @@ mod m130_tests {
 
 pub fn is_delivery_command(command: &str) -> bool {
     // Read-only searches may quote delivery commands as data, not execute them.
-    if codefactory_agent_core::command_is_read_only_probe(command) { return false; }
+    if codefactory_agent_core::command_is_read_only_probe(command) {
+        return false;
+    }
     // M172-R1: judge each executable segment on its own. Before this, one
     // word anywhere in the pipeline decided for the whole command, so a mixed
     // read-only command (`git fetch … && gh pr view 12`) asked for remote
     // authorization it did not need.
     let segments = codefactory_agent_core::command_executable_segments(command);
-    if segments.is_empty() { return delivery_command_words(command); }
+    if segments.is_empty() {
+        return delivery_command_words(command);
+    }
     segments.iter().any(|segment| {
         !codefactory_agent_core::command_segment_is_read_only_probe(segment)
             && delivery_command_words(segment)
@@ -742,7 +842,9 @@ mod m172_delivery_segments {
 
     #[test]
     fn m172_mixed_read_only_command_is_not_a_delivery_request() {
-        assert!(!is_delivery_command("git fetch --prune origin main && gh pr view 12"));
+        assert!(!is_delivery_command(
+            "git fetch --prune origin main && gh pr view 12"
+        ));
         assert!(!is_delivery_command(
             "git fetch --prune origin main && git merge-base --is-ancestor origin/main HEAD"
         ));
@@ -768,21 +870,45 @@ mod m172_delivery_segments {
 
 fn delivery_command_words(command: &str) -> bool {
     let lower = command.to_ascii_lowercase();
-    let normalized = lower.replace(['\'', '"', '\t', '\n', ';', '|', '&', ',', '[', ']', '(', ')'], " ");
+    let normalized = lower.replace(
+        [
+            '\'', '"', '\t', '\n', ';', '|', '&', ',', '[', ']', '(', ')',
+        ],
+        " ",
+    );
     let words = normalized.split_whitespace().collect::<Vec<_>>();
     for (index, word) in words.iter().enumerate() {
-        let binary = word.rsplit(['/', '\\']).next().unwrap_or(word).trim_end_matches(".exe");
+        let binary = word
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(word)
+            .trim_end_matches(".exe");
         let rest = &words[index + 1..];
-        if binary == "git" && rest.iter().any(|word| matches!(*word, "push" | "tag")) { return true; }
-        if matches!(binary, "gh" | "glab") && rest.iter().any(|word| matches!(*word, "pr" | "mr" | "release" | "workflow" | "api")) {
+        if binary == "git" && rest.iter().any(|word| matches!(*word, "push" | "tag")) {
+            return true;
+        }
+        if matches!(binary, "gh" | "glab")
+            && rest
+                .iter()
+                .any(|word| matches!(*word, "pr" | "mr" | "release" | "workflow" | "api"))
+        {
             // Unknown forge writes fail closed; query-only calls were excluded above.
             return true;
         }
     }
     [
-        "npm publish", "pnpm publish", "cargo publish", "docker push", "podman push",
-        "kubectl apply", "helm upgrade", "vercel --prod", "netlify deploy",
-    ].iter().any(|needle| lower.contains(needle))
+        "npm publish",
+        "pnpm publish",
+        "cargo publish",
+        "docker push",
+        "podman push",
+        "kubectl apply",
+        "helm upgrade",
+        "vercel --prod",
+        "netlify deploy",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// Directories whose text documents are planning artifacts rather than product
@@ -936,9 +1062,11 @@ pub fn capability_denial(
                 return None;
             }
             if tool_name == "bash" {
-                return codefactory_agent_core::review_command_mutation(_command).map(|(segment, reason)| {
-                    format!("当前是只读任务，已跳过片段 `{segment}`：{reason}。")
-                });
+                return codefactory_agent_core::review_command_mutation(_command).map(
+                    |(segment, reason)| {
+                        format!("当前是只读任务，已跳过片段 `{segment}`：{reason}。")
+                    },
+                );
             }
             let mutating = matches!(kind, ToolKind::Mutation | ToolKind::BackgroundServiceStart);
             if mutating || !is_review_safe_named_tool(tool_name) {
@@ -1130,8 +1258,14 @@ mod tests {
         read_only.last_mutation_sequence = None;
         read_only.blockers = vec!["at least one successful verification is required".to_owned()];
         let warning = unverified_release_warning(&read_only);
-        assert!(!warning.contains("修改后"), "read-only turn claimed modifications: {warning}");
-        assert!(warning.contains("未修改"), "read-only turn must say so: {warning}");
+        assert!(
+            !warning.contains("修改后"),
+            "read-only turn claimed modifications: {warning}"
+        );
+        assert!(
+            warning.contains("未修改"),
+            "read-only turn must say so: {warning}"
+        );
         assert!(
             warning.contains("successful verification"),
             "the real blocker must reach the user: {warning}"
@@ -1142,7 +1276,10 @@ mod tests {
         mutated.last_mutation_sequence = Some(7);
         mutated.blockers = vec!["at least one successful verification is required".to_owned()];
         let warning = unverified_release_warning(&mutated);
-        assert!(warning.contains("修改"), "mutation turn lost its wording: {warning}");
+        assert!(
+            warning.contains("修改"),
+            "mutation turn lost its wording: {warning}"
+        );
     }
 
     #[test]
@@ -1702,7 +1839,8 @@ mod tests {
             "gh pr merge 281 --squash --auto",
             &ToolKind::Mutation,
             &serde_json::json!({"command": "gh pr merge 281 --squash --auto"}),
-        ).is_none());
+        )
+        .is_none());
     }
 
     #[test]
@@ -1828,8 +1966,10 @@ mod tests {
             attempts,
             FinalizationPolicy::BlockOnIncomplete,
             limit,
-        ) != CompletionFinalization::Blocked(completion_blocked_message(&evidence(false, &["x"])))
-        {
+        ) != CompletionFinalization::Blocked(completion_blocked_message(&evidence(
+            false,
+            &["x"],
+        ))) {
             attempts = completion_recovery_attempts_after_rejection(attempts, false);
             rounds += 1;
             assert!(rounds < 50, "no-progress rounds must still hit the limit");
@@ -2139,10 +2279,7 @@ mod tests {
     /// never the blanket "the goal was not achieved" wording.
     #[test]
     fn a_delivered_turn_reports_the_pr_and_the_specific_check() {
-        let mut delivered = evidence(
-            false,
-            &["check `cargo:test -p codefactory` failed at #4"],
-        );
+        let mut delivered = evidence(false, &["check `cargo:test -p codefactory` failed at #4"]);
         delivered.delivery_artifact = Some(DeliveryArtifact {
             kind: "pull_request".into(),
             reference: "PR #562".into(),

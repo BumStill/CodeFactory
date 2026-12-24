@@ -211,6 +211,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     .bind(root_turn_id)
     .fetch_optional(&mut *tx)
     .await?;
+    let mut explanation_only = false;
     if let Some(last) = &previous {
         let previous_steps: Vec<PlanStep> =
             serde_json::from_str(&last.plan_json).unwrap_or_default();
@@ -219,12 +220,11 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
                 "change_reason is required when plan steps or order change",
             ));
         }
-        if previous_steps == args.steps
-            && last.explanation == args.explanation
+        explanation_only = previous_steps == args.steps
             && last.waiting_reason == args.waiting_reason
             && last.next_action_owner == args.next_action_owner.as_str()
-            && last.change_reason == args.change_reason
-        {
+            && last.change_reason == args.change_reason;
+        if explanation_only && last.explanation == args.explanation {
             tx.commit().await?;
             return Ok(ToolOutput::ok(format!(
                 "Plan revision {} unchanged; do not repeat update_plan until the plan changes. Continue with the current step or wait as required.",
@@ -233,6 +233,13 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
         }
     }
 
+    let next = if non_empty(&args.waiting_reason) || args.next_action_owner.as_str() != "system" {
+        "Wait for the indicated action before resuming."
+    } else if args.steps.iter().all(|step| step.status == "completed") {
+        "Report the verified result."
+    } else {
+        "Continue the current step or start the next pending step."
+    };
     let revision = previous.map_or(1, |last| last.revision + 1);
     let created_at = chrono::Utc::now().timestamp_millis();
     sqlx::query(
@@ -287,6 +294,11 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     #[cfg(test)]
     let _ = steps;
 
+    if explanation_only {
+        return Ok(ToolOutput::ok(format!(
+            "Plan revision {revision}: explanation recorded; no work progress. {next} Please do not repeat update_plan just to rephrase the explanation."
+        )));
+    }
     Ok(ToolOutput::ok(format!("Plan revision {revision} saved.")))
 }
 
@@ -316,6 +328,113 @@ mod tests {
         sqlx::query_scalar("SELECT revision FROM chat_plan_events WHERE session_id=? AND root_turn_id=? ORDER BY revision")
             .bind(ctx.session_id.as_deref()).bind(ctx.root_turn_id.as_deref())
             .fetch_all(ctx.db.as_ref().unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn explanation_edits_preserve_history_without_reporting_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir, "notes").await;
+        let mut p = plan();
+        let mut replies = Vec::new();
+        for note in ["start", "checking", "reviewing", "new finding"] {
+            p["explanation"] = json!(note);
+            let out = execute(p.clone(), &ctx).await.unwrap();
+            assert!(!out.is_error);
+            assert!(!out.content.contains(note) || note == "start");
+            use codefactory_agent_core::{CompletionGate, ProgressTracker};
+            use codefactory_agent_loop::{
+                policy,
+                tool::{ToolExecutionStatus, ToolInvocationResult},
+            };
+            let (command, _) = policy::completion_command_and_kind("update_plan", &p);
+            // Desktop classifies native tools outside the read-only list as mutations.
+            let kind = codefactory_agent_core::ToolKind::Mutation;
+            let result = ToolInvocationResult {
+                content: out.content.clone(),
+                is_error: false,
+                status: ToolExecutionStatus::Done,
+                command,
+                kind,
+                return_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: None,
+                metadata: None,
+                next_working_directory: None,
+                duration_ms: 1,
+            };
+            let mut gate = CompletionGate::default();
+            let before = gate.evidence();
+            let mut tracker = ProgressTracker::new(8);
+            let mut seq = 0;
+            let record = policy::record_completion_outcome(
+                &mut gate,
+                &mut tracker,
+                &mut seq,
+                dir.path(),
+                "plan",
+                &result,
+            );
+            assert!(record.succeeded);
+            assert_eq!(tracker.mutation_seen(), replies.is_empty());
+            if !replies.is_empty() {
+                assert_eq!(gate.evidence(), before);
+            }
+            replies.push(out.content);
+        }
+        let notes: Vec<String> =
+            sqlx::query_scalar("SELECT explanation FROM chat_plan_events ORDER BY revision")
+                .fetch_all(ctx.db.as_ref().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(notes, ["start", "checking", "reviewing", "new finding"]);
+        assert_eq!(revisions(&ctx).await, [1, 2, 3, 4]);
+        assert_eq!(replies[0], "Plan revision 1 saved.");
+        assert!(
+            replies[1..].iter().all(|r| r.contains("no work progress")
+                && r.contains("do not repeat")
+                && r.contains("current step")),
+            "{replies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_wait_notes_and_resume_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir, "wait").await;
+        let mut p = plan();
+        p["next_action_owner"] = json!("user");
+        p["waiting_reason"] = json!("choose");
+        assert!(!execute(p.clone(), &ctx).await.unwrap().is_error);
+        p["explanation"] = json!("choose directory");
+        let (a, b) = tokio::join!(execute(p.clone(), &ctx), execute(p.clone(), &ctx));
+        let replies = [a.unwrap().content, b.unwrap().content];
+        assert!(replies
+            .iter()
+            .any(|r| r.contains("Wait for") && r.contains("no work progress")));
+        assert!(replies.iter().any(|r| r.contains("revision 2 unchanged")));
+        ctx.db.unwrap().close().await;
+        let ctx = context(&dir, "wait").await;
+        p["explanation"] = Value::Null;
+        let cleared = execute(p, &ctx).await.unwrap();
+        assert!(cleared.content.contains("revision 3: explanation recorded"));
+        assert_eq!(
+            execute(plan(), &ctx).await.unwrap().content,
+            "Plan revision 4 saved."
+        );
+        let mut edited = plan();
+        edited["steps"][1]["title"] = json!("verify choice");
+        edited["change_reason"] = json!("user edit");
+        assert_eq!(
+            execute(edited.clone(), &ctx).await.unwrap().content,
+            "Plan revision 5 saved."
+        );
+        edited["steps"][1]["status"] = json!("completed");
+        assert_eq!(
+            execute(edited, &ctx).await.unwrap().content,
+            "Plan revision 6 saved."
+        );
+        assert_eq!(revisions(&ctx).await, [1, 2, 3, 4, 5, 6]);
     }
 
     #[tokio::test]
