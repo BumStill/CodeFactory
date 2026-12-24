@@ -945,6 +945,8 @@ impl ActiveRouteState {
                 let unavailable = ModelUnavailable::from_decision(decision);
                 if !transient_blocked.is_empty() {
                     let mut payload = serde_json::to_value(&unavailable).expect("availability serializes");
+                    // Only this local admission branch owns the health registry deadline.
+                    payload["notice"] = serde_json::json!(format!("m329:{}", unavailable.notice));
                     payload["transient_endpoints"] = serde_json::json!(transient_blocked);
                     payload["restriction_resume_at_ms"] = serde_json::json!(restricted_at);
                     payload["transient_not_before_ms"] = serde_json::json!(transient_until);
