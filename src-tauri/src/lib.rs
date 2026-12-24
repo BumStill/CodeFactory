@@ -363,7 +363,7 @@ pub fn request_chat_run_stop(run_instance_id: &str) -> bool {
     raise_chat_run_stop_flag(run_instance_id)
 }
 
-type SessionExecutor = (String, std::sync::Weak<AtomicBool>, std::sync::Weak<std::sync::Mutex<agent::turn_view::TurnView>>);
+type SessionExecutor = (String, std::sync::Weak<AtomicBool>, std::sync::Weak<std::sync::Mutex<agent::turn_view::TurnView>>, std::sync::Weak<std::sync::Mutex<Vec<agent::persistence::FailedWrite>>>);
 static CHAT_SESSION_EXECUTORS: std::sync::OnceLock<
     std::sync::Mutex<HashMap<String, SessionExecutor>>,
 > = std::sync::OnceLock::new();
@@ -374,8 +374,8 @@ fn session_executors() -> &'static std::sync::Mutex<HashMap<String, SessionExecu
 
 pub(crate) fn register_session_executor(session: &str, control: &ChatRunControl) {
     let mut live = session_executors().lock().unwrap_or_else(|error| error.into_inner());
-    live.retain(|_, (_, flag, _)| flag.strong_count() > 0);
-    live.insert(session.into(), (control.run_instance_id.clone(), Arc::downgrade(&control.cancel), Arc::downgrade(&control.view)));
+    live.retain(|_, (_, flag, _, _)| flag.strong_count() > 0);
+    live.insert(session.into(), (control.run_instance_id.clone(), Arc::downgrade(&control.cancel), Arc::downgrade(&control.view), Arc::downgrade(&control.failed_writes)));
     drop(live);
     agent::turn_view::changed(session);
 }
@@ -386,7 +386,7 @@ pub(crate) fn session_executor_view(session: &str) -> Option<Arc<std::sync::Mute
 
 pub(crate) fn unregister_session_executor(session: &str, control: &ChatRunControl) {
     let mut live = session_executors().lock().unwrap_or_else(|error| error.into_inner());
-    if live.get(session).is_some_and(|(id, _, _)| id == &control.run_instance_id) {
+    if live.get(session).is_some_and(|(id, _, _, _)| id == &control.run_instance_id) {
         live.remove(session);
         drop(live);
         agent::turn_view::changed(session);
@@ -396,7 +396,7 @@ pub(crate) fn unregister_session_executor(session: &str, control: &ChatRunContro
 /// None means the registry cannot be observed reliably: recovery must not act.
 pub(crate) fn session_executor_alive(session: &str) -> Option<bool> {
     let live = session_executors().lock().ok()?;
-    Some(live.get(session).is_some_and(|(_, flag, _)| flag.strong_count() > 0))
+    Some(live.get(session).is_some_and(|(_, flag, _, _)| flag.strong_count() > 0))
 }
 
 pub(crate) fn chat_run_executor_alive(run_instance_id: &str) -> bool {
@@ -460,6 +460,7 @@ pub struct ChatRunControl {
     pub run_instance_id: String,
     pub cancel: Arc<AtomicBool>,
     pub durable: bool,
+    pub(crate) failed_writes: Arc<std::sync::Mutex<Vec<agent::persistence::FailedWrite>>>,
     pub(crate) view: Arc<std::sync::Mutex<agent::turn_view::TurnView>>,
 }
 
@@ -483,6 +484,7 @@ impl ChatRunControl {
             run_instance_id,
             cancel,
             durable,
+            failed_writes: Default::default(),
             view: Arc::new(std::sync::Mutex::new(agent::turn_view::TurnView::running("正在准备模型请求"))),
         }
     }
