@@ -4343,6 +4343,67 @@ fn is_canonical_delivery_title(title: &str) -> bool {
         && !subject.is_empty() && !placeholder
 }
 
+// Only remove complete top-level test modules. Preserve every other byte,
+// including comments, literals and macro input. Unknown syntax is not proof.
+fn production_source(source: &str) -> Option<String> {
+    let file = syn::parse_file(source).ok()?;
+    let mut result = source.to_owned();
+    for item in file.items.iter().rev() {
+        let syn::Item::Mod(module) = item else { continue };
+        let [attr] = module.attrs.as_slice() else { continue };
+        if !attr.path().is_ident("cfg") || !attr.parse_args::<syn::Ident>().is_ok_and(|id| id == "test") {
+            continue;
+        }
+        let Some((brace, _)) = &module.content else { continue };
+        let start = attr.pound_token.spans[0].byte_range().start;
+        let end = brace.span.close().byte_range().end;
+        if start >= end || !result.get(start..end)?.starts_with('#') { return None; }
+        result.replace_range(start..end, "");
+    }
+    Some(result)
+}
+
+fn internal_tree_kind(root: &Path, base: &str, target: &str) -> Option<&'static str> {
+    let diff = git(root, &["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "--no-commit-id", base, target, "--"]).ok()?;
+    let mut kind = None;
+    for line in diff.lines() {
+        let (meta, path) = line.split_once('\t')?;
+        let fields: Vec<_> = meta.strip_prefix(':')?.split_whitespace().collect();
+        let [before, after, old, new, status] = fields.as_slice() else { return None };
+        if !matches!((*before, *after, *status), ("100644", "100644", "M") | ("000000", "100644", "A") | ("100644", "000000", "D")) { return None; }
+        if path.starts_with("docs/") && path.ends_with(".md") {
+            kind.get_or_insert("docs");
+            continue;
+        }
+        if !path.ends_with(".rs") { return None; }
+        let read = |mode: &str, oid: &str| -> Option<String> {
+            if mode == "000000" { return Some(String::new()); }
+            let size = git(root, &["cat-file", "-s", oid]).ok()?.parse::<usize>().ok()?;
+            if size > 2_000_000 { return None; }
+            let blob = std::process::Command::new("git").current_dir(root).args(["cat-file", "blob", oid]).output().ok()?;
+            if !blob.status.success() || blob.stdout.len() != size { return None; }
+            String::from_utf8(blob.stdout).ok()
+        };
+        let a = read(before, old)?;
+        let b = read(after, new)?;
+        let left = production_source(&a)?;
+        let right = production_source(&b)?;
+        if (left == a && right == b) || left.trim_end() != right.trim_end() { return None; }
+        kind = Some("test");
+    }
+    kind
+}
+
+pub(crate) fn tree_delivery_title(root: &Path, base: &str, target: &str, title: &str) -> String {
+    let prefix = title.split(['(', ':', '!']).next().unwrap_or_default();
+    if matches!(prefix, "fix" | "feat" | "test" | "docs") && !title.split(':').next().unwrap_or_default().ends_with('!') {
+        if let Some(kind) = internal_tree_kind(root, base, target) {
+            return format!("{kind}{}", &title[prefix.len()..]);
+        }
+    }
+    title.to_owned()
+}
+
 fn canonical_delivery_title(
     root: &Path,
     branch: &str,
@@ -6268,6 +6329,14 @@ pub async fn deliver<R: DeliveryRemote>(
         opts.title.as_deref().or(receipt_title.as_deref()),
         &commit_plan.staged_paths,
     );
+    let delivery_subject = if commit_plan.target_tree_sha != head_tree {
+        let base_ref = format!("origin/{}", repo.default_branch);
+        match git(&repo.root, &["merge-base", "HEAD", &base_ref]) {
+            Ok(base) if base == git(&repo.root, &["rev-parse", "HEAD"]).unwrap_or_default() =>
+                tree_delivery_title(&repo.root, &base, &commit_plan.target_tree_sha, &delivery_subject),
+            _ => delivery_subject,
+        }
+    } else { delivery_subject };
     // CF-TRUTH-R2 (M66): a delivery with nothing to name must refuse, not invent
     // or inherit a subject. The commit message and the PR title are the same
     // string, and `main` carries it after squash merge, so a fabricated title is
@@ -20248,6 +20317,43 @@ GITHUB.COM:
 
         let staged = stage_scoped(root, &[]).unwrap();
         assert_eq!(staged, vec!["src.rs".to_string()], "staged: {staged:?}");
+    }
+
+    #[test]
+    fn dot036_inline_test_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").current_dir(root.path()).args(args).status().unwrap().success());
+        git(&["init", "-q"]);
+        let path = root.path().join("scheduler.rs");
+        let base = "fn run() {}\n#[cfg(test)]\nmod tests {\n}\n";
+        std::fs::write(&path, base).unwrap();
+        git(&["add", "."]);
+        git(&["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "base"]);
+        std::fs::write(&path, base.replace("tests {", "tests {\n    #[test] fn restart() {}" )).unwrap();
+        git(&["add", "."]);
+        let tree = super::git(root.path(), &["write-tree"]).unwrap();
+        let classify = |tree: &str, title: &str| tree_delivery_title(root.path(), "HEAD", tree, title);
+        assert_eq!(classify(&tree, "fix(pm): restart"), "test(pm): restart");
+        assert_eq!(classify(&tree, "test(pm): restart"), "test(pm): restart");
+        assert_eq!(classify("missing", "fix: restart"), "fix: restart");
+        std::fs::create_dir(root.path().join("docs")).unwrap();
+        std::fs::write(root.path().join("docs/check.md"), "case").unwrap();
+        std::fs::write(root.path().join("second.rs"), "#[cfg(test)]\nmod tests { #[test] fn second() {} }\n").unwrap();
+        git(&["add", "."]);
+        let mixed = super::git(root.path(), &["write-tree"]).unwrap();
+        let title = classify(&mixed, "fix: restart");
+        assert_eq!(title, "test: restart");
+        assert_eq!(generate_commit_message_for_paths("work", Some(&title), &[]), reconcile_pr_title(&title, 0).0);
+        assert_eq!(tree_delivery_title(root.path(), &mixed, "HEAD", "fix: remove"), "test: remove");
+        std::fs::write(&path, base.replace("run() {}", "run() { panic!() }" )).unwrap();
+        git(&["add", "."]);
+        let prod = super::git(root.path(), &["write-tree"]).unwrap();
+        for title in ["feat(pm): new", "fix(pm): repair"] {
+            assert_eq!(classify(&prod, title), title);
+        }
+        for fake in ["/*\n#[cfg(test)]\nmod tests {\n*/\nfn run() {}", "const S: &str = r#\"\n#[cfg(test)]\nmod tests {\n}\n\"#;"] {
+            assert_ne!(production_source(fake), production_source(&fake.replace("tests", "changed")));
+        }
     }
 
     #[test]

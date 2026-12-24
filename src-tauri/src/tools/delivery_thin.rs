@@ -17,6 +17,7 @@ trait Commands {
     fn precheck_governance(&mut self) -> Result<(Vec<String>, u64), String> {
         Ok((Vec::new(), 0))
     }
+    fn staged_title(&mut self, title: String) -> String { title }
     fn reconcile_body(&mut self, _title: &str, body: &str, urgency: Option<ReleaseUrgency>) -> Result<String, String> {
         Ok(delivery::append_release_urgency(body.to_string(), urgency))
     }
@@ -28,6 +29,11 @@ impl Commands for Local<'_> {
     fn gh(&mut self, args: &[&str]) -> Result<String, String> {
         crate::util::github_cli::admit("thin_delivery", true)?;
         delivery::bounded_delivery_output(delivery::dev_command_in("gh", self.0).current_dir(self.0).args(args))
+    }
+    fn staged_title(&mut self, title: String) -> String {
+        let base = base_revision(self);
+        let Ok(tree) = self.git(&["write-tree"]) else { return title };
+        delivery::tree_delivery_title(self.0, &base, &tree, &title)
     }
     fn stage(&mut self, excludes: &[String]) -> Result<Vec<String>, String> { delivery::stage_scoped(self.0, excludes) }
     fn precheck_governance(&mut self) -> Result<(Vec<String>, u64), String> {
@@ -283,8 +289,9 @@ fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<
     // message is not — so the trailer is persisted here as the durable copy the
     // merge queue falls back to when the body carries none.
     let urgency = super::delivery::release_urgency_from_args(args)?;
-    let commit_message = delivery::append_release_urgency(title.clone(), urgency);
     let paths = commands.stage(excludes)?;
+    let title = commands.staged_title(title);
+    let commit_message = delivery::append_release_urgency(title.clone(), urgency);
     if !paths.is_empty() {
         commands.git(&["commit", "-m", &commit_message])?;
         log.step("commit", "created");
