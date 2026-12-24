@@ -1,25 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
+import { ExtensionPage } from "../ExtensionPage";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
   AlertTriangle,
   BrainCircuit,
   Check,
   CheckCircle2,
-  ChevronRight,
   Circle,
   Clock3,
-  Database,
   FileCheck2,
-  FlaskConical,
   Loader2,
   Play,
   RefreshCw,
   RotateCcw,
-  Search,
-  ShieldCheck,
-  Zap,
   X,
   XCircle,
 } from "lucide-react";
@@ -548,264 +542,233 @@ export function EvolutionWorkbenchPage({ onBack, initialCwd = null }: EvolutionW
   ];
 
   return (
-    <div className="h-full min-w-0 flex flex-col bg-surface-0 text-gray-200">
-      <header className="shrink-0 border-b border-border bg-surface-1 px-4 py-3 sm:px-6">
-        <div className="flex flex-wrap items-center gap-3">
-          <button
-            onClick={onBack}
-            className="rounded p-1.5 text-gray-500 transition-colors hover:bg-surface-3 hover:text-gray-200"
-            aria-label="返回首页"
+    <ExtensionPage
+      title="进化审查"
+      onBack={onBack}
+      backLabel="返回首页"
+      actions={
+        <>
+          <span className="text-caption text-gray-500">项目范围</span>
+          <select
+            value={cwd ?? ""}
+            onChange={(event) => {
+              logsRequestId.current += 1;
+              currentValueRequestId.current += 1;
+              setJobs([]);
+              setJobEvents([]);
+              setSelectedJobId(null);
+              setLogsLoading(true);
+              setLogsError(null);
+              setCandidateStates([]);
+              setEvalCases({});
+              setCandidateStatesError(null);
+              setCurrentValue(null);
+              setCurrentValueError(null);
+              setConfirmation(null);
+              setMobileDetail(false);
+              setCwd(event.target.value || null);
+            }}
+            disabled={mining || analysisRunning || busyId != null}
+            className="ext-field max-w-[min(52vw,360px)]"
+            aria-label="项目范围"
           >
-            <ArrowLeft size={16} />
-          </button>
-          <div className="min-w-0 flex-1">
-            <h1 className="text-heading font-semibold">进化审查</h1>
-            <p className="text-label text-gray-500">审核真实轨迹候选，追溯当前项目最近 100 条决定</p>
-          </div>
-          <label className="min-w-0 max-w-full text-caption text-gray-500">
-            项目范围
-            <select
-              value={cwd ?? ""}
-              onChange={(event) => {
-                logsRequestId.current += 1;
-                currentValueRequestId.current += 1;
-                setJobs([]);
-                setJobEvents([]);
-                setSelectedJobId(null);
-                setLogsLoading(true);
-                setLogsError(null);
-                setCandidateStates([]);
-                setEvalCases({});
-                setCandidateStatesError(null);
-                setCurrentValue(null);
-                setCurrentValueError(null);
-                setConfirmation(null);
-                setMobileDetail(false);
-                setCwd(event.target.value || null);
-              }}
-              disabled={mining || analysisRunning || busyId != null}
-              className="ml-2 max-w-[min(52vw,360px)] rounded border border-border bg-surface-2 px-2 py-1.5 text-label text-gray-300"
-              aria-label="项目范围"
-            >
-              {scopes.length === 0 && <option value="">暂无项目</option>}
-              {scopes.map((scope) => (
-                <option key={scope.cwd} value={scope.cwd}>{scope.cwd}</option>
-              ))}
-            </select>
-          </label>
-          <div className="text-right text-caption text-gray-500">
-            <div>{pending.length} 条待审</div>
-            <div>最近分析 {shortTime(latestAnalysisJob?.completed_at ?? latestAnalysisJob?.started_at)}</div>
-          </div>
+            {scopes.length === 0 && <option value="">暂无项目</option>}
+            {scopes.map((scope) => (
+              <option key={scope.cwd} value={scope.cwd}>{scope.cwd}</option>
+            ))}
+          </select>
           <button
             onClick={() => void runAnalysis()}
             disabled={!cwdIsValid || mining || analysisRunning}
-            className="flex items-center gap-1.5 rounded bg-accent px-3 py-1.5 text-label font-medium text-white transition-colors hover:bg-accent-hover disabled:opacity-50"
+            className="ext-primary"
           >
             {mining ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
             {mining || analysisRunning ? "分析中" : "运行分析"}
           </button>
+        </>
+      }
+    >
+      <h2 className="ext-title">{tab === "jobs" ? "作业与日志" : "跨会话分析"}</h2>
+      <p className="ext-lead">
+        <span>{pending.length} 条待审</span>　·　<span>最近分析 {shortTime(latestAnalysisJob?.completed_at ?? latestAnalysisJob?.started_at)}</span>
+      </p>
+      <div className="space-y-4">
+        <section aria-label="进化闭环" className="ext-metrics">
+          <StageCard title="轨迹采集" detail={mining ? "运行中" : traceStage ? statusLabel(traceStage.status) : "等待运行"} />
+          <StageCard title="提取与去重" detail={mining ? "等待轨迹读取" : extractStage ? `${statusLabel(extractStage.status)} · ${latestAnalysisJob?.candidate_count ?? 0} 个新候选` : "尚无作业"} />
+          <StageCard title="人工审核" detail={`${pending.length} 条待审`} />
+          <StageCard title="批准决定" detail={`${candidateStates.length} 条版本化候选`} />
+          <StageCard title="Evals" detail={`${candidateStates.filter((candidate) => candidate.eval_status === "passed").length} 通过 · ${candidateStates.filter((candidate) => candidate.eval_status === "failed" || candidate.eval_status === "error").length} 未通过`} />
+          <StageCard title="自动激活" detail={`${candidateStates.filter((candidate) => candidate.state === "active").length} 已激活 · ${candidateStates.filter((candidate) => candidate.state === "pending_activation").length} 待激活`} />
+        </section>
+
+        <nav className="ext-tabs" aria-label="进化审查视图" role="tablist">
+          {tabs.map(([value, label], index) => (
+            <button
+              key={value}
+              id={`evolution-tab-${value}`}
+              onClick={() => setTab(value)}
+              onKeyDown={(event) => {
+                if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+                event.preventDefault();
+                const nextIndex = event.key === "Home"
+                  ? 0
+                  : event.key === "End"
+                    ? tabs.length - 1
+                    : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
+                setTab(tabs[nextIndex][0]);
+                const elements = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("[role='tab']");
+                elements?.[nextIndex]?.focus();
+              }}
+              role="tab"
+              aria-selected={tab === value}
+              aria-controls={`evolution-panel-${value}`}
+              tabIndex={tab === value ? 0 : -1}
+              className="whitespace-nowrap"
+            >
+              {label}
+            </button>
+          ))}
+        </nav>
+
+        {error && (
+          <div role="alert" className="rounded border border-red-900/60 bg-red-950/20 px-3 py-2 text-label text-red-700 dark:text-red-300 break-words">
+            {error}
+          </div>
+        )}
+
+        <div
+          id="evolution-panel-review"
+          role="tabpanel"
+          aria-labelledby="evolution-tab-review"
+          hidden={tab !== "review"}
+        >
+        {tab === "review" && learningError && (
+          <EmptyState title="候选读取失败" detail={learningError} />
+        )}
+
+        {tab === "review" && !learningError && (
+          <ReviewPanel
+            cwd={cwd}
+            sessions={sessions}
+            loading={learningLoading}
+            pending={pending}
+            selected={selected}
+            selectedId={selectedId}
+            onSelect={(id) => { setSelectedId(id); setConfirmation(null); }}
+            mobileDetail={mobileDetail}
+            onOpenMobileDetail={() => setMobileDetail(true)}
+            onCloseMobileDetail={() => setMobileDetail(false)}
+            confirmation={confirmation}
+            onAskAccept={() => { setAutoActivate(false); setConfirmation("accept"); }}
+            onAskReject={() => setConfirmation("reject")}
+            onCancelConfirm={() => setConfirmation(null)}
+            onAccept={() => void confirmAccept()}
+            onReject={() => void rejectSelected()}
+            onOpenJob={(jobId) => void openJob(jobId)}
+            busy={busyId != null}
+            currentValue={currentValue}
+            currentValueLoading={currentValueLoading}
+            currentValueError={currentValueError}
+            decisionFocusRevision={decisionFocusRevision}
+            onOpenHistory={() => setTab("history")}
+            autoActivate={autoActivate}
+            onAutoActivateChange={setAutoActivate}
+          />
+        )}
+
         </div>
-      </header>
-
-      <main className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-6">
-        <div className="mx-auto max-w-6xl space-y-4">
-          <section aria-label="进化闭环" className="grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
-            <StageCard icon={Database} title="轨迹采集" detail={mining ? "运行中" : traceStage ? statusLabel(traceStage.status) : "等待运行"} active={mining || traceStage?.status === "completed"} />
-            <StageCard icon={Search} title="提取与去重" detail={mining ? "等待轨迹读取" : extractStage ? `${statusLabel(extractStage.status)} · ${latestAnalysisJob?.candidate_count ?? 0} 个新候选` : "尚无作业"} active={extractStage?.status === "completed"} />
-            <StageCard icon={ShieldCheck} title="人工审核" detail={`${pending.length} 条待审`} active={pending.length > 0} />
-            <StageCard icon={FileCheck2} title="批准决定" detail={`${candidateStates.length} 条版本化候选`} active={candidateStates.length > 0} />
-            <StageCard icon={FlaskConical} title="Evals" detail={`${candidateStates.filter((candidate) => candidate.eval_status === "passed").length} 通过 · ${candidateStates.filter((candidate) => candidate.eval_status === "failed" || candidate.eval_status === "error").length} 未通过`} active={candidateStates.some((candidate) => candidate.eval_status === "passed")} />
-            <StageCard icon={Zap} title="自动激活" detail={`${candidateStates.filter((candidate) => candidate.state === "active").length} 已激活 · ${candidateStates.filter((candidate) => candidate.state === "pending_activation").length} 待激活`} active={candidateStates.some((candidate) => candidate.state === "active")} />
-          </section>
-
-          <div className="rounded-lg border border-accent/30 bg-accent/5 px-3 py-2 text-label text-gray-400">
-            人工批准会先冻结 revision 并运行激活安全 Evals；只有 exact revision 全部通过且本次显式选择自动激活时才影响下一次 Agent 调用。不会自动修改代码、合并、部署或发布。
-          </div>
-
-          <nav className="flex gap-1 overflow-x-auto rounded-lg border border-border bg-surface-1 p-1" aria-label="进化审查视图" role="tablist">
-            {tabs.map(([value, label], index) => (
-              <button
-                key={value}
-                id={`evolution-tab-${value}`}
-                onClick={() => setTab(value)}
-                onKeyDown={(event) => {
-                  if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
-                  event.preventDefault();
-                  const nextIndex = event.key === "Home"
-                    ? 0
-                    : event.key === "End"
-                      ? tabs.length - 1
-                      : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) % tabs.length;
-                  setTab(tabs[nextIndex][0]);
-                  const elements = event.currentTarget.parentElement?.querySelectorAll<HTMLButtonElement>("[role='tab']");
-                  elements?.[nextIndex]?.focus();
-                }}
-                role="tab"
-                aria-selected={tab === value}
-                aria-controls={`evolution-panel-${value}`}
-                tabIndex={tab === value ? 0 : -1}
-                className={`whitespace-nowrap rounded px-3 py-1.5 text-label transition-colors ${
-                  tab === value ? "bg-surface-3 text-accent" : "text-gray-500 hover:text-gray-200"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </nav>
-
-          {error && (
-            <div role="alert" className="rounded border border-red-900/60 bg-red-950/20 px-3 py-2 text-label text-red-700 dark:text-red-300 break-words">
-              {error}
-            </div>
-          )}
-
-          <div
-            id="evolution-panel-review"
-            role="tabpanel"
-            aria-labelledby="evolution-tab-review"
-            hidden={tab !== "review"}
-          >
-          {tab === "review" && learningError && (
-            <EmptyState title="候选读取失败" detail={learningError} />
-          )}
-
-          {tab === "review" && !learningError && (
-            <ReviewPanel
-              cwd={cwd}
-              sessions={sessions}
-              loading={learningLoading}
-              pending={pending}
-              selected={selected}
-              selectedId={selectedId}
-              onSelect={(id) => { setSelectedId(id); setConfirmation(null); }}
-              mobileDetail={mobileDetail}
-              onOpenMobileDetail={() => setMobileDetail(true)}
-              onCloseMobileDetail={() => setMobileDetail(false)}
-              confirmation={confirmation}
-              onAskAccept={() => { setAutoActivate(false); setConfirmation("accept"); }}
-              onAskReject={() => setConfirmation("reject")}
-              onCancelConfirm={() => setConfirmation(null)}
-              onAccept={() => void confirmAccept()}
-              onReject={() => void rejectSelected()}
-              onOpenJob={(jobId) => void openJob(jobId)}
-              busy={busyId != null}
-              currentValue={currentValue}
-              currentValueLoading={currentValueLoading}
-              currentValueError={currentValueError}
-              decisionFocusRevision={decisionFocusRevision}
-              onOpenHistory={() => setTab("history")}
-              autoActivate={autoActivate}
-              onAutoActivateChange={setAutoActivate}
-            />
-          )}
-
-          </div>
-          <div id="evolution-panel-activation" role="tabpanel" aria-labelledby="evolution-tab-activation" hidden={tab !== "activation"}>
-          {tab === "activation" && (
-            <EvaluationActivationPanel
-              candidates={candidateStates}
-              casesByRun={evalCases}
-              jobIdsByCandidate={Object.fromEntries([...jobs].reverse()
-                .filter((job) => job.candidate_id != null)
-                .map((job) => [job.candidate_id as string, job.id]))}
-              loading={candidateStatesLoading}
-              error={candidateStatesError}
-              busyId={candidateActionId}
-              onOpenJob={(jobId) => void openJob(jobId)}
-              onRetry={async (candidate) => {
-                if (!cwd) return;
-                setCandidateActionId(candidate.candidate_id);
-                setCandidateStatesError(null);
-                try {
-                  await rerunEvolutionEval(cwd, candidate.candidate_id);
-                  await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
-                } catch (reason) {
-                  const message = String(reason);
-                  await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
-                  setCandidateStatesError(message);
-                } finally { setCandidateActionId(null); }
-              }}
-              onActivate={async (candidate) => {
-                if (!cwd) return;
-                setCandidateActionId(candidate.candidate_id);
-                setCandidateStatesError(null);
-                try {
-                  await activateEvolutionCandidate(cwd, candidate.candidate_id);
-                  await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
-                } catch (reason) {
-                  const message = String(reason);
-                  await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
-                  setCandidateStatesError(message);
-                } finally { setCandidateActionId(null); }
-              }}
-              onRollback={async (candidate) => {
-                if (!cwd || !candidate.activation_id) return;
-                setCandidateActionId(candidate.candidate_id);
-                setCandidateStatesError(null);
-                try {
-                  await rollbackEvolutionActivation(cwd, candidate.activation_id);
-                  await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
-                } catch (reason) {
-                  const message = String(reason);
-                  await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
-                  setCandidateStatesError(message);
-                } finally { setCandidateActionId(null); }
-              }}
-            />
-          )}
-          </div>
-          <div id="evolution-panel-jobs" role="tabpanel" aria-labelledby="evolution-tab-jobs" hidden={tab !== "jobs"}>
-          {tab === "jobs" && (
-            <JobsPanel
-              jobs={jobs}
-              selectedJob={displayedJob ?? null}
-              selectedJobId={selectedJobId}
-              onSelectJob={(jobId) => void openJob(jobId)}
-              events={selectedJobEvents}
-              loading={logsLoading}
-              error={logsError}
-              onRefresh={() => cwd && void refreshLogs(cwd)}
-            />
-          )}
-          </div>
-          <div id="evolution-panel-history" role="tabpanel" aria-labelledby="evolution-tab-history" hidden={tab !== "history"}>
-          {tab === "history" && (
-            <HistoryPanel
-              events={decided}
-              jobs={jobs}
-              onOpenJob={(jobId) => void openJob(jobId)}
-            />
-          )}
-          </div>
+        <div id="evolution-panel-activation" role="tabpanel" aria-labelledby="evolution-tab-activation" hidden={tab !== "activation"}>
+        {tab === "activation" && (
+          <EvaluationActivationPanel
+            candidates={candidateStates}
+            casesByRun={evalCases}
+            jobIdsByCandidate={Object.fromEntries([...jobs].reverse()
+              .filter((job) => job.candidate_id != null)
+              .map((job) => [job.candidate_id as string, job.id]))}
+            loading={candidateStatesLoading}
+            error={candidateStatesError}
+            busyId={candidateActionId}
+            onOpenJob={(jobId) => void openJob(jobId)}
+            onRetry={async (candidate) => {
+              if (!cwd) return;
+              setCandidateActionId(candidate.candidate_id);
+              setCandidateStatesError(null);
+              try {
+                await rerunEvolutionEval(cwd, candidate.candidate_id);
+                await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
+              } catch (reason) {
+                const message = String(reason);
+                await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
+                setCandidateStatesError(message);
+              } finally { setCandidateActionId(null); }
+            }}
+            onActivate={async (candidate) => {
+              if (!cwd) return;
+              setCandidateActionId(candidate.candidate_id);
+              setCandidateStatesError(null);
+              try {
+                await activateEvolutionCandidate(cwd, candidate.candidate_id);
+                await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
+              } catch (reason) {
+                const message = String(reason);
+                await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
+                setCandidateStatesError(message);
+              } finally { setCandidateActionId(null); }
+            }}
+            onRollback={async (candidate) => {
+              if (!cwd || !candidate.activation_id) return;
+              setCandidateActionId(candidate.candidate_id);
+              setCandidateStatesError(null);
+              try {
+                await rollbackEvolutionActivation(cwd, candidate.activation_id);
+                await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
+              } catch (reason) {
+                const message = String(reason);
+                await Promise.all([refreshCandidateStates(cwd), refreshLogs(cwd, true)]);
+                setCandidateStatesError(message);
+              } finally { setCandidateActionId(null); }
+            }}
+          />
+        )}
         </div>
-      </main>
-    </div>
+        <div id="evolution-panel-jobs" role="tabpanel" aria-labelledby="evolution-tab-jobs" hidden={tab !== "jobs"}>
+        {tab === "jobs" && (
+          <JobsPanel
+            jobs={jobs}
+            selectedJob={displayedJob ?? null}
+            selectedJobId={selectedJobId}
+            onSelectJob={(jobId) => void openJob(jobId)}
+            events={selectedJobEvents}
+            loading={logsLoading}
+            error={logsError}
+            onRefresh={() => cwd && void refreshLogs(cwd)}
+          />
+        )}
+        </div>
+        <div id="evolution-panel-history" role="tabpanel" aria-labelledby="evolution-tab-history" hidden={tab !== "history"}>
+        {tab === "history" && (
+          <HistoryPanel
+            events={decided}
+            jobs={jobs}
+            onOpenJob={(jobId) => void openJob(jobId)}
+          />
+        )}
+        </div>
+        <div className="text-caption leading-relaxed text-gray-500">
+          人工批准会先冻结 revision 并运行激活安全 Evals；只有 exact revision 全部通过且本次显式选择自动激活时才影响下一次 Agent 调用。不会自动修改代码、合并、部署或发布。
+        </div>
+
+      </div>
+    </ExtensionPage>
   );
 }
 
-function StageCard({
-  icon: Icon,
-  title,
-  detail,
-  active = false,
-  disabled = false,
-}: {
-  icon: React.ElementType;
-  title: string;
-  detail: string;
-  active?: boolean;
-  disabled?: boolean;
-}) {
+function StageCard({ title, detail }: { title: string; detail: string }) {
   return (
-    <div className={`rounded-lg border px-3 py-2 ${
-      disabled ? "border-border bg-surface-1 opacity-55" : active ? "border-accent/40 bg-accent/5" : "border-border bg-surface-1"
-    }`}>
-      <div className="mb-1 flex items-center gap-1.5">
-        <Icon size={14} className={active ? "text-accent" : "text-gray-600"} />
-        <span className="text-caption font-medium text-gray-300">{title}</span>
-      </div>
-      <p className="text-caption text-gray-500">{detail}</p>
+    <div>
+      <div>{title}</div>
+      <p>{detail}</p>
     </div>
   );
 }
@@ -864,6 +827,8 @@ function ReviewPanel({
   onAutoActivateChange: (value: boolean) => void;
 }) {
   const listRef = useRef<HTMLDivElement>(null);
+  const [detailClosed, setDetailClosed] = useState(false);
+  const detailRef = useRef<HTMLElement>(null);
   const backButtonRef = useRef<HTMLButtonElement>(null);
   const candidateRefs = useRef(new Map<string, HTMLButtonElement>());
   const acceptTriggerRef = useRef<HTMLButtonElement>(null);
@@ -942,12 +907,17 @@ function ReviewPanel({
     ? `${selected.pref_key ?? "偏好"} = ${selected.pref_value ?? ""}`
     : selected.suggestion;
   const autoActivationEligible = canOfferAutoActivation(selected);
+  const closeDetail = () => {
+    setDetailClosed(true);
+    onCloseMobileDetail();
+    candidateRefs.current.get(selected.id)?.focus();
+  };
 
   return (
-    <section className="grid min-w-0 grid-cols-1 gap-3 lg:grid-cols-[minmax(240px,0.8fr)_minmax(0,1.5fr)]">
-      <div className={`${mobileDetail ? "hidden lg:block" : "block"} min-w-0 max-h-[calc(100vh-280px)] overflow-y-auto rounded-lg border border-border bg-surface-1 p-2 lg:max-h-none lg:overflow-visible`}>
-        <div className="px-2 pb-2 text-caption font-semibold text-gray-500">候选队列</div>
-        <div ref={listRef} className="space-y-1.5">
+    <section className="min-w-0 space-y-4">
+      <div className={`${mobileDetail ? "hidden lg:block" : "block"} min-w-0 max-h-[calc(100vh-280px)] overflow-y-auto lg:max-h-none lg:overflow-visible`}>
+        <div className="sr-only">候选队列</div>
+        <div ref={listRef} className="ext-box">
           {pending.map((event) => (
             <button
               key={event.id}
@@ -955,28 +925,50 @@ function ReviewPanel({
                 if (element) candidateRefs.current.set(event.id, element);
                 else candidateRefs.current.delete(event.id);
               }}
-              onClick={() => { onSelect(event.id); onOpenMobileDetail(); }}
+              onClick={() => {
+                onSelect(event.id);
+                onOpenMobileDetail();
+                setDetailClosed(false);
+                if (window.matchMedia?.("(min-width: 1024px)").matches) {
+                  window.requestAnimationFrame(() => {
+                    detailRef.current?.focus();
+                    detailRef.current?.scrollTo?.({ top: 0 });
+                  });
+                }
+              }}
               disabled={busy}
               aria-pressed={selectedId === event.id}
-              className={`w-full min-w-0 rounded border p-3 text-left transition-colors disabled:cursor-wait disabled:opacity-60 ${
-                selectedId === event.id ? "border-accent/50 bg-accent/10" : "border-border bg-surface-2 hover:border-gray-500"
-              }`}
+              className="ext-row"
             >
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <span className="text-caption text-accent">{targetLabel(event)}</span>
-                <ChevronRight size={14} className="shrink-0 text-gray-600" />
-              </div>
-              <p className="break-words text-label font-medium leading-relaxed text-gray-200">{event.observation}</p>
-              <p className="mt-1 text-caption text-gray-600">{evidenceSummary(event)}</p>
+              <span className="ext-mark"><FileCheck2 size={16} /></span>
+              <span className="min-w-0 flex-1">
+                <b>{event.observation}</b>
+                <small>{targetLabel(event)} · <span>{evidenceSummary(event)}</span></small>
+              </span>
+              <span className="ext-button shrink-0">查看证据</span>
             </button>
           ))}
         </div>
       </div>
 
-      <article className={`${mobileDetail ? "block" : "hidden lg:block"} min-w-0 rounded-lg border border-border bg-surface-1`}>
+      <article
+        tabIndex={-1}
+        ref={detailRef}
+        aria-label="审核候选"
+        className={`ext-drawer ${mobileDetail ? "block" : detailClosed ? "hidden" : "hidden lg:block"}`}
+        onKeyDown={(e) => {
+          if (e.key === "Escape" && !confirmation && !busy) closeDetail();
+        }}
+      >
+        <div className="hidden lg:flex items-center justify-between">
+          <b>审核候选</b>
+          <button className="ext-back" aria-label="关闭详情" onClick={closeDetail} disabled={busy || !!confirmation}>
+            <X size={16} />
+          </button>
+        </div>
         <div className="border-b border-border p-4">
           <button ref={backButtonRef} onClick={onCloseMobileDetail} className="mb-3 flex items-center gap-1 text-caption text-gray-500 hover:text-gray-300 lg:hidden">
-            <ArrowLeft size={14} /> 返回候选队列
+            返回候选队列
           </button>
           <div className="mb-2 flex flex-wrap items-center gap-2 text-caption">
             <span className="rounded bg-accent/10 px-2 py-0.5 text-accent">待人工批准</span>
