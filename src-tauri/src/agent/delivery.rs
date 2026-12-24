@@ -4380,7 +4380,7 @@ fn internal_tree_kind(root: &Path, base: &str, target: &str) -> Option<&'static 
             if mode == "000000" { return Some(String::new()); }
             let size = git(root, &["cat-file", "-s", oid]).ok()?.parse::<usize>().ok()?;
             if size > 2_000_000 { return None; }
-            let blob = std::process::Command::new("git").current_dir(root).args(["cat-file", "blob", oid]).output().ok()?;
+            let blob = std::process::Command::new("git").no_window().current_dir(root).args(["cat-file", "blob", oid]).output().ok()?;
             if !blob.status.success() || blob.stdout.len() != size { return None; }
             String::from_utf8(blob.stdout).ok()
         };
