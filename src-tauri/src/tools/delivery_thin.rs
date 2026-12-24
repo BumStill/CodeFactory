@@ -292,7 +292,59 @@ fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<
     let sha = commands.git(&["rev-parse", "HEAD"])?;
     // The committed tree is now the thing the body describes; derive the required
     // declarations and refuse a body CI would reject before touching the remote.
-    let requested_body = args.get("body").and_then(Value::as_str).unwrap_or("");
+use super::has_declaration;
+
+fn declarations(body: &str) -> Result<std::collections::BTreeSet<&str>, String> {
+    let mut lines = body.lines().filter_map(|line| line.trim().strip_prefix("Scenario-Test:"));
+    let Some(value) = lines.next() else { return Ok(Default::default()); };
+    let ids: std::collections::BTreeSet<_> = value.split(',').map(str::trim).collect();
+    if lines.next().is_some() || ids.iter().any(|id| !id.rsplit_once('-').is_some_and(|(p,n)| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+            && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+    })) { return Err("Scenario-Test 声明有冲突或无法识别，未修改正文".into()); }
+    Ok(ids)
+}
+
+fn scenario_candidate(snapshot: &Value, mode: Option<&str>) -> Result<String, String> {
+    let remote = snapshot["body"].as_str().ok_or("PR 正文未知")?;
+    let input = snapshot["input"].as_str().ok_or("Scenario-Test 输入未知")?;
+    let current = declarations(remote)?;
+    let requested = declarations(input)?;
+    let missing = requested.difference(&current).copied().collect::<Vec<_>>();
+    if !matches!(mode, Some("append" | "replace")) {
+        if !missing.is_empty() {
+            return Err(format!("远端缺少 Scenario-Test: {}；未授权修改正文。明确授权后可用 update_pr_body: append 追加或 replace 替换全文。", missing.join(", ")));
+        }
+        return Ok(remote.to_owned());
+    }
+    let prose = |text: &str| text.split_inclusive('\n').filter(|line| !has_declaration(line)).collect::<String>();
+    let extra = prose(input);
+    let replace = mode == Some("replace");
+    if replace && !extra.trim().is_empty() && extra != prose(remote) {
+        return Ok(input.to_owned());
+    }
+    let mut result = remote.to_owned();
+    if !replace && !extra.trim().is_empty() && !prose(remote).trim_end().ends_with(extra.trim_end()) {
+        if !result.is_empty() { result.push_str("\n\n"); }
+        result.push_str(&extra);
+    }
+    if missing.is_empty() && (!replace || requested == current) { return Ok(result); }
+    let ids = if replace { requested } else { current.union(&requested).copied().collect() };
+    let line = format!("Scenario-Test: {}", ids.into_iter().collect::<Vec<_>>().join(", "));
+    if let Some(old) = result.lines().find(|l| has_declaration(l)) {
+        let start = result.find(old).filter(|i| *i == 0 || result[..*i].ends_with('\n')).ok_or("Scenario-Test 声明位置不明确")?;
+        result.replace_range(start..start + old.len(), &line);
+    } else {
+        if !result.is_empty() { result.push_str("\n\n"); }
+        result.push_str(&line);
+    }
+    Ok(result)
+}
+
+    let snapshot = &args["_scenario_reuse"];
+    let scenario = !snapshot.is_null();
+    let candidate = scenario.then(|| scenario_candidate(snapshot, args["update_pr_body"].as_str())).transpose()?;
+    let requested_body = candidate.as_deref().or_else(|| args.get("body").and_then(Value::as_str)).unwrap_or("");
     let (warnings, elapsed_ms) = commands.precheck_governance()?;
     log.step("governance_precheck", &format!("{elapsed_ms} ms"));
     let (mut checked_body, reason) = super::delivery::release_decision_body(requested_body, args, urgency);
@@ -307,6 +359,9 @@ fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<
     let remote_ref = format!("refs/heads/{branch}");
     let remote = commands.git(&["ls-remote", "--heads", "origin", &remote_ref])?;
     let remote_sha = remote.split_whitespace().next();
+    if scenario && (remote_sha.is_none() || snapshot["head"].as_str() != remote_sha) {
+        return Err("Scenario-Test: 远端 head 未知或已变化".into());
+    }
     if remote_sha != Some(sha.as_str()) {
         if let Some(remote_sha) = remote_sha {
             commands.git(&["fetch", "origin", &branch])?;
@@ -316,10 +371,14 @@ fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<
         commands.git(&["push", "--set-upstream", "origin", &format!("HEAD:{remote_ref}")])?;
         log.step("push", "pushed");
     } else { log.step("push", "unchanged"); }
-    let listed = log.gh(commands, &["pr", "list", "--head", &branch, "--state", "all", "--json", "number,url,title,body,state,headRefOid"])?;
+    let listed = log.gh(commands, &["pr", "list", "--head", &branch, "--state", "all", "--json", "number,url,title,body,state,headRefOid,isCrossRepository"])?;
     let prs: Vec<Value> = serde_json::from_str(&listed).map_err(|e| e.to_string())?;
     let existing = prs.iter().find(|pr| pr["state"] == "OPEN")
         .or_else(|| prs.iter().find(|pr| pr["state"] == "MERGED" && pr["headRefOid"].as_str() == Some(sha.as_str())));
+    if scenario && (prs.iter().filter(|pr| pr["state"] == "OPEN").count() != 1 || !existing.is_some_and(|pr| {
+        pr["number"] == snapshot["number"] && pr["url"] == snapshot["url"] && pr["body"] == snapshot["body"]
+            && pr["headRefOid"].as_str() == Some(sha.as_str()) && snapshot["head"].as_str() == remote_sha && remote_sha.is_some()
+    })) { return Err("Scenario-Test: 远端 PR、正文或 head 漂移，停止更新".into()); }
     if let Some(pr) = existing.filter(|pr| pr["state"] == "MERGED") {
         log.pr_number = pr["number"].as_u64();
         log.step("pr", "already merged");
@@ -328,6 +387,36 @@ fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<
     let mut recovered = None;
     let pr = if let Some(pr) = existing {
         let number = pr["number"].as_u64().ok_or("PR number missing")?.to_string();
+        if scenario {
+            let url = pr["url"].as_str().filter(|s| s.starts_with("https://")).ok_or("PR URL 未知")?;
+            let origin = commands.git(&["remote", "get-url", "origin"])?;
+            let host = delivery::remote_host(&origin).ok_or("origin host 未知")?;
+            let repo = delivery::parse_owner_repo(&origin).ok_or("origin 仓库未知")?;
+            let repo = repo.strip_prefix(&format!("{host}/")).unwrap_or(&repo);
+            if url != format!("https://{host}/{repo}/pull/{number}") || pr["isCrossRepository"] != false {
+                return Err("Scenario-Test: PR 与 origin 仓库不符".into());
+            }
+            if declarations(&body)? != declarations(requested_body)? {
+                return Err("Scenario-Test 与契约校验结果不一致，未代填声明".into());
+            }
+            if pr["body"] != requested_body {
+                // gh has no atomic compare-and-swap. Never retry an uncertain edit here.
+                for expected in [snapshot["body"].as_str().ok_or("PR 正文未知")?, requested_body] {
+                    let raw = log.gh(commands, &["pr", "view", url, "--json", "number,url,body,state,headRefOid"])?;
+                    let seen: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                    if seen["number"] != pr["number"] || seen["url"] != url || seen["state"] != "OPEN"
+                        || seen["headRefOid"] != pr["headRefOid"] || seen["body"] != expected {
+                        return Err("Scenario-Test: PR 身份、head 或正文回读不符，停止交付".into());
+                    }
+                    if expected != requested_body {
+                        log.gh(commands, &["pr", "edit", url, "--body", requested_body])?;
+                    }
+                }
+                log.step("scenario_test", "PR body verified");
+            }
+        } else if has_declaration(requested_body) {
+            return Err("Scenario-Test: 未确认复用 PR 基线，停止交付".into());
+        }
         // F6: preserve remote title/body when reusing an existing PR unless explicitly provided.
         // Title: only update when caller passed a title; still avoid downgrading to a branch-echo.
         if args.get("title").and_then(Value::as_str).is_some() {
@@ -840,6 +929,7 @@ mod tests {
         pushes: usize, creates: usize, merges: usize, dispatched: bool,
         // CF-STAGE1-P1: proves the body contract runs between commit and push.
         governance_root: Option<std::path::PathBuf>, governance_error: Option<String>, governance_warnings: Vec<String>,
+        scenario_fault: &'static str, body_writes: usize,
         fill_body: bool, reject_body: Option<String>,
         created_body: Option<String>, edited_body: Option<String>, events: Vec<&'static str>,
         // M132: the title the forge actually received, and the commit subjects the
@@ -874,7 +964,7 @@ mod tests {
                     self.config.into()
                 }
                 "rev-parse" if self.fault.is_some() => "a".repeat(40),
-                "remote" if self.fault.is_some() => "git@github.com:a/r.git".into(),
+                "remote" => "git@github.com:a/r.git".into(),
                 "symbolic-ref" if self.fault.is_some() => "origin/trunk".into(),
                 "branch" => "feature".into(), "rev-parse" => "abc123".into(),
                 "ls-remote" if self.pushed => "abc123\trefs/heads/feature".into(),
@@ -930,9 +1020,22 @@ mod tests {
                 }
             }
             let number = self.number.unwrap_or(42);
-            let pr = json!({"number":number,"url":format!("https://forge.invalid/pr/{number}"),
+            let pr = json!({"number":number,"isCrossRepository":self.scenario_fault == "fork","url":format!("https://github.com/a/r/pull/{number}"),
                 "title":self.pr_title.clone().unwrap_or_else(|| "fix: thin".to_string()),
-                "body":"synthetic","state":if self.merged {"MERGED"} else {"OPEN"},"headRefOid":"abc123"});
+                "body":self.edited_body.as_deref().unwrap_or("synthetic"),"state":if self.merged {"MERGED"} else {"OPEN"},"headRefOid":"abc123"});
+            if a.contains(&"number,url,body,state,headRefOid") {
+                let mut seen = pr.clone();
+                match (self.scenario_fault,self.body_writes) {
+                    ("race",0) => seen["body"] = json!("人工编辑"),
+                    ("unknown",1) => return Err("read failed".into()),
+                    ("repo",1) => seen["url"] = json!("https://other.invalid/pr/42"),
+                    ("number",1) => seen["number"] = json!(43),
+                    ("head",1) => seen["headRefOid"] = json!("different"),
+                    ("body",1) => seen["body"] = json!("并发更新"),
+                    _ => (),
+                }
+                return Ok(seen.to_string());
+            }
             match a[1] {
                 "list" => Ok(if self.pr {json!([pr])} else {json!([])}.to_string()),
                 "create" => {
@@ -946,7 +1049,7 @@ mod tests {
                     self.armed=true; Ok(String::new())
                 },
                 "edit" => {
-                    self.edited_body = recorded_body(a);
+                    if let Some(body) = recorded_body(a) { self.body_writes += 1; self.edited_body = Some(body); }
                     if let Some(title) = recorded_title(a) { self.pr_title = Some(title.clone()); self.edited_title = Some(title); }
                     Ok(String::new())
                 },
@@ -990,6 +1093,37 @@ mod tests {
         assert_eq!(first["pr_number"], second["pr_number"]);
         assert_eq!((forge.pushes,forge.creates,forge.merges), (1,1,0));
     }
+    #[test]
+    fn reuse_scenario_checked_append() {
+        for fault in ["", "fork", "race", "unknown", "repo", "number", "head", "body"] {
+            let mut forge = Forge { pushed:true, pr:true, scenario_fault:fault, ..Default::default() };
+            for round in 0..2 {
+                let input = if round == 0 { "Scenario-Test: SKL-002, HLT-005, SKL-002" } else { "Scenario-Test: HLT-005, SKL-002" };
+                let args = json!({"body":input,"update_pr_body":"append"});
+                let mut guarded = super::super::sanitize_args(&args);
+                super::super::preserve_remote_fields(&args, &mut guarded, &json!({"number":42,"url":"https://github.com/a/r/pull/42","headRefOid":"abc123","body":forge.edited_body.as_deref().unwrap_or("synthetic")}));
+                let result = run(&mut forge,&guarded,DeliveryCeiling::PrOnly,&[],&mut Log::default());
+                assert_eq!(result.is_ok(),fault.is_empty(),"{fault}: {result:?}");
+                assert_eq!(forge.body_writes,usize::from(!matches!(fault,"race" | "fork")));
+                if !fault.is_empty() { assert!(!forge.armed); break; }
+                assert_eq!(forge.edited_body.as_deref(), Some("synthetic\n\nScenario-Test: HLT-005, SKL-002"));
+            }
+        }
+    }
+    #[test]
+    fn reuse_scenario_requires_explicit_mode() {
+        let args = json!({"body":"说明\nScenario-Test: HLT-005, SKL-002"});
+        let mut guarded = super::super::sanitize_args(&args);
+        super::super::preserve_remote_fields(&args, &mut guarded, &json!({"number":42,"body":"synthetic"}));
+        let mut forge = Forge { pr: true, ..Default::default() };
+        let result = run(&mut forge, &guarded, DeliveryCeiling::PrOnly, &[], &mut Log::default());
+        assert!(forge.edited_body.is_none() && !forge.armed);
+        let error = result.err().expect("missing declarations must block reuse");
+        for hint in ["HLT-005", "SKL-002", "update_pr_body", "append", "replace"] {
+            assert!(error.contains(hint), "{error}");
+        }
+    }
+
     #[test]
     fn existing_pr_and_label_are_reused_while_ci_returns_immediately() {
         let mut forge = Forge { pushed:true, pr:true, armed:true, ..Default::default() };

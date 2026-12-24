@@ -86,6 +86,7 @@ fn sanitize_args(args: &Value) -> Value {
         obj.remove("preserve_remote_title");
         obj.remove("commit_title");
     }
+    guarded.as_object_mut().map(|obj| obj.remove("_scenario_reuse"));
     guarded
 }
 
@@ -99,7 +100,7 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
     let raw = match crate::agent::delivery::bounded_delivery_output(
         crate::agent::delivery::dev_command_in("gh", &ctx.cwd).current_dir(&ctx.cwd).args([
             "pr", "list", "--head", &branch, "--state", "open", "--json",
-            "number,title,body,isDraft,labels,headRefOid,comments",
+            "number,title,body,isDraft,labels,headRefOid,comments,url",
         ]),
     ) {
         Ok(raw) => raw,
@@ -211,8 +212,15 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
         }
         return Err(crate::errors::AppError::ToolArgument(reason));
     }
+    if args["body"].as_str().is_some_and(has_declaration) && prs.len() != 1 {
+        return Err(crate::errors::AppError::ToolArgument("Scenario-Test: PR 身份不唯一".into()));
+    }
     preserve_remote_fields(args, &mut guarded, &pr);
     Ok((guarded, true))
+}
+
+fn has_declaration(body: &str) -> bool {
+    body.lines().any(|line| line.trim_start().starts_with("Scenario-Test:"))
 }
 
 fn preserve_remote_fields(args: &Value, guarded: &mut Value, pr: &Value) {
@@ -224,6 +232,11 @@ fn preserve_remote_fields(args: &Value, guarded: &mut Value, pr: &Value) {
             .is_some_and(|mode| matches!(mode, "append" | "replace"));
         if let Some(obj) = guarded.as_object_mut() {
             obj.remove("title");
+        }
+        if let Some(local) = args["body"].as_str().filter(|s| has_declaration(s) || (explicit_update && args["update_pr_body"] == "append" && pr["body"].as_str().is_some_and(has_declaration))) {
+            guarded["_scenario_reuse"] = serde_json::json!({"number":pr["number"],"url":pr["url"],"body":pr["body"],"head":pr["headRefOid"],"input":local});
+            if let Some(obj) = guarded.as_object_mut() { obj.remove("body"); }
+            return;
         }
         if explicit_update {
             // Allow an explicit evidence update: append or replace the body while keeping the title.

@@ -121,6 +121,32 @@ fn emit_build_status(ctx: &ExecCtx, state: &str, message: &str) {
     let _ = (ctx, state, message);
 }
 
+fn failure_excerpt(text: &str, budget: usize) -> String {
+    const GAP: &str = "\n[output truncated]\n";
+    if text.len() <= budget {
+        return text.to_owned();
+    }
+    if budget < GAP.len() {
+        return String::new();
+    }
+    let keep = budget - GAP.len();
+    let mut head = keep / 2;
+    let mut tail = text.len() - (keep - head);
+    while !text.is_char_boundary(head) {
+        head -= 1;
+    }
+    while !text.is_char_boundary(tail) {
+        tail += 1;
+    }
+    format!("{}{GAP}{}", &text[..head], &text[tail..])
+}
+
+fn failure_streams(stdout: &str, stderr: &str, budget: usize) -> (String, String) {
+    // Split evenly, lending unused space from either short stream to the other.
+    let out = stdout.len().min((budget / 2).max(budget.saturating_sub(stderr.len())));
+    (failure_excerpt(stdout, out), failure_excerpt(stderr, budget - out))
+}
+
 fn bounded_stream(bytes: &[u8]) -> String {
     let text = command_env::decode_output(bytes);
     if text.len() <= OUTPUT_LIMIT {
@@ -610,8 +636,19 @@ async fn execute_inner(
                 }
             }
 
-            let stdout = bounded_stream(&output.stdout);
-            let stderr = bounded_stream(&output.stderr);
+            let failure = output.status.code().filter(|code| *code != 0).and_then(|_| {
+                let out = command_env::decode_output(&output.stdout);
+                let err = command_env::decode_output(&output.stderr);
+                (out.len() + err.len() > OUTPUT_LIMIT).then(|| {
+                    // Redact before cutting: the credential prefix can lie in the omitted middle.
+                    let clean = |s: &str| crate::trajectory::redact_text(s, usize::MAX);
+                    (clean(&out), clean(&err))
+                })
+            });
+            let (mut stdout, mut stderr) = match &failure {
+                Some((out, err)) => failure_streams(out, err, OUTPUT_LIMIT),
+                None => (bounded_stream(&output.stdout), bounded_stream(&output.stderr)),
+            };
             let mut combined = String::new();
             combined.push_str(&stdout);
             combined.push_str(&stderr);
@@ -624,6 +661,7 @@ async fn execute_inner(
                 combined.truncate(end);
                 combined.push_str("\n[output truncated]");
             }
+            let body_len = combined.len();
             if !output.status.success() {
                 combined.push_str(command_env::shell_failure_hint(&launched_program, &combined));
                 if let Some(sandbox) = trusted_sandbox.as_ref() {
@@ -656,6 +694,14 @@ async fn execute_inner(
             let is_error = !output.status.success();
             if is_error {
                 let return_code = output.status.code();
+                if let Some((out, err)) = failure {
+                    let suffix = combined.split_off(body_len);
+                    (stdout, stderr) = failure_streams(&out, &err, OUTPUT_LIMIT.saturating_sub(suffix.len()));
+                    combined.clear();
+                    combined.push_str(&stdout);
+                    combined.push_str(&stderr);
+                    combined.push_str(&suffix);
+                }
                 let mut result = ToolOutput::err(&combined).with_process_outcome(
                     return_code,
                     stdout,
@@ -1808,6 +1854,52 @@ unix:///var/run/docker.sock\n"
             Some(true)
         );
         assert!(exited, "timed-out descendant process {pid} survived");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_failure_redacts_before_cutting() {
+        let cwd = tempfile::tempdir().unwrap();
+        let result = execute(
+            json!({"command": "awk 'BEGIN { print \"START\"; printf \"Authorization: Bearer \"; for(i=0;i<4000;i++) printf \"SyntheticOnly\"; print \"\\nEND\" }' >&2; exit 9"}),
+            &ExecCtx::new(cwd.path().into(), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.return_code, Some(9));
+        for text in [&result.stderr, &result.content] {
+            assert!(text.contains("END"));
+            assert!(text.contains("<redacted>"));
+            assert!(!text.contains("SyntheticOnly"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn foreground_failure_retains_both_ends_once() {
+        for extra in ["", "echo ERR_END >&2", "noise >&2; echo ERR_END >&2"] {
+            let cwd = tempfile::tempdir().unwrap();
+            let command = format!(
+                "echo run >> runs; noise() {{ awk 'BEGIN {{ for(i=0;i<12001;i++) printf \"界🙂\" }}'; }}; echo OUT_START; noise; echo OUT_END; {extra}\nexit 23"
+            );
+            let result = execute(json!({"command": command}), &ExecCtx::new(cwd.path().into(), None))
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(cwd.path().join("runs")).unwrap(), "run\n");
+            assert_eq!(result.return_code, Some(23));
+            assert!(result.is_error);
+            assert!(result.stdout.contains("OUT_END"));
+            assert!(result.content.contains("OUT_START"));
+            assert!(result.content.contains("OUT_END"));
+            assert!(result.content.contains("truncated"));
+            assert!(result.content.contains("[shell-audit]"));
+            assert!(!result.content.contains('�'));
+            assert!(result.content.len() <= super::OUTPUT_LIMIT);
+            if !extra.is_empty() {
+                assert!(result.stderr.contains("ERR_END"));
+                assert!(result.content.contains("ERR_END"));
+            }
+        }
     }
 
     #[cfg(unix)]
