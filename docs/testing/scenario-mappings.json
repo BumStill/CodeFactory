@@ -96,6 +96,8 @@
     { "pattern": "src/lib/queuedDispatchTestBackend.ts", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/agent/background_tasks.rs", "scenario_id": "RTE-005" },
     { "pattern": "src-tauri/src/commands/update_safety.rs", "scenario_id": "UI-005" },
+    { "pattern": "src-tauri/src/commands/update_workspace.rs", "scenario_id": "UI-005" },
+    { "pattern": "src-tauri/src/commands/workspace.sql", "scenario_id": "UI-005" },
     { "pattern": "src-tauri/src/commands/terminal.rs", "scenario_id": "UI-005" },
     { "pattern": "src/stores/updater.ts", "scenario_id": "UI-005" },
     { "pattern": "src/components/UpdaterBanner.tsx", "scenario_id": "UI-005" },
@@ -213,6 +215,17 @@
     { "pattern": "src-tauri/crates/device-cache/Cargo.toml", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/update_recovery.rs", "scenario_id": "UI-005" },
     { "pattern": "src/components/UpdatePanel.css", "scenario_id": "UI-005" },
-    { "pattern": "src/lib/updateWorkspace.ts", "scenario_id": "UI-005" }
+    { "pattern": "src/lib/updateWorkspace.ts", "scenario_id": "UI-005" },
+    { "pattern": "src/components/DraftScopeBar.tsx", "scenario_id": "UI-001" },
+    { "pattern": "src/components/ReasoningEffortPicker.tsx", "scenario_id": "UI-001" },
+    { "pattern": "src/components/ReasoningEffortPicker.tsx", "scenario_id": "UI-015" },
+    { "pattern": "src/components/OnboardingWizard.tsx", "scenario_id": "UI-005" },
+    { "pattern": "src/pages/ExtensionPage.tsx", "scenario_id": "UI-010" },
+    { "pattern": "src/pages/ExtensionPage.tsx", "scenario_id": "UI-013" },
+    { "pattern": "src/pages/ExtensionPage.tsx", "scenario_id": "HLT-001" },
+    { "pattern": "src/pages/ExtensionPage.css", "scenario_id": "UI-010" },
+    { "pattern": "src/pages/ExtensionPage.css", "scenario_id": "UI-013" },
+    { "pattern": "src/pages/ExtensionPage.css", "scenario_id": "HLT-001" },
+    { "pattern": "src/pages/Profile/ProfilePage.tsx", "scenario_id": "UI-010" }
   ]
 }

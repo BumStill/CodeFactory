@@ -306,24 +306,32 @@ impl DeliveryOutcome {
     }
 }
 
+fn has_http_status(lower: &str, code: &str) -> bool {
+    ["http ", "http/1.1 ", "http/2 ", "http/2.0 ", "returned error: "]
+        .iter()
+        .any(|prefix| lower.match_indices(*prefix).any(|(i, _)| {
+            lower[i + prefix.len()..].strip_prefix(code).is_some_and(|tail| {
+                !tail.starts_with(|c: char| c.is_ascii_alphanumeric())
+            })
+        }))
+}
+
 fn remote_error_is_retryable(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
+    if ["429", "500", "502", "503", "504"].iter().any(|code| has_http_status(&lower, code)) {
+        return true;
+    }
     [
         "rate limit",
         "secondary rate",
-        "429",
         "timed out",
         "timeout",
         "temporarily unavailable",
         "ssl_error_syscall",
-        "http 500",
         "ssl connection",
         "connection reset",
         "connection refused",
         "dns",
-        "502",
-        "503",
-        "504",
         "upgrade to github pro or make this repository public",
     ]
     .iter()
@@ -1830,6 +1838,10 @@ fn retry_delivery_network<T>(step: &str, mut operation: impl FnMut() -> Result<T
     for attempt in 1..=3 {
         match operation() {
             Ok(value) => return Ok(value),
+            // Local hooks can quote arbitrary diagnostics. An inner observation
+            // (e.g. pr list inside pr create) also owns its entire retry budget.
+            Err(error) if step == "local candidate" || error.starts_with("交付卡在 ")
+                || error.contains("要推送的内容过大") => return Err(error),
             // M114/R6: a rate-limited answer must never be retried immediately.
             // Retrying three times in two seconds (and then re-polling on the
             // next 60s tick) is what turned one exhausted hour into a deeper
@@ -1839,11 +1851,8 @@ fn retry_delivery_network<T>(step: &str, mut operation: impl FnMut() -> Result<T
                     "交付卡在 {step}：GitHub API 额度受限，本次不立即重试（后台观测按额度退避）；已有提交、分支和 PR 未删除；额度恢复后由系统续接。原因：{error}"
                 ));
             }
-            // M258/R4: a reachable remote whose push hit the bound because the
-            // payload is huge is NOT a network condition. Retrying it just burns
-            // the same bound three times and reads as a network wait.
-            Err(error) if error.contains("要推送的内容过大") => return Err(error),
-            Err(error) if remote_error_is_retryable(&error) && attempt < 3 => {
+            Err(error) if !remote_error_is_retryable(&error) => return Err(error),
+            Err(_) if attempt < 3 => {
                 tracing::warn!(step, attempt, "delivery network retry scheduled");
                 sleep(1 << (attempt - 1));
             }
@@ -1858,7 +1867,7 @@ fn retry_delivery_network<T>(step: &str, mut operation: impl FnMut() -> Result<T
 /// classifies it as retryable) because the retry must be delayed, not immediate.
 pub(crate) fn remote_error_is_rate_limited(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    lower.contains("rate limit") || lower.contains("429")
+    lower.contains("rate limit") || has_http_status(&lower, "429")
 }
 
 /// M258: stable marker for "the command hit the bound", so a caller can tell a
@@ -1884,6 +1893,13 @@ pub(crate) fn bounded_delivery_output_with_timeout(
     command: &mut Command,
     timeout: std::time::Duration,
 ) -> Result<String, String> {
+    bounded_delivery_bytes(command, timeout).map(|bytes| String::from_utf8_lossy(&bytes).trim().into())
+}
+
+fn bounded_delivery_bytes(
+    command: &mut Command,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
     command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     let mut child = command.spawn().map_err(|error| format!("failed to spawn delivery command: {error}"))?;
@@ -1908,7 +1924,7 @@ pub(crate) fn bounded_delivery_output_with_timeout(
     };
     let stdout = out.join().map_err(|_| "delivery stdout reader failed")?.map_err(|e| e.to_string())?;
     let stderr = err.join().map_err(|_| "delivery stderr reader failed")?.map_err(|e| e.to_string())?;
-    if status.success() { Ok(String::from_utf8_lossy(&stdout).trim().into()) }
+    if status.success() { Ok(stdout) }
     else { Err(String::from_utf8_lossy(&stderr).trim().into()) }
 }
 
@@ -3629,16 +3645,57 @@ fn is_excluded(path: &str, extra: &[String]) -> bool {
 /// The untracked source files delivery WOULD add (for tests + previews):
 /// `??` porcelain entries minus the noise denylist.
 pub fn untracked_source_paths(root: &Path, extra: &[String]) -> Result<Vec<String>, String> {
-    let porcelain = git(root, &["--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=all"])?;
+    let records = git_records(root, None, &["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
+    parse_untracked(records, extra)
+}
+
+fn git_records(root: &Path, index: Option<&Path>, args: &[&str]) -> Result<Vec<String>, String> {
+    let mut cmd = dev_command("git");
+    cmd.arg("-C").arg(root).arg("--no-optional-locks").args(args);
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
+    nul_records(&bounded_delivery_bytes(&mut cmd, DELIVERY_COMMAND_TIMEOUT)?)
+}
+
+fn nul_records(bytes: &[u8]) -> Result<Vec<String>, String> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| "non-UTF8 Git path")?;
+    text.strip_suffix('\0').ok_or("truncated Git output")?.split('\0').map(|s| {
+        if s.is_empty() { Err("empty Git record".into()) } else { Ok(s.to_owned()) }
+    }).collect()
+}
+
+fn check_git_path(path: &str) -> Result<(), String> {
+    if path.split('/').any(|part| matches!(part, "" | "." | "..") || part.eq_ignore_ascii_case(".git"))
+        || (cfg!(windows) && (path.contains('\\') || path.contains(':')))
+    {
+        return Err(format!("ambiguous Git path: {path:?}"));
+    }
+    Ok(())
+}
+
+fn parse_untracked(records: Vec<String>, extra: &[String]) -> Result<Vec<String>, String> {
+    let mut records = records.into_iter();
     let mut out = Vec::new();
-    for line in porcelain.lines() {
-        if line.len() < 4 {
-            continue;
-        }
-        let (code, rest) = line.split_at(2);
-        let path = rest.trim();
-        if code == "??" && !is_excluded(path, extra) {
-            out.push(path.to_string());
+    let mut seen = BTreeSet::new();
+    while let Some(record) = records.next() {
+        let code = record.get(..2).ok_or("invalid porcelain status")?;
+        let path = record.get(2..).and_then(|s| s.strip_prefix(' '))
+            .ok_or("invalid porcelain record")?;
+        check_git_path(path)?;
+        if code == "??" {
+            if !seen.insert(path.to_owned()) { return Err("duplicate untracked path".into()); }
+            if !is_excluded(path, extra) { out.push(path.to_owned()); }
+        } else {
+            if code == "  " || !code.bytes().all(|b| b" MTADRCU".contains(&b)) {
+                return Err("invalid porcelain status".into());
+            }
+            if code.bytes().any(|b| matches!(b, b'R' | b'C')) {
+                check_git_path(&records.next().ok_or("missing rename/copy source")?)?;
+            }
         }
     }
     Ok(out)
@@ -3700,8 +3757,9 @@ fn worktree_source_manifest_digest(root: &Path) -> Result<String, String> {
         ["ls-files", "-z"].as_slice(),
         ["ls-files", "--others", "--exclude-standard", "-z"].as_slice(),
     ] {
-        for path in git(root, args)?.split('\0').filter(|path| !path.is_empty()) {
-            paths.insert(path.to_string());
+        for path in git_records(root, None, args)? {
+            check_git_path(&path)?;
+            paths.insert(path);
         }
     }
     let mut hasher = Sha256::new();
@@ -3717,7 +3775,7 @@ fn worktree_source_manifest_digest(root: &Path) -> Result<String, String> {
                     hasher.update(b"symlink\0");
                     let target = std::fs::read_link(&absolute)
                         .map_err(|error| format!("cannot read source symlink {path}: {error}"))?;
-                    hasher.update(target.to_string_lossy().as_bytes());
+                    hasher.update(target.to_str().ok_or("non-UTF8 source symlink target")?.as_bytes());
                 } else if file_type.is_file() {
                     hasher.update(b"file\0");
                     hasher.update(
@@ -3910,10 +3968,78 @@ fn delivery_size_block_message(report: &DeliverySizeReport) -> String {
     )
 }
 
+// Compare every stage-zero entry, including existing object IDs and modes.
+fn stage_entries(root: &Path, index: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut entries = std::collections::BTreeMap::new();
+    for entry in git_records(root, Some(index), &["ls-files", "--stage", "-z"])? {
+        let (header, path) = entry.split_once('\t').ok_or("invalid index entry")?;
+        check_git_path(path)?;
+        if !header.ends_with(" 0") || entries.insert(path.to_owned(), header.to_owned()).is_some() {
+            return Err("ambiguous or unmerged index entry".into());
+        }
+    }
+    Ok(entries)
+}
+
+fn source_mode(root: &Path, path: &str) -> Result<&'static str, String> {
+    check_git_path(path)?;
+    let ty = std::fs::symlink_metadata(root.join(path))
+        .map_err(|e| format!("cannot inspect {path:?}: {e}"))?.file_type();
+    if ty.is_file() { Ok("file") } else if ty.is_symlink() { Ok("link") }
+    else { Err(format!("not an individual file: {path:?}")) }
+}
+
+fn add_exact_files(root: &Path, index: &Path, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() { return Ok(()); }
+    let before = stage_entries(root, index)?;
+    let mut approved = std::collections::BTreeMap::new();
+    for path in paths {
+        if before.contains_key(path) || approved.insert(path, source_mode(root, path)?).is_some() {
+            return Err("ambiguous approved file".into());
+        }
+    }
+    // Leave ample room below CreateProcessW's 32767 UTF-16 units, including
+    // the executable, fixed arguments, quotes and worst-case escaping.
+    let cost = |s: &str| 3 + 2 * s.encode_utf16().count();
+    let base = 1024 + cost(root.to_str().ok_or("non-UTF8 repository path")?);
+    let mut remaining = paths;
+    while !remaining.is_empty() {
+        let mut used = base;
+        let mut count = 0;
+        for path in remaining {
+            if used + cost(path) > 24000 { break; }
+            used += cost(path);
+            count += 1;
+        }
+        if count == 0 { return Err("Git file exceeds argument budget".into()); }
+        let (batch, rest) = remaining.split_at(count);
+        let mut args = vec!["--literal-pathspecs", "add", "--"];
+        args.extend(batch.iter().map(String::as_str));
+        git_with_index(root, index, &args)?;
+        remaining = rest;
+    }
+    let mut after = stage_entries(root, index)?;
+    for (path, kind) in approved {
+        let entry = after.remove(path).ok_or("approved file missing from index")?;
+        let mode = entry.split_once(' ').ok_or("invalid index mode")?.0;
+        if !matches!((kind, mode), ("file", "100644" | "100755") | ("link", "120000"))
+            || source_mode(root, path)? != kind
+        {
+            return Err(format!("unexpected mode for {path:?}"));
+        }
+    }
+    if before != after { return Err("unexpected index expansion or modification".into()); }
+    Ok(())
+}
+
 /// Compute the exact scoped commit tree in an isolated copy of the current
 /// index. No real index, ref, worktree path, or remote is mutated here. This
 /// closes every `git add` crash window with one pre-stage write-ahead receipt.
 fn prepare_scoped_commit(root: &Path, extra: &[String]) -> Result<ScopedCommitPlan, String> {
+    prepare_stage(root, extra).map(|(plan, _, _)| plan)
+}
+
+fn prepare_stage(root: &Path, extra: &[String]) -> Result<(ScopedCommitPlan, PathBuf, Vec<u8>), String> {
     let repository = git2::Repository::open(root)
         .map_err(|error| format!("cannot prepare isolated delivery index: {error}"))?;
     let real_index = repository
@@ -3934,20 +4060,22 @@ fn prepare_scoped_commit(root: &Path, extra: &[String]) -> Result<ScopedCommitPl
     let source_manifest_digest = worktree_source_manifest_digest(root)?;
     git_with_index(root, isolated.path(), &["add", "-u"])?;
     let untracked = untracked_source_paths(root, extra)?;
-    for path in &untracked {
-        git_with_index(root, isolated.path(), &["add", "--", path])?;
-    }
+    add_exact_files(root, isolated.path(), &untracked)?;
     let target_tree_sha = git_with_index(root, isolated.path(), &["write-tree"])?;
     let target_index_bytes = canonical_index_bytes_for_tree(root, &target_tree_sha)?;
-    let staged = git_with_index(root, isolated.path(), &["diff", "--cached", "--name-only"])?;
-    Ok(ScopedCommitPlan {
-        staged_paths: staged.lines().map(str::to_string).collect(),
+    let staged_paths = git_records(root, Some(isolated.path()), &["diff", "--cached", "--name-only", "-z"])?;
+    let staged_bytes = std::fs::read(isolated.path()).map_err(|e| e.to_string())?;
+    if untracked_source_paths(root, extra)? != untracked {
+        return Err("source selection changed while staging".into());
+    }
+    Ok((ScopedCommitPlan {
+        staged_paths,
         original_index_tree_sha,
         original_index_digest: bytes_digest(&original_index_bytes),
         target_index_digest: bytes_digest(&target_index_bytes),
         target_tree_sha,
         source_manifest_digest,
-    })
+    }, real_index_path, staged_bytes))
 }
 
 fn apply_scoped_commit_plan(root: &Path, plan: &ScopedCommitPlan) -> Result<(), String> {
@@ -3972,16 +4100,84 @@ fn apply_scoped_commit_plan(root: &Path, plan: &ScopedCommitPlan) -> Result<(), 
 /// Stage tracked modifications (`git add -u`) plus untracked source files that
 /// pass the noise denylist. Returns the staged paths. Never a blanket add.
 pub fn stage_scoped(root: &Path, extra: &[String]) -> Result<Vec<String>, String> {
-    // `-u` stages modifications + deletions to tracked files, and adds NO
-    // untracked file — the structural guarantee against sweeping in noise.
-    git(root, &["add", "-u"])?;
-    let untracked = untracked_source_paths(root, extra)?;
-    for p in &untracked {
-        git(root, &["add", "--", p])?;
+    let repo = git2::Repository::open(root).map_err(|e| e.to_string())?;
+    let path = repo.path().join("index");
+    let original = ordinary_index_snapshot(&path)?;
+    let scratch = tempfile::tempdir_in(repo.path()).map_err(|e| e.to_string())?;
+    let index = scratch.path().join("index");
+    if let Some(bytes) = &original {
+        std::fs::write(&index, bytes).map_err(|e| e.to_string())?;
+    } else {
+        require_initial_head(&repo)?;
+        git_with_index(root, &index, &["read-tree", "--empty"])?;
     }
-    // Report everything now staged (tracked mods + kept untracked).
-    let staged = git(root, &["diff", "--cached", "--name-only"])?;
-    Ok(staged.lines().map(|s| s.to_string()).collect())
+    // Resolve tracked conflicts before reading stage-zero entries. No tree or
+    // durable receipt is needed for this index-only operation.
+    git_with_index(root, &index, &["add", "-u"])?;
+    let paths = untracked_source_paths(root, extra)?;
+    add_exact_files(root, &index, &paths)?;
+    let staged = git_records(root, Some(&index), &["diff", "--cached", "--name-only", "-z"])?;
+    let bytes = std::fs::read(&index).map_err(|e| e.to_string())?;
+    publish_stage(&path, original.as_deref(), &bytes, || {
+        if untracked_source_paths(root, extra)? != paths {
+            return Err("source selection changed while staging".into());
+        }
+        if original.is_none() {
+            require_initial_head(&repo)?;
+        }
+        Ok(())
+    })?;
+    Ok(staged)
+}
+
+// A missing index is not evidence of a new repository. In particular an
+// orphan checkout in an existing repository can also have an unborn HEAD.
+fn require_initial_head(repo: &git2::Repository) -> Result<(), String> {
+    let head = repo.find_reference("HEAD").map_err(|e| e.to_string())?;
+    let branch = head.symbolic_target().ok_or("missing index without symbolic HEAD")?;
+    if !branch.starts_with("refs/heads/") || !git2::Reference::is_valid_name(branch)
+        || !matches!(repo.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch)
+        || repo.references().map_err(|e| e.to_string())?.next().is_some()
+        || repo.find_reference(branch).err().map(|e| e.code()) != Some(git2::ErrorCode::NotFound)
+    {
+        return Err("missing index outside a new unborn repository".into());
+    }
+    Ok(())
+}
+
+fn ordinary_index_snapshot(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(m) if !m.is_file() || m.len() == 0 => Err("invalid Git index".into()),
+        Ok(_) => {
+            git2::Index::open(path).map_err(|e| format!("invalid Git index: {e}"))?;
+            std::fs::read(path).map(Some).map_err(|e| e.to_string())
+        }
+    }
+}
+
+// Only stage_scoped publishes here. The durable delivery receipt/CAS stays separate.
+fn publish_stage(path: &Path, original: Option<&[u8]>, bytes: &[u8], validate: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let lock = path.with_extension("lock");
+    let owned = tempfile::NamedTempFile::new_in(path.parent().ok_or("missing index parent")?)
+        .map_err(|e| e.to_string())?;
+    std::fs::write(owned.path(), bytes).map_err(|e| e.to_string())?;
+    owned.as_file().sync_all().map_err(|e| e.to_string())?;
+    std::fs::hard_link(owned.path(), &lock).map_err(|e| format!("cannot lock index: {e}"))?;
+    let result = (|| {
+        validate()?;
+        if ordinary_index_snapshot(path)?.as_deref() != original
+            || !same_file::is_same_file(owned.path(), &lock).unwrap_or(false)
+        {
+            return Err("source, index or lock changed before staging".into());
+        }
+        std::fs::rename(&lock, path).map_err(|e| format!("cannot publish index: {e}"))
+    })();
+    if result.is_err() && same_file::is_same_file(owned.path(), &lock).unwrap_or(false) {
+        std::fs::remove_file(lock).map_err(|e| format!("cannot release owned index lock: {e}"))?;
+    }
+    result
 }
 
 fn has_staged_changes(root: &Path) -> bool {
@@ -5837,7 +6033,9 @@ where
     for attempt in 1..=3 {
         match operation().await {
             Ok(value) => return Ok(value),
-            Err(error) if remote_error_is_retryable(&error) && attempt < 3 => {
+            Err(error) if error.starts_with("交付卡在 ") || remote_error_is_rate_limited(&error)
+                || !remote_error_is_retryable(&error) => return Err(error),
+            Err(_) if attempt < 3 => {
                 tracing::warn!(step, attempt, "release observation retry scheduled");
                 tokio::time::sleep(std::time::Duration::from_secs(1 << (attempt - 1))).await;
             }
@@ -13215,6 +13413,48 @@ mod tests {
     }
 
     #[test]
+    fn local_candidate_rejection_is_not_network() {
+        for sha in ["abcdef1", "abc503d", "abc429d", "abc502d", "abc504d"] {
+            let diagnostic = format!("local candidate {sha}: scenario-harness-gate: scenario mappings are append-only; existing entries cannot be removed or retargeted");
+            let mut calls = 0;
+            let mut sleeps = 0;
+            let result = retry_delivery_network("local candidate", || {
+                calls += 1;
+                Err::<(), _>(diagnostic.clone())
+            }, |_| sleeps += 1);
+            assert_eq!((calls, sleeps), (1, 0));
+            assert_eq!(result, Err(diagnostic.clone()));
+            assert!(!remote_error_is_retryable(&diagnostic));
+            assert!(!remote_error_is_rate_limited(&diagnostic));
+        }
+    }
+
+    #[test]
+    fn delivery_retry_boundaries() {
+        for (step, reason) in [
+            ("push", "scenario-harness-gate: rejected abc503d429"),
+            ("local candidate", "hook: timeout HTTP 503"),
+            ("push", "要推送的内容过大 HTTP 429"),
+            ("pr view", "HTTP 401: bad credentials abc503d"),
+            ("fetch", "unknown error"),
+        ] {
+            let result = retry_delivery_network(step, || Err::<(), _>(reason.to_owned()), |_| panic!("unexpected retry"));
+            assert_eq!(result.unwrap_err(), reason);
+        }
+        let quota = retry_delivery_network("pr view", || Err::<(), _>("HTTP 429".into()), |_| panic!("quota retry"));
+        assert!(quota.unwrap_err().contains("额度受限"));
+        let mut calls = 0;
+        let error = retry_delivery_network("pr create", || {
+            retry_delivery_network("pr list", || {
+                calls += 1;
+                Err::<(), _>("The requested URL returned error: 503".into())
+            }, |_| {})
+        }, |_| panic!("nested retry")).unwrap_err();
+        assert_eq!(calls, 3);
+        assert!(error.contains("pr list"));
+    }
+
+    #[test]
     fn remote_observation_errors_separate_wait_from_core_input() {
         assert!(remote_error_is_retryable(
             "HTTP 429: API rate limit exceeded"
@@ -13287,6 +13527,233 @@ mod tests {
         g(&["add", "-A"]);
         g(&["commit", "-q", "-m", "init"]);
         base
+    }
+
+    #[test]
+    fn r3_index_creation_race_and_corruption() {
+        let root = make_repo("index-race");
+        let path = root.join(".git/index");
+        let original = std::fs::read(&path).unwrap();
+        assert!(publish_stage(&path, None, &original, || Ok(())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        std::fs::write(root.join("new.rs"), "new").unwrap();
+        let start = std::time::Instant::now();
+        assert_eq!(stage_scoped(&root, &[]).unwrap(), ["new.rs"]);
+        eprintln!("ordinary one-file stage: {:?}", start.elapsed());
+        for bad in [b"".as_slice(), b"broken"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(stage_scoped(&root, &[]).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+            assert!(!path.with_extension("lock").try_exists().unwrap());
+        }
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn r3_missing_committed_index_is_not_empty() {
+        let root = make_repo("missing-index");
+        let head = git(&root, &["rev-parse", "HEAD"]).unwrap();
+        let index = root.join(".git/index");
+        std::fs::write(root.join("app.rs"), "tracked edit").unwrap();
+        std::fs::write(root.join("new.rs"), "new").unwrap();
+        std::fs::remove_file(&index).unwrap();
+        let result = stage_scoped(&root, &["app.rs".into()]);
+        assert_eq!(git(&root, &["rev-parse", "HEAD"]).unwrap(), head);
+        assert_eq!(std::fs::read(root.join("app.rs")).unwrap(), b"tracked edit");
+        assert_eq!(std::fs::read(root.join("new.rs")).unwrap(), b"new");
+        assert!(result.is_err(), "missing committed index accepted: {result:?}");
+        assert!(!index.try_exists().unwrap());
+        assert!(!index.with_extension("lock").try_exists().unwrap());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn r3_stage_cost() {
+        let root = make_repo("stage-cost");
+        for n in 0..=1 {
+            if n == 1 { std::fs::write(root.join("one.rs"), "one").unwrap(); }
+            let start = std::time::Instant::now();
+            let paths = stage_scoped(&root, &[]).unwrap();
+            eprintln!("ordinary {n}: {:?}", start.elapsed());
+            assert_eq!(paths.len(), n);
+        }
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn r3_compat_explicit_initial_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "r3-independent-initial"]).unwrap();
+        let repo = git2::Repository::open(root).unwrap();
+        assert_eq!(repo.find_reference("HEAD").unwrap().symbolic_target(), Some("refs/heads/r3-independent-initial"));
+        assert!(matches!(repo.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch));
+        assert!(repo.references().unwrap().next().is_none());
+        eprintln!("explicit initial: libgit2 is_empty={} (unborn, no refs)", repo.is_empty().unwrap());
+        std::fs::write(root.join("first.rs"), "content").unwrap();
+        assert_eq!(stage_scoped(root, &[]).unwrap(), ["first.rs"]);
+        assert_eq!(git(root, &["show", ":first.rs"]).unwrap(), "content");
+        assert_eq!(git(root, &["symbolic-ref", "HEAD"]).unwrap(), "refs/heads/r3-independent-initial");
+    }
+
+    #[test]
+    fn r3_compat_first_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q"]).unwrap();
+        std::fs::write(root.join("first file.rs"), "first").unwrap();
+        assert!(!root.join(".git/index").try_exists().unwrap());
+        assert!(prepare_scoped_commit(root, &[]).is_err());
+        let start = std::time::Instant::now();
+        assert_eq!(stage_scoped(root, &[]).unwrap(), ["first file.rs"]);
+        eprintln!("first file stage: {:?}", start.elapsed());
+        assert_eq!(git(root, &["show", ":first file.rs"]).unwrap(), "first");
+    }
+
+    #[test]
+    fn r3_compat_resolved_conflict() {
+        let root = make_repo("resolved");
+        git(&root, &["checkout", "-qb", "other"]).unwrap();
+        for branch in ["other", "main"] {
+            git(&root, &["checkout", "-q", branch]).unwrap();
+            std::fs::write(root.join("app.rs"), branch).unwrap();
+            git(&root, &["commit", "-qam", branch]).unwrap();
+        }
+        assert!(git(&root, &["merge", "other"]).is_err());
+        assert_eq!(git_records(&root, None, &["ls-files", "-u", "-z"]).unwrap().len(), 3);
+        std::fs::write(root.join("app.rs"), "resolved").unwrap();
+        assert!(prepare_scoped_commit(&root, &[]).is_err());
+        assert_eq!(stage_scoped(&root, &[]).unwrap(), ["app.rs"]);
+        assert!(git(&root, &["ls-files", "-u"]).unwrap().is_empty());
+        assert_eq!(git(&root, &["show", ":app.rs"]).unwrap(), "resolved");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn r3_ordinary_lock_and_concurrent_index() {
+        let root = make_repo("stage-lock");
+        std::fs::write(root.join("a.rs"), "a").unwrap();
+        let (plan, path, bytes) = prepare_stage(&root, &[]).unwrap();
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(bytes_digest(&original), plan.original_index_digest);
+        let lock = path.with_extension("lock");
+        std::fs::write(&lock, "other").unwrap();
+        assert!(stage_scoped(&root, &[]).is_err());
+        assert_eq!(std::fs::read(&lock).unwrap(), b"other");
+        assert_eq!(current_index_digest(&root).unwrap(), plan.original_index_digest);
+        std::fs::remove_file(&lock).unwrap();
+        git(&root, &["update-index", "--assume-unchanged", "app.rs"]).unwrap();
+        let concurrent = current_index_digest(&root).unwrap();
+        assert_ne!(concurrent, plan.original_index_digest);
+        assert!(publish_stage(&path, Some(&original), &bytes, || Ok(())).is_err());
+        assert_eq!(current_index_digest(&root).unwrap(), concurrent);
+        assert!(!lock.exists());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn r3_multibatch_ignore_change() {
+        let root = make_repo("ignore-drift");
+        let before = current_index_digest(&root).unwrap();
+        let scratch = tempfile::NamedTempFile::new_in(root.join(".git")).unwrap();
+        std::fs::copy(root.join(".git/index"), scratch.path()).unwrap();
+        for i in 0..160 {
+            std::fs::write(root.join(format!("a{i:03}{}.rs", "x".repeat(80))), "a").unwrap();
+        }
+        std::fs::write(root.join("z.rs"), "ignored later").unwrap();
+        let paths = untracked_source_paths(&root, &[]).unwrap();
+        assert_eq!(paths.len(), 161);
+        std::fs::write(root.join(".git/info/exclude"), "z.rs\n").unwrap();
+        assert!(add_exact_files(&root, scratch.path(), &paths).is_err());
+        let staged = stage_entries(&root, scratch.path()).unwrap();
+        assert!(staged.contains_key(&paths[0]) && !staged.contains_key("z.rs"));
+        assert_eq!(before, current_index_digest(&root).unwrap());
+        drop(scratch);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn r3_late_clean_failure_preserves_index() {
+        let root = make_repo("late-clean");
+        std::fs::write(root.join(".git/info/attributes"), "z.rs filter=reject\n").unwrap();
+        git(&root, &["config", "filter.reject.required", "true"]).unwrap();
+        git(&root, &["config", "filter.reject.clean", "exit 1"]).unwrap();
+        for name in ["a.rs", "z.rs"] {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let before = current_index_digest(&root).unwrap();
+        let error = stage_scoped(&root, &[]).unwrap_err();
+        assert!(error.contains("filter"), "{error}");
+        assert_eq!(before, current_index_digest(&root).unwrap(), "partial stage");
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn r3_porcelain_boundaries() {
+        let parse = |b: &[u8]| parse_untracked(nul_records(b)?, &[]);
+        assert!(parse(b"").unwrap().is_empty());
+        assert_eq!(parse(b"R  new\0old\0C  copy\0source\0??  a b\0").unwrap(), [" a b"]);
+        for bad in [b"?? \xff\0".as_slice(), b"?? x", b"R  dest\0", b"?? ../x\0", b"?? x\0?? x\0"] {
+            assert!(parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn r3_exact_stage_and_manifest() {
+        let root = make_repo("exact");
+        let before = current_index_digest(&root).unwrap();
+        let extra = ["private.rs".to_string()];
+        std::fs::write(root.join(".git/info/exclude"), "ignored.rs\n").unwrap();
+        let mut names = vec!["-dash.rs", "中文 file.rs", "[ab].rs", " a.rs"];
+        #[cfg(unix)]
+        names.extend(["line\nbreak", "tail ", ":!a.rs", "*.rs"]);
+        for name in names.iter().copied().chain(["private.rs", "ignored.rs"]) {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        names.sort();
+        let plan = prepare_scoped_commit(&root, &extra).unwrap();
+        assert_eq!(plan.staged_paths, names);
+        assert_eq!(before, current_index_digest(&root).unwrap());
+        std::fs::write(root.join("private.rs"), "changed").unwrap();
+        assert!(apply_scoped_commit_plan(&root, &plan).is_err());
+        assert_eq!(before, current_index_digest(&root).unwrap());
+        assert_eq!(stage_scoped(&root, &extra).unwrap(), names);
+        assert_eq!(git(&root, &["write-tree"]).unwrap(), plan.target_tree_sha);
+        assert!(untracked_source_paths(&root, &extra).unwrap().is_empty());
+        std::fs::create_dir(root.join("swap")).unwrap();
+        std::fs::write(root.join("swap/private"), "never").unwrap();
+        let digest = current_index_digest(&root).unwrap();
+        let scratch = tempfile::NamedTempFile::new_in(root.join(".git")).unwrap();
+        std::fs::copy(root.join(".git/index"), scratch.path()).unwrap();
+        assert!(add_exact_files(&root, scratch.path(), &["swap".into()]).is_err());
+        assert!(add_exact_files(&root, scratch.path(), &["ignored.rs".into()]).is_err());
+        assert!(add_exact_files(&root, scratch.path(), &["😀".repeat(7000)]).is_err());
+        drop(scratch);
+        assert_eq!(digest, current_index_digest(&root).unwrap());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r3_literal_target_tree() {
+        let root = make_repo("literal");
+        let names = [":!a.rs", "a.rs", "z.rs", "x*.rs"];
+        for name in names.into_iter().chain(["private.rs", "x_secret.rs"]) {
+            std::fs::write(root.join(name), name).unwrap();
+        }
+        let extra = ["private.rs".into(), "x_secret.rs".into()];
+        let plan = prepare_scoped_commit(&root, &extra).unwrap();
+        let repo = git2::Repository::open(&root).unwrap();
+        let tree = repo.find_tree(plan.target_tree_sha.parse().unwrap()).unwrap();
+        for path in &extra {
+            assert!(tree.get_name(path).is_none(), "excluded {path} entered target");
+        }
+        for name in names {
+            assert!(tree.get_name(name).is_some(), "missing {name}");
+        }
+        drop(tree);
+        drop(repo);
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 
     #[test]

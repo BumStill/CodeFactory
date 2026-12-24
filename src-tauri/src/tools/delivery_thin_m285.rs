@@ -78,8 +78,19 @@ async fn classify_arm_removal(
     Ok(Some((event_id, actor.to_owned())))
 }
 
-async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> crate::errors::Result<(Value, bool)> {
+fn sanitize_args(args: &Value) -> Value {
     let mut guarded = args.clone();
+    if let Some(obj) = guarded.as_object_mut() {
+        // Only the observed PR state can authorize clearing a stale block.
+        obj.remove("clear_stale_blocked");
+        obj.remove("preserve_remote_title");
+        obj.remove("commit_title");
+    }
+    guarded
+}
+
+async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> crate::errors::Result<(Value, bool)> {
+    let mut guarded = sanitize_args(args);
     let branch = match crate::agent::delivery::git(&ctx.cwd, &["branch", "--show-current"]) {
         Ok(branch) if !branch.trim().is_empty() => branch,
         _ => return Ok((guarded, false)),
@@ -200,12 +211,20 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
         }
         return Err(crate::errors::AppError::ToolArgument(reason));
     }
+    preserve_remote_fields(args, &mut guarded, &pr);
+    Ok((guarded, true))
+}
+
+fn preserve_remote_fields(args: &Value, guarded: &mut Value, pr: &Value) {
     if pr["title"].as_str().is_some() || pr["body"].as_str().is_some() {
         // F6/F7: default to preserving remote title/body on PR reuse.
         let explicit_update = args
             .get("update_pr_body")
             .and_then(Value::as_str)
             .is_some_and(|mode| matches!(mode, "append" | "replace"));
+        if let Some(obj) = guarded.as_object_mut() {
+            obj.remove("title");
+        }
         if explicit_update {
             // Allow an explicit evidence update: append or replace the body while keeping the title.
             if let Some(obj) = guarded.as_object_mut() {
@@ -219,16 +238,13 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
                     };
                     obj.insert("body".into(), Value::String(merged));
                 }
-                // Never change an existing title here; let legacy path improve only unusable titles.
-                obj.remove("title");
+
             }
         } else if let Some(obj) = guarded.as_object_mut() {
-            // No explicit update requested: strip both fields so the legacy path does not overwrite maintainer edits.
-            obj.remove("title");
+            // Preserve the maintainer's body unless explicitly updating it.
             obj.remove("body");
         }
     }
-    Ok((guarded, true))
 }
 
 #[cfg(test)]
@@ -247,7 +263,7 @@ pub(super) async fn execute(
     if !pr_checked && ceiling.rank() >= DeliveryCeiling::ThroughMerge.rank() {
         ceiling = DeliveryCeiling::PrOnly;
     }
-    legacy::execute(&guarded, ctx, ceiling, excludes).await
+    legacy::execute(&guarded, args.get("title").and_then(Value::as_str), ctx, ceiling, excludes).await
 }
 
 #[cfg(test)]

@@ -23,6 +23,12 @@ Scenario-Test: CXD-002
 - Unix 与 Windows 的模拟 `gh pr view` 成功响应在查询时通过 `git rev-parse --verify HEAD` 读取临时仓库实际提交，不引用初始化 SHA。保留 Done 和加标签断言，并核对 commit_sha、ci.headRefOid 均等于临时 HEAD。未修改产品实现或授权保护。
 - 本机离线 `--lib delivery_m285_tests::` 11/11 通过，`--lib delivery_thin::` 34/34 通过，含草稿、撤权、标签、换头和不完整证据回归。Windows 夹具仅本机静态覆盖，未在 Windows 执行，远端 CI 待证。
 
+## #1316 主线交叉验收（19f3f015c）
+
+`tools::delivery_thin::legacy::tests::r2_eof_and_normal_creation_observe_same_head` 从真实创建函数接入观察器。沿用 042a-pair 的单侧损失反例：临时组合缺少恢复身份复核时，异仓库同号同头 MERGED + SUCCESS 错报 delivered，红测退出 101。修复后本地离线 `--lib delivery_thin::` 44/44、`--lib delivery_m285_tests::` 11/11 通过。
+
+普通创建及 EOF 恢复都只创建一次。前者按编号、后者按核实的完整 URL 观察；恢复后仓库、源和目标分支、编号、草稿、跨库或队列保护变化时不采信新结果。两路核对 headRefOid，缺头、换头、检查残缺保留最后同头证据；区分五次待定、明确失败与成功。仅本地合成测试，未执行 Windows CI、生产交付或发布。
+
 ## 证据范围
 
 程序候选 `96859aa93`：`node scripts/cargo-shared.mjs test --offline --manifest-path src-tauri/Cargo.toml --lib delivery_thin:: --quiet`，34 通过、0 失败。仅本地合成场景，非生产实测、远端 CI、合并或发布证明。此前本机全库 2604 通过、13 忽略、3 失败：电源断言、终端子进程、设备缓存；同环境主线归因待证。本次仅补账本，未重跑全库。

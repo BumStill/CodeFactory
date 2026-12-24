@@ -219,6 +219,10 @@ describe("EvolutionWorkbenchPage", () => {
     render(<EvolutionWorkbenchPage onBack={() => {}} initialCwd="/proj" />);
 
     expect(await screen.findByRole("heading", { name: "进化审查" })).toBeInTheDocument();
+    expect(screen.getByRole("heading", {name: "跨会话分析"})).toBeVisible();
+    const review = screen.getByRole("button", {name: /bash 在多个会话中反复失败/});
+    expect(review).toHaveTextContent("查看证据");
+    expect(review.querySelector(".lucide-chevron-right")).toBeNull();
     expect(screen.getAllByText("bash 在多个会话中反复失败")).toHaveLength(2);
     expect(screen.getAllByText("2 个 session · 8 次调用 · 2 次错误 · 25%")).toHaveLength(2);
     expect(screen.getByText(/人工批准会先冻结 revision/)).toBeInTheDocument();

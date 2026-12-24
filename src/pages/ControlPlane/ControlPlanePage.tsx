@@ -3,13 +3,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import {
   AlertTriangle,
-  ChevronLeft,
+  BookOpen, History, Layers, X,
   CircleCheck,
   CircleDashed,
   GitBranch,
   RefreshCcw,
   ShieldCheck,
 } from "lucide-react";
+import { ExtensionPage } from "../ExtensionPage";
 import { invoke } from "../../lib/tauri";
 import { useChatStore } from "../../stores/chat";
 
@@ -206,24 +207,56 @@ function StatusBadge({ status }: { status: Status }) {
   );
 }
 
-function Section({
-  title,
-  children,
-}: {
+function Inspection({ title, panelTitle, description, icon: Icon, children }: {
+  panelTitle: string;
   title: string;
+  description: string;
+  icon: typeof GitBranch;
   children: ReactNode;
 }) {
+  const details = useRef<HTMLDetailsElement>(null);
+  const panel = useRef<HTMLElement>(null);
+  const close = () => {
+    if (!details.current) return;
+    details.current.open = false;
+    details.current.querySelector("summary")?.focus();
+  };
+
   return (
-    <section className="border-t border-border py-4">
-      <h2 className="mb-3 text-label font-semibold uppercase tracking-wider text-gray-500">{title}</h2>
-      {children}
-    </section>
+    <details
+      {...{ name: "control-plane" }}
+      ref={details}
+      onToggle={(e) => {
+        if (e.currentTarget.open) panel.current?.focus();
+      }}
+    >
+      <summary className="ext-row">
+        <span className="ext-mark"><Icon size={16} /></span>
+        <span className="min-w-0 flex-1">
+          <b>{title}</b>
+          <small>{description}</small>
+        </span>
+      </summary>
+      <section
+        ref={panel}
+        tabIndex={-1}
+        className="ext-drawer"
+        aria-label={title}
+        onKeyDown={(e) => { if (e.key === "Escape") close(); }}
+      >
+        <div className="ext-bar justify-between">
+          <b>{panelTitle}</b>
+          <button className="ext-back" aria-label="关闭" onClick={close}><X size={16} /></button>
+        </div>
+        {children}
+      </section>
+    </details>
   );
 }
 
 function AuthorityGrid({ items }: { items: ControlPlaneItem[] }) {
   return (
-    <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+    <div className="grid grid-cols-1 gap-2">
       {items.map((item) => (
         <div key={item.id} className="rounded border border-border bg-surface-1 p-3">
           <div className="mb-1 flex items-center justify-between gap-2">
@@ -244,7 +277,7 @@ function AuthorityGrid({ items }: { items: ControlPlaneItem[] }) {
 
 function CapabilityGrid({ items }: { items: CapabilitySummary[] }) {
   return (
-    <div className="grid grid-cols-1 gap-2 md:grid-cols-5">
+    <div className="grid grid-cols-1 gap-2">
       {items.map((item) => (
         <div key={item.id} className="rounded border border-border bg-surface-1 p-3">
           <div className="mb-2 flex items-center justify-between gap-2">
@@ -342,7 +375,7 @@ function DeliveryPanel({ delivery }: { delivery: DeliverySummary }) {
     ["Latest tag", latestTag],
   ];
   return (
-    <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+    <div className="grid grid-cols-1 gap-2">
       {rows.map(([label, value]) => (
         <div key={label} className="rounded border border-border bg-surface-1 p-3">
           <div className="text-caption uppercase tracking-wider text-gray-600">{label}</div>
@@ -356,7 +389,7 @@ function DeliveryPanel({ delivery }: { delivery: DeliverySummary }) {
 function MemoryPanel({ memory }: { memory: MemoryProposalSummary }) {
   const total = memory.pending + memory.accepted + memory.rejected;
   return (
-    <div className="grid grid-cols-1 gap-3 md:grid-cols-[280px_1fr]">
+    <div className="grid grid-cols-1 gap-3">
       <div className="rounded border border-border bg-surface-1 p-3">
         <div className="grid grid-cols-2 gap-2">
           <Metric label="Pending" value={memory.pending} />
@@ -396,14 +429,19 @@ function Metric({ label, value }: { label: string; value: number }) {
 function RiskList({ risks }: { risks: ControlPlaneRisk[] }) {
   if (risks.length === 0) {
     return (
-      <div className="flex items-center gap-2 rounded border border-emerald-500/20 bg-emerald-500/5 px-3 py-2 text-label text-emerald-800 dark:text-emerald-300">
-        <CircleCheck size={14} />
-        No control-plane risks detected in this snapshot.
+      <div className="ext-row">
+        <span className="ext-mark"><ShieldCheck size={16} /></span>
+        <span className="min-w-0 flex-1">
+          <b>Risks</b>
+          <small>当前没有需要处理的风险。</small>
+        </span>
+        <span className="ext-pill ext-pill-ok">正常</span>
       </div>
     );
   }
   return (
     <div className="space-y-2">
+      <h2 className="py-2 text-body font-semibold">Risks</h2>
       {risks.map((risk) => (
         <div key={risk.id} className="flex items-start gap-2 rounded border border-amber-500/20 bg-amber-500/5 px-3 py-2">
           <AlertTriangle size={14} className="mt-0.5 flex-shrink-0 text-amber-700 dark:text-amber-300" />
@@ -575,39 +613,7 @@ function ObjectiveHealthPanel({ health }: { health: ObjectiveHealthSnapshot | nu
 
   return (
     <div className="space-y-3">
-      <div
-        data-testid="objective-release-gate"
-        data-status={releaseGatePassing ? "passing" : "blocked"}
-        className={`flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2 ${
-          releaseGatePassing
-            ? "border-emerald-500/20 bg-emerald-500/5"
-            : "border-red-500/40 bg-red-500/10"
-        }`}
-      >
-        <div
-          className={`inline-flex items-center gap-2 text-label font-medium ${
-            releaseGatePassing
-              ? "text-emerald-800 dark:text-emerald-300"
-              : "text-red-800 dark:text-red-200"
-          }`}
-        >
-          {releaseGatePassing ? <CircleCheck size={14} /> : <AlertTriangle size={14} />}
-          {releaseGatePassing ? "24h non-interruption gate passing" : "24h non-interruption gate blocked"}
-        </div>
-        <div className="text-caption text-gray-600">
-          {health.build_git_sha
-            ? `Build ${health.build_git_sha.slice(0, 12)}`
-            : "Development build · not production proof"}
-          {" · "}Observed {new Date(health.generated_at_ms).toLocaleString()}
-        </div>
-      </div>
-      {health.build_git_sha && health.production_window_covered !== true && (
-        <p className="text-caption text-amber-700 dark:text-amber-300">
-          Production observation window incomplete; zero counters are not yet 24h proof.
-        </p>
-      )}
-
-      <div className="grid grid-cols-1 gap-2 md:grid-cols-3">
+      <div className="ext-metrics">
         <ObjectiveHealthMetric testId="objective-open" label="Open Objectives" value={metrics.open} />
         <ObjectiveHealthMetric
           testId="objective-system-owned"
@@ -616,66 +622,101 @@ function ObjectiveHealthPanel({ health }: { health: ObjectiveHealthSnapshot | nu
         />
         <ObjectiveHealthMetric
           testId="objective-typed-attention"
-          label="Typed user attention"
+          label="User attention"
           value={metrics.typed_user_attention}
         />
-      </div>
-
-      <div className="grid grid-cols-1 gap-2 md:grid-cols-4">
-        {guardrails.map((metric) => (
-          <ObjectiveHealthMetric
-            key={metric.testId}
-            {...metric}
-            risk={metric.value > 0}
-          />
-        ))}
-      </div>
-
-      <div className="grid grid-cols-1 gap-2 md:grid-cols-4">
         <ObjectiveHealthMetric
           testId="objective-24h-technical-handoffs"
-          label="24h technical handoffs"
+          label="24h handoffs"
           value={metrics.technical_user_handoff_violations_24h}
           risk={metrics.technical_user_handoff_violations_24h > 0}
         />
         <ObjectiveHealthMetric
           testId="objective-24h-avoidable-reprompts"
-          label="24h avoidable reprompts"
+          label="24h reprompts"
           value={metrics.avoidable_user_reprompts_24h}
           risk={metrics.avoidable_user_reprompts_24h > 0}
         />
-        <ObjectiveHealthMetric
-          testId="objective-24h-duplicate-receipts"
-          label="24h duplicate side effects"
-          value={metrics.duplicate_committed_side_effect_receipts_24h}
-          risk={metrics.duplicate_committed_side_effect_receipts_24h > 0}
-        />
-        <ObjectiveHealthMetric
-          testId="objective-24h-ceiling-downgrades"
-          label="24h ceiling downgrades"
-          value={metrics.requested_ceiling_downgrades_24h}
-          risk={metrics.requested_ceiling_downgrades_24h > 0}
-        />
       </div>
 
-      <div className="grid grid-cols-1 gap-2 md:grid-cols-[1.5fr_1fr_1fr]">
-        <ObjectiveHealthMetric
-          testId="objective-recovery-24h"
-          label="24h recovered / decisions"
-          value={`${metrics.recovered_objectives_24h} / ${metrics.recovery_decisions_24h}`}
-          detail={`Lifetime: ${metrics.recovered_objectives} recovered / ${metrics.recovery_decisions} decisions`}
-        />
-        <ObjectiveHealthMetric
-          testId="objective-recovery-p50"
-          label="24h recovery P50"
-          value={formatObjectiveLatency(metrics.recovery_latency_p50_ms_24h)}
-        />
-        <ObjectiveHealthMetric
-          testId="objective-recovery-p95"
-          label="24h recovery P95"
-          value={formatObjectiveLatency(metrics.recovery_latency_p95_ms_24h)}
-        />
-      </div>
+      <details open={!releaseGatePassing}>
+        <summary className="ext-back">24h non-interruption · {releaseGatePassing ? "查看详情" : "查看阻断原因"}</summary>
+        <div
+          data-testid="objective-release-gate"
+          data-status={releaseGatePassing ? "passing" : "blocked"}
+          className={`flex flex-wrap items-center justify-between gap-2 rounded border px-3 py-2 ${
+            releaseGatePassing
+              ? "border-emerald-500/20 bg-emerald-500/5"
+              : "border-red-500/40 bg-red-500/10"
+          }`}
+        >
+          <div
+            className={`inline-flex items-center gap-2 text-label font-medium ${
+              releaseGatePassing
+                ? "text-emerald-800 dark:text-emerald-300"
+                : "text-red-800 dark:text-red-200"
+            }`}
+          >
+            {releaseGatePassing ? <CircleCheck size={14} /> : <AlertTriangle size={14} />}
+            {releaseGatePassing ? "24h non-interruption gate passing" : "24h non-interruption gate blocked"}
+          </div>
+          <div className="text-caption text-gray-600">
+            {health.build_git_sha
+              ? `Build ${health.build_git_sha.slice(0, 12)}`
+              : "Development build · not production proof"}
+            {" · "}Observed {new Date(health.generated_at_ms).toLocaleString()}
+          </div>
+        </div>
+        {health.build_git_sha && health.production_window_covered !== true && (
+          <p className="text-caption text-amber-700 dark:text-amber-300">
+            Production observation window incomplete; zero counters are not yet 24h proof.
+          </p>
+        )}
+
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-4">
+          {guardrails.map((metric) => (
+            <ObjectiveHealthMetric
+              key={metric.testId}
+              {...metric}
+              risk={metric.value > 0}
+            />
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+          <ObjectiveHealthMetric
+            testId="objective-24h-duplicate-receipts"
+            label="24h duplicate side effects"
+            value={metrics.duplicate_committed_side_effect_receipts_24h}
+            risk={metrics.duplicate_committed_side_effect_receipts_24h > 0}
+          />
+          <ObjectiveHealthMetric
+            testId="objective-24h-ceiling-downgrades"
+            label="24h ceiling downgrades"
+            value={metrics.requested_ceiling_downgrades_24h}
+            risk={metrics.requested_ceiling_downgrades_24h > 0}
+          />
+        </div>
+
+        <div className="grid grid-cols-1 gap-2 md:grid-cols-[1.5fr_1fr_1fr]">
+          <ObjectiveHealthMetric
+            testId="objective-recovery-24h"
+            label="24h recovered / decisions"
+            value={`${metrics.recovered_objectives_24h} / ${metrics.recovery_decisions_24h}`}
+            detail={`Lifetime: ${metrics.recovered_objectives} recovered / ${metrics.recovery_decisions} decisions`}
+          />
+          <ObjectiveHealthMetric
+            testId="objective-recovery-p50"
+            label="24h recovery P50"
+            value={formatObjectiveLatency(metrics.recovery_latency_p50_ms_24h)}
+          />
+          <ObjectiveHealthMetric
+            testId="objective-recovery-p95"
+            label="24h recovery P95"
+            value={formatObjectiveLatency(metrics.recovery_latency_p95_ms_24h)}
+          />
+        </div>
+      </details>
     </div>
   );
 }
@@ -734,84 +775,61 @@ export function ControlPlanePage({ onBack }: ControlPlanePageProps) {
   }, [error, load]);
 
   return (
-    <div className="flex h-full flex-col bg-surface-0">
-      <header className="flex items-center justify-between border-b border-border bg-surface-1 px-4 py-3">
-        <div className="flex items-center gap-2 min-w-0">
-          <button
-            onClick={onBack}
-            className="rounded p-1 text-gray-600 transition-colors hover:bg-surface-3 hover:text-gray-300"
-            title="返回"
-          >
-            <ChevronLeft size={16} />
-          </button>
-          <ShieldCheck size={16} className="text-accent" />
-          <div className="min-w-0">
-            <h1 className="text-body font-semibold text-gray-100">AI Coding OS</h1>
-            <p className="truncate text-caption text-gray-600">
-              {snapshot?.cwd ?? "未绑定项目上下文"}
-            </p>
-          </div>
-        </div>
-        <button
-          onClick={load}
-          disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded border border-border px-2 py-1 text-label text-gray-400 transition-colors hover:bg-surface-3 hover:text-gray-200 disabled:opacity-50"
-        >
+    <ExtensionPage
+      title="AI Coding OS"
+      onBack={onBack}
+      actions={
+        <button className="ext-button" onClick={load} disabled={loading}>
           {loading ? <CircleDashed size={14} className="animate-spin" /> : <RefreshCcw size={14} />}
           刷新
         </button>
-      </header>
-
-      <main className="flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-6xl px-6 py-5">
-          {error && (
-              <div className="mb-4 rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-label text-red-800 dark:text-red-200">
-              {error}
-            </div>
-          )}
-
-          {!snapshot ? (
-            <div className="flex h-64 items-center justify-center text-body text-gray-600">
-              {loading ? "加载控制面…" : "暂无控制面快照"}
-            </div>
-          ) : (
-            <>
-              <div className="mb-4 flex flex-wrap items-center gap-3 text-label text-gray-500">
-                <span className="inline-flex items-center gap-1">
-                  <GitBranch size={14} />
-                  {gitContextLabel(snapshot.delivery)}
-                </span>
-                <span>{generatedAt}</span>
-              </div>
-
-              <Section title="Risks">
-                <RiskList risks={snapshot.risks} />
-              </Section>
-
-              <Section title="Objective Continuity">
-                <ObjectiveHealthPanel health={objectiveHealth} />
-                <SessionLivenessPanel metrics={sessionLiveness} />
-              </Section>
-
-              <Section title="Authority Surfaces">
-                <AuthorityGrid items={snapshot.authority} />
-              </Section>
-
-              <Section title="Memory Lifecycle">
-                <MemoryPanel memory={snapshot.memory} />
-              </Section>
-
-              <Section title="Capability Registry">
-                <CapabilityGrid items={snapshot.capabilities} />
-              </Section>
-
-              <Section title="Delivery Gates">
-                <DeliveryPanel delivery={snapshot.delivery} />
-              </Section>
-            </>
-          )}
+      }
+    >
+      <h2 className="ext-title">项目控制面</h2>
+      <p className="ext-lead">
+        <span>{snapshot?.cwd ?? "未绑定项目上下文"}</span>
+        {snapshot && <>　·　<span>{gitContextLabel(snapshot.delivery)}</span>　·　<span>{generatedAt}</span></>}
+      </p>
+      {error && (
+          <div className="mb-4 rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-label text-red-800 dark:text-red-200">
+          {error}
         </div>
-      </main>
-    </div>
+      )}
+
+      {!snapshot ? (
+        <div className="flex h-64 items-center justify-center text-body text-gray-600">
+          {loading ? "加载控制面…" : "暂无控制面快照"}
+        </div>
+      ) : (
+        <>
+          <section className="ext-box">
+            <RiskList risks={snapshot.risks} />
+          </section>
+          <section className="my-[22px]">
+            <h2 className="mb-3 text-body font-semibold">Objective Continuity</h2>
+            <ObjectiveHealthPanel health={objectiveHealth} />
+            <SessionLivenessPanel metrics={sessionLiveness} />
+          </section>
+          <div className="ext-box">
+            <Inspection icon={BookOpen} title="Authority Surfaces" panelTitle="项目规则" description="项目规则与全局约束">
+              <AuthorityGrid items={snapshot.authority} />
+            </Inspection>
+            <Inspection
+              icon={History}
+              title="Memory Lifecycle" panelTitle="记忆状态"
+              description={`${snapshot.memory.pending} 条待审核　·　${snapshot.memory.accepted} 条已接受　·　${snapshot.memory.rejected} 条已拒绝`}
+            >
+              <MemoryPanel memory={snapshot.memory} />
+            </Inspection>
+            <Inspection icon={Layers} title="Capability Registry" panelTitle="项目能力" description="项目工具、技能与连接器">
+              <CapabilityGrid items={snapshot.capabilities} />
+            </Inspection>
+            <Inspection icon={GitBranch} title="Delivery Gates" panelTitle="交付条件" description="必需检查和交付条件">
+              <DeliveryPanel delivery={snapshot.delivery} />
+            </Inspection>
+          </div>
+        </>
+      )}
+    </ExtensionPage>
   );
 }

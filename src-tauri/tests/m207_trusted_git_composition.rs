@@ -48,6 +48,8 @@ fn m207_non_git_segments_use_the_standalone_trusted_policy() {
                 && !trusted_git::sensitive(segment)
         }
     };
+    // Draw serially so scheduling cannot change the sample stream or separator.
+    let mut cases = Vec::with_capacity(256);
     let mut seed = 207_u64;
     for _ in 0..256 {
         let mut selected = vec!["git config core.hooksPath .githooks".to_string()];
@@ -55,8 +57,29 @@ fn m207_non_git_segments_use_the_standalone_trusted_policy() {
             seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
             selected.push(pool[(seed >> 32) as usize % pool.len()].clone());
         }
-        let expected = selected.iter().all(|segment| allowed(segment));
-        let joined = selected.join(["; ", " && ", " || "][seed as usize % 3]);
-        assert_eq!(trusted_git::registered_rewrite(&[root.path().into()], root.path(), &joined), expected, "most restrictive standalone outcome: {joined}");
+        cases.push((selected, seed as usize % 3));
+    }
+
+    // The fixture is complete. Only overlap independent read-only checks;
+    // keep each standalone short circuit and its composition check together.
+    let check = |batch: &[(Vec<String>, usize)]| {
+        for (selected, separator) in batch {
+            let expected = selected.iter().all(|segment| allowed(segment));
+            let joined = selected.join(["; ", " && ", " || "][*separator]);
+            assert_eq!(trusted_git::registered_rewrite(&[root.path().into()], root.path(), &joined), expected, "most restrictive standalone outcome: {joined}");
+        }
+    };
+    // Use the test thread plus at most one helper, leaving headroom for peers.
+    if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4) {
+        let (first, second) = cases.split_at(cases.len() / 2);
+        std::thread::scope(|scope| {
+            let helper = scope.spawn(|| check(second));
+            check(first);
+            if let Err(panic) = helper.join() {
+                std::panic::resume_unwind(panic);
+            }
+        });
+    } else {
+        check(&cases);
     }
 }

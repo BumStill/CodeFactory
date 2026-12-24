@@ -41,6 +41,8 @@ mod skill_fs;
 pub mod skills;
 pub mod tasks;
 pub mod terminal;
+#[cfg(target_os = "macos")]
+pub mod update_workspace;
 pub mod update_safety;
 #[cfg(test)]
 mod usage_acceptance_tests;

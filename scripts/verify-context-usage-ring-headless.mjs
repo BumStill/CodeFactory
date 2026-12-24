@@ -111,6 +111,11 @@ async function runCase(browser, { scale, width, theme }) {
     `${theme} ${scale}x: detail did not follow ring after scroll`);
 
   await page.setViewportSize({ width: width - 32, height: 680 });
+  // setViewportSize can resolve before the renderer processes resize. Read the
+  // next painted layout, without retrying or changing either geometry limit.
+  await page.evaluate(() => new Promise(resolve => {
+    requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+  }));
   const resizedRing = await ring.boundingBox();
   const resizedDetail = await detail.boundingBox();
   assert(resizedRing && resizedDetail, `${theme} ${scale}x: missing geometry after resize`);
