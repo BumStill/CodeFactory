@@ -872,7 +872,8 @@ impl TaskScheduler {
                         // parent_summary so the subagent sees them as
                         // session context, not as a direct task override.
                         let pending_interjections =
-                            crate::commands::interjections::drain_for_session(
+                            crate::commands::interjections::take_steers(
+                                &pool,
                                 &interjections_clone,
                                 &session_id_for_task,
                             )
