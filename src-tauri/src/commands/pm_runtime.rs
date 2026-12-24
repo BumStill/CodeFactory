@@ -152,6 +152,9 @@ pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
             result_id TEXT NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(pm_session_id, operation, client_key));"
     ).execute(db).await?;
     let mut tx = crate::storage::db::begin_write(db).await?;
+    for ddl in super::pm_tasks::SCHEMA.split_terminator(';') {
+        sqlx::query(ddl).execute(&mut *tx).await?;
+    }
     ensure_column(&mut tx, "pm_work_items", "repo", "ALTER TABLE pm_work_items ADD COLUMN repo TEXT NOT NULL DEFAULT ''").await?;
     ensure_column(&mut tx, "pm_work_items", "attachment_links", "ALTER TABLE pm_work_items ADD COLUMN attachment_links TEXT NOT NULL DEFAULT ''").await?;
     ensure_column(&mut tx, "project_pm_sessions", "merged_into", "ALTER TABLE project_pm_sessions ADD COLUMN merged_into TEXT").await?;

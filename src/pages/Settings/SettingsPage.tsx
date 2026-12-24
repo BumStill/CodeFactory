@@ -1288,24 +1288,25 @@ function BrowserSessionsTab() {
   };
 
   return (
-    <section aria-label="受管浏览器会话" className="max-w-3xl space-y-4">
-      <BrowserBridgePanel />
-      <ChromiumFallbackPanel />
-
-      <div className="flex items-start justify-between gap-4">
-        <p className="text-label leading-5 text-gray-500">
-          这里显示 CodeFactory 创建的自动化浏览器和已连接的用户 Chrome。结束受管会话会关闭自动化浏览器；断开连接只会停止控制，不会关闭你的普通 Chrome 窗口。
-        </p>
+    <section aria-label="受管浏览器会话">
+      <div className={`flex items-center justify-between gap-2 ${sectionTitle}`}>
+        <h3>受管浏览器</h3>
         <button
           type="button"
           onClick={() => void load()}
-          disabled={loading}
-          className="flex items-center gap-1 rounded border border-border bg-surface-1 px-2.5 py-1.5 text-label text-gray-400 hover:text-gray-200 disabled:opacity-50"
+          disabled={loading || closing !== null}
+          className={`flex items-center gap-1 rounded-lg px-2 py-1 text-label font-normal text-[color:var(--muted)] disabled:opacity-50 ${elevation}`}
         >
-          <RefreshCw size={14} className={loading ? "animate-spin" : ""} />
+          <RefreshCw aria-hidden="true" size={14} className={loading ? "animate-spin" : ""} />
           刷新
         </button>
       </div>
+
+      {sessions.length > 0 && (
+        <p className="mb-3 text-label leading-5 text-[color:var(--muted)]">
+          这里显示 CodeFactory 创建的自动化浏览器和已连接的用户 Chrome。结束受管会话会关闭自动化浏览器；断开连接只会停止控制，不会关闭你的普通 Chrome 窗口。
+        </p>
+      )}
 
       {error && (
         <div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-label text-red-700 dark:text-red-300">
@@ -1313,10 +1314,13 @@ function BrowserSessionsTab() {
         </div>
       )}
 
-      {!loading && sessions.length === 0 && (
-        <div className="flex items-center gap-3 rounded-xl border border-border bg-surface-1 p-4 text-body text-gray-400">
-          <PanelTop size={20} className="text-emerald-400" />
-          当前没有活动的 CodeFactory 自动化浏览器。
+      {!loading && !error && sessions.length === 0 && (
+        <div className={card} role="status">
+          <div className="grid justify-items-center gap-[5px] px-3 py-8 text-center text-note text-[color:var(--muted)]">
+            <PanelTop aria-hidden="true" className="mb-2.5 mt-1" size={24} strokeWidth={1.35} />
+            <strong className="text-body text-[color:var(--ink)]">暂无运行中的会话</strong>
+            <span>启动浏览器任务后，可在这里查看和结束会话。</span>
+          </div>
         </div>
       )}
 
@@ -1361,6 +1365,10 @@ function BrowserSessionsTab() {
             </button>
           </div>
         ))}
+      </div>
+      <div className="mt-6 space-y-4">
+        <BrowserBridgePanel />
+        <ChromiumFallbackPanel />
       </div>
     </section>
   );

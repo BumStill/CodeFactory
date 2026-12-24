@@ -81,6 +81,16 @@ describe("ControlPlanePage", () => {
 
     expect(screen.getByText("加载控制面…")).toBeInTheDocument();
     expect(await screen.findByText("Authority Surfaces")).toBeInTheDocument();
+    expect(screen.getByRole("heading", {name: "项目控制面"})).toBeVisible();
+    const summary = screen.getByText("Authority Surfaces").closest("summary");
+    expect(summary).not.toBeNull();
+    const rules = summary!.closest("details");
+    expect(rules).not.toHaveAttribute("open");
+    summary!.click();
+    expect(rules).toHaveAttribute("open");
+    expect(screen.getByText("AGENTS.md")).toBeVisible();
+    summary!.click();
+    expect(rules).not.toHaveAttribute("open");
     expect(mocks.invoke).toHaveBeenCalledWith("get_control_plane_snapshot", {
       cwd: "/Users/leo/Projects/CodeFactory",
     });

@@ -116,7 +116,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
           }
         }}
         className="flex h-full min-w-0 flex-1 items-center gap-[9px] px-[10px] text-reading font-[550]">
-        <Avatar index={profile?.avatar ?? 0}/><span className="truncate">{name}</span>
+        <Avatar index={profile?.avatar ?? 0} placement={selected ? "selectedEntry" : "entry"}/><span className="truncate">{name}</span>
       </button>
       <button type="button" ref={gear} aria-label="编辑数字人" title="编辑数字人" disabled={busy}
         className="rounded-lg p-2 text-[color:var(--muted)] hover:bg-[color:var(--hover)]"

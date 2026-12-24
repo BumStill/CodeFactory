@@ -34,6 +34,10 @@ describe("ResourcesPage", () => {
     render(<ResourcesPage onBack={() => {}} />);
     expect(await screen.findByRole("heading", { name: "资源中心" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: "技能" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "已安装" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("button", { name: "市场" })).toHaveAttribute("aria-pressed", "false");
+    expect(screen.getByRole("button", { name: "从本地导入" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "从 URL 安装技能" })).toBeDisabled();
     expect(screen.getByRole("region", { name: "构建缓存" })).toBeInTheDocument();
     expect(screen.queryByRole("tab", { name: "知识库" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "添加知识库" })).not.toBeInTheDocument();

@@ -5673,7 +5673,7 @@ mod tests {
     /// supported"), so the old fixture only ever worked on the curl side and
     /// failed on Windows for a reason unrelated to the receipt contract.
     async fn serve_download_once(path: &'static str, body: &'static [u8]) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -5682,9 +5682,31 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut socket, _)) = listener.accept().await {
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 4096];
-                    let read = socket.read(&mut buf).await.unwrap_or(0);
-                    let request = String::from_utf8_lossy(&buf[..read]).to_string();
+                    // A GET may span multiple reads. Closing with an unread tail
+                    // can reset the connection even after the response is sent.
+                    let mut buf = vec![0u8; 16 * 1024];
+                    let headers = async {
+                        let mut used: usize = 0;
+                        while used < buf.len() {
+                            let count = socket.read(&mut buf[used..]).await.ok()?;
+                            if count == 0 {
+                                return None;
+                            }
+                            let start = used.saturating_sub(3);
+                            used += count;
+                            if buf[start..used].windows(4).any(|w| w == b"\r\n\r\n") {
+                                return Some(used);
+                            }
+                        }
+                        None
+                    };
+                    let Ok(Some(read)) = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        headers,
+                    ).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buf[..read]);
                     let requested = request.split_whitespace().nth(1).unwrap_or("/");
                     let (status, payload): (&str, &[u8]) = if requested.starts_with(path) {
                         ("200 OK", body)
@@ -5698,12 +5720,69 @@ mod tests {
                     )
                     .into_bytes();
                     response.extend_from_slice(payload);
-                    let _ = socket.write_all(&response).await;
-                    let _ = socket.flush().await;
+                    if send_download_response(&mut socket, &response).await.is_ok() {
+                        // Keep the read half alive until the GET client has closed.
+                        // A client that never closes cannot pin the fixture forever.
+                        let mut byte = [0];
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_secs(5),
+                            socket.read(&mut byte),
+                        ).await;
+                    }
                 });
             }
         });
         format!("http://{addr}{path}")
+    }
+
+    async fn send_download_response(
+        socket: &mut (impl tokio::io::AsyncWrite + Unpin),
+        response: &[u8],
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        socket.write_all(response).await?;
+        socket.flush().await?;
+        // Send FIN explicitly. A successful flush alone does not terminate
+        // the response, and a dropped socket can yield WSAECONNRESET.
+        socket.shutdown().await
+    }
+
+    #[tokio::test]
+    async fn download_fixture_signals_eof_before_dropping_the_socket() {
+        use tokio::io::AsyncReadExt;
+        use tokio::time::{timeout, Duration};
+
+        // Retain the server handle: dropping it must not be what sends EOF.
+        let (mut server, mut client) = tokio::io::duplex(128);
+        send_download_response(&mut server, b"fixture body").await.unwrap();
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(1), client.read_to_end(&mut response))
+            .await.expect("missing graceful response EOF").unwrap();
+        assert_eq!(response, b"fixture body");
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn download_fixture_waits_for_complete_headers_across_reads() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{timeout, Duration};
+
+        let url = serve_download_once("/payload", b"fixture body").await;
+        let addr = url.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        let mut socket = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let request = format!("GET /payload HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r", "a".repeat(4096));
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut byte = [0];
+        assert!(
+            timeout(Duration::from_millis(150), socket.read(&mut byte)).await.is_err(),
+            "fixture replied or closed before the final header delimiter"
+        );
+        socket.write_all(b"\n").await.unwrap();
+        let mut response = String::new();
+        timeout(Duration::from_secs(5), socket.read_to_string(&mut response))
+            .await.unwrap().unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert_eq!(response.split_once("\r\n\r\n").unwrap().1, "fixture body");
     }
 
     #[tokio::test]

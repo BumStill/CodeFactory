@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useRef, useState, type KeyboardEvent } from "react";
-import { ChevronLeft, Plus, Trash2, Tag, Terminal, Download, Store, FolderOpen, X, Sparkles, Loader2 } from "lucide-react";
+import { Puzzle, Plus, Trash2, Tag, Terminal, X, Loader2 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import {
   useSkillsStore,
@@ -8,6 +8,7 @@ import {
   type SkillDetail,
   type SkillImportResult,
 } from "../../stores/skills";
+import { ExtensionPage } from "../ExtensionPage";
 import { useChatStore } from "../../stores/chat";
 
 interface SkillsPageProps {
@@ -15,7 +16,6 @@ interface SkillsPageProps {
 }
 
 interface SkillsPanelProps {
-  onBack?: () => void;
   initialSkillId?: string | null;
   onReviewEnabled?: (id: string) => void;
 }
@@ -36,10 +36,10 @@ interface MarketplaceSkill {
 }
 
 export function SkillsPage({ onBack }: SkillsPageProps) {
-  return <SkillsPanel onBack={onBack} />;
+  return <ExtensionPage title="技能" onBack={onBack}><SkillsPanel /></ExtensionPage>;
 }
 
-export function SkillsPanel({ onBack, initialSkillId, onReviewEnabled }: SkillsPanelProps) {
+export function SkillsPanel({ initialSkillId, onReviewEnabled }: SkillsPanelProps) {
   const { skills, loading, catalogError, loadSkills, enableSkill, disableSkill, installFromUrl, installMarketplace, selectSourceDirectory, importFromDirectory, createSkill, updateSkill, deleteSkill, getSkillDetail } =
     useSkillsStore();
 
@@ -47,6 +47,21 @@ export function SkillsPanel({ onBack, initialSkillId, onReviewEnabled }: SkillsP
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<SkillDetail | null>(null);
   const detailRequestRef = useRef(0);
+  const detailPanel = useRef<HTMLElement>(null);
+  const trigger = useRef<HTMLButtonElement | null>(null);
+  useEffect(() => {
+    if (tab === "installed" && selectedId) {
+      detailPanel.current?.focus();
+      detailPanel.current?.scrollTo?.({ top: 0 });
+    }
+  }, [tab, selectedId]);
+
+  const dismissDetail = () => {
+    detailRequestRef.current += 1;
+    setSelectedId(null);
+    trigger.current?.focus();
+  };
+
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
   const [installUrl, setInstallUrl] = useState("");
@@ -444,345 +459,319 @@ export function SkillsPanel({ onBack, initialSkillId, onReviewEnabled }: SkillsP
   };
 
   return (
-    <div className="flex h-full bg-surface-0">
-      {/* Left sidebar */}
-      <aside className="w-64 flex-shrink-0 flex flex-col border-r border-border bg-surface-1">
-        {/* Header */}
-        <div className="flex items-center gap-1 px-3 py-2 border-b border-border">
-          {onBack && (
-            <button
-              onClick={onBack}
-              className="p-1 rounded text-gray-600 hover:text-gray-300 hover:bg-surface-3 transition-colors"
-              title="返回"
-            >
-              <ChevronLeft size={14} />
-            </button>
-          )}
-          <span className="flex-1 text-label font-semibold text-gray-400">
-            技能
-          </span>
+    <div>
+      <div className="ext-bar justify-between">
+        <div className="ext-tabs">
+          <button aria-pressed={tab === "installed"} onClick={() => setTab("installed")}>已安装</button>
+          <button aria-pressed={tab === "marketplace"} onClick={() => setTab("marketplace")}>市场</button>
         </div>
-
-        {/* Tab switcher */}
-        <div className="flex border-b border-border">
-          <button
-            onClick={() => setTab("installed")}
-            className={`flex-1 py-1.5 text-label font-medium transition-colors ${
-              tab === "installed"
-                ? "text-gray-200 border-b-2 border-accent"
-                : "text-gray-600 hover:text-gray-400"
-            }`}
-          >
-            已安装
-          </button>
-          <button
-            onClick={() => setTab("marketplace")}
-            className={`flex-1 py-1.5 text-label font-medium flex items-center justify-center gap-1 transition-colors ${
-              tab === "marketplace"
-                ? "text-gray-200 border-b-2 border-accent"
-                : "text-gray-600 hover:text-gray-400"
-            }`}
-          >
-            <Store size={14} />
-            市场
-          </button>
-        </div>
-
         {tab === "installed" ? (
-          <>
-            {/* Install from URL */}
-            <div className="p-2 border-b border-border space-y-1.5">
-              <div className="flex gap-1">
-                <input
-                  type="text"
-                  value={installUrl}
-                  onChange={(e) => setInstallUrl(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleInstall()}
-                  placeholder="从 URL 安装…"
-                  className="flex-1 bg-surface-3 border border-border rounded px-2 py-1 text-label text-gray-300 placeholder-gray-600 outline-none focus:border-accent/50"
-                />
-                <button
-                  onClick={handleInstall}
-                  disabled={installing || !installUrl.trim()}
-                  className="p-1.5 rounded bg-accent hover:bg-accent-hover text-white disabled:opacity-50 transition-colors"
-                  title="从 URL 安装技能"
-                >
-                  <Plus size={14} />
-                </button>
-                <button
-                  onClick={handleImportDir}
-                  disabled={installing}
-                  className="p-1.5 rounded bg-surface-3 hover:bg-surface-2 text-gray-300 border border-border disabled:opacity-50 transition-colors"
-                  title="从本地目录导入（支持 SKILL.md，如 superpowers / openspec，可整个仓库批量导入）"
-                >
-                  <FolderOpen size={14} />
-                </button>
-                <button
-                  onClick={handleImportOpenClaw}
-                  disabled={installing}
-                  className="p-1.5 rounded bg-surface-3 hover:bg-surface-2 text-gray-300 border border-border disabled:opacity-50 transition-colors"
-                  title="一键导入 OpenClaw 技能（自动扫描 ~/.openclaw/workspace/skills 与 ~/.claude/skills，已导入的自动跳过）"
-                  aria-label="一键导入 OpenClaw 技能"
-                >
-                  <Download size={14} />
-                </button>
-              </div>
-              <button
-                onClick={() => {
-                  setFormError(null);
-                  setForm({ mode: "create", name: "", description: "", instructions: "" });
-                }}
-                className="w-full flex items-center justify-center gap-1 px-2 py-1 rounded bg-accent/15 hover:bg-accent/25 text-accent text-label transition-colors"
-              >
-                <Plus size={14} /> 新建技能
-              </button>
-              <button
-                onClick={handlePropose}
-                disabled={!proposeCwd || proposing}
-                title={
-                  proposeCwd
-                    ? "从当前项目反复出现的任务模式里提议一个技能（生成禁用草稿，预览/编辑后再启用）"
-                    : "在某个项目会话里打开技能库时可用"
-                }
-                className="w-full flex items-center justify-center gap-1 px-2 py-1 rounded bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-700 dark:text-emerald-300 text-label transition-colors disabled:opacity-50"
-              >
-                {proposing ? <Loader2 size={14} className="animate-spin" /> : <Sparkles size={14} />}
-                从使用习惯提议技能
-              </button>
-              {installError && (
-                <p className="text-label text-red-400 whitespace-pre-wrap break-words" title={installError}>
-                  {installError}
-                </p>
-              )}
-              {catalogError && (
-                <div className="space-y-1 text-label text-red-700 dark:text-red-300" role="alert">
-                  <p className="whitespace-pre-wrap break-words">{catalogError}</p>
-                  <button
-                    className="rounded bg-surface-3 px-2 py-1 text-label text-gray-300 hover:bg-surface-4"
-                    onClick={() => void loadSkills().catch(() => undefined)}
-                  >
-                    重试加载技能目录
-                  </button>
-                </div>
-              )}
-              {importResult && (
-                <div
-                  className="text-label text-amber-400 whitespace-pre-wrap break-words"
-                  role="status"
-                  aria-label="批量导入结果"
-                >
-                  <p>成功 {importResult.succeeded.length} 个，失败 {importResult.failed.length} 个。</p>
-                  {importResult.succeeded.map((skill) => (
-                    <button
-                      key={`ok-${skill.id}`}
-                      className="block w-full rounded px-1 py-0.5 text-left underline-offset-2 hover:bg-surface-3 hover:underline focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
-                      aria-label={`检查已安装的 ${skill.id}`}
-                      onClick={() => void revealInstalledSkill(skill)}
-                    >
-                      已安装：{skill.id}（未启用）
-                    </button>
-                  ))}
-                  {importResult.failed.map((failure) => (
-                    <p key={`failed-${failure.path}`}>失败：{failure.path} — {failure.error}</p>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            {/* Installed skill list */}
-            <ul className="flex-1 overflow-y-auto py-1">
-              {loading && (
-                <li className="px-3 py-2 text-label text-gray-700">加载中…</li>
-              )}
-              {!loading && !catalogError && skills.length === 0 && (
-                <li className="px-3 py-2 text-label text-gray-700">未安装任何技能</li>
-              )}
-              {skills.map((skill) => (
-                <li key={skill.id} className="flex items-stretch">
-                  <button
-                    aria-label={`查看 ${skill.name}`}
-                    className={`min-w-0 flex-1 flex flex-col gap-0.5 px-3 py-2 text-left transition-colors ${
-                      selectedId === skill.id
-                        ? "bg-surface-3 text-gray-200"
-                        : "text-gray-500 hover:bg-surface-2 hover:text-gray-300"
-                    } ${skill.enabled ? "border-l-2 border-accent" : "border-l-2 border-transparent"}`}
-                    onClick={() => handleSelectSkill(skill.id)}
-                  >
-                    <div className="flex items-center gap-1.5 w-full min-w-0">
-                      <span className="flex-1 truncate text-label font-medium">
-                        {skill.name}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-1 flex-wrap">
-                      {skill.lifecycle_status === "corrupt" && (
-                        <span className="px-1 py-0.5 rounded bg-red-500/15 text-red-400 text-caption">
-                          损坏，未启用
-                        </span>
-                      )}
-                      {skill.lifecycle_status !== "corrupt" && skill.enabled && (
-                        <span className="px-1 py-0.5 rounded bg-accent/20 text-accent text-caption">
-                          已启用
-                        </span>
-                      )}
-                      {skill.lifecycle_status !== "corrupt" && !skill.enabled && (
-                        <span className="px-1 py-0.5 rounded bg-surface-3 text-gray-500 text-caption">
-                          未启用
-                        </span>
-                      )}
-                      <span className="text-caption text-gray-700">
-                        {skill.source}
-                      </span>
-                    </div>
-                  </button>
-                  {skill.source === "user" && (
-                    <button
-                      className="flex-shrink-0 px-2 text-gray-600 hover:bg-surface-3 hover:text-red-400 focus-visible:text-red-400 disabled:opacity-50"
-                      aria-label={`删除 ${skill.name}`}
-                      title="删除"
-                      disabled={deletingId === skill.id}
-                      onClick={() => {
-                        setDeleteError(null);
-                        setConfirmingDelete(skill);
-                      }}
-                    >
-                      {deletingId === skill.id ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
-                    </button>
-                  )}
-                </li>
-              ))}
-            </ul>
-          </>
+          <button
+            onClick={() => {
+              setFormError(null);
+              setForm({ mode: "create", name: "", description: "", instructions: "" });
+            }}
+            className="ext-primary"
+          >
+            <Plus size={14} /> 新建技能
+          </button>
         ) : (
-          <>
-            {/* Marketplace search */}
-            <div className="p-2 border-b border-border">
+          <input
+            type="text"
+            value={marketSearch}
+            onChange={(e) => setMarketSearch(e.target.value)}
+            aria-label="搜索技能"
+            placeholder="搜索技能…"
+            className="ext-field"
+          />
+        )}
+      </div>
+
+      {tab === "installed" ? (
+        <>
+          <div className="space-y-1.5">
+            <div className="ext-bar">
               <input
                 type="text"
-                value={marketSearch}
-                onChange={(e) => setMarketSearch(e.target.value)}
-                placeholder="搜索技能…"
-                className="w-full bg-surface-3 border border-border rounded px-2 py-1 text-label text-gray-300 placeholder-gray-600 outline-none focus:border-accent/50"
+                value={installUrl}
+                onChange={(e) => setInstallUrl(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && handleInstall()}
+                placeholder="从 URL 安装…"
+                aria-label="从 URL 安装"
+                className="ext-field flex-1 basis-48"
               />
+              <button
+                onClick={handleInstall}
+                disabled={installing || !installUrl.trim()}
+                className="ext-button"
+                aria-label="从 URL 安装技能"
+                title="从 URL 安装技能"
+              >
+                安装
+              </button>
+              <button
+                onClick={handleImportDir}
+                disabled={installing}
+                className="ext-button"
+                title="从本地目录导入（支持 SKILL.md，如 superpowers / openspec，可整个仓库批量导入）"
+              >
+                从本地导入
+              </button>
+              <button
+                onClick={handleImportOpenClaw}
+                disabled={installing}
+                className="ext-button"
+                title="一键导入 OpenClaw 技能（自动扫描 ~/.openclaw/workspace/skills 与 ~/.claude/skills，已导入的自动跳过）"
+                aria-label="一键导入 OpenClaw 技能"
+              >
+                导入 OpenClaw
+              </button>
             </div>
-
-            {/* Marketplace list */}
-            <ul className="flex-1 overflow-y-auto py-1">
-              {marketLoading && (
-                <li className="px-3 py-2 text-label text-gray-700">正在加载目录…</li>
-              )}
-              {!marketLoading && marketError && (
-                <li className="px-3 py-2 text-label text-red-400">{marketError}</li>
-              )}
-              {!marketLoading && !marketError && filteredMarketSkills.length === 0 && (
-                <li className="px-3 py-2 text-label text-gray-700">未找到技能</li>
-              )}
-              {filteredMarketSkills.map((skill) => (
-                <li key={skill.id} className="px-3 py-2 border-b border-border/50">
-                  <div className="flex items-start gap-2">
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-label font-medium text-gray-300 truncate">
-                          {skill.name}
-                        </span>
-                        {skill.installed && (
-                          <span className="px-1 py-0.5 rounded bg-accent/20 text-accent text-caption flex-shrink-0">
-                            已安装
-                          </span>
-                        )}
-                      </div>
-                      <p className="text-caption text-gray-600 mt-0.5 line-clamp-2">
-                        {skill.description}
-                      </p>
-                      <div className="flex gap-1 mt-1 flex-wrap">
-                        {skill.tags.map((tag) => (
-                          <span
-                            key={tag}
-                            className="flex items-center gap-0.5 px-1 py-0.5 rounded bg-surface-3 text-gray-500 text-caption"
-                          >
-                            <Tag size={14} />
-                            {tag}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                    {!skill.installed && (
-                      <button
-                        onClick={() => handleInstallMarketplace(skill)}
-                        disabled={installingId === skill.id}
-                        className="flex-shrink-0 p-1 rounded bg-accent hover:bg-accent-hover text-white disabled:opacity-50 transition-colors"
-                        title="安装"
-                      >
-                        {installingId === skill.id ? (
-                          <span className="text-caption">...</span>
-                        ) : (
-                          <Download size={14} />
-                        )}
-                      </button>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ul>
-
-            {/* Local catalog notice */}
-            {usingLocalCatalog && !marketLoading && (
-              <div className="px-3 py-1.5 border-t border-border text-caption text-gray-700">
-                安全止血期间仅使用随应用提供的离线目录
+            {installError && (
+              <p className="text-label text-red-400 whitespace-pre-wrap break-words" title={installError}>
+                {installError}
+              </p>
+            )}
+            {catalogError && (
+              <div className="space-y-1 text-label text-red-700 dark:text-red-300" role="alert">
+                <p className="whitespace-pre-wrap break-words">{catalogError}</p>
+                <button
+                  className="rounded bg-surface-3 px-2 py-1 text-label text-gray-300 hover:bg-surface-4"
+                  onClick={() => void loadSkills().catch(() => undefined)}
+                >
+                  重试加载技能目录
+                </button>
               </div>
             )}
-          </>
-        )}
-      </aside>
+            {importResult && (
+              <div
+                className="text-label text-amber-400 whitespace-pre-wrap break-words"
+                role="status"
+                aria-label="批量导入结果"
+              >
+                <p>成功 {importResult.succeeded.length} 个，失败 {importResult.failed.length} 个。</p>
+                {importResult.succeeded.map((skill) => (
+                  <button
+                    key={`ok-${skill.id}`}
+                    className="block w-full rounded px-1 py-0.5 text-left underline-offset-2 hover:bg-surface-3 hover:underline focus-visible:outline focus-visible:outline-1 focus-visible:outline-accent"
+                    aria-label={`检查已安装的 ${skill.id}`}
+                    onClick={() => void revealInstalledSkill(skill)}
+                  >
+                    已安装：{skill.id}（未启用）
+                  </button>
+                ))}
+                {importResult.failed.map((failure) => (
+                  <p key={`failed-${failure.path}`}>失败：{failure.path} — {failure.error}</p>
+                ))}
+              </div>
+            )}
+          </div>
 
-      {/* Main detail area */}
-      <div className="flex flex-1 flex-col min-w-0">
-        {tab === "marketplace" ? (
-          <MarketplaceWelcome />
-        ) : !selectedId ? (
-          <div className="flex-1 flex items-center justify-center text-body text-gray-700">
-            选择一个技能查看详情
-          </div>
-        ) : detailLoading ? (
-          <div className="flex-1 flex items-center justify-center text-body text-gray-700">
-            加载中…
-          </div>
-        ) : detailError ? (
-          <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center">
-            <div className="text-label text-red-400 whitespace-pre-wrap" role="alert">
-              Skill “{selectedId}” 的安装收据存在，但当前状态无法确认：{detailError}
-            </div>
+          {/* Installed skill list */}
+          <ul className="ext-box">
+            {loading && (
+              <li className="px-3 py-2 text-label text-gray-700">加载中…</li>
+            )}
+            {!loading && !catalogError && skills.length === 0 && (
+              <li className="px-3 py-2 text-label text-gray-700">未安装任何技能</li>
+            )}
+            {skills.map((skill) => (
+              <li key={skill.id} className="flex items-stretch">
+                <button
+                  aria-label={`查看 ${skill.name}`}
+                  className="ext-row min-w-0 flex-1"
+                  aria-expanded={selectedId === skill.id}
+                  onClick={(event) => {
+                    trigger.current = event.currentTarget;
+                    void handleSelectSkill(skill.id);
+                  }}
+                >
+                  <span className="ext-mark"><Puzzle size={16} /></span>
+                  <span className="min-w-0 flex-1">
+                    <b>{skill.name}</b>
+                    <small className="line-clamp-2">{skill.description}</small>
+                  </span>
+                  <span className="flex items-center gap-1 flex-wrap">
+                    {skill.lifecycle_status === "corrupt" && (
+                      <span className="px-1 py-0.5 rounded bg-red-500/15 text-red-400 text-caption">
+                        损坏，未启用
+                      </span>
+                    )}
+                    {skill.lifecycle_status !== "corrupt" && skill.enabled && (
+                      <span className="ext-pill ext-pill-ok">
+                        已启用
+                      </span>
+                    )}
+                    {skill.lifecycle_status !== "corrupt" && !skill.enabled && (
+                      <span className="ext-pill">
+                        未启用
+                      </span>
+                    )}
+                    <span className="sr-only">
+                      {skill.source}
+                    </span>
+                  </span>
+                </button>
+                {skill.source === "user" && (
+                  <button
+                    className="flex-shrink-0 px-2 text-gray-600 hover:bg-surface-3 hover:text-red-400 focus-visible:text-red-400 disabled:opacity-50"
+                    aria-label={`删除 ${skill.name}`}
+                    title="删除"
+                    disabled={deletingId === skill.id}
+                    onClick={() => {
+                      setDeleteError(null);
+                      setConfirmingDelete(skill);
+                    }}
+                  >
+                    {deletingId === skill.id ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
             <button
-              className="rounded bg-surface-3 px-3 py-1.5 text-label text-gray-300 hover:bg-surface-4"
-              onClick={() => selectedId && handleSelectSkill(selectedId)}
+              onClick={handlePropose}
+              disabled={!proposeCwd || proposing}
+              title={
+                proposeCwd
+                  ? "从当前项目反复出现的任务模式里提议一个技能（生成禁用草稿，预览/编辑后再启用）"
+                  : "在某个项目会话里打开技能库时可用"
+              }
+              className="ext-link mt-4"
             >
-              重试加载
+              {proposing ? <Loader2 size={14} className="animate-spin" /> : <Plus size={14} />}
+              从使用习惯提议技能
+            </button>
+        </>
+      ) : (
+        <>
+          {/* Marketplace list */}
+          <ul className="ext-box">
+            {marketLoading && (
+              <li className="px-3 py-2 text-label text-gray-700">正在加载目录…</li>
+            )}
+            {!marketLoading && marketError && (
+              <li className="px-3 py-2 text-label text-red-400">{marketError}</li>
+            )}
+            {!marketLoading && !marketError && filteredMarketSkills.length === 0 && (
+              <li className="px-3 py-2 text-label text-gray-700">未找到技能</li>
+            )}
+            {filteredMarketSkills.map((skill) => (
+              <li key={skill.id}>
+                <div className="ext-row">
+                  <span className="ext-mark"><Puzzle size={16} /></span>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-label font-medium text-gray-300 truncate">
+                        {skill.name}
+                      </span>
+                      {skill.installed && (
+                        <span className="ext-pill ext-pill-ok flex-shrink-0">
+                          已安装
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-caption text-gray-600 mt-0.5 line-clamp-2">
+                      {skill.description}
+                    </p>
+                    <div className="flex gap-1 mt-1 flex-wrap">
+                      {skill.tags.map((tag) => (
+                        <span
+                          key={tag}
+                          className="flex items-center gap-0.5 ext-pill"
+                        >
+                          <Tag size={14} />
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  {!skill.installed && (
+                    <button
+                      onClick={() => handleInstallMarketplace(skill)}
+                      disabled={installingId === skill.id}
+                      className="ext-button shrink-0"
+                      title="安装"
+                    >
+                      {installingId === skill.id ? (
+                        <span className="text-caption">...</span>
+                      ) : (
+                        "安装"
+                      )}
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+
+          {/* Local catalog notice */}
+          {usingLocalCatalog && !marketLoading && (
+            <div className="px-3 py-1.5 border-t border-border text-caption text-gray-700">
+              安全止血期间仅使用随应用提供的离线目录
+            </div>
+          )}
+        </>
+      )}
+
+      {tab === "installed" && selectedId && (
+        <section
+          className="ext-drawer ext-skills"
+          aria-label="技能详情"
+          ref={detailPanel}
+          tabIndex={-1}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") dismissDetail();
+          }}
+        >
+          <div className="ext-bar justify-between">
+            <b>技能详情</b>
+            <button className="ext-back" aria-label="关闭详情" onClick={dismissDetail}>
+              <X size={16} />
             </button>
           </div>
-        ) : detail ? (
-          <SkillDetailView
-            detail={detail}
-            reviewing={reviewingInstalledId === detail.manifest.id}
-            toggling={togglingId === detail.manifest.id}
-            deleting={deletingId === detail.manifest.id}
-            deleteError={deleteError}
-            refreshWarning={detailRefreshWarning}
-            actionError={detailActionError}
-            onRetryDetail={() => void handleSelectSkill(detail.manifest.id)}
-            onToggle={() => handleToggle(detail)}
-            onDelete={() => setConfirmingDelete(detail.manifest)}
-            onEdit={() => {
-              setFormError(null);
-              setForm({
-                mode: "edit",
-                id: detail.manifest.id,
-                name: detail.manifest.name,
-                description: detail.manifest.description,
-                instructions: detail.system_prompt,
-              });
-            }}
-          />
-        ) : null}
-      </div>
+          {detailLoading ? (
+            <div className="flex-1 flex items-center justify-center text-body text-gray-700">
+              加载中…
+            </div>
+          ) : detailError ? (
+            <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center">
+              <div className="text-label text-red-400 whitespace-pre-wrap" role="alert">
+                Skill “{selectedId}” 的安装收据存在，但当前状态无法确认：{detailError}
+              </div>
+              <button
+                className="rounded bg-surface-3 px-3 py-1.5 text-label text-gray-300 hover:bg-surface-4"
+                onClick={() => selectedId && handleSelectSkill(selectedId)}
+              >
+                重试加载
+              </button>
+            </div>
+          ) : detail ? (
+            <SkillDetailView
+              detail={detail}
+              reviewing={reviewingInstalledId === detail.manifest.id}
+              toggling={togglingId === detail.manifest.id}
+              deleting={deletingId === detail.manifest.id}
+              deleteError={deleteError}
+              refreshWarning={detailRefreshWarning}
+              actionError={detailActionError}
+              onRetryDetail={() => void handleSelectSkill(detail.manifest.id)}
+              onToggle={() => handleToggle(detail)}
+              onDelete={() => setConfirmingDelete(detail.manifest)}
+              onEdit={() => {
+                setFormError(null);
+                setForm({
+                  mode: "edit",
+                  id: detail.manifest.id,
+                  name: detail.manifest.name,
+                  description: detail.manifest.description,
+                  instructions: detail.system_prompt,
+                });
+              }}
+            />
+          ) : null}
+        </section>
+      )}
 
       {form && (
         <SkillFormModal
@@ -965,20 +954,6 @@ function SkillFormModal({
   );
 }
 
-function MarketplaceWelcome() {
-  return (
-    <div className="flex-1 flex flex-col items-center justify-center gap-3 text-center px-8">
-      <Store size={24} className="text-gray-700" />
-      <div>
-        <h2 className="text-body font-medium text-gray-400">技能市场</h2>
-        <p className="text-label text-gray-700 mt-1 max-w-xs">
-          浏览随 CodeFactory 提供的离线技能目录。安装后会自动打开实际内容，确认后再启用。
-        </p>
-      </div>
-    </div>
-  );
-}
-
 function SkillDetailView({
   detail,
   reviewing,
@@ -1013,7 +988,7 @@ function SkillDetailView({
   }, [isCorrupt, manifest.enabled, manifest.id, reviewing]);
 
   return (
-    <div className="flex flex-col h-full overflow-y-auto p-5 gap-5">
+    <div className="flex flex-col gap-5">
       {refreshWarning && (
         <div className="rounded border border-yellow-500/30 bg-yellow-500/10 px-3 py-2 text-label text-yellow-700 dark:text-yellow-300" role="alert">
           <p>{refreshWarning}</p>
