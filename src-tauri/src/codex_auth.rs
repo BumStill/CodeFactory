@@ -634,13 +634,22 @@ pub(crate) async fn observe_chatgpt_auth_on_startup(
 /// Return a non-expired access token (refreshing if needed) along with the
 /// ChatGPT account id to send as the `chatgpt-account-id` header. Used by the
 /// request layer when an endpoint is backed by ChatGPT login.
+fn automatic_tokens() -> Result<Option<CodexTokens>> {
+    #[cfg(not(target_os = "macos"))]
+    { load_tokens() }
+    #[cfg(target_os = "macos")]
+    crate::secrets::passive_key(SECRET_REF)?
+        .map(|json| serde_json::from_str(&json).map_err(|_| probe_unknown()))
+        .transpose()
+}
+
 async fn valid_tokens_locked() -> Result<CodexTokens> {
     save_retry::check_pending()?;
     #[cfg(target_os = "macos")]
-    if let Some(json) = crate::secrets::active_chat_access().and_then(|v| cacheable_access(&v)) {
+    if let Some(json) = crate::secrets::cached_access(SECRET_REF).and_then(|v| cacheable_access(&v)) {
         return Ok(serde_json::from_str(&json)?);
     }
-    let tokens = load_tokens()?.ok_or_else(|| AppError::Other("尚未登录 ChatGPT".into()))?;
+    let tokens = automatic_tokens()?.ok_or_else(|| AppError::Other("尚未登录 ChatGPT".into()))?;
     let needs_refresh = match jwt_exp(&tokens.access_token) {
         Some(exp) => now_secs() + REFRESH_SKEW_SECS >= exp,
         // Unknown expiry → refresh if it's been a while since the last grant.
@@ -652,6 +661,21 @@ async fn valid_tokens_locked() -> Result<CodexTokens> {
         tokens
     };
     Ok(tokens)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn dot026c_denied_then_available() {
+    for force in [false, true] {
+        let guard = crate::secrets::quiet_fixture::Guard::new(None);
+        let result = if force { force_refresh_access_token().await } else { valid_access_token().await };
+        assert!(result.unwrap_err().to_string().contains("CREDENTIAL_PROBE_UNKNOWN"));
+        assert_eq!(guard.reads(), 1);
+    }
+    let json = serde_json::json!({"access_token":"fixture", "refresh_token":"fixture-refresh", "id_token":"fixture-id", "last_refresh":now_secs()});
+    let guard = crate::secrets::quiet_fixture::Guard::new(Some(json.to_string()));
+    assert_eq!(valid_access_token().await.unwrap().0, "fixture");
+    assert_eq!(guard.reads(), 1);
 }
 
 pub async fn valid_access_token() -> Result<(String, Option<String>)> {
@@ -666,7 +690,7 @@ pub async fn valid_access_token() -> Result<(String, Option<String>)> {
 pub async fn force_refresh_access_token() -> Result<(String, Option<String>)> {
     let _auth_guard = AUTH_MUTATION_LOCK.lock().await;
     save_retry::check_pending()?;
-    let tokens = load_tokens()?.ok_or_else(auth_expired_error)?;
+    let tokens = automatic_tokens()?.ok_or_else(auth_expired_error)?;
     let tokens = refresh_or_classify(tokens).await?;
     Ok((tokens.access_token, tokens.account_id))
 }
