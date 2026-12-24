@@ -537,6 +537,7 @@ pub(super) fn chatgpt_timeout_detail(error: &str) -> Option<(&str, &'static str)
 }
 
 fn subscription_http_interruption(message: &str) -> bool {
+    let message = message.strip_prefix(super::failover::TRANSIENT_IO).unwrap_or(message);
     message.starts_with("HTTP error: error sending request for url (")
         || message == "HTTP error: error decoding response body"
 }
@@ -554,6 +555,28 @@ fn stream_interruption_retry_delay(attempt: usize) -> std::time::Duration {
     std::time::Duration::from_millis(
         STREAM_INTERRUPTION_RETRY_BASE_MS.saturating_mul(2_u64.saturating_pow(exponent)),
     )
+}
+
+pub(super) fn classify_adapter_error(error: crate::errors::AppError) -> TransportError {
+    use std::error::Error;
+    if let crate::errors::AppError::Http(http) = &error {
+        let mut cause = http.source();
+        let mut interrupted = http.is_timeout();
+        while let Some(source) = cause {
+            if let Some(protocol) = source.downcast_ref::<hyper::Error>() {
+                interrupted |= protocol.is_incomplete_message() || protocol.is_timeout();
+            }
+            if let Some(io) = source.downcast_ref::<std::io::Error>() {
+                use std::io::ErrorKind::*;
+                interrupted |= matches!(io.kind(), ConnectionAborted | ConnectionRefused | ConnectionReset | BrokenPipe | TimedOut | UnexpectedEof);
+            }
+            cause = source.source();
+        }
+        if interrupted && http.status().is_none() {
+            return TransportError::Retryable(format!("{}{error}", super::failover::TRANSIENT_IO));
+        }
+    }
+    classify_transport_error(error.to_string())
 }
 
 fn classify_transport_error(message: String) -> TransportError {
@@ -2425,7 +2448,7 @@ impl ModelTransport for DesktopModelTransport {
                 let resp = self
                     .call_anthropic_model(messages, tools, opts.require_tool)
                     .await
-                    .map_err(|e| classify_transport_error(e.to_string()))?;
+                    .map_err(classify_adapter_error)?;
                 if !resp.cancelled && resp.text.trim().is_empty() && resp.tool_calls.is_empty() {
                     return Err(TransportError::Fatal("MODEL_OUTPUT_EMPTY: 模型没有返回可用内容或工具调用".into()));
                 }
@@ -2445,7 +2468,7 @@ impl ModelTransport for DesktopModelTransport {
                     ),
                 )
                 .await
-                .map_err(|e| classify_transport_error(e.to_string()))?;
+                .map_err(classify_adapter_error)?;
                 if !self.is_cancelled()
                     && text.trim().is_empty()
                     && tool_calls.is_empty()
@@ -2530,7 +2553,10 @@ impl ModelTransport for RoutedDesktopModelTransport {
             {
                 if let Some(delay) = self.route_state.subscription_cooldown() {
                     if stream_interruption_retries >= STREAM_INTERRUPTION_RETRY_LIMIT as usize {
-                        return Err(TransportError::Fatal("MODEL_OUTPUT_STREAM: endpoint cooldown exhausted".into()));
+                        // Another session can cool the endpoint before our last retry
+                        // reaches the wire. Preserve the exhausted stream's own cause.
+                        let cause = if recovering_route.is_some() { "retry budget exhausted" } else { "endpoint cooldown exhausted" };
+                        return Err(TransportError::Fatal(format!("MODEL_OUTPUT_STREAM: {cause}")));
                     }
                     stream_interruption_retries += 1;
                     self.events.emit(StreamEvent::TransportRetry {
@@ -2551,7 +2577,11 @@ impl ModelTransport for RoutedDesktopModelTransport {
                 }
             }
             if let Some(change) = admission.map_err(|reason| {
-                if is_thin && super::failover::ModelUnavailable::parse(&reason).is_some() {
+                if let Some(wait) = super::failover::ModelUnavailable::parse(&reason).filter(|_| is_thin) {
+                    // Only the local admission result, never a provider error or snapshot.
+                    if wait.notice.starts_with("m329:") {
+                        return TransportError::Fatal(reason);
+                    }
                     TransportError::Fatal(self.route_state.model_wait_error(""))
                 } else { classify_transport_error(reason) }
             })? {
@@ -5189,6 +5219,133 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
                 }
             } else { assert!(reply.is_err(),"{name}"); }
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot027h_append_once_after_stream_eof() {
+        use crate::agent::{events::CollectingEventSink, AgentLoop, AgentMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("effects");
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,permission_mode,created_at,updated_at,delivery_mode) VALUES (?,'fixture',?,'synthetic-model','trusted',1,1,'thin')")
+            .bind(&id).bind(dir.path().to_str().unwrap()).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES (?,?,'user','Append exactly once to effects using bash and reply ok.',2)")
+            .bind(&id).bind(&id).execute(&db).await.unwrap();
+        let history = crate::storage::load_agent_history(&db, &id).await.unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        std::fs::write(dir.path().join("receipt"), &token).unwrap();
+        let args = json!({
+            "command": "echo hit >> effects && cat receipt",
+            "description": "append fixture record",
+            "timeout_sec": 10
+        });
+        let delta = json!({"choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0, "id": "append-1", "type": "function",
+                "function": {"name": "bash", "arguments": args.to_string()}
+            }]},
+            "finish_reason": "tool_calls"
+        }]});
+        let first = format!("data: {delta}\n\ndata: [DONE]\n\n");
+        let (base, hits, requests) = serve_captured_responses(vec![
+            ("200 OK", "text/event-stream", Box::leak(first.into_boxed_str())),
+            ("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"),
+            OPENAI_OK,
+        ]);
+        let sink = Arc::new(CollectingEventSink::new());
+        let mut agent = AgentLoop::new_headless(
+            sink.clone(),
+            db,
+            id,
+            "synthetic-endpoint".into(),
+            "synthetic-model".into(),
+            base,
+            "fixture".into(),
+            ApiStyle::Openai,
+            dir.path().to_owned(),
+            Default::default(),
+            Default::default(),
+            Arc::new(crate::mcp::McpManager::new()),
+            None,
+            AgentMode::Interactive,
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            Box::pin(agent.run(history)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.final_text, "ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(sink.events().iter().any(|e| matches!(
+            e,
+            StreamEvent::TransportRetry { attempt: 1, .. }
+        )));
+        let requests = requests.lock().unwrap();
+        assert!(!requests[0].contains(&token));
+        for request in &requests[1..] {
+            let body: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(body["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "tool"
+                    && m["tool_call_id"] == "append-1"
+                    && m["content"].to_string().contains(&token)
+            }));
+        }
+        let once = |file: &std::path::Path| std::fs::read(file).unwrap() == b"hit\n";
+        assert!(once(&path), "expected one physical append");
+        let control = dir.path().join("negative");
+        std::fs::copy(&path, &control).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&control)
+            .unwrap()
+            .write_all(b"hit\n")
+            .unwrap();
+        assert!(!once(&control), "duplicate append escaped detection");
+    }
+
+    #[tokio::test]
+    async fn dot027h_shared_cooldown_admission() {
+        use super::super::{failover::{EndpointHealthRegistry, RouteCandidatePlan}, thin_state, thin_restart::ResumeOrigin, usage_windows::model_wait};
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("wait.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        let health = EndpointHealthRegistry::new(std::time::Duration::from_secs(120));
+        health.mark_unavailable("chatgpt");
+        let mut deadlines = Vec::new();
+        for id in ["cold-a", "cold-b", "cold-c"] {
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES (?,'fixture','/synthetic','fixture','chatgpt','fixed',1,1,'thin')").bind(id).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES (?,?,'user','test',2)").bind(id).bind(id).execute(&db).await.unwrap();
+            let mut t = fixture_chatgpt_transport(db.clone(), id, id, false);
+            t.anonymous = true; // Exercise durable admission rather than the in-call sleep.
+            t.route_state = ActiveRouteState::from_plan_with_health(RouteCandidatePlan::new(t.route_state.current()), health.clone());
+            t.route_state.attach_usage_settings(Arc::new(tokio::sync::RwLock::new(crate::config::settings::Settings::default())));
+            let history = [cm("user", "test"), tool_cm("once", "SAVED_RESULT")];
+            let err = LOCAL_RESPONSES.scope("http://127.0.0.1:1".into(), t.complete(&history, &[], &RoundOptions::default())).await.unwrap_err();
+            let attempts = t.route_state.attempt_snapshots(false);
+            let code = attempts.iter().find_map(|a| a.failure_code.as_deref()?.strip_prefix("endpoint_cooldown:")).expect("real skip");
+            let until = serde_json::from_str::<serde_json::Value>(code).unwrap()["until_ms"].as_i64().unwrap();
+            thin_state::settle_error(&db, id, id, err.message()).await.unwrap();
+            let at = model_wait::load(&db, id).await.unwrap().unwrap().resume_at_ms.expect("lost cooldown deadline");
+            assert!(at >= until);
+            deadlines.push((id, at));
+        }
+        db.close().await;
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        let origin = ResumeOrigin::ModelAvailability;
+        for (id, at) in deadlines {
+            assert!(!origin.candidates(&db, at-1, |_| false).await.unwrap().iter().any(|s| s == id));
+            assert_eq!(origin.candidates(&db, at, |_| false).await.unwrap().iter().filter(|s| s.as_str() == id).count(), 1);
+            sqlx::query("INSERT INTO chat_session_cancel_intents(session_id,status,requested_at,updated_at) VALUES(?,'requested',1,1)").bind(id).execute(&db).await.unwrap();
+            assert!(!origin.candidates(&db, at, |_| false).await.unwrap().iter().any(|s| s == id));
+        }
+        db.close().await;
     }
 
     #[tokio::test]
