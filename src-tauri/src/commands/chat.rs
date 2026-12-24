@@ -6457,6 +6457,70 @@ mod tests {
         assert_eq!(status, "completed");
     }
 
+    fn dot018b_drain_observed(settled: bool, child_joined: bool) -> bool {
+        settled && child_joined
+    }
+
+    #[tokio::test]
+    async fn dot018b_exit_before_owner_transfer() {
+        let runs: crate::ChatCancelMap = Default::default();
+        let reserved = std::sync::atomic::AtomicBool::new(false);
+        let old = Arc::new(crate::ChatRunControl::pending());
+        let next = Arc::new(crate::ChatRunControl::pending());
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let mut seq = 0;
+        let mut observe = |phase: &str| {
+            seq += 1;
+            println!("dot018b fixture=single_child seq={seq} phase={phase}");
+        };
+        let session = "synthetic-dot018b-owner";
+        admit_chat_run(&runs, &reserved, session, old.clone()).await.unwrap();
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        register_chat_run_control(&db, &old, session).await.unwrap();
+        let (release, hold) = tokio::sync::oneshot::channel::<()>();
+        observe("old_owned");
+        let (started, ready) = tokio::sync::oneshot::channel::<()>();
+        let marker = dir.path().join("active");
+        let held = marker.clone();
+        let owner = old.clone();
+        let child = supervise_chat_task(async move {
+            Ok(tokio::spawn(async move {
+                std::fs::write(&held, []).unwrap();
+                started.send(()).unwrap();
+                hold.await.unwrap();
+                std::fs::remove_file(held).unwrap();
+                owner
+            }))
+        }).await.unwrap();
+        observe("parent_joined");
+        ready.await.unwrap();
+        assert!(marker.try_exists().unwrap());
+        settle_chat_run_control(&db, &old.run_instance_id).await.unwrap();
+        let settled: bool = sqlx::query_scalar(
+            "SELECT status='completed' AND settled_at IS NOT NULL FROM chat_run_controls WHERE run_instance_id=?",
+        ).bind(&old.run_instance_id).fetch_one(&db).await.unwrap();
+        assert!(settled && !child.is_finished());
+        assert!(!dot018b_drain_observed(settled, false), "settled while child still held");
+        assert!(admit_chat_run(&runs, &reserved, session, next.clone()).await.is_err());
+        observe("settled_child_live_admission_rejected");
+        release.send(()).unwrap();
+        let joined = child.await.unwrap();
+        assert!(!marker.try_exists().unwrap());
+        assert!(Arc::ptr_eq(&old, &joined));
+        assert!(dot018b_drain_observed(settled, Arc::ptr_eq(&old, &joined)));
+        assert!(Arc::ptr_eq(&runs.lock().await[session], &old));
+        observe("old_child_joined");
+        clear_chat_running_if_current(&runs, session, &old).await;
+        assert!(!runs.lock().await.contains_key(session));
+        observe("old_released");
+        admit_chat_run(&runs, &reserved, session, next.clone()).await.unwrap();
+        clear_chat_running_if_current(&runs, session, &old).await;
+        assert!(Arc::ptr_eq(&runs.lock().await[session], &next));
+        observe("new_owned_after_late_cleanup");
+        clear_chat_running_if_current(&runs, session, &next).await;
+        db.close().await;
+    }
+
     #[tokio::test]
     async fn live_executor_without_durable_registration_survives_three_ticks() {
         let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
