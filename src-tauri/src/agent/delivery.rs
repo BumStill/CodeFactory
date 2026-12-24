@@ -7770,7 +7770,7 @@ pub fn delivery_readiness_with_gh(
             ));
         }
         let has_github_remote = configured_remote_for(settings, GitProvider::Github, &owner_repo)
-            .and_then(|r| crate::config::settings::resolve_git_remote_token(r).ok())
+            .and_then(|r| r.token_ref.as_ref())
             .is_some();
         return Some(if has_github_remote {
             format!(
@@ -7800,7 +7800,7 @@ pub fn delivery_readiness_with_gh(
 
     let project = parse_gitlab_project_path(origin)?;
     let has_gitlab_remote = configured_remote_for(settings, GitProvider::Gitlab, &project)
-        .and_then(|r| crate::config::settings::resolve_git_remote_token(r).ok())
+        .and_then(|r| r.token_ref.as_ref())
         .is_some();
     let has_delivery_provider_hook = !delivery_provider_hooks_for(settings, origin).is_empty();
     if !host_looks_like_gitlab(origin) && !has_gitlab_remote && !has_delivery_provider_hook {
@@ -11008,26 +11008,31 @@ fn selected_remote_url(cwd: &Path) -> Option<String> {
     git(Path::new(&root), &["remote", "get-url", &remote]).ok()
 }
 
-pub fn resolve_delivery_remote(
+#[cfg(test)]
+pub fn resolve_delivery_remote(cwd: &Path, settings: &crate::config::settings::Settings) -> Option<EitherRemote> {
+    try_resolve_delivery_remote(cwd, settings).expect("fixture remote resolution")
+}
+
+pub fn try_resolve_delivery_remote(
     cwd: &Path,
     settings: &crate::config::settings::Settings,
-) -> Option<EitherRemote> {
+) -> crate::errors::Result<Option<EitherRemote>> {
     if let Some(hook) = hook_remote_for(cwd, settings) {
-        return Some(EitherRemote::Hook(hook));
+        return Ok(Some(EitherRemote::Hook(hook)));
     }
-    let selected = selected_remote_url(cwd)?;
+    let Some(selected) = selected_remote_url(cwd) else { return Ok(None) };
     match classify_forge(&selected) {
         ForgeFamily::Github => {
             let host = remote_host(&selected).unwrap_or_else(|| "github.com".into());
             if gh_cli_available_for_host(&host) {
                 if let Some(remote) = gh_remote_for(cwd) {
-                    return Some(EitherRemote::Gh(remote));
+                    return Ok(Some(EitherRemote::Gh(remote)));
                 }
             }
-            github_remote_for(cwd, settings).map(EitherRemote::Github)
+            github_remote_for(cwd, settings).transpose().map(|r| r.map(EitherRemote::Github))
         }
-        ForgeFamily::Gitlab => gitlab_remote_for(cwd, settings).map(EitherRemote::Gitlab),
-        _ => None,
+        ForgeFamily::Gitlab => gitlab_remote_for(cwd, settings).transpose().map(|r| r.map(EitherRemote::Gitlab)),
+        _ => Ok(None),
     }
 }
 
@@ -11235,7 +11240,7 @@ fn configured_remote_for<'a>(
 pub fn github_remote_for(
     cwd: &Path,
     settings: &crate::config::settings::Settings,
-) -> Option<GithubRemote> {
+) -> Option<crate::errors::Result<GithubRemote>> {
     use crate::config::settings::GitProvider;
     let root = git(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
     let remote_name = default_remote(Path::new(&root));
@@ -11257,7 +11262,10 @@ pub fn github_remote_for(
                 .iter()
                 .find(|r| matches!(r.provider, GitProvider::Github))
         })?;
-    let token = crate::config::settings::resolve_git_remote_token(remote).ok()?;
+    let token = match delivery_token(remote).transpose()? {
+        Ok(value) => value,
+        Err(error) => return Some(Err(error)),
+    };
     let client = crate::git_remote::client::RemoteGitClient::new(
         &remote.base_url,
         &token,
@@ -11266,13 +11274,20 @@ pub fn github_remote_for(
     let default_branch =
         remote_default_branch(Path::new(&root), &remote_name).unwrap_or_else(|| "main".to_string());
 
-    Some(GithubRemote {
+    Some(Ok(GithubRemote {
         client,
         repo: owner_repo,
         default_branch,
         release_workflow: "auto-release.yml".to_string(),
         ci_stability: CiObservationStability::default(),
-    })
+    }))
+}
+
+fn delivery_token(remote: &crate::config::settings::GitRemoteConfig) -> crate::errors::Result<Option<String>> {
+    #[cfg(target_os = "macos")]
+    { remote.token_ref.as_deref().map(crate::secrets::passive_key).transpose().map(Option::flatten) }
+    #[cfg(not(target_os = "macos"))]
+    { crate::config::settings::resolve_git_remote_token(remote).map(Some) }
 }
 
 /// Concrete [`DeliveryRemote`] over GitLab's Merge Request REST API. GitLab CI
@@ -11288,20 +11303,23 @@ pub struct GitlabRemote {
 pub fn gitlab_remote_for(
     cwd: &Path,
     settings: &crate::config::settings::Settings,
-) -> Option<GitlabRemote> {
+) -> Option<crate::errors::Result<GitlabRemote>> {
     use crate::config::settings::GitProvider;
     let root = git(cwd, &["rev-parse", "--show-toplevel"]).ok()?;
     let remote_name = default_remote(Path::new(&root));
     let origin = git(Path::new(&root), &["remote", "get-url", &remote_name]).ok()?;
     let repo = parse_gitlab_project_path(&origin)?;
     let remote = configured_remote_for(settings, GitProvider::Gitlab, &repo)?;
-    let token = crate::config::settings::resolve_git_remote_token(remote).ok()?;
+    let token = match delivery_token(remote).transpose()? {
+        Ok(value) => value,
+        Err(error) => return Some(Err(error)),
+    };
     let client = crate::git_remote::client::RemoteGitClient::new(
         &remote.base_url,
         &token,
         remote.provider.clone(),
     );
-    Some(GitlabRemote { client, repo })
+    Some(Ok(GitlabRemote { client, repo }))
 }
 
 impl DeliveryRemote for GitlabRemote {
