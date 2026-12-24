@@ -34,7 +34,7 @@ pub(super) fn clear() {
 pub(super) fn persist(grant: CodexTokens) -> Result<CodexTokens> {
     let json = serde_json::to_string(&grant)?;
     let mut slot = ROTATION.lock().unwrap();
-    let result = crate::secrets::save_login(SECRET_REF, &json);
+    let result = crate::secrets::save_rotation(SECRET_REF, &json);
     if result == LoginSave::Verified { return Ok(grant); }
     if !usable(&grant) { return Err(auth_expired_error()); }
     let revision = AUTH_REVISION.load(Ordering::SeqCst);
@@ -50,17 +50,22 @@ pub(super) fn persist(grant: CodexTokens) -> Result<CodexTokens> {
 
 #[cfg(target_os = "macos")]
 pub(super) fn check_pending_passive() -> Result<()> {
-    if ROTATION.lock().unwrap().is_some() {
+    if ROTATION.try_lock().map_err(|_| super::probe_unknown())?.is_some() {
         return Err(super::probe_unknown());
     }
     Ok(())
 }
 
 pub(super) fn check_pending() -> Result<()> {
-    let mut slot = ROTATION.lock().unwrap();
+    let mut slot = ROTATION.try_lock().map_err(|_| AppError::Other(UNKNOWN.into()))?;
     let Some(rotation) = slot.as_mut() else { return Ok(()); };
     if !usable(&rotation.grant) { return Err(auth_expired_error()); }
-    if !rotation.rejected && verify(rotation, |_| unreachable!(), || crate::secrets::read_login_os(SECRET_REF)) == Outcome::Ready {
+    if !rotation.rejected && verify(rotation, |_| unreachable!(), || {
+        #[cfg(target_os = "macos")]
+        { crate::secrets::passive_key(SECRET_REF) }
+        #[cfg(not(target_os = "macos"))]
+        { crate::secrets::read_login_os(SECRET_REF) }
+    }) == Outcome::Ready {
         *slot = None;
         return Ok(());
     }
