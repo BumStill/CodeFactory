@@ -15188,6 +15188,34 @@ Release-Urgency: hold"
     }
 
     #[test]
+    fn successor_auto_success_cannot_prove_publication_or_safe_replay() {
+        let target = ReleaseDispatchTarget {
+            workflow: "auto-release.yml".into(),
+            git_ref: "main".into(),
+            head_sha: "b".repeat(40),
+        };
+        // Identical Auto observations: A was active and B skipped, or B was
+        // dispatched and the independent Release listing is not visible yet.
+        let auto = serde_json::json!([{
+            "id": 42, "event": "workflow_dispatch", "head_branch": "main",
+            "head_sha": target.head_sha, "status": "completed", "conclusion": "success"
+        }]);
+        assert!(matches!(
+            parse_github_release_dispatch_runs(&auto, &target).unwrap(),
+            ReleaseDispatchObservation::Triggered { .. }
+        ));
+        let published = serde_json::json!({
+            "tag_name": "v1.2.3", "draft": false, "prerelease": false,
+            "published_at": "2026-01-01T00:00:00Z", "assets": [{"name": "latest.json"}]
+        });
+        let previous = github_release_live_from_value(&published, &target.head_sha, |tag| {
+            assert_eq!(tag, "v1.2.3");
+            Ok(false)
+        }).unwrap();
+        assert!(matches!(previous, ObservationStatus::Pending(_)));
+    }
+
+    #[test]
     fn github_release_dispatch_parser_never_promotes_nonmatching_event_ref_or_head() {
         let target = ReleaseDispatchTarget {
             workflow: "auto-release.yml".into(),
