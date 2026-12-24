@@ -3,7 +3,8 @@
 #[path = "inline_interpreter.rs"]
 pub(crate) mod inline_interpreter;
 
-pub(crate) const INLINE_APPROVAL_REASON: &str = "interpreter input is not proved to be literal output";
+pub(crate) const INLINE_APPROVAL_REASON: &str =
+    "interpreter input is not proved to be literal output";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShellCommandPolicy {
@@ -94,7 +95,10 @@ pub(crate) fn classify_legacy_command(command: &str) -> ShellCommandPolicy {
         );
     }
 
-    if let Some(reason) = contains_any(
+    // Only a plain argument can be a long option. Keep the original scan for
+    // shell syntax, interpreter payloads and ambiguous argument boundaries.
+    if let Some(reason) = permanent_denial(
+        command,
         &judged,
         &[
             ("rm -rf /", "matches permanent deny 'rm -rf /'"),
@@ -336,8 +340,7 @@ fn normalize(command: &str) -> String {
     command.to_lowercase().replace('`', "")
 }
 
-const MERGE_BLOCK_DENIAL: &str =
-    "禁止移除 merge-queue: hold；人工合并阻断由人工/编排方解除。";
+const MERGE_BLOCK_DENIAL: &str = "禁止移除 merge-queue: hold；人工合并阻断由人工/编排方解除。";
 
 fn merge_block_removal_denial(command: &str) -> Option<&'static str> {
     let expanded = expand_common_shell_variables(command);
@@ -531,6 +534,41 @@ mod m172_shell_policy_ask {
     }
 }
 
+fn permanent_denial<'a>(raw: &str, judged: &str, needles: &[(&str, &'a str)]) -> Option<&'a str> {
+    needles.iter().find_map(|&(needle, reason)| {
+        if !judged.contains(needle) {
+            return None;
+        }
+        if needle == "format " && only_long_option_suffixes(raw, judged) {
+            return None;
+        }
+        Some(reason)
+    })
+}
+
+fn only_long_option_suffixes(raw: &str, judged: &str) -> bool {
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" -_".contains(&b))
+    {
+        return false;
+    }
+    // Reject option terminators, short interpreter flags and malformed options.
+    judged.split(' ').enumerate().all(|(index, word)| {
+        if !word.starts_with('-') {
+            return !word.ends_with("format");
+        }
+        index > 0
+            && word != "--eval"
+            && word.strip_prefix("--").is_some_and(|name| {
+                (!name.ends_with("format") || name.ends_with("-format"))
+                    && name.split('-').all(|part| {
+                        !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric())
+                    })
+            })
+    })
+}
+
 fn contains_any<'a>(command: &str, needles: &[(&str, &'a str)]) -> Option<&'a str> {
     needles
         .iter()
@@ -553,13 +591,59 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_option_suffix_is_not_a_command() {
+        let control = classify_command("cargo test");
+        assert!(matches!(control, ShellCommandPolicy::Allow { .. }));
+        for input in [
+            "cargo test --message-format short",
+            "cargo test --message-format=short",
+            "report --output-format json",
+        ] {
+            assert_eq!(classify_command(input), control, "{input}");
+        }
+    }
+
+    #[test]
+    fn format_commands_and_uncertain_boundaries_still_deny() {
+        for input in [
+            "format X:",
+            "echo x | format X:",
+            "echo x && format X:",
+            "echo x; format X:",
+            "cargo format X:",
+            "env format X:",
+            "sh -c 'format X:'",
+            "'format X:",
+            "tool --message-format short format disk",
+            "tool --message-format short | other",
+            "tool --message-format short && other",
+            "tool --message-format short\nother",
+            "tool --message-format short 'unfinished",
+            "tool -- --message-format short",
+            "--message-format short",
+            "sh -c --message-format short",
+        ] {
+            assert_eq!(
+                classify_command(input),
+                ShellCommandPolicy::Deny {
+                    reason: "matches permanent deny 'format'"
+                },
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
     fn sec1043_inline_output_requires_positive_proof() {
         for command in [
             "python3 -c 'print(len(\"sample\"))'",
             "python3 -m timeit",
             "node -e 'console.log(1 + 2)'",
         ] {
-            assert!(matches!(classify_command(command), ShellCommandPolicy::Ask { .. }), "{command}");
+            assert!(
+                matches!(classify_command(command), ShellCommandPolicy::Ask { .. }),
+                "{command}"
+            );
         }
         for command in [
             "python3 -c 'print(\"sample\")'",
@@ -568,7 +652,10 @@ mod tests {
             "grep -n 'python3 -c' README.md",
             "git status --short",
         ] {
-            assert!(matches!(classify_command(command), ShellCommandPolicy::Allow { .. }), "{command}");
+            assert!(
+                matches!(classify_command(command), ShellCommandPolicy::Allow { .. }),
+                "{command}"
+            );
         }
     }
 
