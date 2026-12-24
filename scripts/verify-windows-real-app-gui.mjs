@@ -197,10 +197,14 @@ async function verifyComposerRing(session, url, theme) {
       const hint = document.querySelector('${shell} [data-testid="composer-shortcut-hint"]');
       const r = document.querySelector('${ring}').getBoundingClientRect();
       const card = document.querySelector('${shell} [data-testid="message-input-control-row"]').getBoundingClientRect();
+      const bar = document.querySelector('${shell} [data-testid="composer-utility-toolbar"]');
+      const model = bar.querySelector('button[aria-label^="选择下一回合模型"]').getBoundingClientRect();
+      const centerDelta = Math.abs((r.top + r.bottom - model.top - model.bottom) / 2);
       return { width: innerWidth, dpr: devicePixelRatio, hidden: getComputedStyle(hint).display === 'none',
-        above: r.bottom <= card.top + 1 && Math.abs(r.right - card.right) <= 2 };
+        inside: bar.contains(document.querySelector('${ring}')) && r.top >= card.top && r.bottom <= card.bottom &&
+          r.left >= model.right && r.right <= card.right && centerDelta <= 2, centerDelta };
     `);
-    assert(geometry.hidden && geometry.above, `cf031 ${theme}: ${JSON.stringify(geometry)}`);
+    assert(geometry.hidden && geometry.inside, `cf031 ${theme}: ${JSON.stringify(geometry)}`);
     await screenshot(session, `cf031-${theme}-${width}-focused`);
     const point = await clickPoint(ring);
     await openAndDismiss(`${width}-center`);
@@ -213,7 +217,12 @@ async function verifyComposerRing(session, url, theme) {
   for (const [label, key] of [['enter', '\uE007'], ['space', '\uE00D']]) {
     await clickPoint(input);
     await checkFocus(input);
-    await keys('\uE008', '\uE004'); // Shift+Tab from the textarea
+    // Follow the real V6 toolbar order from the editor without programmatically focusing the ring.
+    for (const next of ['button[aria-label="附加文件"]', 'button[aria-label^="选择下一回合模型"]']) {
+      await keys('\uE004');
+      await checkFocus(`${shell} ${next}`);
+    }
+    await keys('\uE004');
     await checkFocus(ring);
     await keys(key);
     await openAndDismiss(label);
@@ -308,7 +317,10 @@ async function runAcceptance() {
 
     await execute(session, `document.querySelector('[data-testid="ui-refresh-open"]').click()`);
     const composer = '[data-testid="message-input-control-row"]';
-    for (const [theme, panel, ink] of [["light", "rgb(255, 255, 255)", "rgb(110, 110, 115)"], ["dark", "rgb(32, 32, 35)", "rgb(156, 156, 163)"]]) {
+    for (const [theme, panel, ink, submitBackground] of [
+      ["light", "rgb(255, 255, 255)", "rgb(110, 110, 115)", "rgb(29, 29, 31)"],
+      ["dark", "rgb(32, 32, 35)", "rgb(156, 156, 163)", "rgb(236, 236, 238)"],
+    ]) {
       await execute(session, `
         const root = document.documentElement;
         const controls = document.querySelector(arguments[1]);
@@ -337,16 +349,25 @@ async function runAcceptance() {
           if (!card) return null;
           const toolbar = card.querySelector('[role="toolbar"]');
           const controls = Array.from(toolbar.querySelectorAll('button'));
+          // V6 centers the circular submit action beside taller hit targets.
+          const centers = controls.map(b => {
+            const rect = b.getBoundingClientRect();
+            return rect.top + rect.height / 2;
+          });
+          const submit = controls.at(-1);
           return { panel: getComputedStyle(card).backgroundColor, radius: getComputedStyle(card).borderRadius,
             noOverflow: toolbar.scrollWidth <= toolbar.clientWidth + 1,
             ink: controls.map(b => getComputedStyle(b).color),
-            transparent: controls.every(b => getComputedStyle(b).backgroundColor === 'rgba(0, 0, 0, 0)'),
+            backgrounds: controls.map(b => getComputedStyle(b).backgroundColor),
+            circular: getComputedStyle(submit).borderRadius === '50%' && submit.offsetWidth === submit.offsetHeight,
             actions: controls.map(b => (b.getAttribute('aria-label') || '').split('：')[0]),
-            row: new Set(controls.map(b => b.getBoundingClientRect().top)).size,
+            aligned: Math.max(...centers) - Math.min(...centers) <= 1,
           };
         `, [composer]);
-        assert.deepEqual(metrics, { panel, radius: "16px", noOverflow: true, ink: [ink, ink, ink, ink], transparent: true,
-          actions: ["附加文件", "选择下一回合模型", "会话权限", state === "idle" ? "发送" : "停止后续生成"], row: 1 });
+        const clear = "rgba(0, 0, 0, 0)";
+        assert.deepEqual(metrics, { panel, radius: "18px", noOverflow: true, ink: [ink, ink, ink, panel],
+          backgrounds: [clear, clear, clear, submitBackground], circular: true, aligned: true,
+          actions: ["附加文件", "选择下一回合模型", "会话权限", state === "idle" ? "发送" : "停止后续生成"] });
         await screenshot(session, `ui-r1-r2-${theme}-${state}`);
       }
       await execute(session, `document.querySelector('button[aria-label="停止后续生成"]').click()`);
