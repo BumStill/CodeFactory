@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1336" height="552" viewBox="0 0 1336 552">
+<title>灵台｜Windows 顶部菜单 UCD 前后对照</title>
+<rect width="1336" height="552" fill="#eef3f9"/>
+<g font-family="PingFang SC, Microsoft YaHei, Arial Unicode MS, sans-serif" fill="#17243a">
+<text x="32" y="39" font-size="16" fill="#205dc7">灵台　/　Windows UCD</text>
+<text x="32" y="80" font-size="31" font-weight="700">去掉窗口里的默认菜单行</text>
+<text x="1304" y="78" text-anchor="end" font-size="14" fill="#52647b">仅 Windows · 界面对照 · 非实机截图</text>
+<text x="32" y="131" font-size="18" font-weight="650">调整前</text>
+<text x="680" y="131" font-size="18" font-weight="650">调整后</text>
+<rect x="32" y="149" width="624" height="270" rx="12" fill="#ffffff" stroke="#dce4ed"/>
+<rect x="680" y="149" width="624" height="270" rx="12" fill="#ffffff" stroke="#dce4ed"/>
+<g fill="#f3f6fa"><path d="M33 194H655V228H33Z"/><path d="M681 194H905V418H692Q681 418 681 407Z"/><path d="M33 228H257V418H44Q33 418 33 407Z"/></g>
+<g stroke="#dce4ed" fill="none"><path d="M32 194H656M32 228H656M257 228V419M680 194H1304M905 194V419"/></g>
+<g fill="#dce9ff"><rect x="47" y="164" width="16" height="16" rx="4"/><rect x="695" y="164" width="16" height="16" rx="4"/></g>
+<g font-size="14" font-weight="650"><text x="73" y="178">灵台</text><text x="721" y="178">灵台</text></g>
+<g fill="#52647b" font-size="16"><text x="565" y="177">—　□　×</text><text x="1213" y="177">—　□　×</text></g>
+<text x="49" y="216" font-size="14" fill="#52647b">File　　 Edit　　 View　　 Window　　 会话</text>
+<g font-size="15" font-weight="600">
+<text x="48" y="259">会话</text><text x="274" y="259">修复聊天栏遮挡</text>
+<text x="696" y="225">会话</text><text x="922" y="225">修复聊天栏遮挡</text>
+</g>
+<g fill="#fff" stroke="#dce4ed"><rect x="47" y="275" width="195" height="33" rx="7"/><rect x="695" y="241" width="195" height="33" rx="7"/></g>
+<g font-size="14" fill="#52647b"><text x="60" y="297">搜索会话</text><text x="708" y="263">搜索会话</text></g>
+<g fill="#eaf2ff"><rect x="47" y="317" width="195" height="35" rx="7"/><rect x="695" y="283" width="195" height="35" rx="7"/></g>
+<g font-size="14">
+<text x="59" y="340">修复聊天栏遮挡</text><text x="707" y="306">修复聊天栏遮挡</text>
+<text x="59" y="378">整理交付验收证据</text><text x="707" y="344">整理交付验收证据</text>
+</g>
+<g fill="#edf3fb"><rect x="338" y="281" width="293" height="33" rx="9"/><rect x="986" y="247" width="293" height="33" rx="9"/></g>
+<g font-size="14"><text x="354" y="302">先看窄窗口下，圆环还能不能点。</text><text x="1002" y="268">先看窄窗口下，圆环还能不能点。</text></g>
+<g fill="none" stroke="#dce4ed"><rect x="275" y="365" width="362" height="37" rx="8"/><rect x="923" y="365" width="362" height="37" rx="8"/></g>
+<g fill="#52647b" font-size="13"><text x="286" y="389">描述任务或继续对话…</text><text x="934" y="389">描述任务或继续对话…</text></g>
+<rect x="32" y="445" width="1272" height="72" rx="10" fill="#fff" stroke="#dce4ed"/>
+<text x="49" y="475" font-size="15" font-weight="650">只删这一行，不删操作</text>
+<text x="49" y="501" font-size="14" fill="#52647b">保留窗口按钮、复制粘贴和原快捷键；新建、切换、权限仍从现有入口操作，罕用命令不另起一排菜单。</text>
+</g></svg>
