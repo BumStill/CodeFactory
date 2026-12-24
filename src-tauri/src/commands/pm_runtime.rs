@@ -239,8 +239,7 @@ async fn project_pm_for_dispatch(db: &SqlitePool) -> Result<ProjectPm, AppError>
     if let Some(pm) = local_router(db).await? { return Ok(pm); }
     let row = sqlx::query("SELECT cwd,model_id FROM sessions WHERE kind='project' ORDER BY updated_at DESC,id LIMIT 1")
         .fetch_optional(db).await?.ok_or_else(|| AppError::Other("configure a model in a local session before starting the Router".into()))?;
-    ensure_project_pm(db,row.get::<&str,_>("cwd"),row.get::<&str,_>("model_id"),"standard",2).await
-}
+    ensure_project_pm(db,row.get::<&str,_>("cwd"),row.get::<&str,_>("model_id"),"standard",0).await}
 fn row_item(row: &sqlx::sqlite::SqliteRow) -> WorkItem {
     WorkItem { id: row.get("id"), client_key: row.get("client_key"), repo: row.get("repo"), title: row.get("title"),
         specification: row.get("specification"), specification_path: row.get("specification_path"),
@@ -264,7 +263,7 @@ pub async fn ensure_project_pm(db: &SqlitePool, project: &str, model: &str, perm
     sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at,kind,permission_mode,delivery_mode) VALUES(?, '项目数字人', ?, ?, ?, ?, 'project_pm', ?, 'thin')")
         .bind(&session_id).bind(project).bind(model).bind(now).bind(now).bind(mode).execute(&mut *tx).await?;
     sqlx::query("INSERT OR IGNORE INTO project_pm_sessions(project_identity,project_path,session_id,concurrency_limit,permission_mode,created_at,updated_at) VALUES(?,?,?,?,?,?,?)")
-        .bind(&identity).bind(project).bind(&session_id).bind(limit.clamp(1, 8)).bind(mode).bind(now).bind(now).execute(&mut *tx).await?;
+        .bind(&identity).bind(project).bind(&session_id).bind(limit).bind(mode).bind(now).bind(now).execute(&mut *tx).await?;
     tx.commit().await?;
     let row = sqlx::query("SELECT * FROM project_pm_sessions WHERE project_identity=?").bind(identity).fetch_one(db).await?;
     let mut pm=row_pm(&row); pm.runtime_available=runtime_available(db).await; Ok(pm)
@@ -348,12 +347,12 @@ pub async fn start_worker_with_links(db: &SqlitePool, pm: &str, item_id: &str, k
     }
     sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,parent_session_id,kind,permission_mode,delivery_mode) VALUES(?,?,?,?,?,?,?,'pm_worker',?,'thin')")
         .bind(&worker).bind(&title).bind(project).bind(model).bind(now).bind(now).bind(pm).bind(&permission).execute(&mut *tx).await?;
-    sqlx::query("UPDATE pm_work_items SET worker_session_id=?,status='running',updated_at=? WHERE id=? AND pm_session_id=? AND worker_session_id IS NULL")
+    sqlx::query("UPDATE pm_work_items SET worker_session_id=?,updated_at=? WHERE id=? AND pm_session_id=? AND worker_session_id IS NULL")
         .bind(&worker).bind(now).bind(item_id).bind(pm).execute(&mut *tx).await?;
     sqlx::query("INSERT INTO pm_idempotency VALUES(?,'start_worker',?,?,?),(?,'start_request',?,?,?)")
         .bind(pm).bind(key).bind(&worker).bind(now).bind(pm).bind(key).bind(signature).bind(now).execute(&mut *tx).await?;
     super::queued_delivery::enqueue_in(&mut tx,&worker,first.trim(),&format!("pm-start:{key}"),None).await?;
-    sqlx::query("INSERT INTO pm_events VALUES(?,?,?,?,'worker_started','工作会话已开始',?)")
+    sqlx::query("INSERT INTO pm_events VALUES(?,?,?,?,'worker_queued','工作会话已排队',?)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(pm).bind(item_id).bind(&worker).bind(now).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(WorkerStart { work_item_id: item_id.into(), worker_session_id: worker, permission_mode: permission })
@@ -374,10 +373,9 @@ pub async fn schedule_next_with_links(db: &SqlitePool, pm: &str, attachment: Opt
 
 pub async fn schedule_next(db: &SqlitePool, pm: &str) -> Result<Vec<WorkerStart>, AppError> {
     ensure_schema(db).await?;
-    let limit: i64 = sqlx::query_scalar("SELECT concurrency_limit FROM project_pm_sessions WHERE session_id=?").bind(pm).fetch_one(db).await?;
-    let running: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pm_work_items WHERE pm_session_id=? AND status='running'").bind(pm).fetch_one(db).await?;
-    let rows = sqlx::query("SELECT id,client_key FROM pm_work_items WHERE pm_session_id=? AND status='queued' ORDER BY priority DESC,created_at,id LIMIT ?")
-        .bind(pm).bind((limit-running).max(0)).fetch_all(db).await?;
+    // Legacy concurrency_limit is metadata only. Bound rows already own a durable queue entry.
+    let rows = sqlx::query("SELECT id,client_key FROM pm_work_items WHERE pm_session_id=? AND status='queued' AND worker_session_id IS NULL ORDER BY priority DESC,created_at,id")
+        .bind(pm).fetch_all(db).await?;
     let mut started = Vec::new();
     for row in rows { let id: String=row.get("id"); let key: String=row.get("client_key"); started.push(start_worker(db,pm,&id,&format!("auto:{key}"),None).await?); }
     Ok(started)
@@ -395,7 +393,7 @@ pub async fn message_worker(db: &SqlitePool, pm: &str, item: &str, key: &str, co
         if target == &worker && body == content.trim() { return Ok(id.clone()); }
     }
     if !prior.is_empty() { return Err(conflict()); }
-    if status != "running" { return Err(AppError::Other("worker is not running".into())); }
+    if !matches!(status.as_str(), "queued" | "running") { return Err(AppError::Other("worker is not running".into())); }
     let message = super::queued_delivery::enqueue_in(&mut tx,&worker,content.trim(),&client,None).await?;
     sqlx::query("INSERT INTO pm_events VALUES(?,?,?,?,'worker_message_queued','后续消息已排队',?)")
         .bind(uuid::Uuid::new_v4().to_string()).bind(pm).bind(item).bind(&worker).bind(now_ms()).execute(&mut *tx).await?;
@@ -404,14 +402,31 @@ pub async fn message_worker(db: &SqlitePool, pm: &str, item: &str, key: &str, co
 }
 
 pub async fn worker_transition(db: &SqlitePool, worker: &str, status: &str, detail: Option<&str>) -> Result<(), AppError> {
+    transition_worker(db, worker, status, detail, false).await
+}
+
+pub(crate) async fn stop_worker(db: &SqlitePool, worker: &str, reason: &str) -> Result<(), AppError> {
+    transition_worker(db, worker, "blocked", Some(reason), true).await
+}
+
+async fn transition_worker(db: &SqlitePool, worker: &str, status: &str, detail: Option<&str>, explicit_stop: bool) -> Result<(), AppError> {
     if !matches!(status, "blocked"|"review"|"done"|"failed") { return Err(AppError::Other("unsupported worker status".into())); }
     let schema_ready:i64=sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='pm_work_items'").fetch_one(db).await?;
     if schema_ready==0 { return Ok(()); }
     let Some(row) = sqlx::query("SELECT pm_session_id,id,status FROM pm_work_items WHERE worker_session_id=?").bind(worker).fetch_optional(db).await? else { return Ok(()); };
     let pm: String=row.get("pm_session_id"); let item: String=row.get("id"); let previous: String=row.get("status");
-    if matches!(previous.as_str(),"blocked"|"review"|"done"|"failed") { return Ok(()); }
+    if !explicit_stop && matches!(previous.as_str(),"blocked"|"review"|"done"|"failed") { return Ok(()); }
     let now=now_ms();
-    let changed=sqlx::query("UPDATE pm_work_items SET status=?,acceptance_evidence=COALESCE(?,acceptance_evidence),updated_at=? WHERE id=? AND status='running'").bind(status).bind(detail).bind(now).bind(&item).execute(db).await?.rows_affected();
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    let changed=sqlx::query("UPDATE pm_work_items SET status=?,acceptance_evidence=COALESCE(?,acceptance_evidence),updated_at=? WHERE id=? AND status IN ('queued','running') AND worker_session_id=?").bind(status).bind(detail).bind(now).bind(&item).bind(worker).execute(&mut *tx).await?.rows_affected();
+    if explicit_stop {
+        // A completion may race with stop. Preserve its ledger result but retire outstanding PM dispatches.
+        sqlx::query("UPDATE queued_dispatch_messages SET status='failed',failure_reason=?,updated_at=?
+            WHERE session_id=? AND status IN ('queued','delivering')
+            AND (client_message_id GLOB 'pm-start:*' OR client_message_id GLOB 'pm-message:*')")
+            .bind(status).bind(now).bind(worker).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     if changed==0 { return Ok(()); }
     let message=format!("{{\"type\":\"pm_worker_transition\",\"workItemId\":\"{item}\",\"workerSessionId\":\"{worker}\",\"status\":\"{status}\",\"detail\":{}}}",serde_json::to_string(&detail.unwrap_or("")).unwrap_or_else(|_|"\"\"".into()));
     crate::commands::queued_delivery::enqueue(db,&pm,&message,&format!("pm-transition:{item}:{status}"),None).await?;
@@ -424,7 +439,27 @@ pub async fn worker_transition(db: &SqlitePool, worker: &str, status: &str, deta
     schedule_next(db,&pm).await?; Ok(())
 }
 
+// Only a delivered initial dispatch and its live, bound turn prove admission.
+// A headless consumer allocates its own root; match the exact first user message there.
+async fn refresh_admissions(db: &SqlitePool, pm: &str) -> Result<(), AppError> {
+    sqlx::query("UPDATE pm_work_items AS i SET status='running',updated_at=?
+        WHERE i.pm_session_id=? AND i.status='queued' AND i.worker_session_id IS NOT NULL
+        AND EXISTS (SELECT 1 FROM sessions s
+          JOIN queued_dispatch_messages q ON q.session_id=s.id
+          JOIN chat_run_controls c ON c.session_id=s.id
+          JOIN chat_turn_state t ON t.session_id=s.id AND t.root_turn_id=c.root_turn_id AND t.objective_id=c.objective_id
+          JOIN messages m ON m.session_id=s.id AND m.id=t.root_turn_id AND m.role='user'
+          WHERE s.id=i.worker_session_id AND s.kind='pm_worker' AND s.parent_session_id=i.pm_session_id AND s.cwd=i.repo
+          AND q.client_message_id GLOB 'pm-start:*' AND q.status='delivered'
+          AND (q.root_turn_id=t.root_turn_id OR (m.content=q.content AND m.rowid=(SELECT min(rowid) FROM messages WHERE session_id=s.id AND role='user')))
+          AND c.status='active' AND c.settled_at IS NULL AND t.status='active' AND t.completed_at IS NULL
+          AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents WHERE session_id=s.id AND status='requested'))")
+        .bind(now_ms()).bind(pm).execute(db).await?;
+    Ok(())
+}
+
 pub async fn worker_status(db:&SqlitePool,pm:&str,item_id:&str)->Result<WorkerStatus,AppError>{
+    refresh_admissions(db,pm).await?;
     let row=sqlx::query("SELECT * FROM pm_work_items WHERE id=? AND pm_session_id=?").bind(item_id).bind(pm).fetch_one(db).await?;
     let item=row_item(&row); let worker=item.worker_session_id.clone().ok_or_else(||AppError::Other("work item has no worker session".into()))?;
     let session_state=crate::agent::thin_state::load(db,&worker).await?.map(|state|state.state.as_str().to_string()).unwrap_or_else(||item.status.clone());
@@ -443,7 +478,7 @@ pub async fn reconcile_runtime(db:&SqlitePool)->Result<usize,AppError>{
                 (SELECT objective.status FROM objectives objective WHERE objective.session_id=item.worker_session_id AND objective.status IN ('completed','failed','cancelled') ORDER BY objective.updated_at DESC,objective.rowid DESC LIMIT 1) AS objective_status
          FROM pm_work_items item
          LEFT JOIN thin_session_state thin ON thin.session_id=item.worker_session_id AND thin.state='ended'
-         WHERE item.status='running' AND (thin.session_id IS NOT NULL OR EXISTS(SELECT 1 FROM objectives objective WHERE objective.session_id=item.worker_session_id AND objective.status IN ('completed','failed','cancelled')))"
+         WHERE item.status IN ('queued','running') AND item.worker_session_id IS NOT NULL AND (thin.session_id IS NOT NULL OR EXISTS(SELECT 1 FROM objectives objective WHERE objective.session_id=item.worker_session_id AND objective.status IN ('completed','failed','cancelled')))"
     ).fetch_all(db).await?;
     let mut count=0;
     for row in rows {
@@ -464,6 +499,7 @@ pub async fn reconcile_runtime(db:&SqlitePool)->Result<usize,AppError>{
 }
 
 pub async fn snapshot(db: &SqlitePool, pm: &str) -> Result<PmSnapshot, AppError> {
+    refresh_admissions(db,pm).await?;
     let pm_row=sqlx::query("SELECT * FROM project_pm_sessions WHERE session_id=?").bind(pm).fetch_one(db).await?;
     let items=sqlx::query("SELECT * FROM pm_work_items WHERE pm_session_id=? ORDER BY priority DESC,created_at,id").bind(pm).fetch_all(db).await?.iter().map(row_item).collect();
     let decisions=sqlx::query("SELECT * FROM pm_decisions WHERE pm_session_id=? ORDER BY created_at,id").bind(pm).fetch_all(db).await?.iter().map(|r| PmDecision{id:r.get("id"),work_item_id:r.get("work_item_id"),summary:r.get("summary"),status:r.get("status"),created_at:r.get("created_at")}).collect();
@@ -493,7 +529,7 @@ pub async fn pm_ensure(
     state: State<'_, AppState>,
 ) -> Result<ProjectPm, AppError> {
     let db = state.db.read().await.clone();
-    ensure_sidebar_pm(&db, &project, &model, &permission_mode, concurrency_limit.unwrap_or(2)).await
+    ensure_sidebar_pm(&db, &project, &model, &permission_mode, concurrency_limit.unwrap_or_default()).await
 }
 #[command] pub async fn pm_status(project:Option<String>,state:State<'_,AppState>)->Result<PmSnapshot,AppError>{ let _ = project; let db=state.db.read().await.clone(); let pm=local_router(&db).await?.ok_or_else(|| AppError::Other("Router has not been initialized".into()))?; snapshot(&db,&pm.session_id).await }
 #[command] pub async fn pm_send(project:Option<String>,request_id:String,message:String,state:State<'_,AppState>)->Result<String,AppError>{ let _ = project; let db=state.db.read().await.clone(); Ok(enqueue_orchestrator_message(&db, &request_id, &message).await?.id) }
@@ -508,6 +544,45 @@ async fn enqueue_orchestrator_message(db: &SqlitePool, request_id: &str, message
 
 #[cfg(test)]
 mod tests {
+    async fn admit_workers(db: &SqlitePool, workers: &[WorkerStart]) {
+        for worker in workers {
+            let id = &worker.worker_session_id;
+            let row = crate::commands::queued_delivery::claim_next_background(db,id).await.unwrap().unwrap();
+            let admission = crate::commands::chat::admit_headless_chat_turn(db,id,&row.content).await.unwrap();
+            assert_eq!(admission.objective.session_id.as_deref(), Some(id.as_str()));
+            crate::commands::queued_delivery::mark_delivered(db,id,&row.id).await.unwrap();
+            let pm: String = sqlx::query_scalar("SELECT parent_session_id FROM sessions WHERE id=?").bind(id).fetch_one(db).await.unwrap();
+            assert_eq!(worker_status(db,&pm,&worker.work_item_id).await.unwrap().work_item.status,"running");
+            assert!(crate::commands::queued_delivery::claim_next_background(db,id).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn dot032f_no_slots() {
+        let mut results = Vec::new();
+        for (limit, count) in [(0,3), (2,3), (1,3), (8,11)] {
+            let (dir, db) = real_db().await;
+            let path = dir.path().to_str().unwrap();
+            let pm = ensure_sidebar_pm(&db,path,"model","safe",limit).await.unwrap();
+            let reused = ensure_sidebar_pm(&db,path,"model","trusted",99).await.unwrap();
+            assert_eq!(reused.concurrency_limit,limit);
+            let mut workers = Vec::new();
+            for i in 0..count {
+                let key = format!("job-{i}");
+                create_work_item(&db,&pm.session_id,path,&key,&key,Some("fixture"),None,i).await.unwrap();
+                workers.extend(schedule_next(&db,&pm.session_id).await.unwrap());
+            }
+            assert!(schedule_next(&db,&pm.session_id).await.unwrap().is_empty());
+            let counts: (i64,i64,i64) = sqlx::query_as("SELECT count(*),count(DISTINCT s.id),sum(i.status='queued') FROM pm_work_items i JOIN sessions s ON i.worker_session_id=s.id JOIN queued_dispatch_messages q ON q.session_id=s.id WHERE s.parent_session_id=? AND s.kind='pm_worker' AND s.permission_mode='safe' AND q.status='queued'")
+                .bind(&pm.session_id).fetch_one(&db).await.unwrap();
+            results.push(counts);
+            admit_workers(&db,&workers).await;
+            assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.iter().filter(|item| item.status=="running").count() as i64,count);
+            assert!(schedule_next(&db,&pm.session_id).await.unwrap().is_empty());
+        }
+        assert_eq!(results,[(3,3,3),(3,3,3),(3,3,3),(11,11,11)]);
+    }
+
     #[tokio::test]
     async fn dispatch_key_is_bound_to_request() {
         let (dir, db) = real_db().await;
@@ -540,7 +615,7 @@ mod tests {
         let retry = create(a,"one","A").await.unwrap();
         assert_eq!(retry.id,one.id);
         assert_eq!(retry.status,"blocked");
-        let counts:(i64,i64,i64,i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM pm_work_items),(SELECT COUNT(*) FROM sessions WHERE kind='pm_worker'),(SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id<>?),(SELECT COUNT(*) FROM pm_events WHERE kind='worker_started')").bind(&pm).fetch_one(&db).await.unwrap();
+        let counts:(i64,i64,i64,i64) = sqlx::query_as("SELECT (SELECT COUNT(*) FROM pm_work_items),(SELECT COUNT(*) FROM sessions WHERE kind='pm_worker'),(SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id<>?),(SELECT COUNT(*) FROM pm_events WHERE kind='worker_queued')").bind(&pm).fetch_one(&db).await.unwrap();
         assert_eq!(counts,(2,2,3,2));
     }
 
@@ -676,7 +751,8 @@ mod tests {
             create_work_item(&db,&pm.session_id,dir.path().to_str().unwrap(),key,key,Some("Synthetic"),None,priority).await.unwrap();
         }
         let started=schedule_next(&db,&pm.session_id).await.unwrap();
-        assert_eq!(started.len(),1);
+        assert_eq!(started.len(),2);
+        admit_workers(&db, &started).await;
         let worker=&started[0].worker_session_id;
         let modes:Vec<String>=sqlx::query_scalar("SELECT delivery_mode FROM sessions WHERE id IN (?,?) ORDER BY id")
             .bind(&pm.session_id).bind(worker).fetch_all(&db).await.unwrap();
@@ -706,7 +782,7 @@ mod tests {
         assert_eq!(next_running,1);
     }
 
-    #[tokio::test] async fn pm_runtime_schedules_recovers_and_deduplicates(){ let (dir,db)=real_db().await; let pm=ensure_project_pm(&db,"C:\\Work\\Product","model-a","standard",2).await.unwrap(); let same=ensure_project_pm(&db,"c:/work/product","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,same.session_id); for(key,p)in[("one",30),("two",20),("three",10)]{create_work_item(&db,&pm.session_id,dir.path().to_str().unwrap(),key,key,Some("Synthetic requirement"),None,p).await.unwrap();} let started=schedule_next(&db,&pm.session_id).await.unwrap(); assert_eq!(started.len(),2); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.iter().filter(|i|i.status=="running").count(),2); worker_transition(&db,&started[0].worker_session_id,"done",Some("accepted")).await.unwrap(); let after=snapshot(&db,&pm.session_id).await.unwrap(); assert_eq!(after.items.iter().filter(|i|i.status=="running").count(),2); assert!(after.events.iter().any(|e|e.kind=="worker_wakeup")); worker_transition(&db,&started[1].worker_session_id,"failed",Some("synthetic failure")).await.unwrap(); assert!(snapshot(&db,&pm.session_id).await.unwrap().decisions.iter().any(|d|d.status=="pending")); let restored=ensure_project_pm(&db,"C:/WORK/PRODUCT","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,restored.session_id); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.len(),3); }
+    #[tokio::test] async fn pm_runtime_schedules_recovers_and_deduplicates(){ let (dir,db)=real_db().await; let pm=ensure_project_pm(&db,"C:\\Work\\Product","model-a","standard",2).await.unwrap(); let same=ensure_project_pm(&db,"c:/work/product","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,same.session_id); for(key,p)in[("one",30),("two",20),("three",10)]{create_work_item(&db,&pm.session_id,dir.path().to_str().unwrap(),key,key,Some("Synthetic requirement"),None,p).await.unwrap();} let started=schedule_next(&db,&pm.session_id).await.unwrap(); assert_eq!(started.len(),3); admit_workers(&db,&started).await; assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.iter().filter(|i|i.status=="running").count(),3); worker_transition(&db,&started[0].worker_session_id,"done",Some("accepted")).await.unwrap(); let after=snapshot(&db,&pm.session_id).await.unwrap(); assert_eq!(after.items.iter().filter(|i|i.status=="running").count(),2); assert!(after.events.iter().any(|e|e.kind=="worker_wakeup")); worker_transition(&db,&started[1].worker_session_id,"failed",Some("synthetic failure")).await.unwrap(); assert!(snapshot(&db,&pm.session_id).await.unwrap().decisions.iter().any(|d|d.status=="pending")); let restored=ensure_project_pm(&db,"C:/WORK/PRODUCT","model-a","standard",2).await.unwrap(); assert_eq!(pm.session_id,restored.session_id); assert_eq!(snapshot(&db,&pm.session_id).await.unwrap().items.len(),3); }
     #[tokio::test] async fn pm_messages_and_workers_are_idempotent_and_permission_bounded(){ let (dir,db)=real_db().await; let pm=ensure_project_pm(&db,"/synthetic/project","model-a","safe",2).await.unwrap(); let item=create_work_item(&db,&pm.session_id,dir.path().to_str().unwrap(),"work-key","Work",Some("Full spec"),None,1).await.unwrap(); let worker=start_worker(&db,&pm.session_id,&item.id,"worker-key",Some("trusted")).await.unwrap(); let duplicate=start_worker(&db,&pm.session_id,&item.id,"worker-key",Some("trusted")).await.unwrap(); assert_eq!(worker.worker_session_id,duplicate.worker_session_id); assert_eq!(worker.permission_mode,"safe"); let first=message_worker(&db,&pm.session_id,&item.id,"message-key","continue").await.unwrap(); let second=message_worker(&db,&pm.session_id,&item.id,"message-key","continue").await.unwrap(); assert_eq!(first,second); let queued:i64=sqlx::query_scalar("SELECT COUNT(*) FROM queued_dispatch_messages WHERE session_id=?").bind(&worker.worker_session_id).fetch_one(&db).await.unwrap(); assert_eq!(queued,2); }
     #[tokio::test] async fn pm1b_runtime_visibility_status_and_restart_reconciliation(){
         let (dir,db)=real_db().await;
@@ -784,17 +860,44 @@ mod tests {
         let wakes:i64=sqlx::query_scalar("SELECT COUNT(*) FROM queued_dispatch_messages").fetch_one(&db).await.unwrap();
         assert_eq!((items,decisions,wakes),(0,0,0));
     }
+    #[tokio::test]
+    async fn dot032f_followups_survive_non_stop_transitions() {
+        let (dir, db) = real_db().await;
+        let path = dir.path().to_str().unwrap();
+        let pm = ensure_project_pm(&db,path,"model","safe",2).await.unwrap().session_id;
+        for status in ["done", "review", "failed", "blocked"] {
+            let item = create_work_item(&db,&pm,path,status,status,Some("fixture"),None,1).await.unwrap();
+            let worker = start_worker(&db,&pm,&item.id,status,None).await.unwrap();
+            admit_workers(&db,std::slice::from_ref(&worker)).await;
+            let follow = message_worker(&db,&pm,&item.id,status,"follow").await.unwrap();
+            worker_transition(&db,&worker.worker_session_id,status,None).await.unwrap();
+            let pending = crate::commands::queued_delivery::pending(&db,&worker.worker_session_id).await.unwrap();
+            assert_eq!(pending.iter().map(|q| &q.id).collect::<Vec<_>>(),vec![&follow],"{status}");
+        }
+    }
+
     #[tokio::test] async fn pm_stop_worker_sets_a_durable_stop_and_preserves_blocked_ledger_state(){
         let (dir,db)=real_db().await;
         let pm=ensure_project_pm(&db,"/synthetic/stop","model-a","standard",1).await.unwrap();
         let item=create_work_item(&db,&pm.session_id,dir.path().to_str().unwrap(),"stop-item","Stop item",Some("Synthetic requirement"),None,1).await.unwrap();
         let worker=start_worker(&db,&pm.session_id,&item.id,"stop-worker",None).await.unwrap();
+        let other=create_work_item(&db,&pm.session_id,dir.path().to_str().unwrap(),"other","Other",Some("fixture"),None,1).await.unwrap();
+        let sibling=start_worker(&db,&pm.session_id,&other.id,"other",None).await.unwrap();
+        let sent=message_worker(&db,&pm.session_id,&item.id,"delivered","sent").await.unwrap();
+        crate::commands::queued_delivery::mark_delivered(&db,&worker.worker_session_id,&sent).await.unwrap();
+        let pending=message_worker(&db,&pm.session_id,&item.id,"pending","follow").await.unwrap();
         crate::agent::objective::ensure_schema(&db).await.unwrap();
         let output=crate::tools::pm_runtime::execute("pm_stop_worker",serde_json::json!({"work_item_id":item.id,"reason":"synthetic operator stop"}),&crate::tools::ExecCtx{cwd:std::path::PathBuf::from("/synthetic/stop"),db:Some(db.clone()),session_id:Some(pm.session_id.clone()),root_turn_id:None,task_id:None,outer_receipt_id:None,mutation_permit:None,knowledge_library_ids:None,settings:None}).await.unwrap();
         assert!(!output.is_error,"{}",output.content);
         let ledger:String=sqlx::query_scalar("SELECT status FROM pm_work_items WHERE id=?").bind(&item.id).fetch_one(&db).await.unwrap();
         let stop:String=sqlx::query_scalar("SELECT status FROM chat_session_cancel_intents WHERE session_id=?").bind(&worker.worker_session_id).fetch_one(&db).await.unwrap();
         assert_eq!(ledger,"blocked"); assert_eq!(stop,"requested");
+        use crate::commands::queued_delivery as queue;
+        assert_eq!(queue::status_of(&db,&worker.worker_session_id,&sent).await.unwrap().unwrap().status,"delivered");
+        assert_eq!(queue::status_of(&db,&worker.worker_session_id,&pending).await.unwrap().unwrap().status,"failed");
+        assert_eq!(queue::pending(&db,&sibling.worker_session_id).await.unwrap().len(),1);
+        assert!(schedule_next(&db,&pm.session_id).await.unwrap().is_empty());
+        assert!(crate::commands::queued_delivery::claim_next_background(&db,&worker.worker_session_id).await.unwrap().is_none(),"stopped worker cannot claim its stale dispatch");
         assert!(snapshot(&db,&pm.session_id).await.unwrap().decisions.iter().any(|decision|decision.status=="pending"));
     }
 }
