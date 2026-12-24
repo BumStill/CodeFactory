@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   BookOpen,
   Settings as SettingsIcon,
-  MessageSquare,
+  PanelLeft,
+  Folder,
+  GitBranch,
   Circle,
   CheckCircle2,
   Loader2,
@@ -24,7 +26,9 @@ import { MessageInput, type MessageInputHandle } from "../../components/MessageI
 import { SessionSidebar } from "../../components/SessionSidebar";
 import { UpdateStatusPill } from "../../components/UpdateStatusPill";
 import { ProjectPmEntry } from "./ProjectPmEntry";
+import { readProfile } from "./PmProfile";
 import { DraftScopeBar } from "../../components/DraftScopeBar";
+import { ReasoningEffortPicker } from "../../components/ReasoningEffortPicker";
 import { ModelPicker } from "../../components/ModelPicker";
 import { PermissionModePicker } from "../../components/PermissionModePicker";
 import { PermissionDialog } from "../../components/PermissionDialog";
@@ -73,7 +77,9 @@ const AUXILIARY_PANE_MIN_WIDTH = 480;
 const AUXILIARY_PANE_MAX_WIDTH = 720;
 const AUXILIARY_STATUS_PANE_WIDTH = 400;
 const WORKSPACE_READING_MIN_WIDTH = 560;
-const WORKSPACE_SIDEBAR_WIDTH = 272;
+const WORKSPACE_SIDEBAR_WIDTH = 262;
+const permissionLabels = { safe: "安全", standard: "标准", trusted: "信任" };
+const reasoningLabels = { minimal: "最简", low: "低", medium: "中", high: "高", xhigh: "超高", max: "最大", ultra: "极致" };
 const AUXILIARY_PANE_STORAGE_KEY = "cf.workspace.auxiliaryPaneWidth";
 
 function auxiliaryLayoutForWidth(width: number): AuxiliaryLayout {
@@ -126,6 +132,7 @@ interface WorkspacePageProps {
   onOpenSession: (id: string) => void;
   /** Reveal the task workbench and highlight this task when deep-linked from usage. */
   initialTaskLogId?: string | null;
+  onboarding?: ReactNode;
 }
 
 /**
@@ -145,6 +152,7 @@ export function WorkspacePage({
   onOpenUsage,
   onOpenSession,
   initialTaskLogId,
+  onboarding,
 }: WorkspacePageProps) {
   const {
     activeSession, draftSession, sessions,
@@ -286,6 +294,7 @@ export function WorkspacePage({
   const auxiliaryRestoreButtonRef = useRef<HTMLButtonElement>(null);
   const auxiliaryPaneRef = useRef<HTMLElement>(null);
   const workspaceMainRef = useRef<HTMLElement>(null);
+  const toolbarRef = useRef<HTMLElement>(null);
   const [auxiliaryFocusRequest, setAuxiliaryFocusRequest] = useState(0);
   const handledAuxiliaryFocusRequestRef = useRef(0);
   const [viewportWidth, setViewportWidth] = useState(() =>
@@ -684,11 +693,28 @@ export function WorkspacePage({
     }
   }, [auxiliaryPaneWidth]);
 
-  return (
-    <div className="h-full flex flex-col bg-surface-0">
+  // A non-modal drawer must leave the toolbar usable when it wraps.
+  useEffect(() => {
+    const toolbar = toolbarRef.current;
+    const body = auxiliaryPaneRef.current?.parentElement;
+    if (auxiliaryLayout !== "drawer" || !toolbar || !body) return;
+    const align = () => {
+      body.style.setProperty("--drawer-top", `${toolbar.getBoundingClientRect().bottom - body.getBoundingClientRect().top}px`);
+    };
+    align();
+    const observer = typeof ResizeObserver !== "undefined" ? new ResizeObserver(align) : null;
+    observer?.observe(toolbar);
+    return () => {
+      observer?.disconnect();
+      body.style.removeProperty("--drawer-top");
+    };
+  }, [auxiliaryLayout, auxiliaryPaneKind, auxiliaryPaneOpen]);
 
-      {/* ── Header ────────────────────────────────────────────────────────── */}
-      <header aria-label="会话工具栏" className="ui3-toolbar flex min-h-12 shrink-0 flex-wrap items-center gap-2 border-b border-border/80 bg-surface-1/95 px-3 py-1.5">
+  const pmName = !activeDraft && activeSession?.kind === "project_pm"
+    ? readProfile()?.name || activeSession.title.trim() || "项目数字人"
+    : undefined;
+  const workspaceToolbar = (
+      <header ref={toolbarRef} role="banner" aria-label="会话工具栏" className="ui3-toolbar relative flex min-h-[49px] shrink-0 flex-wrap items-center gap-2 px-3 py-1 sm:px-5">
         {!sidebarVisible && <UpdateStatusPill compact />}
         {!sidebarVisible && (
           <button
@@ -700,12 +726,11 @@ export function WorkspacePage({
             aria-expanded={false}
             aria-controls="workspace-session-sidebar"
           >
-            <MessageSquare size={14} aria-hidden="true" />
-            <span>会话</span>
+            <PanelLeft size={16} aria-hidden="true" />
           </button>
         )}
-        <div className="flex-1 min-w-0">
-          <div className="flex truncate text-note font-semibold text-gray-200 items-center gap-2">
+        <div className="min-w-[min(8rem,42%)] flex-1">
+          <div className="flex truncate text-body font-semibold text-[color:var(--ink)] items-center gap-3">
             {titleEditing && activeSession ? (
               <input
                 autoFocus
@@ -737,7 +762,7 @@ export function WorkspacePage({
             )}
             {activeDraft ? (
               <span
-                className="rounded-lg bg-status-progress-soft px-1.5 py-0.5 text-caption font-normal text-status-progress"
+                className="sr-only"
                 title="尚未创建记录；发送首条消息后生成"
               >
                 草稿
@@ -759,9 +784,16 @@ export function WorkspacePage({
                 匿名
               </span>
             )}
-            {projectName && (
-              <span className="ui3-project-chip max-w-[40%] truncate rounded-lg border border-border bg-surface-2 px-2 py-0.5 text-caption font-normal text-gray-400">
-                {projectName}
+            {!activeDraft && projectName && (
+              <span className="ui3-project-chip inline-flex min-w-0 max-w-[40%] shrink-0 items-center gap-1 text-caption font-normal text-[color:var(--muted)]" title={sourceCwd ?? undefined}>
+                <Folder size={14} aria-hidden="true" className="shrink-0" />
+                <span className="truncate">{projectName}</span>
+              </span>
+            )}
+            {!activeDraft && gitBranch && !managedCwd && !gitBranch.includes("/") && (
+              <span className="hidden min-w-0 max-w-[30%] items-center gap-1 text-caption font-normal text-[color:var(--muted)] lg:inline-flex" title={gitBranch}>
+                <GitBranch size={14} aria-hidden="true" className="shrink-0" />
+                <span className="truncate">{gitBranch}</span>
               </span>
             )}
           </div>
@@ -779,7 +811,7 @@ export function WorkspacePage({
             退出匿名
           </button>
         )}
-        <div className="flex items-center gap-1.5">
+        <div className="flex max-w-full items-center gap-1.5 max-sm:order-last">
           <SessionBackgroundTasks sessionId={sessionId} />
           <GitStatusBar
             cwd={activeCwd}
@@ -850,7 +882,7 @@ export function WorkspacePage({
             <PanelRightOpen size={14} aria-hidden="true" />
           </button>
         )}
-        <details key={sessionId} className="relative shrink-0" onToggle={(event) => {
+        <details key={sessionId} className="shrink-0" onToggle={(event) => {
           if (!event.currentTarget.open) setWorkspaceInfoOpen(false);
         }} onBlur={(event) => {
           if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
@@ -863,7 +895,7 @@ export function WorkspacePage({
           <summary role="button" aria-label="更多会话操作" className="flex h-11 w-11 cursor-pointer list-none items-center justify-center rounded-lg text-gray-500 hover:bg-surface-3 hover:text-gray-200 lg:h-9 lg:w-9">
             <Ellipsis size={16} aria-hidden="true" />
           </summary>
-          <div className="ui3-workspace-info absolute right-0 top-full z-50 mt-1 w-[min(22rem,calc(100vw-1.5rem))] rounded-lg border border-border bg-surface-1 p-2 text-note text-gray-200 shadow-lg">
+          <div className="ui3-workspace-info absolute right-3 top-full z-50 mt-1 max-h-[50vh] w-[min(22rem,calc(100%-1.5rem))] overflow-auto rounded-lg border border-border bg-surface-1 p-2 text-note text-gray-200 shadow-lg">
             <button type="button" aria-expanded={workspaceInfoOpen} onClick={() => setWorkspaceInfoOpen((open) => !open)} className="w-full rounded px-2 py-2 text-left hover:bg-surface-3">工作区信息</button>
             {workspaceInfoOpen && <dl className="space-y-2 px-2 py-1 text-caption">
                 {sourceCwd && <><dt>项目目录</dt><dd className="break-all font-mono">{sourceCwd}</dd></>}
@@ -880,15 +912,19 @@ export function WorkspacePage({
               </dl>}
           </div>
         </details>
-        <button
+        {!sidebarVisible && <button
           onClick={() => onOpenSettings()}
           className="flex h-11 w-11 items-center justify-center rounded-lg text-gray-600 transition-colors hover:bg-surface-3 hover:text-gray-300 lg:h-9 lg:w-9"
           title="设置"
           aria-label="设置"
         >
-          <SettingsIcon size={14} />
-        </button>
+          <SettingsIcon size={16} />
+        </button>}
       </header>
+  );
+
+  return (
+    <div className="flex h-full min-h-0 flex-col [--workspace-side:#f2f3f6] [[data-theme=dark]_&]:[--workspace-side:var(--side)] dark:[--workspace-side:var(--side)] bg-[color:var(--workspace-side)]">
 
       {/* ── Body: 3 columns ──────────────────────────────────────────────── */}
       <div className="relative flex min-h-0 flex-1">
@@ -905,17 +941,17 @@ export function WorkspacePage({
           <aside
             id="workspace-session-sidebar"
             aria-label="会话列表"
-            className={`flex min-h-0 flex-col border-r border-border/80 bg-surface-1 ${
+            className={`flex min-h-0 flex-col bg-[color:var(--workspace-side)] ${
               narrowViewport
                 ? "absolute inset-y-0 left-0 z-40 w-[min(262px,88vw)] shadow-2xl"
                 : "w-[262px] shrink-0"
             }`}
           >
-            <ProjectPmEntry sessionId={sessionId} onOpen={async (id) => {
-              await useChatStore.getState().selectSession(id, "project_pm");
-              if (narrowViewport && useChatStore.getState().activeSession?.id === id) setNarrowSidebarOpen(false);
-            }} />
             <SessionSidebar
+              pinnedEntry={<ProjectPmEntry sessionId={sessionId} onOpen={async (id) => {
+                await useChatStore.getState().selectSession(id, "project_pm");
+                if (narrowViewport && useChatStore.getState().activeSession?.id === id) setNarrowSidebarOpen(false);
+              }} />}
               currentSessionId={sessionId}
               onOpenSession={(id) => {
                 if (narrowViewport) setNarrowSidebarOpen(false);
@@ -928,6 +964,14 @@ export function WorkspacePage({
               onCollapse={toggleSidebar}
               collapseLabel={narrowViewport ? "关闭会话侧栏" : "收起会话侧栏"}
             />
+            <button
+              type="button"
+              onClick={() => onOpenSettings()}
+              className="mx-3 mb-4 mt-2 flex h-10 shrink-0 items-center gap-3 rounded-[10px] px-3 text-body text-[color:var(--ink)] hover:bg-[color:var(--panel)] hover:shadow-sm focus-visible:outline-accent"
+            >
+              <SettingsIcon size={16} aria-hidden="true" />
+              设置
+            </button>
             <UpdateStatusPill />
           </aside>
         )}
@@ -938,54 +982,60 @@ export function WorkspacePage({
           tabIndex={-1}
           aria-label="会话窗口"
           data-auxiliary-pane={auxiliaryPaneOpen ? "open" : "closed"}
-          className="flex min-w-0 flex-1 flex-col bg-surface-2"
+          className={`my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[19px] bg-[color:var(--panel)] shadow-[0_3px_18px_#222c4305,0_1px_4px_#222c4304] ${!sidebarVisible || narrowViewport ? "ml-2" : ""}`}
         >
-          <MessageList
-            messages={messages}
-            streaming={streaming}
-            turnView={turnView}
-            cwd={activeCwd}
-            conversationKey={activeSession?.id ?? activeDraft?.id ?? sessionId}
-            hasOlderHistory={hasOlderHistory}
-            loadingOlderHistory={loadingOlderHistory}
-            historyTruncated={historyTruncated}
-            onLoadOlder={loadOlderMessages}
-            onUsePrompt={(text) => setPendingInsert(text)}
-            onOpenUsage={onOpenUsage}
-            onOpenSession={onOpenSession}
-            onPickProject={activeDraft ? setDraftProject : undefined}
-            onOpenDocument={(path) => {
-              auxiliaryOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-              setNarrowSidebarOpen(false);
-              const id = `document:${path}`;
-              setDocumentTabs((tabs) => tabs.some((tab) => tab.id === id)
-                ? tabs
-                : [...tabs, { id, path, title: path.replace(/\\/g, "/").split("/").pop() ?? path }]);
-              setActiveRightTab(id);
-              setRequestedAuxiliaryPane(null);
-              setBrowserPaneCollapsed(false);
-            }}
-            onOpenEvidence={(id) => {
-              setEvidenceId(id);
-              openAuxiliaryPane("evidence");
-            }}
-            evidenceControlsId={
-              auxiliaryPaneOpen && auxiliaryPaneKind === "evidence"
-                ? "workspace-auxiliary-pane"
-                : undefined
-            }
-            openEvidenceMessageId={
-              auxiliaryPaneOpen && auxiliaryPaneKind === "evidence" ? evidenceId : null
-            }
-            timingProfile={turnTimingProfile}
-            externalJobs={externalJobs}
-          />
-          <div data-testid="workspace-composer-shell" className="shrink-0 bg-surface-2 px-3 pb-3 pt-2">
-            <div className="mx-auto w-full max-w-[var(--reading-column)]">
+          {workspaceToolbar}
+          <div className="relative flex min-h-0 flex-1 flex-col">
+            <MessageList
+              workspace={!pmName}
+              welcomeName={pmName}
+              messages={messages}
+              streaming={streaming}
+              turnView={turnView}
+              cwd={activeCwd}
+              conversationKey={activeSession?.id ?? activeDraft?.id ?? sessionId}
+              hasOlderHistory={hasOlderHistory}
+              loadingOlderHistory={loadingOlderHistory}
+              historyTruncated={historyTruncated}
+              onLoadOlder={loadOlderMessages}
+              onUsePrompt={(text) => setPendingInsert(text)}
+              onOpenUsage={onOpenUsage}
+              onOpenSession={onOpenSession}
+              onPickProject={activeDraft ? setDraftProject : undefined}
+              onOpenDocument={(path) => {
+                auxiliaryOpenerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+                setNarrowSidebarOpen(false);
+                const id = `document:${path}`;
+                setDocumentTabs((tabs) => tabs.some((tab) => tab.id === id)
+                  ? tabs
+                  : [...tabs, { id, path, title: path.replace(/\\/g, "/").split("/").pop() ?? path }]);
+                setActiveRightTab(id);
+                setRequestedAuxiliaryPane(null);
+                setBrowserPaneCollapsed(false);
+              }}
+              onOpenEvidence={(id) => {
+                setEvidenceId(id);
+                openAuxiliaryPane("evidence");
+              }}
+              evidenceControlsId={
+                auxiliaryPaneOpen && auxiliaryPaneKind === "evidence"
+                  ? "workspace-auxiliary-pane"
+                  : undefined
+              }
+              openEvidenceMessageId={
+                auxiliaryPaneOpen && auxiliaryPaneKind === "evidence" ? evidenceId : null
+              }
+              timingProfile={turnTimingProfile}
+              externalJobs={externalJobs}
+            />
+            {onboarding}
+          </div>
+          <div data-testid="workspace-composer-shell" className="shrink-0 bg-surface-2 px-[18px] pb-[19px] pt-2">
+            <div className="mx-auto w-full max-w-[752px]">
               {queue.length > 0 && (
                 <QueueBadge queue={queue} onRemove={removeFromQueue} />
               )}
-              {activeDraft ? (
+              {activeDraft && (
                 <div className="mb-1">
                   <DraftScopeBar
                     cwd={activeDraft.cwd}
@@ -993,17 +1043,6 @@ export function WorkspacePage({
                     projects={draftProjects}
                     onPickProject={setDraftProject}
                     onToggleAnonymous={setDraftAnonymous}
-                  />
-                </div>
-              ) : activeSession && (
-                <div className="mb-1 flex justify-end">
-                  <ContextUsageBar
-                    sessionId={activeSession.id}
-                    onOpenInfo={isProjectSession ? (button) => openAuxiliaryPane("info", button) : undefined}
-                    infoHost={infoHost}
-                    onCloseInfo={collapseAuxiliaryPane}
-                    infoOpen={auxiliaryPaneOpen && auxiliaryPaneKind === "info"}
-                    onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
                   />
                 </div>
               )}
@@ -1034,7 +1073,20 @@ export function WorkspacePage({
                 sessionId={activeSession?.id ?? activeDraft?.id ?? sessionId}
                 toolbar={(
                   <>
-                    <ModelPicker portal />
+                    <ModelPicker portal inToolbar />
+                    {!activeDraft && activeSession && (
+                      <>
+                        <ContextUsageBar
+                          sessionId={activeSession.id}
+                          onOpenInfo={isProjectSession ? (button) => openAuxiliaryPane("info", button) : undefined}
+                          infoHost={infoHost}
+                          onCloseInfo={collapseAuxiliaryPane}
+                          infoOpen={auxiliaryPaneOpen && auxiliaryPaneKind === "info"}
+                          onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
+                        />
+                        <ReasoningEffortPicker />
+                      </>
+                    )}
                     {!activeDraft && !isAnonymous && <PermissionModePicker />}
                   </>
                 )}
@@ -1048,7 +1100,7 @@ export function WorkspacePage({
           {auxiliaryLayout !== "dock" && (
             <div
               aria-hidden="true"
-              className={`absolute inset-0 z-30 ${auxiliaryLayout === "overlay" ? "bg-black/40" : "bg-black/15"}`}
+              className={`absolute inset-x-0 bottom-0 top-[var(--drawer-top,0px)] z-30 ${auxiliaryLayout === "overlay" ? "bg-black/40" : "bg-black/15"}`}
               onMouseDown={collapseAuxiliaryPane}
             />
           )}
@@ -1144,16 +1196,16 @@ export function WorkspacePage({
                 ) : projectTasksLoading || projectTasks === undefined ? (
                   <TaskActivityState onClose={closeTaskActivity} />
                 ) : (
-                  <p className="p-4 text-caption text-gray-500">暂无任务活动</p>
+                  <TaskActivityState empty onClose={collapseAuxiliaryPane} />
                 )
               ) : auxiliaryPaneKind === "info" ? (
-                <section className="min-h-0 overflow-auto p-4 text-body text-gray-200">
+                <section className="min-h-0 overflow-auto px-5 py-4 text-body text-[color:var(--ink)]">
                   <h2 className="mb-4 font-semibold">会话信息</h2>
-                  <dl>{[
+                  <dl className="mb-4 rounded-xl bg-surface-1 px-3 py-1">{[
                     ["项目", sourceCwd], ["当前分支", executionWorkspace?.branch_name || gitBranch],
-                    ["当前模型", activeSession?.model_id], ["思考强度", activeSession?.reasoning_effort ?? "默认"],
-                    ["操作模式", activeSession?.permission_mode ?? "standard"],
-                  ].map(([label, value]) => value && <div key={label} className="flex justify-between gap-3 border-b border-border py-3">
+                    ["当前模型", activeSession?.model_id], ["思考强度", activeSession?.reasoning_effort ? reasoningLabels[activeSession.reasoning_effort] ?? activeSession.reasoning_effort : "默认"],
+                    ["操作模式", permissionLabels[activeSession?.permission_mode ?? "standard"]],
+                  ].map(([label, value]) => value && <div key={label} className="flex justify-between gap-3 py-2.5">
                     <dt className="shrink-0 text-gray-500">{label}</dt><dd className="min-w-0 break-all text-right">{value}</dd>
                   </div>)}</dl>
                   <div ref={setInfoHost} />
@@ -1267,7 +1319,7 @@ function WorkspaceAuxiliaryPane({ onSelectDetail, canOpenGit, paneRef, kind, lay
     : { width: `${Math.min(effectiveWidth, viewportSafeWidth())}px`, maxWidth: "100%" };
   const paneClass = layout === "dock"
     ? "relative z-20 flex min-h-0 shrink-0 flex-col border-l border-border bg-surface-1"
-    : "absolute inset-y-0 right-0 z-40 flex min-h-0 flex-col border-l border-border bg-surface-1 shadow-2xl";
+    : "absolute bottom-0 top-[var(--drawer-top,0px)] right-0 z-40 flex min-h-0 flex-col border-l border-border bg-surface-1 shadow-2xl";
 
   return (
     <aside
@@ -1280,10 +1332,12 @@ function WorkspaceAuxiliaryPane({ onSelectDetail, canOpenGit, paneRef, kind, lay
       role={layout === "dock" ? "complementary" : "dialog"}
       aria-modal={layout === "dock" ? undefined : layout === "overlay"}
       tabIndex={-1}
-      className={paneClass}
+      className={isDetail(kind)
+        ? `${paneClass} my-2 mr-2 overflow-hidden rounded-[19px] border-none !bg-[color:var(--panel)]`
+        : paneClass}
       style={paneStyle}
     >
-      {isDetail(kind) && <div className="flex min-h-[50px] shrink-0 items-center gap-1 border-b border-border px-3">
+      {isDetail(kind) && <div className="flex min-h-[50px] shrink-0 items-center gap-1 px-3">
         <div role="tablist" aria-label="详情" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
           {detailTabs.map(([id, title]) => <button key={id} type="button" role="tab" id={`detail-${id}`} aria-selected={id === kind}
             aria-controls={panelId} tabIndex={id === kind ? 0 : -1} disabled={id === "git" && !canOpenGit && kind !== id}
@@ -1296,7 +1350,7 @@ function WorkspaceAuxiliaryPane({ onSelectDetail, canOpenGit, paneRef, kind, lay
               next.focus();
               next.click();
             }}
-            className={`min-h-9 shrink-0 rounded-lg px-3 text-caption disabled:opacity-50 ${id === kind ? "bg-surface-3 font-medium text-gray-200" : "text-gray-500 hover:bg-surface-2"}`}>{title}</button>)}
+            className={`min-h-9 shrink-0 rounded-lg px-3 text-note disabled:opacity-50 ${id === kind ? "bg-surface-1 font-semibold text-gray-100" : "text-gray-500 hover:bg-surface-2 hover:shadow-sm"}`}>{title}</button>)}
         </div>
         {kind === "info" && <button data-auxiliary-initial-focus type="button" onClick={onCollapse} aria-label="关闭会话信息" className="grid size-9 place-items-center rounded-lg text-gray-500 hover:bg-surface-3"><X size={16} /></button>}
       </div>}
@@ -1367,7 +1421,8 @@ function viewportSafeWidth(): number {
   return typeof window === "undefined" ? AUXILIARY_PANE_MAX_WIDTH : Math.max(0, window.innerWidth);
 }
 
-function TaskActivityState({ error, onRetry, onClose }: {
+function TaskActivityState({ empty, error, onRetry, onClose }: {
+  empty?: boolean;
   error?: string | null;
   onRetry?: () => void;
   onClose: () => void;
@@ -1387,7 +1442,9 @@ function TaskActivityState({ error, onRetry, onClose }: {
           <X size={14} aria-hidden="true" />
         </button>
       </header>
-      {error ? (
+      {empty ? (
+        <p className="p-4 text-caption text-gray-500">暂无任务活动</p>
+      ) : error ? (
         <div role="alert" className="m-4 rounded-lg border border-status-danger/25 bg-status-danger-soft p-4 text-label text-status-danger">
           <p className="break-words">任务活动读取失败：{error}</p>
           <button

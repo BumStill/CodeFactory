@@ -86,13 +86,17 @@ vi.mock("../../components/WorkspaceDeliveryStatus", () => ({
 vi.mock("../../components/WelcomeUsageCard", () => ({ WelcomeUsageCard: () => null }));
 vi.mock("../../components/MessageList", () => ({
   MessageList: ({
+    workspace,
+    welcomeName,
     onOpenDocument,
     onOpenEvidence,
   }: {
+    workspace?: boolean;
+    welcomeName?: string;
     onOpenDocument?: (path: string) => void;
     onOpenEvidence?: (evidenceId: string) => void;
   }) => (
-    <div>
+    <div data-testid="message-list" data-workspace={String(workspace)} data-welcome-name={welcomeName}>
       <button type="button" onClick={() => onOpenDocument?.("/code/browser/report.md")}>打开测试文档</button>
       <button type="button" onClick={() => onOpenEvidence?.("turn-evidence-1")}>查看回合证据</button>
     </div>
@@ -250,6 +254,14 @@ describe("Workspace on-demand embedded browser pane", () => {
     seedActiveSession();
   });
 
+  it("keeps digital-person identity separate from the ordinary workspace author", () => {
+    useChatStore.setState({ activeSession: { ...projectSession, kind: "project_pm", title: "小贝" } });
+    renderWorkspace();
+    const list = screen.getByTestId("message-list");
+    expect(list).toHaveAttribute("data-workspace", "false");
+    expect(list).toHaveAttribute("data-welcome-name", "小贝");
+  });
+
   it("does not render a browser pane when the current session has no managed browser", async () => {
     renderWorkspace();
 
@@ -310,6 +322,22 @@ describe("Workspace on-demand embedded browser pane", () => {
     expect(taskState.loadTasks).toHaveBeenLastCalledWith("s-browser");
   });
 
+  it("keeps an empty Tasks tab dismissible by pointer and restores the opening control", async () => {
+    taskState.tasks = { "s-browser": [] };
+    gitFixture.status = { is_repo: true, branch: "main" };
+    const user = userEvent.setup();
+    renderWorkspace();
+    const trigger = screen.getByRole("button", { name: "打开本地 Git" });
+    await user.click(trigger);
+    const pane = screen.getByTestId("workspace-auxiliary-pane");
+    await user.click(within(pane).getByRole("tab", { name: "任务" }));
+    expect(pane).toHaveTextContent("暂无任务活动");
+    await user.click(within(pane).getByRole("button", { name: "关闭任务活动" }));
+    await waitFor(() => expect(trigger).toHaveFocus());
+    expect(pane).not.toBeInTheDocument();
+    gitFixture.status = null;
+  });
+
   it.each([1440, 1041, 1040, 780, 375])("039C switches details in place at %i and restores focus", async (width) => {
     gitFixture.status = { is_repo: true, branch: "detail-test" };
     Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
@@ -327,6 +355,7 @@ describe("Workspace on-demand embedded browser pane", () => {
     }
     expect(pane).toHaveTextContent("会话信息");
     expect(pane).toHaveTextContent("detail-test");
+    expect(pane).toHaveTextContent("标准");
     gitFixture.status = null;
     await user.keyboard("{Escape}");
     await waitFor(() => expect(trigger).toHaveFocus());

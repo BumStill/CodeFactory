@@ -80,7 +80,7 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('[aria-label="Startup session probe"]')?.getAttribute('data-open-session') === 'latest-session');
     await page.getByRole("button", { name: "打开会话 你好" }).click();
     await page.waitForFunction(() => document.querySelector('[aria-label="Startup session probe"]')?.getAttribute('data-open-session') === 'older-session');
-    const composer = page.getByPlaceholder("描述任务或继续对话…");
+    const composer = page.getByPlaceholder("输入消息，或拖入文件");
     await composer.fill("继续");
     await page.getByRole("button", { name: "发送" }).click();
     await page.waitForFunction(() => document.querySelector('[aria-label="Startup session probe"]')?.getAttribute('data-streaming') === 'true');
@@ -105,6 +105,32 @@ async function main() {
     assert((await page.getByText("新会话", { exact: true }).count()) > 0, "empty startup should visibly show new conversation draft");
     await page.screenshot({ path: path.join(artifactDir, "empty.png"), fullPage: true });
 
+    await page.setViewportSize({ width: 944, height: 644 });
+    await gotoScenario(page, `${baseUrl}?scenario=empty&firstRun`, {
+      landmark: emptyProbe,
+      label: "startup session probe (first run)",
+    });
+    const wizard = page.getByTestId("onboarding-wizard");
+    const composerShell = page.getByTestId("workspace-composer-shell");
+    await wizard.waitFor();
+    await composerShell.waitFor();
+    for (const [width, height] of [[944, 644], [800, 600], [390, 700]]) {
+      await page.setViewportSize({ width, height });
+      const done = wizard.getByRole("button", { name: "完成", exact: true });
+      await done.scrollIntoViewIfNeeded();
+      const [panel, input, finish] = await Promise.all([wizard.boundingBox(), composerShell.boundingBox(), done.boundingBox()]);
+      assert(panel && input && finish &&
+        panel.y >= 0 && panel.x >= 0 && panel.x + panel.width <= width &&
+        panel.y + panel.height <= input.y && finish.y >= panel.y &&
+        finish.y + finish.height <= panel.y + panel.height,
+        `first-run controls overlap composer or are clipped at ${width}: ${JSON.stringify({ panel, input, finish })}`);
+      await page.screenshot({ path: path.join(artifactDir, `first-run-${width}.png`) });
+    }
+    await wizard.getByRole("button", { name: "完成", exact: true }).click();
+    await wizard.waitFor({ state: "detached" });
+    await composerShell.locator("textarea").fill("合成草稿");
+    assert(await composerShell.locator("textarea").inputValue() === "合成草稿", "first-run completion lost composer");
+
     console.log(JSON.stringify({
       status: "pass",
       artifactDir,
@@ -115,6 +141,7 @@ async function main() {
         historicalContinuePreservedOpenObjective: true,
         historicalContinueProjectedImmediately: true,
         emptyHistoryOpensDraft: true,
+        firstRunPreservesComposer: true,
       },
     }, null, 2));
   } finally {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Check, ShieldCheck } from "lucide-react";
+import { Check, LockKeyhole, ShieldCheck, ShieldHalf } from "lucide-react";
 import { useChatStore } from "../stores/chat";
 import { invoke, type PermissionMode } from "../lib/tauri";
 
@@ -91,7 +91,7 @@ export function PermissionModePicker({
   const mode = activeSession.permission_mode ?? "standard";
   const current = OPTIONS.find((option) => option.id === mode) ?? OPTIONS[1];
   const description = `当前为${current.label}模式：${current.description}。更改将在下一次权限判断生效。`;
-  const visibleRisk = mode !== "standard";
+  const ModeIcon = mode === "trusted" ? ShieldCheck : mode === "safe" ? LockKeyhole : ShieldHalf;
 
   const selectMode = (next: PermissionMode) => {
     setOpen(false);
@@ -116,11 +116,10 @@ export function PermissionModePicker({
         aria-expanded={open}
         aria-controls={menuId}
         aria-haspopup="menu"
-        title={`会话权限：${current.description}；下一次权限判断生效`}
+        title={description}
         className="composer-control flex min-h-[44px] min-w-[44px] shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-label text-gray-500 transition-colors hover:bg-surface-3 hover:text-gray-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px] lg:min-w-[36px]"
       >
-        <ShieldCheck size={14} aria-hidden="true" />
-        {visibleRisk && <span>{current.label}</span>}
+        <ModeIcon size={16} aria-hidden="true" />
       </button>
       {open && typeof document !== "undefined" && createPortal(
         <div

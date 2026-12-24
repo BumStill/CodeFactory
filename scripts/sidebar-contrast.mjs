@@ -69,10 +69,9 @@ export function inspectSidebarContrast() {
 }
 
 export function assertSidebarContrast(metrics, theme) {
-  const side = theme === 'light' ? 'rgb(243, 243, 241)' : 'rgb(20, 20, 22)';
-  const selected = theme === 'light' ? 'rgb(230, 230, 226)' : 'rgb(42, 42, 47)';
-  if (metrics.searchBg !== side || metrics.selectedBg !== selected) {
-    throw new Error(`${theme}: expected search --side and selected --sel, got ${metrics.searchBg} and ${metrics.selectedBg}`);
+  const panel = theme === 'light' ? 'rgb(255, 255, 255)' : 'rgb(32, 32, 35)';
+  if (metrics.searchBg !== panel || metrics.selectedBg !== panel) {
+    throw new Error(`${theme}: expected search and selected --panel, got ${metrics.searchBg} and ${metrics.selectedBg}`);
   }
   for (const { label, ratio } of metrics.samples) {
     if (!(ratio >= 4.5)) throw new Error(`${theme}: ${label} contrast ${ratio.toFixed(2)}:1 is below 4.5:1`);

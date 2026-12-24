@@ -14,7 +14,7 @@
 // that blurred them is what made "选了项目" drop users into old history.
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Folder, FolderOpen, Check, ChevronDown, EyeOff, MessageSquare, MoreHorizontal, X } from "lucide-react";
+import { Folder, FolderOpen, Check, EyeOff, MessageSquare, MoreHorizontal, X } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { folderName, type ProjectGroup } from "../lib/projects";
 
@@ -169,7 +169,7 @@ export function DraftScopeBar({
         aria-controls={projectMenuId}
         aria-haspopup="menu"
         title={cwd ?? "不使用项目，只做一个独立任务"}
-        className="flex min-h-[44px] min-w-0 max-w-[132px] shrink items-center gap-1.5 rounded-lg px-2 text-label text-gray-400 transition-colors hover:bg-surface-3 hover:text-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:max-w-[220px] lg:min-h-[36px]"
+        className="composer-project flex min-h-[44px] min-w-0 max-w-[132px] shrink items-center gap-1.5 rounded-lg px-2 text-label text-gray-400 transition-colors hover:bg-surface-3 hover:text-gray-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:max-w-[220px] lg:min-h-[36px]"
       >
         {cwd ? (
           <Folder size={14} className="shrink-0 text-accent" />
@@ -177,7 +177,6 @@ export function DraftScopeBar({
           <MessageSquare size={14} className="shrink-0 text-gray-500" />
         )}
         <span className="truncate">{label}</span>
-        <ChevronDown size={14} className="shrink-0 text-gray-600" />
       </button>
 
       {modelPicker && (

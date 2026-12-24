@@ -97,11 +97,11 @@ export function ReasoningEffortPicker({ embedded = false }: { embedded?: boolean
       title="思考强度 (reasoning effort) — 仅作用于当前会话，从下一回合开始生效"
       className={embedded
         ? "min-h-[44px] w-full rounded border border-control-border bg-surface-3 px-2 py-1 text-label text-gray-200 outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px]"
-        : "min-h-[44px] rounded-lg border border-control-border bg-surface-2 px-2 py-1 text-label text-gray-300 transition-colors hover:bg-surface-3 focus:outline-none focus:border-accent focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px]"}
+        : "composer-control min-h-[44px] shrink-0 cursor-pointer appearance-none px-1 text-center text-label lg:min-h-[36px]"}
     >
       {efforts.map((v) => (
         <option key={v} value={v}>
-          思考·{LABELS[v]}
+          {LABELS[v]}
         </option>
       ))}
     </select>

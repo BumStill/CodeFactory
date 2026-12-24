@@ -92,6 +92,7 @@ describe("M331 stop", () => {
     const beforeB = useChatStore.getState().runtime.B;
     expect(await stopRequest()).toEqual({ ok: true, result: { stopped: true, session_id: "A" } });
     expect(invokeMock).toHaveBeenCalledWith("cancel_chat", { sessionId: "A" });
+    invokeMock.mockResolvedValueOnce(false); // stopped: no remaining run owner
     expect((await dispatchStatus({ sessionId: "A" })).objective_state).toBe("cancelled");
     expect(useChatStore.getState().runtime.B).toBe(beforeB);
   });
@@ -595,7 +596,58 @@ describe("CF-HDE-R8 · 插话与排队可选", () => {
   });
 });
 
+describe("CF-DOT-027G status ownership", () => {
+  it.each([[true, false], [false, true], [true, true]])("stale streaming=%s flag=%s agrees with send", async (streaming, flag) => {
+    seed({ sessions: [mkSession("A", { is_running: flag }), sessionB],
+      a: { streaming, messages: [userMessage("old", "synthetic")] }, b: { streaming: true } });
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) =>
+      cmd === "is_chat_running" ? args?.sessionId === "B" : original(cmd, args));
+    const before = useChatStore.getState();
+    const response = await applyDispatchRequest({ request_id: "probe", operation: "status", request: { session_id: "A" } },
+      { status: dispatchStatus } as DispatchHandlers);
+    expect(useChatStore.getState()).toBe(before);
+    const receipt = await dispatchSend({ sessionId: "A", message: "next", mode: "steer" });
+    expect(receipt.delivery.into).toBe("new_turn");
+    expect(response).toMatchObject({ ok: true, result: { session_id: "A", running: false } });
+    expect((await dispatchStatus({ sessionId: "B" })).running).toBe(true);
+  });
+
+  it("checks ownership after restart without a runtime and ignores a previous process flag", async () => {
+    seed({ sessions: [mkSession("A", { is_running: true }), sessionB], activeSession: null });
+    useChatStore.setState({ runtime: {} });
+    invokeMock.mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    expect((await dispatchStatus({ sessionId: "A" })).running).toBe(false);
+    expect(await dispatchStatus({ sessionId: "B" })).toMatchObject({ running: true, objective_state: "active" });
+  });
+
+  it("preserves live tools, permission waits and queued work", async () => {
+    seed({ a: { streaming: true, messages: [userMessage("root", "run"), assistantMessage("tool", "root", "", {
+      toolCalls: [{ id: "t", name: "read_file", args: {} }] as never,
+    })], pendingPermission: { id: "p" } as never } });
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) =>
+      cmd === "is_chat_running" ? true : original(cmd, args));
+    expect((await dispatchSend({ sessionId: "A", message: "later", mode: "queue" })).delivery.status).toBe("queued");
+    const before = useChatStore.getState();
+    expect(await dispatchStatus({ sessionId: "A" })).toMatchObject({ running: true, waiting_permission: true, objective_state: "waiting_authorization" });
+    expect(useChatStore.getState()).toBe(before);
+    expect(before.runtime.A.queue).toHaveLength(1);
+  });
+
+  it("never reports idle on rejected or malformed ownership checks", async () => {
+    seed({});
+    invokeMock.mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(null);
+    await expect(dispatchStatus({ sessionId: "A" })).rejects.toThrow();
+    await expect(dispatchStatus({ sessionId: "A" })).rejects.toThrow();
+  });
+});
+
 describe("CF-HDE-R9 · 状态可信且够用", () => {
+  beforeEach(() => {
+    // These fixtures have no live owner unless explicitly modeling a model call.
+    invokeMock.mockResolvedValue(false);
+  });
   it("模型在调用就不能显示等待重试，并给出最近回复 / PR 号 / 上下文大小", async () => {
     seed({
       a: {
@@ -618,6 +670,7 @@ describe("CF-HDE-R9 · 状态可信且够用", () => {
       },
       sessions: [mkSession("A", { is_running: true }), sessionB],
     });
+    invokeMock.mockResolvedValueOnce(true);
     const status = await dispatchStatus({ sessionId: "A" });
     expect(status.objective_state).toBe("active");
     expect(status.latest_reply).toBe("最后一条回复的摘要");
