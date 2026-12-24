@@ -387,6 +387,10 @@ async fn persist_technical_handoff(
 }
 
 pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str, error_text: &str) -> sqlx::Result<ThinState> {
+    settle_classified_error(db, session_id, root_turn_id, error_text, true).await
+}
+
+pub(crate) async fn settle_classified_error(db: &SqlitePool, session_id: &str, root_turn_id: &str, error_text: &str, allow_store_recovery: bool) -> sqlx::Result<ThinState> {
     if let Some(state) = load(db, session_id).await?.filter(|state| {
         state.state == SessionState::Ended
             && state.reason.as_deref().is_some_and(|reason| reason.starts_with("cancelled"))
@@ -467,7 +471,7 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
         // the generic final-answer guard must not reopen this explicit result.
         project_turn(db, root_turn_id, &state).await?;
         return Ok(state);
-    } else if crate::storage::db::is_lock_contention_message(error_text) {
+    } else if allow_store_recovery && crate::storage::db::is_lock_contention_message(error_text) {
         // M231/R3: internal storage contention never enters model replay as a
         // failed tool result. Count durable retries separately from model waits.
         crate::commands::queued_delivery::ensure_schema(db).await.map_err(|e| sqlx::Error::Protocol(e.to_string()))?;

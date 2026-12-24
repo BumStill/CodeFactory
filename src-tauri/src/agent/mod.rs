@@ -960,6 +960,28 @@ fn knowledge_scope_for_tools(
     })
 }
 
+#[derive(Debug)]
+pub(crate) enum ChatRunError {
+    Setup(crate::errors::AppError),
+    Loop(codefactory_agent_loop::run::LoopError),
+}
+impl From<crate::errors::AppError> for ChatRunError {
+    fn from(error: crate::errors::AppError) -> Self { Self::Setup(error) }
+}
+impl From<sqlx::Error> for ChatRunError {
+    fn from(error: sqlx::Error) -> Self { Self::Setup(error.into()) }
+}
+impl From<codefactory_agent_loop::run::LoopError> for ChatRunError {
+    fn from(error: codefactory_agent_loop::run::LoopError) -> Self { Self::Loop(error) }
+}
+impl ChatRunError {
+    pub(crate) fn into_app_error(self) -> crate::errors::AppError {
+        match self { Self::Setup(error) => error, Self::Loop(error) => error.into() }
+    }
+}
+
+type ChatRunResult = std::result::Result<codefactory_agent_loop::run::RunOutcome, ChatRunError>;
+
 impl AgentLoop {
     fn emit_transport_retry(events: &dyn events::EventSink, notice: crate::http_util::RetryNotice) {
         events.emit(StreamEvent::TransportRetry {
@@ -1299,6 +1321,10 @@ impl AgentLoop {
         &mut self,
         history: Vec<Message>,
     ) -> Result<codefactory_agent_loop::run::RunOutcome> {
+        self.run_for_chat(history).await.map_err(ChatRunError::into_app_error)
+    }
+
+    pub(crate) async fn run_for_chat(&mut self, history: Vec<Message>) -> ChatRunResult {
         let context_started = std::time::Instant::now();
         let root_turn_id = history
             .iter()
@@ -1470,7 +1496,7 @@ impl AgentLoop {
         context_compression: bool,
         overload_backoff: bool,
         expand_context_window: bool,
-    ) -> Result<codefactory_agent_loop::run::RunOutcome> {
+    ) -> ChatRunResult {
         if let Some(authorization) = self
             .execution_context
             .as_ref()
@@ -1488,7 +1514,7 @@ impl AgentLoop {
                 return Err(crate::errors::AppError::Other(
                     "CONTEXT_RECOVERY_FENCED: durable authorization changed before compaction"
                         .into(),
-                ));
+                ).into());
             }
         }
         let hooks: std::sync::Arc<dyn LifecycleHooks> = match &self.app {
@@ -1679,7 +1705,7 @@ impl AgentLoop {
         history: Vec<Message>,
         tool_defs: &[ToolDefinition],
         system_prompt: &str,
-    ) -> Result<codefactory_agent_loop::run::RunOutcome> {
+    ) -> ChatRunResult {
         self.run_via_agent_loop(history, tool_defs, system_prompt, true, true, true)
             .await
     }
@@ -1693,7 +1719,7 @@ impl AgentLoop {
         history: Vec<Message>,
         tool_defs: &[ToolDefinition],
         system_prompt: &str,
-    ) -> Result<codefactory_agent_loop::run::RunOutcome> {
+    ) -> ChatRunResult {
         self.run_via_agent_loop(history, tool_defs, system_prompt, false, true, false)
             .await
     }
