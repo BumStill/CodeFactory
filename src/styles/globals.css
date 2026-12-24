@@ -22,8 +22,7 @@
 @tailwind utilities;
 
 /* UI-3 uses neutral readable text; semantic colors remain on status icons. */
-.ui3-toolbar { background: var(--bg); }
-.ui3-toolbar .ui3-project-chip { background: var(--side); }
+.ui3-toolbar, .ui3-toolbar .ui3-project-chip { background: var(--panel); }
 .ui3-toolbar .ui3-workspace-info,
 :is([data-pane-kind="git"], [data-pane-kind="delivery"]) { background: var(--panel); }
 :is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) {

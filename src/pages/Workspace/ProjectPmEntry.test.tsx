@@ -168,7 +168,7 @@ describe("machine-local digital human", () => {
     context.activeSession = {id:'a',kind:'project',title:'项目数字人'};
     ui.rerender(view('a'));
     expect(entry()).not.toHaveAttribute('aria-current','true');
-    expect(entry().parentElement).toHaveClass('bg-[color:var(--panel)]');
+    expect(entry().parentElement).toHaveClass('border-transparent', 'hover:bg-[color:var(--panel)]');
   });
 
   it('keeps first setup after creation failure and retries without leaking the raw message', async()=>{

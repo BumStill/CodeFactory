@@ -17,11 +17,13 @@ interface ChannelStatus {
 }
 
 export function OnboardingWizard({
+  inWorkspace = false,
   modelReady,
   ceiling,
   onCeilingChange,
   onDone,
 }: {
+  inWorkspace?: boolean;
   modelReady: boolean;
   ceiling: NonNullable<Settings["delivery_ceiling"]>;
   onCeilingChange: (ceiling: NonNullable<Settings["delivery_ceiling"]>) => void;
@@ -54,7 +56,7 @@ export function OnboardingWizard({
   return (
     <div
       data-testid="onboarding-wizard"
-      className="fixed bottom-4 right-4 z-40 w-80 rounded-lg border border-border bg-surface-1 p-3.5 shadow-xl space-y-2.5"
+      className={`${inWorkspace ? "absolute bottom-2 right-2 z-20 max-h-[calc(100%-1rem)] max-w-[calc(100%-1rem)] overflow-y-auto" : "fixed bottom-4 right-4 z-40"} w-80 rounded-lg border border-border bg-surface-1 p-3.5 shadow-xl space-y-2.5`}
     >
       <div className="flex items-center justify-between">
         <span className="text-label font-semibold text-gray-300">快速就绪检查</span>

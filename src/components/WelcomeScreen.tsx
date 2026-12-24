@@ -1,38 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-import { FolderOpen, Folder, Clock, ArrowRight } from "lucide-react";
+import { FolderOpen, MessageSquare, BookOpen, Activity, CodeXml, CircleCheck, type LucideIcon } from "lucide-react";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { useChatStore } from "../stores/chat";
 import { WelcomeUsageCard } from "./WelcomeUsageCard";
 import { folderName } from "../lib/projects";
 
-/**
- * In-line render of the app's "Crystallization" gem mark — same geometry
- * as the OS icon (rotated rhombus with two facets, the upper one bright,
- * the lower one slightly recessed). Kept as SVG rather than importing the
- * PNG so it scales crisply, stays in lockstep with the brand if the icon
- * is ever redesigned, and avoids an asset-bundling round-trip through
- * the Tauri side.
- */
-function GemMark({ size = 28 }: { size?: number }) {
+export function BeikeMark({ size }: { size: number }) {
   return (
-    <svg
-      viewBox="0 0 56 56"
-      width={size}
-      height={size}
-      className="drop-shadow-sm"
-      aria-hidden
-    >
-      <g transform="rotate(7 28 28)">
-        {/* Upper facet — fully bright */}
-        <polygon points="27.2,8 41,28 15,28" fill="#fff" />
-        {/* Lower facet — slightly translucent so the facet seam reads */}
-        <polygon points="41,28 28.6,48 15,28" fill="#fff" fillOpacity="0.88" />
-      </g>
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M4 15C0 9 5 3 12 3s12 6 8 12l-6 6h-4z M5 6l6 14M12 3v17M19 6l-6 14M3 11l7 9M21 11l-7 9M9 21h6" />
     </svg>
   );
 }
 
 interface Props {
+  name?: string;
   /**
    * Called when the user clicks an example prompt. The parent (ChatPage)
    * decides what to do — typically: fill the input box.
@@ -51,31 +33,35 @@ interface Props {
 // Curated short prompts that hint at what the agent can do, mostly bias
 // toward "do something useful with my current project" rather than generic
 // LLM chat openers.
-const EXAMPLES: { title: string; prompt: string }[] = [
+const EXAMPLES: { title: string; prompt: string; icon: LucideIcon }[] = [
   {
     title: "了解当前代码库",
+    icon: BookOpen,
     prompt:
       "概览这个项目的用途、主要模块和推荐阅读顺序。",
   },
   {
     title: "找出快速改进",
+    icon: Activity,
     prompt:
       "检查最近提交，找出三个可以快速完成的小缺陷、缺失测试或过期 TODO。",
   },
   {
     title: "实现一个功能",
+    icon: CodeXml,
     prompt:
       "我要添加一个功能。先读取仓库里的约束和规格，再直接实现并验证。",
   },
   {
     title: "审查当前改动",
+    icon: CircleCheck,
     prompt:
       "像资深工程师一样审查未提交改动，指出风险、歧义和值得重构的部分。",
   },
 ];
 
-export function WelcomeScreen({ onUsePrompt, onOpenUsage, onOpenSession, onPickProject }: Props) {
-  const { sessions, activeSession, draftSession, activeModel } = useChatStore();
+export function WelcomeScreen({ name = "贝壳", onUsePrompt, onOpenUsage, onOpenSession, onPickProject }: Props) {
+  const { sessions, activeSession, draftSession } = useChatStore();
 
   const scopeCwd = draftSession ? draftSession.cwd : activeSession?.cwd ?? null;
   // One resume list, capped short. The per-project "接着上次说" shortcut that
@@ -96,24 +82,11 @@ export function WelcomeScreen({ onUsePrompt, onOpenUsage, onOpenSession, onPickP
   // so adding a scroll container here would nest scrollbars.
   return (
     <div>
-      <div className="mx-auto max-w-3xl space-y-4 px-4 py-5 sm:px-6 sm:py-6">
-        {/* Hero */}
-        <section role="region" aria-label="灵台 欢迎" className="flex flex-wrap items-center gap-3">
-          <div className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-orange-500 to-red-600 shadow-sm">
-            <GemMark size={20} />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-heading font-semibold leading-tight text-gray-100">灵台</h1>
-            <p className="mt-0.5 text-label text-gray-400">带上代码库，说明目标，直接交付。</p>
-          </div>
-          {activeSession && (
-            <div className="flex min-w-0 flex-1 basis-full items-center gap-2 rounded-lg border border-border bg-surface-1 px-3 py-2 text-caption sm:ml-auto sm:basis-auto sm:max-w-[360px]">
-              <FolderOpen size={14} className="shrink-0 text-gray-400" />
-              <span className="min-w-0 flex-1 truncate font-mono text-gray-400" title={activeSession.cwd}>{activeSession.cwd}</span>
-              <span aria-hidden className="text-gray-500">·</span>
-              <span className="max-w-[120px] truncate text-gray-300" title={activeModel}>{activeModel.split("/").pop() || activeModel}</span>
-            </div>
-          )}
+      <div className="mx-auto max-w-3xl space-y-5 px-4 py-6 sm:px-6">
+        <section role="region" aria-label={`${name} 欢迎`} className="flex flex-wrap items-center gap-3">
+          <span className="text-indigo-600 dark:text-indigo-400"><BeikeMark size={24} /></span>
+          <h1 className="text-display font-semibold text-gray-100">{name}</h1>
+          <p className="hidden text-body text-gray-400 min-[750px]:block">带上代码库，说明目标，直接交付。</p>
         </section>
 
         <WelcomeUsageCard
@@ -127,20 +100,18 @@ export function WelcomeScreen({ onUsePrompt, onOpenUsage, onOpenSession, onPickP
             the input box, where a stray click silently opened an old session
             instead of starting the new one the user asked for. */}
         {onOpenSession && recentSessions.length > 0 && (
-          <div className="space-y-1.5">
-            <div className="text-note text-gray-600 font-semibold px-1 flex items-center gap-1.5">
-              <Clock size={14} />
-              继续之前的会话
-            </div>
+          <div>
+            <h2 className="mb-2.5 text-body font-semibold text-gray-100">继续之前的会话</h2>
             {recentSessions.map((s) => (
               <button
                 key={s.id}
                 onClick={() => onOpenSession(s.id)}
-                className="w-full text-left rounded border border-border bg-surface-1 hover:bg-surface-2 px-3 py-1.5 transition-colors"
+                className="w-full text-left rounded-[10px] hover:bg-surface-2 px-1 py-2 transition-shadow hover:shadow-sm"
               >
-                <div className="flex items-center gap-2">
-                  <span className="text-label text-gray-300 truncate flex-1">{s.title || "未命名"}</span>
-                  <span className="max-w-[140px] truncate font-mono text-caption text-gray-600" title={s.cwd}>
+                <div className="flex items-center gap-3">
+                  <MessageSquare size={16} className="shrink-0 text-gray-400" aria-hidden />
+                  <span className="text-body text-gray-300 truncate flex-1">{s.title || "未命名"}</span>
+                  <span className="max-w-[35%] truncate text-caption text-gray-400" title={s.cwd}>
                     {s.kind === "quick" ? "独立任务" : folderName(s.cwd)}
                   </span>
                 </div>
@@ -152,54 +123,32 @@ export function WelcomeScreen({ onUsePrompt, onOpenUsage, onOpenSession, onPickP
         {/* One quiet line, not a question you must answer first. A blank
             conversation is always valid; attaching a folder is an option the
             user reaches for when they happen to need one. */}
-        {draftSession && onPickProject && (
+        {draftSession && onPickProject && !scopeCwd && (
           <div className="flex flex-wrap items-center gap-2 px-1 text-caption text-gray-500">
-            <span>{scopeCwd ? "这次在" : "没有指定目录，不会碰任何代码。"}</span>
-            {scopeCwd && (
-              <span className="inline-flex items-center gap-1 text-gray-300">
-                <Folder size={14} className="text-accent" />
-                <span className="max-w-[220px] truncate" title={scopeCwd}>{folderName(scopeCwd)}</span>
-                <span className="text-gray-500">里干活</span>
-              </span>
-            )}
+            <span>没有指定目录，不会碰任何代码。</span>
             <button
               onClick={() => void browseForProject()}
               className="inline-flex items-center gap-1 rounded text-accent transition-colors hover:underline"
             >
               <FolderOpen size={14} />
-              {scopeCwd ? "换一个目录" : "要在某个目录里干活？"}
+              要在某个目录里干活？
             </button>
-            {scopeCwd && (
-              <button
-                onClick={() => onPickProject(null)}
-                className="rounded text-gray-500 transition-colors hover:text-gray-300 hover:underline"
-              >
-                取消
-              </button>
-            )}
           </div>
         )}
 
         {/* Example prompts */}
         <section className="space-y-2" aria-labelledby="welcome-suggestions-title">
-          <h2 id="welcome-suggestions-title" className="px-1 text-note font-semibold text-gray-400">可以试试</h2>
-          <div className="grid grid-cols-1 gap-2 min-[520px]:grid-cols-2">
+          <h2 id="welcome-suggestions-title" className="text-body font-semibold text-gray-100">可以试试</h2>
+          <div className="grid grid-cols-1 gap-2.5 min-[750px]:grid-cols-2">
             {EXAMPLES.map((ex) => (
               <button
                 key={ex.title}
                 onClick={() => onUsePrompt?.(ex.prompt)}
-                className="group rounded-lg border border-border bg-surface-1 px-3 py-2.5 text-left transition-colors hover:border-accent/40 hover:bg-surface-2 focus:outline-none focus:ring-2 focus:ring-accent/50"
+                title={ex.prompt}
+                className="flex min-h-[46px] items-center gap-3 rounded-xl bg-surface-1 px-4 py-2 text-left text-body text-gray-100 transition-shadow hover:bg-surface-2 hover:shadow-sm focus:outline-none focus:ring-2 focus:ring-accent/50"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="text-note font-medium text-gray-100">{ex.title}</div>
-                  <ArrowRight
-                    size={14}
-                    className="text-gray-600 group-hover:text-accent transition-colors shrink-0"
-                  />
-                </div>
-                <div className="mt-1 line-clamp-2 text-label leading-relaxed text-gray-400">
-                  {ex.prompt}
-                </div>
+                <ex.icon size={16} className="shrink-0 text-gray-400" aria-hidden />
+                {ex.title}
               </button>
             ))}
           </div>

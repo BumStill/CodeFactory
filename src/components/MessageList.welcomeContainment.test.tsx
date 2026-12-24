@@ -56,7 +56,7 @@ describe("MessageList empty state containment", () => {
     expect(scroller!.className).toContain("overflow-y-auto");
 
     // The welcome content lives inside that box, not beside it.
-    expect(scroller!.textContent).toContain("灵台");
+    expect(scroller!.textContent).toContain("贝壳");
     // ...and must not open a second scroll container of its own.
     expect(scroller!.querySelectorAll(".overflow-y-auto").length).toBe(0);
   });
