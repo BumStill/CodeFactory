@@ -41,7 +41,6 @@ pub async fn subscription_quota_status(
     let refresh_error = crate::agent::quota_live::refresh(&settings).await;
     let ledger = crate::agent::quota_cap::shared_quota_ledger();
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let budget = crate::agent::quota_cap::SubscriptionBudget::default();
     let mut statuses = Vec::new();
     crate::agent::daily_spend_live::refresh(&settings, false).await;
     for (name, endpoint) in settings.endpoints.iter() {
@@ -60,15 +59,7 @@ pub async fn subscription_quota_status(
             continue;
         }
         let cap = settings.quota_cap_for(name);
-        // The transport records usage under the route's base URL; a settings- or
-        // test-driven writer may use the endpoint name. Try both keys.
-        let snapshot = ledger
-            .snapshot(name, budget, now_ms)
-            .or_else(|| ledger.snapshot(&endpoint.base_url, budget, now_ms));
-        let over_cap = ledger
-            .evaluate(name, cap, budget, now_ms)
-            .or_else(|| ledger.evaluate(&endpoint.base_url, cap, budget, now_ms))
-            .is_some();
+        let (snapshot, exhaustion) = ledger.subscription_status(name, &endpoint.base_url, now_ms);
         statuses.push(SubscriptionQuotaStatus {
             endpoint: name.clone(),
             label: crate::agent::failover::endpoint_label(name),
@@ -88,7 +79,7 @@ pub async fn subscription_quota_status(
             weekly_cap_percent: cap.weekly_percent,
             five_hour_resets_at_ms: snapshot.and_then(|quota| quota.five_hour.resets_at_ms),
             weekly_resets_at_ms: snapshot.and_then(|quota| quota.weekly.resets_at_ms),
-            over_cap,
+            over_cap: exhaustion.is_some(),
             daily_spend: None,
         });
     }
