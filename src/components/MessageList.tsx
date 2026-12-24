@@ -13,6 +13,7 @@ import {
   Check,
   Clock3,
   Copy,
+  Ellipsis,
   ChevronDown,
   ChevronUp,
   LoaderCircle,
@@ -21,7 +22,7 @@ import { ToolCallCard } from "./ToolCallCard";
 import { ImagePreview } from "./ImagePreview";
 import { formatAttachmentSize } from "./attachmentPresentation";
 import { MessageFileArtifactCard, isDocumentPath } from "./MessageFileArtifactCard";
-import { WelcomeScreen } from "./WelcomeScreen";
+import { WelcomeScreen, BeikeMark } from "./WelcomeScreen";
 import { useStickyAutoScroll } from "./useStickyAutoScroll";
 import { ChatGptAuthRecovery } from "./ChatGptAuthRecovery";
 import { formatElapsedClock, useNowTick } from "../lib/duration";
@@ -52,6 +53,8 @@ import {
 } from "../stores/chatEvents";
 
 interface Props {
+  workspace?: boolean;
+  welcomeName?: string;
   messages: UIMessage[];
   streaming: boolean;
   turnView?: TurnView | null;
@@ -353,6 +356,8 @@ const TimelineMarkdownSegment = memo(function TimelineMarkdownSegment({
 
 // ── Main component ───────────────────────────────────────────────────────────
 export function MessageList({
+  workspace = false,
+  welcomeName,
   cwd,
   messages,
   streaming,
@@ -453,6 +458,7 @@ export function MessageList({
             cut off above the fold. */}
         <div ref={scrollerRef} className="absolute inset-0 overflow-y-auto">
           <WelcomeScreen
+            name={welcomeName}
             onUsePrompt={onUsePrompt}
             onOpenUsage={onOpenUsage}
             onOpenSession={onOpenSession}
@@ -565,7 +571,7 @@ export function MessageList({
       <div
         ref={scrollerRef}
         data-conversation-scroll
-        className="absolute inset-0 overflow-y-auto px-4 py-4"
+        className={workspace ? "absolute inset-0 overflow-y-auto px-4 py-5 sm:px-8 sm:py-9" : "absolute inset-0 overflow-y-auto px-4 py-4"}
       >
         <div
           data-testid="conversation-reading-column"
@@ -627,9 +633,16 @@ export function MessageList({
             data-message-flow={messageFlow}
             data-message-role={msg.role}
             data-message-final={msg.role === "assistant" && (msg.completionState == null || msg.completionState === "final") && Boolean(msg.content.trim())}
-            className={spacing}
+            className={workspace && msg.role === "assistant" ? `${spacing} sm:pl-8` : spacing}
           >
+            {workspace && msg.role === "assistant" && messageFlow === "turn-start" && (
+              <div className="mb-3 flex items-center gap-2.5 pt-4 text-body font-semibold text-[color:var(--ink)] sm:-ml-8">
+                <BeikeMark size={20} />
+                贝壳
+              </div>
+            )}
             <MessageRow
+              workspace={workspace}
               msg={msg}
               isStreamingTail={streaming && msg.id === currentAssistantId}
               isTurnActive={turnActive && msg.id === currentAssistantId}
@@ -922,7 +935,37 @@ export function StuckSessionRecovery({ sessionId }: { sessionId: string }) {
   );
 }
 
+function AnswerActions({ answer, onMore }: { answer: string; onMore?: () => void }) {
+  const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
+  useEffect(() => {
+    if (state === "idle") return;
+    const timer = setTimeout(() => setState("idle"), 2000);
+    return () => clearTimeout(timer);
+  }, [state]);
+  const label = state === "copied" ? "已复制回答" : "复制回答";
+  const action = "grid size-8 place-items-center rounded-lg hover:bg-surface-1 hover:shadow-sm focus-visible:outline-accent";
+  return (
+    <div className="-ml-2 flex items-center gap-1 pt-1 text-[color:var(--muted)]">
+      <button type="button" aria-label={label} title={label} className={action} onClick={async () => {
+        try {
+          await navigator.clipboard.writeText(answer);
+          setState("copied");
+        } catch {
+          setState("failed");
+        }
+      }}>
+        {state === "copied" ? <Check size={16} /> : <Copy size={16} />}
+      </button>
+      {onMore && <button type="button" aria-label="查看回答详情" title="查看回答详情" className={action} onClick={onMore}>
+        <Ellipsis size={16} />
+      </button>}
+      {state === "failed" && <span role="status" className="text-caption">复制失败</span>}
+    </div>
+  );
+}
+
 const MessageRow = memo(function MessageRow({
+  workspace,
   msg,
   isStreamingTail,
   isTurnActive,
@@ -937,6 +980,7 @@ const MessageRow = memo(function MessageRow({
   evidenceControlsId,
   evidenceOpen,
 }: {
+  workspace: boolean;
   msg: UIMessage;
   isStreamingTail: boolean;
   isTurnActive: boolean;
@@ -1361,6 +1405,13 @@ const MessageRow = memo(function MessageRow({
           </div>
         );
       })()}
+      {workspace && isSettledAnswer && !msg.failureEvidence && !isStreamingTail &&
+        (msg.completionState == null || msg.completionState === "final") && (
+        <AnswerActions
+          answer={timeline && timeline[lastTextIndex]?.kind === "text" ? timeline[lastTextIndex].text : msg.content}
+          onMore={onOpenEvidence && msg.turnActivity ? () => onOpenEvidence(msg.id) : undefined}
+        />
+      )}
       {settledDuration && (
         <div
           data-testid="settled-turn-status"

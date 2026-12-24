@@ -172,6 +172,20 @@ export default function App() {
     setView("settings");
   };
 
+  const onboarding = settings && !settings.onboarded && (
+    <OnboardingWizard
+      inWorkspace={view === "workspace"}
+      modelReady={Object.values(settings.endpoints ?? {}).length > 0}
+      ceiling={settings.delivery_ceiling ?? "through_release"}
+      onCeilingChange={(ceiling) =>
+        void useSettingsStore.getState().save({ ...settings, delivery_ceiling: ceiling, delivery_ceiling_explicit: true })
+      }
+      onDone={() =>
+        void useSettingsStore.getState().save({ ...settings, onboarded: true })
+      }
+    />
+  );
+
   return (
     <>
       <UpdaterBanner />
@@ -184,6 +198,7 @@ export default function App() {
           onOpenUsage={openUsage}
           onOpenSession={openExistingSession}
           initialTaskLogId={workspaceTaskLogId}
+          onboarding={onboarding}
         />
       )}
 
@@ -214,18 +229,7 @@ export default function App() {
         />
       )}
 
-      {settings && !settings.onboarded && (
-        <OnboardingWizard
-          modelReady={Object.values(settings.endpoints ?? {}).length > 0}
-          ceiling={settings.delivery_ceiling ?? "through_release"}
-          onCeilingChange={(ceiling) =>
-            void useSettingsStore.getState().save({ ...settings, delivery_ceiling: ceiling, delivery_ceiling_explicit: true })
-          }
-          onDone={() =>
-            void useSettingsStore.getState().save({ ...settings, onboarded: true })
-          }
-        />
-      )}
+      {view !== "workspace" && onboarding}
       <ToastContainer onViewPack={(path) => setEvidenceViewerPath(path)} />
 
       {evidenceViewerPath && (

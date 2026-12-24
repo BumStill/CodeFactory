@@ -219,6 +219,7 @@
     { "pattern": "src/components/DraftScopeBar.tsx", "scenario_id": "UI-001" },
     { "pattern": "src/components/ReasoningEffortPicker.tsx", "scenario_id": "UI-001" },
     { "pattern": "src/components/ReasoningEffortPicker.tsx", "scenario_id": "UI-015" },
+    { "pattern": "src/components/OnboardingWizard.tsx", "scenario_id": "UI-005" },
     { "pattern": "src/pages/ExtensionPage.tsx", "scenario_id": "UI-010" },
     { "pattern": "src/pages/ExtensionPage.tsx", "scenario_id": "UI-013" },
     { "pattern": "src/pages/ExtensionPage.tsx", "scenario_id": "HLT-001" },

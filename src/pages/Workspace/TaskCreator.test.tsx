@@ -204,7 +204,8 @@ describe("session-native task delegation", () => {
     expect(within(header).queryByRole("button", { name: "新建空白会话" })).not.toBeInTheDocument();
     expect(within(header).getByRole("button", { name: "Git 状态" })).toBeInTheDocument();
     expect(within(header).queryByRole("button", { name: /检查点|恢复/ })).not.toBeInTheDocument();
-    expect(within(header).getByRole("button", { name: "设置" })).toBeInTheDocument();
+    expect(within(header).queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
+    expect(within(sessionRail).getByRole("button", { name: "设置" })).toBeInTheDocument();
     for (const label of ["我的画像", "进化审查", "能力评测", "资源中心", "AI Coding OS"]) {
       expect(within(header).queryByRole("button", { name: label })).not.toBeInTheDocument();
     }

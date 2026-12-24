@@ -103,15 +103,19 @@ describe("Workspace virtual draft", () => {
     expect(screen.getByRole("main", { name: "会话窗口" })).toBeInTheDocument();
     const collapse = within(sessionRail).getByRole("button", { name: "收起会话侧栏" });
     expect(collapse).toBeInTheDocument();
-    expect(collapse.querySelector(".lucide-chevron-left")).toBeInTheDocument();
+    expect(collapse.querySelector(".lucide-chevron-left")).not.toBeInTheDocument();
+    expect(collapse.querySelector(".lucide-panel-left")).toBeInTheDocument();
+    expect(within(sessionRail).getByRole("button", { name: "设置" })).toBeInTheDocument();
+    expect(within(workspaceHeader).queryByRole("button", { name: "设置" })).not.toBeInTheDocument();
+    expect(screen.getByRole("main", { name: "会话窗口" })).toContainElement(workspaceHeader);
     expect(collapse.querySelector(".lucide-panel-left-close")).not.toBeInTheDocument();
     expect(within(workspaceHeader).queryByRole("button", { name: "收起会话侧栏" })).not.toBeInTheDocument();
 
     fireEvent.click(within(sessionRail).getByRole("button", { name: "收起会话侧栏" }));
     expect(screen.queryByRole("complementary", { name: "会话列表" })).not.toBeInTheDocument();
     const restore = within(workspaceHeader).getByRole("button", { name: "展开会话侧栏" });
-    expect(restore).toHaveTextContent("会话");
-    expect(restore.querySelector(".lucide-message-square")).toBeInTheDocument();
+    expect(within(workspaceHeader).getByRole("button", { name: "设置" })).toBeInTheDocument();
+    expect(restore.querySelector(".lucide-panel-left")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "展开会话侧栏" }));
     expect(screen.getByRole("complementary", { name: "会话列表" })).toBeInTheDocument();
