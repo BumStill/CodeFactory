@@ -1121,7 +1121,7 @@ impl AgentLoop {
     /// machinery — into `codefactory_lib-*.exe`, whose Windows loader then
     /// aborts with `STATUS_ENTRYPOINT_NOT_FOUND` (0xc0000139) before any test
     /// runs (hotfix #166). Gating it out of the test EXE costs nothing.
-    #[cfg(not(test))]
+    #[cfg(any(not(test), all(test, unix)))]
     #[allow(clippy::too_many_arguments)]
     pub fn new_headless(
         events: std::sync::Arc<dyn events::EventSink>,
