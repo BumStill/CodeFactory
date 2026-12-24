@@ -181,7 +181,9 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     };
     #[cfg(not(test))]
     let Some(app) = ctx.app.clone() else {
-        return Ok(ToolOutput::err("update_plan is unavailable in this runtime"));
+        return Ok(ToolOutput::err(
+            "update_plan is unavailable in this runtime",
+        ));
     };
 
     sanitize(&mut args);
@@ -190,8 +192,18 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     }
 
     let mut tx = crate::storage::db::begin_write(&db).await?;
-    let previous: Option<(i64, String)> = sqlx::query_as(
-        "SELECT revision, plan_json FROM chat_plan_events
+    // Compare only the latest committed snapshot under the same writer lock as INSERT.
+    #[derive(sqlx::FromRow)]
+    struct Snapshot {
+        revision: i64,
+        plan_json: String,
+        explanation: Option<String>,
+        waiting_reason: Option<String>,
+        next_action_owner: String,
+        change_reason: Option<String>,
+    }
+    let previous = sqlx::query_as::<_, Snapshot>(
+        "SELECT revision, plan_json, explanation, waiting_reason, next_action_owner, change_reason FROM chat_plan_events
          WHERE session_id = ? AND root_turn_id = ?
          ORDER BY revision DESC LIMIT 1",
     )
@@ -199,16 +211,29 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     .bind(root_turn_id)
     .fetch_optional(&mut *tx)
     .await?;
-    if let Some((_, previous_json)) = &previous {
-        let previous_steps: Vec<PlanStep> = serde_json::from_str(previous_json).unwrap_or_default();
+    if let Some(last) = &previous {
+        let previous_steps: Vec<PlanStep> =
+            serde_json::from_str(&last.plan_json).unwrap_or_default();
         if structure_changed(&previous_steps, &args.steps) && !non_empty(&args.change_reason) {
             return Ok(ToolOutput::err(
                 "change_reason is required when plan steps or order change",
             ));
         }
+        if previous_steps == args.steps
+            && last.explanation == args.explanation
+            && last.waiting_reason == args.waiting_reason
+            && last.next_action_owner == args.next_action_owner.as_str()
+            && last.change_reason == args.change_reason
+        {
+            tx.commit().await?;
+            return Ok(ToolOutput::ok(format!(
+                "Plan revision {} unchanged; do not repeat update_plan until the plan changes. Continue with the current step or wait as required.",
+                last.revision
+            )));
+        }
     }
 
-    let revision = previous.map_or(1, |(revision, _)| revision + 1);
+    let revision = previous.map_or(1, |last| last.revision + 1);
     let created_at = chrono::Utc::now().timestamp_millis();
     sqlx::query(
         "INSERT INTO chat_plan_events
@@ -269,26 +294,154 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
 mod tests {
     use super::*;
 
+    fn plan() -> Value {
+        json!({"steps": [step("a", "completed"), step("b", "in_progress")]})
+    }
+
+    async fn context(dir: &tempfile::TempDir, root: &str) -> ExecCtx {
+        let url = format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("plans.db").display()
+        );
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT OR IGNORE INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','synthetic','/synthetic','model',1,1)")
+            .execute(&db).await.unwrap();
+        let mut ctx = ExecCtx::new("/synthetic".into(), Some(db));
+        ctx.session_id = Some("s".into());
+        ctx.root_turn_id = Some(root.into());
+        ctx
+    }
+
+    async fn revisions(ctx: &ExecCtx) -> Vec<i64> {
+        sqlx::query_scalar("SELECT revision FROM chat_plan_events WHERE session_id=? AND root_turn_id=? ORDER BY revision")
+            .bind(ctx.session_id.as_deref()).bind(ctx.root_turn_id.as_deref())
+            .fetch_all(ctx.db.as_ref().unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn identical_triple_and_restart_keep_one_revision_per_goal() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir, "one").await;
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            let out = execute(plan(), &ctx).await.unwrap();
+            assert!(!out.is_error);
+            replies.push(out.content);
+        }
+        assert_eq!(revisions(&ctx).await, [1]);
+        assert!(replies[1..]
+            .iter()
+            .all(|s| s.contains("revision 1 unchanged") && s.contains("do not repeat")));
+        ctx.db.unwrap().close().await;
+        let mut ctx = context(&dir, "one").await;
+        let mut same = plan();
+        same["next_action_owner"] = json!("system");
+        same["steps"][0]["title"] = json!(" a ");
+        assert!(!execute(same, &ctx).await.unwrap().is_error);
+        assert_eq!(revisions(&ctx).await, [1]);
+        ctx.root_turn_id = Some("two".into());
+        assert!(!execute(plan(), &ctx).await.unwrap().is_error);
+        assert_eq!(revisions(&ctx).await, [1]);
+    }
+
+    #[tokio::test]
+    async fn real_transitions_and_failed_write_are_not_suppressed() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir, "goal").await;
+        let db = ctx.db.as_ref().unwrap();
+        let mut p = plan();
+        assert!(!execute(p.clone(), &ctx).await.unwrap().is_error);
+        let mut invalid = plan();
+        invalid["steps"][0]["title"] = json!("new");
+        assert!(execute(invalid, &ctx).await.unwrap().is_error);
+        sqlx::query("CREATE TRIGGER fail_plan BEFORE INSERT ON chat_plan_events BEGIN SELECT RAISE(ABORT,'synthetic conflict'); END")
+            .execute(db).await.unwrap();
+        p["waiting_reason"] = json!("approval");
+        assert!(execute(p.clone(), &ctx).await.is_err());
+        assert_eq!(revisions(&ctx).await, [1]);
+        sqlx::query("DROP TRIGGER fail_plan")
+            .execute(db)
+            .await
+            .unwrap();
+        for (key, value) in [
+            ("waiting_reason", "approval"),
+            ("next_action_owner", "user"),
+            ("waiting_reason", "choice"),
+            ("explanation", "choose target"),
+            ("change_reason", "new evidence"),
+        ] {
+            p[key] = json!(value);
+            assert!(!execute(p.clone(), &ctx).await.unwrap().is_error);
+        }
+        p["steps"][1]["status"] = json!("completed");
+        assert!(!execute(p, &ctx).await.unwrap().is_error);
+        assert!(!execute(plan(), &ctx).await.unwrap().is_error);
+        assert_eq!(revisions(&ctx).await, (1..=8).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn concurrent_duplicates_follow_latest_not_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir, "goal").await;
+        for reason in ["first", "second", "first"] {
+            let mut p = plan();
+            p["waiting_reason"] = json!(reason);
+            let (a, b) = tokio::join!(execute(p.clone(), &ctx), execute(p, &ctx));
+            let results = [a.unwrap(), b.unwrap()];
+            assert!(results.iter().all(|r| !r.is_error));
+            assert_eq!(
+                results
+                    .iter()
+                    .filter(|r| r.content.contains("saved"))
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(revisions(&ctx).await, [1, 2, 3]);
+    }
+
     #[tokio::test]
     async fn m231_concurrent_plan_revisions_are_serialized() {
         let dir = tempfile::tempdir().unwrap();
-        let db = crate::storage::db::connect(&format!("sqlite://{}?mode=rwc", dir.path().join("plans.db").display())).await.unwrap();
+        let db = crate::storage::db::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("plans.db").display()
+        ))
+        .await
+        .unwrap();
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('m231-plan','synthetic','/synthetic','model',1,1)").execute(&db).await.unwrap();
         let mut tasks = Vec::new();
-        for _ in 0..8 {
+        for i in 0..8 {
             let db = db.clone();
             tasks.push(tokio::spawn(async move {
                 let mut ctx = ExecCtx::new(std::path::PathBuf::from("/synthetic"), Some(db));
                 ctx.session_id = Some("m231-plan".into());
                 ctx.root_turn_id = Some("m231-root".into());
-                execute(json!({"steps": [
-                    {"id":"a","title":"a","kind":"analysis","status":"completed"},
-                    {"id":"b","title":"b","kind":"verification","status":"in_progress"}
-                ]}), &ctx).await
+                execute(
+                    json!({"explanation":format!("transition {i}"), "steps": [
+                        {"id":"a","title":"a","kind":"analysis","status":"completed"},
+                        {"id":"b","title":"b","kind":"verification","status":"in_progress"}
+                    ]}),
+                    &ctx,
+                )
+                .await
             }));
         }
-        for task in tasks { assert!(!task.await.unwrap().expect("concurrent plan must commit").is_error); }
-        let revisions: Vec<i64> = sqlx::query_scalar("SELECT revision FROM chat_plan_events WHERE session_id='m231-plan' ORDER BY revision").fetch_all(&db).await.unwrap();
+        for task in tasks {
+            assert!(
+                !task
+                    .await
+                    .unwrap()
+                    .expect("concurrent plan must commit")
+                    .is_error
+            );
+        }
+        let revisions: Vec<i64> = sqlx::query_scalar(
+            "SELECT revision FROM chat_plan_events WHERE session_id='m231-plan' ORDER BY revision",
+        )
+        .fetch_all(&db)
+        .await
+        .unwrap();
         assert_eq!(revisions, (1..=8).collect::<Vec<_>>());
         db.close().await;
     }

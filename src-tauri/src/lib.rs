@@ -2724,6 +2724,7 @@ pub fn run() {
             if reconciled_pm_workers > 0 {
                 tracing::info!(count = reconciled_pm_workers, "startup: terminal PM workers settled and their PM sessions were woken");
             }
+            commands::pm_tasks::start(objective_pool.clone());
             crate::agent::background_tasks::start_runtime(app.clone());
             // Resume only roots captured from an exited process. A cached
             // session status or missing in-memory executor is not evidence.
@@ -3027,6 +3028,8 @@ pub fn run() {
             commands::pm_runtime::pm_ensure,
             commands::pm_runtime::pm_send,
             commands::pm_runtime::pm_status,
+            commands::pm_tasks::pm_task_list,
+            commands::pm_tasks::pm_task_change,
             commands::pm_runtime::pm_list_decisions,
             commands::interjections::queue_interjection,
             commands::queued_delivery::enqueue_queued_dispatch_message,

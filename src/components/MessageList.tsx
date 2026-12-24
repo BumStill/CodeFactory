@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PmIcon } from "../pages/Workspace/PmIcon";
 import { FileLinkScope, openFileLinkVisible } from "./MessageFileLinks";
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
@@ -72,6 +73,8 @@ interface Props {
   /** Re-scope the current draft to a project directory (null = standalone). */
   onPickProject?: (cwd: string | null) => void;
   onOpenDocument?: (path: string) => void;
+  pmAuthor?: React.ReactNode;
+  messageAttachment?: { messageId: string; content: React.ReactNode };
   onOpenEvidence?: (messageId: string) => void;
   evidenceControlsId?: string;
   openEvidenceMessageId?: string | null;
@@ -367,6 +370,8 @@ export function MessageList({
   onOpenSession,
   onPickProject,
   onOpenDocument,
+  pmAuthor,
+  messageAttachment,
   onOpenEvidence,
   evidenceControlsId,
   openEvidenceMessageId,
@@ -635,7 +640,8 @@ export function MessageList({
             data-message-final={msg.role === "assistant" && (msg.completionState == null || msg.completionState === "final") && Boolean(msg.content.trim())}
             className={workspace && msg.role === "assistant" ? `${spacing} sm:pl-8` : spacing}
           >
-            {workspace && msg.role === "assistant" && messageFlow === "turn-start" && (
+            {pmAuthor && msg.role==="assistant" && messageFlow==="turn-start" && pmAuthor}
+            {!pmAuthor && workspace && msg.role === "assistant" && messageFlow === "turn-start" && (
               <div className="mb-3 flex items-center gap-2.5 pt-4 text-body font-semibold text-[color:var(--ink)] sm:-ml-8">
                 <BeikeMark size={20} />
                 贝壳
@@ -657,6 +663,10 @@ export function MessageList({
               evidenceControlsId={evidenceControlsId}
               evidenceOpen={openEvidenceMessageId === msg.id}
             />
+            {messageAttachment?.messageId === msg.id && msg.role === "assistant" && messageAttachment.content}
+            {pmAuthor && msg.role==="assistant" && msg.content.trim() && !msg.toolCalls?.length && !(streaming && msg.id===currentAssistantId) &&
+              <PmReplyTools text={msg.content} onReuse={()=>onUsePrompt?.(msg.content)} />}
+
           </div>
           );
         })}
@@ -1449,3 +1459,18 @@ const MessageRow = memo(function MessageRow({
     </div>
   );
 });
+
+function PmReplyTools({text,onReuse}:{text:string;onReuse:()=>void}) {
+  const [result,setResult]=useState("");
+  return <div className="pm-reply-tools">
+    <button type="button" aria-label="复制回复" onClick={async()=>{
+      try {await navigator.clipboard.writeText(text);setResult("已复制");}
+      catch {setResult("复制失败");}
+    }}><PmIcon name="copy"/></button>
+    <details onKeyDown={e=>{if(e.key==="Escape")e.currentTarget.open=false;}} onBlur={e=>{if(!e.currentTarget.contains(e.relatedTarget))e.currentTarget.open=false;}}>
+      <summary aria-label="更多回复操作"><PmIcon name="more"/></summary>
+      <button type="button" onClick={e=>{e.currentTarget.closest("details")?.removeAttribute("open");onReuse();}}>引用到输入框</button>
+    </details>
+    <span role="status">{result}</span>
+  </div>
+}
