@@ -340,9 +340,10 @@ impl ResumeOrigin {
                     "SELECT wait.session_id FROM model_availability_waits wait
                      JOIN thin_session_state thin ON thin.session_id=wait.session_id
                      WHERE thin.state IN ('running','waiting_wake')
+                       AND (wait.resume_at_ms IS NULL OR wait.resume_at_ms <= ?)
                        AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop
                          WHERE stop.session_id=wait.session_id AND stop.status='requested')",
-                ).fetch_all(db).await?;
+                ).bind(now_ms).fetch_all(db).await?;
                 Ok(rows.into_iter().filter(|session| !has_live_executor(session)).collect())
             }
             Self::Startup => running_interrupted_by_restart(db, now_ms, has_live_executor).await,
@@ -374,6 +375,16 @@ pub(crate) async fn resume_running_without_executor(
         .keys()
         .cloned()
         .collect();
+    #[cfg(not(test))]
+    if origin == ResumeOrigin::ModelAvailability {
+        let future = sqlx::query_as::<_, (String, i64)>(
+            "SELECT session_id, resume_at_ms FROM model_availability_waits WHERE resume_at_ms > ?"
+        ).bind(super::turn_view::now()).fetch_all(pool).await;
+        match future {
+            Ok(rows) => for (session, at) in rows { super::turn_view::schedule_model_reset(&session, at); },
+            Err(error) => tracing::warn!(%error, "model wait timer recovery failed"),
+        }
+    }
     let candidates = match origin
         .candidates(
             pool,

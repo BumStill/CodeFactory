@@ -3126,6 +3126,12 @@ pub(crate) mod merged_settlement {
     /// R1/R2: settle every `waiting_wake` session whose external work concluded.
     /// Deterministic — this never asks a model to finish the task.
     pub async fn settle_merged_sessions(pool: &SqlitePool) -> Result<SettleSummary> {
+        static CLOSEOUT_LANE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+        let lane = CLOSEOUT_LANE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1)));
+        settle_in_lane(pool, lane).await
+    }
+
+    async fn settle_in_lane(pool: &SqlitePool, lane: &std::sync::Arc<tokio::sync::Semaphore>) -> Result<SettleSummary> {
         thin_state::ensure(pool).await?;
         super::reconcile_orphan_turns(pool).await?;
         let scope_boundary = closeout_scope_boundary(pool).await?;
@@ -3227,9 +3233,7 @@ pub(crate) mod merged_settlement {
                 authorized_target = Some(target);
             }
             let closed_workspace = workspaces.first().cloned();
-            static CLOSEOUT_LANE: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
-            let lane = CLOSEOUT_LANE.get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(1))).clone();
-            let Ok(Ok(permit)) = tokio::time::timeout(std::time::Duration::from_secs(2), lane.acquire_owned()).await else {
+            let Ok(Ok(permit)) = tokio::time::timeout(std::time::Duration::from_secs(2), lane.clone().acquire_owned()).await else {
                 summary.skipped += 1;
                 continue;
             };
@@ -3930,7 +3934,16 @@ pub(crate) mod merged_settlement {
             .unwrap();
 
             seed_delivery_ref(&pool, "sess-b", 186, &branch_b).await;
-            let summary = settle_merged_sessions(&pool).await.unwrap();
+            // Independent repositories in parallel tests must not consume this fixture's deadline.
+            let lane = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+            let held = lane.acquire().await.unwrap();
+            let deferred = settle_in_lane(&pool, &lane).await.unwrap();
+            assert_eq!(deferred.skipped, 1);
+            assert_eq!((deferred.unverified, deferred.asked_user, deferred.settled), (0, 0, 0));
+            assert!(alive.join("scratch.txt").exists());
+            drop(held);
+            let summary = settle_in_lane(&pool, &lane).await.unwrap();
+            assert_eq!(summary.skipped, 0, "{summary:?}");
             assert_eq!(summary.asked_user, 0, "收尾不得提问：{summary:?}");
             assert_eq!(summary.unverified, 1, "脏工作区要记一笔未核验：{summary:?}");
             assert!(alive.exists(), "dirty worktree must be preserved");
