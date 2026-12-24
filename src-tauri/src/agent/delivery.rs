@@ -4226,7 +4226,7 @@ fn derived_title_prefix(staged_paths: &[String]) -> &'static str {
         "ci"
     } else if relevant
         .iter()
-        .all(|path| path.contains("/tests/") || path.contains(".test.") || path.starts_with("tests/"))
+        .all(|path| path.contains("/tests/") || is_vitest_path(path) || path.starts_with("tests/"))
     {
         "test"
     } else {
@@ -4363,6 +4363,14 @@ fn production_source(source: &str) -> Option<String> {
     Some(result)
 }
 
+// Mirror vite.config.ts: src/**/*.{test,spec}.{ts,tsx}.
+pub(crate) fn is_vitest_path(path: &str) -> bool {
+    path.starts_with("src/")
+        && !path.split('/').any(|part| part.starts_with('.') || part == "node_modules")
+        && [".test.ts", ".test.tsx", ".spec.ts", ".spec.tsx"]
+            .iter().any(|suffix| path.ends_with(suffix))
+}
+
 fn internal_tree_kind(root: &Path, base: &str, target: &str) -> Option<&'static str> {
     let diff = git(root, &["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "--no-commit-id", base, target, "--"]).ok()?;
     let mut kind = None;
@@ -4373,6 +4381,10 @@ fn internal_tree_kind(root: &Path, base: &str, target: &str) -> Option<&'static 
         if !matches!((*before, *after, *status), ("100644", "100644", "M") | ("000000", "100644", "A") | ("100644", "000000", "D")) { return None; }
         if path.starts_with("docs/") && path.ends_with(".md") {
             kind.get_or_insert("docs");
+            continue;
+        }
+        if is_vitest_path(path) {
+            kind = Some("test");
             continue;
         }
         if !path.ends_with(".rs") { return None; }

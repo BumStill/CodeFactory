@@ -188,6 +188,7 @@ fn is_doc_path(path: &str) -> bool {
 fn is_test_path(path: &str) -> bool {
     let path = path.trim_start_matches("./");
     path.starts_with("tests/") || path.starts_with("test/") || path.contains("/tests/")
+        || delivery::is_vitest_path(path)
 }
 
 /// An explicit `feat:`/`feat(scope):` declaration — in the branch's own commits
@@ -679,6 +680,48 @@ pub(super) fn m232_deliver_fixture(cwd: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot036_vitest_thin_titles() {
+        struct Probe<'a>(Local<'a>, Forge);
+        impl Commands for Probe<'_> {
+            fn git(&mut self, args: &[&str]) -> Result<String, String> {
+                match args[0] {
+                    "ls-remote" => self.0.git(&["rev-parse", "HEAD"]),
+                    "push" | "fetch" => panic!("offline fixture"),
+                    _ => self.0.git(args),
+                }
+            }
+            fn stage(&mut self, excludes: &[String]) -> Result<Vec<String>, String> { self.0.stage(excludes) }
+            fn staged_title(&mut self, title: String) -> String { self.0.staged_title(title) }
+            fn gh(&mut self, args: &[&str]) -> Result<String, String> { self.1.gh(args) }
+        }
+        for (files, input, expected) in [
+            ("src/stores/updater.test.ts", "test(updater): verify", "test(updater): verify"),
+            ("src/a.spec.tsx src/b.test.tsx src/c.spec.ts docs/a.md", "test(ui)!: verify", "test(ui)!: verify"),
+            ("src/a.test.ts src/a.ts", "test(ui)!: verify", "fix(ui)!: verify"),
+            ("src/a.test.ts.bak", "test(ui): verify", "fix(ui): verify"),
+            ("lib/a.spec.ts", "test(ui): verify", "fix(ui): verify"),
+            ("tools/release/check.py tools/release/test_check.py", "ci(release): verify", "fix(release): verify"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let git = |args: &[&str]| delivery::git(d.path(), args).unwrap();
+            git(&["init", "-q", "-b", "probe"]);
+            git(&["config", "user.name", "Fixture"]);
+            git(&["config", "user.email", "fixture@example.invalid"]);
+            git(&["commit", "--allow-empty", "-qm", "base"]);
+            git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            for file in files.split_whitespace() {
+                let path = d.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "const value = 1;\n").unwrap();
+            }
+            let mut probe = Probe(Local(d.path()), Forge { number: Some(43), branch: "probe".into(), ..Default::default() });
+            run_guarded(&mut probe, &json!({}), Some(input), DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(git(&["log", "-1", "--pretty=%s"]), expected, "{files}");
+            assert_eq!(probe.1.created_title.as_deref(), Some(expected), "{files}");
+        }
+    }
 
     pub(super) fn deliver_real_git_fixture(cwd: &Path) -> Value {
         struct Fixture<'a> { cwd: &'a Path, forge: Forge }
