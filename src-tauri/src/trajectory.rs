@@ -152,22 +152,30 @@ pub(crate) async fn record_tool_call_started(
     tool_name: &str,
     arguments: &Value,
 ) -> Result<(), AppError> {
+    record_bound_start(pool, session_id, message_id, provider_tool_call_id, tool_name, arguments, None).await.map(|_| ())
+}
+
+pub(crate) async fn record_bound_start(
+    pool: &SqlitePool, session_id: &str, message_id: &str, provider_tool_call_id: &str,
+    tool_name: &str, arguments: &Value, metadata: Option<String>,
+) -> Result<bool, AppError> {
     let id = trace_record_id(session_id, provider_tool_call_id);
     let mut tx = crate::storage::db::begin_write(pool).await?;
-    sqlx::query(
+    let inserted = sqlx::query(
         "INSERT OR IGNORE INTO tool_calls \
-         (id, message_id, tool_name, arguments, status, created_at) \
-         VALUES (?, ?, ?, ?, 'pending', ?)",
+         (id, message_id, tool_name, arguments, status, created_at, metadata) \
+         VALUES (?, ?, ?, ?, 'pending', ?, ?)",
     )
     .bind(id)
     .bind(message_id)
     .bind(tool_name)
     .bind(redacted_arguments(arguments))
     .bind(Utc::now().timestamp_millis())
+    .bind(metadata)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(inserted.rows_affected() == 1)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -323,9 +331,12 @@ pub(crate) async fn record_tool_call_metadata(
     }).to_string());
     let mut transaction = crate::storage::db::begin_write(pool).await?;
     let updated = sqlx::query("UPDATE tool_calls SET metadata = CASE \
+        WHEN json_type(metadata, '$.write_owner')='object' AND json_extract(metadata, '$.execution_started_at_ms') IS NOT NULL \
+        THEN json_set(?, '$.execution_started_at_ms', json_extract(metadata, '$.execution_started_at_ms'), '$.write_owner', json_extract(metadata, '$.write_owner')) \
         WHEN json_extract(metadata, '$.execution_started_at_ms') IS NOT NULL \
         THEN json_set(?, '$.execution_started_at_ms', json_extract(metadata, '$.execution_started_at_ms')) \
         ELSE ? END WHERE id = ?")
+        .bind(&compact_metadata)
         .bind(&compact_metadata)
         .bind(&compact_metadata)
         .bind(&id)

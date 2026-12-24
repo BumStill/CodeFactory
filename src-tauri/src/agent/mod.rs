@@ -1693,10 +1693,10 @@ impl AgentLoop {
         // adapter boundary; boxing only its nested provider call is too late,
         // because constructing this outer future already embeds the routed
         // retry state machine and can overflow before phase one is observable.
-        Ok(Box::pin(codefactory_agent_loop::run::run_agent_loop(
+        let execution = Box::pin(codefactory_agent_loop::run::run_agent_loop(
             inputs, config, svc,
-        ))
-        .await?)
+        ));
+        Ok(persistence::with_write_owner(self.cancel.as_ref(), execution).await?)
     }
 
     /// OpenAI/ChatGPT: compress history, recover transient overloads, expandable window.

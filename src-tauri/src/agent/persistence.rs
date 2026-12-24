@@ -104,6 +104,92 @@ pub(super) struct SqlitePersistence {
     pub(super) anonymous: bool,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct FailedWrite {
+    db: SqlitePool,
+    trace: String,
+    message: String,
+    attempt: String,
+    started: i64,
+}
+
+pub(crate) const UNKNOWN_WRITE: &str = "工具执行已结束，结果写回失败，结果未知。请先核实实际状态，不要重放。";
+
+struct Owner {
+    session: String,
+    run: String,
+    failed: std::sync::Arc<std::sync::Mutex<Vec<FailedWrite>>>,
+    fresh: std::cell::RefCell<std::collections::HashMap<String, FailedWrite>>,
+}
+
+tokio::task_local! { static OWNER: Owner; }
+
+pub(crate) async fn with_write_owner<F: std::future::Future>(
+    flag: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>, future: F,
+) -> F::Output {
+    let owner = flag.and_then(|flag| {
+        let live = crate::session_executors().lock().ok()?;
+        let (session, (run, _, _, failed)) = live.iter().find(|(_, entry)| {
+            entry.1.upgrade().is_some_and(|f| std::sync::Arc::ptr_eq(&f, flag))
+        })?;
+        Some(Owner { session: session.clone(), run: run.clone(), failed: failed.upgrade()?, fresh: Default::default() })
+    });
+    match owner { Some(owner) => OWNER.scope(owner, future).await, None => future.await }
+}
+
+pub(crate) async fn close_failed_writes(session: &str, control: &crate::ChatRunControl) {
+    if crate::session_executor_alive(session) != Some(false) { return; }
+    let pending = match control.failed_writes.lock() {
+        Ok(mut list) => std::mem::take(&mut *list),
+        Err(_) => return,
+    };
+    for item in pending {
+        let write = async {
+            let mut tx = crate::storage::db::begin_write(&item.db).await?;
+            sqlx::query("UPDATE tool_calls SET status='error',error=? WHERE id=? AND message_id=?
+                AND status='pending' AND result IS NULL AND error IS NULL
+                AND json_extract(metadata,'$.write_owner.run')=?
+                AND json_extract(metadata,'$.write_owner.attempt')=?
+                AND json_extract(metadata,'$.execution_started_at_ms')=?
+                AND EXISTS(SELECT 1 FROM messages m JOIN chat_run_controls c ON c.session_id=m.session_id
+                    WHERE m.id=tool_calls.message_id AND m.session_id=? AND c.run_instance_id=?
+                    AND c.status IN ('completed','cancelled') AND c.settled_at IS NOT NULL)")
+                .bind(UNKNOWN_WRITE).bind(&item.trace).bind(&item.message).bind(&control.run_instance_id)
+                .bind(&item.attempt).bind(item.started).bind(session).bind(&control.run_instance_id)
+                .execute(&mut *tx).await?;
+            tx.commit().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        if let Err(error) = write.await {
+            tracing::warn!(%error, "tool receipt settlement deferred");
+            if let Ok(mut list) = control.failed_writes.lock() { list.push(item); }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) async fn contended_outcome(db: &SqlitePool, url: &str) {
+    let writer = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+        .connect_with(url.parse::<sqlx::sqlite::SqliteConnectOptions>().unwrap()
+            .busy_timeout(std::time::Duration::ZERO)).await.unwrap();
+    let p = SqlitePersistence { db: writer, session_id: "s".into(), anonymous: false };
+    let tc: ToolCall = serde_json::from_value(serde_json::json!({
+        "id":"one", "type":"function", "function":{"name":"fixture","arguments":"{}"}
+    })).unwrap();
+    sqlx::query("INSERT INTO messages(id,session_id,role,content,tool_calls,created_at) VALUES ('m','s','assistant','',?,?)")
+        .bind(serde_json::to_string(&[&tc]).unwrap()).bind(chrono::Utc::now().timestamp_millis())
+        .execute(db).await.unwrap();
+    p.record_tool_call_started("m", &tc).await.unwrap();
+    p.tool_execution_started_at_ms(&tc, chrono::Utc::now().timestamp_millis() as u64).await.unwrap();
+    crate::trajectory::record_tool_call_metadata(&p.db, "s", &tc.id, &serde_json::json!({"fixture":true})).await.unwrap();
+    let output = uuid::Uuid::new_v4().to_string();
+    let lock = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let failure = p.record_tool_call_outcome(&tc, "done", Some(&output), None, 1).await.unwrap_err();
+    assert!(crate::storage::db::is_lock_contention_message(&failure.message));
+    lock.rollback().await.unwrap();
+    // Keep the pool available for settlement after the failed write.
+}
+
 impl SqlitePersistence {
     /// Move the session's "last activity" marker forward.
     ///
@@ -565,16 +651,26 @@ impl Persistence for SqlitePersistence {
             return Ok(());
         }
         let args = serde_json::from_str(&tool_call.function.arguments).unwrap_or_default();
-        crate::trajectory::record_tool_call_started(
-            &self.db,
-            &self.session_id,
-            message_id,
-            &tool_call.id,
-            &tool_call.function.name,
-            &args,
-        )
-        .await
-        .map_err(perr)
+        let trace = crate::trajectory::trace_record_id(&self.session_id, &tool_call.id);
+        let attempt = uuid::Uuid::new_v4().to_string();
+        let owner = OWNER.try_with(|owner| {
+            if owner.session != self.session_id { return None; }
+            owner.fresh.borrow_mut().remove(&trace);
+            Some(serde_json::json!({"write_owner":{"run":owner.run,"attempt":attempt}}).to_string())
+        }).ok().flatten();
+        let inserted = crate::trajectory::record_bound_start(
+            &self.db, &self.session_id, message_id, &tool_call.id, &tool_call.function.name, &args, owner,
+        ).await.map_err(perr)?;
+        if inserted {
+            let _ = OWNER.try_with(|owner| {
+                if owner.session == self.session_id {
+                    owner.fresh.borrow_mut().insert(trace.clone(), FailedWrite {
+                        db: self.db.clone(), trace, message: message_id.into(), attempt, started: 0,
+                    });
+                }
+            });
+        }
+        Ok(())
     }
 
     async fn tool_execution_started_at_ms(&self, tool_call: &ToolCall, now_ms: u64) -> PersistResult<u64> {
@@ -594,6 +690,13 @@ impl Persistence for SqlitePersistence {
         .await
         .map_err(perr)?;
         tx.commit().await.map_err(perr)?;
+        let _ = OWNER.try_with(|owner| {
+            let mut fresh = owner.fresh.borrow_mut();
+            let trace = crate::trajectory::trace_record_id(&self.session_id, &tool_call.id);
+            if let Some(entry) = fresh.get_mut(&trace) {
+                if entry.started == 0 { entry.started = started; } else { fresh.remove(&trace); }
+            }
+        });
         Ok(started.max(0) as u64)
     }
 
@@ -610,7 +713,7 @@ impl Persistence for SqlitePersistence {
         }
         // Only completed tool outputs reach this boundary. Their text is data,
         // never evidence of a local storage failure.
-        crate::trajectory::record_terminal_tool_outcome(
+        let write = crate::trajectory::record_terminal_tool_outcome(
             &self.db,
             &self.session_id,
             &tool_call.id,
@@ -618,9 +721,17 @@ impl Persistence for SqlitePersistence {
             result,
             error,
             duration_ms.min(i64::MAX as u64) as i64,
-        )
-        .await
-        .map_err(perr)
+        ).await;
+        let _ = OWNER.try_with(|owner| {
+            let trace = crate::trajectory::trace_record_id(&self.session_id, &tool_call.id);
+            if let Some(item) = owner.fresh.borrow_mut().remove(&trace) {
+                if item.started > 0 && matches!(status, "done" | "error" | "blocked" | "waiting")
+                    && write.as_ref().is_err_and(|e| crate::storage::db::is_lock_contention_message(&e.to_string())) {
+                    if let Ok(mut list) = owner.failed.lock() { list.push(item); }
+                }
+            }
+        });
+        write.map_err(perr)
     }
 
     async fn record_tool_call_metadata(
