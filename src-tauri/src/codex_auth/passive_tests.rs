@@ -145,3 +145,20 @@ fn device_cache_never_keeps_refresh_tokens() {
     t.access_token = format!("fake.{past}.fake");
     assert!(cacheable_access(&serde_json::to_string(&t).unwrap()).is_none());
 }
+
+#[tokio::test]
+async fn dot026c_active_chat_uses_valid_access_after_passive_miss() {
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        format!(r#"{{"exp":{}}}"#, now_secs() + 3600),
+    );
+    let token = format!("synthetic.{payload}.fake");
+    let json = serde_json::to_string(&CodexTokens {
+        access_token: token.clone(),
+        account_id: Some("synthetic".into()),
+        ..Default::default()
+    }).unwrap();
+    let fixture = Guard::device_hit(json);
+    fixture.while_busy(|| assert!(cached_grant().is_none()));
+    assert_eq!(valid_access_token().await.unwrap(), (token, Some("synthetic".into())));
+    assert_eq!(fixture.reads(), 0);
+}

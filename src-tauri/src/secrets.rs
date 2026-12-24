@@ -187,6 +187,7 @@ pub(crate) mod quiet_fixture {
 
     thread_local! {
         pub(super) static INPUT: RefCell<Option<Option<String>>> = const { RefCell::new(None) };
+        pub(super) static DEVICE: RefCell<Option<String>> = const { RefCell::new(None) };
         pub(super) static READS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -198,10 +199,22 @@ pub(crate) mod quiet_fixture {
             READS.set(0);
             Self(std::marker::PhantomData)
         }
+        pub(crate) fn device_hit(value: String) -> Self {
+            let guard = Self::new(None);
+            DEVICE.with(|slot| assert!(slot.replace(Some(value)).is_none()));
+            guard
+        }
+        pub(crate) fn while_busy(&self, probe: impl FnOnce()) {
+            let _guard = super::FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            probe();
+        }
         pub(crate) fn reads(&self) -> usize { READS.get() }
     }
     impl Drop for Guard {
-        fn drop(&mut self) { INPUT.with(|input| input.replace(None)); }
+        fn drop(&mut self) {
+            INPUT.with(|input| input.replace(None));
+            DEVICE.with(|slot| slot.replace(None));
+        }
     }
     pub(crate) fn assert_no_real_io() {
         INPUT.with(|input| assert!(input.borrow().is_none(), "unexpected real I/O in credential fixture"));
@@ -236,12 +249,27 @@ pub(crate) fn passive_key(account: &str) -> crate::errors::Result<Option<String>
 #[cfg(target_os = "macos")]
 pub(crate) fn cached_access(account: &str) -> Option<String> {
     crate::desktop_context::read_secret(|| {
-        #[cfg(test)]
-        if quiet_fixture::INPUT.with(|input| input.borrow().is_some()) {
-            return Ok(None);
-        }
         let Ok(_guard) = FALLBACK_FILE_LOCK.try_lock() else { return Ok(None); };
-        Ok(device_cache::lookup(account))
+        Ok(cache_locked(account))
+    }).ok().flatten()
+}
+
+// Call only after acquiring FALLBACK_FILE_LOCK. A competing passive read
+// cannot cause a sender to skip its cache and open an interactive OS dialog.
+#[cfg(target_os = "macos")]
+fn cache_locked(account: &str) -> Option<String> {
+    #[cfg(test)]
+    if quiet_fixture::INPUT.with(|input| input.borrow().is_some()) {
+        return quiet_fixture::DEVICE.with(|slot| slot.borrow().clone());
+    }
+    device_cache::lookup(account)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn active_chat_access() -> Option<String> {
+    crate::desktop_context::read_secret(|| {
+        let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(cache_locked(crate::codex_auth::SECRET_REF))
     }).ok().flatten()
 }
 
@@ -271,6 +299,18 @@ pub(crate) fn cached_openai(endpoint: &str, base: &str, account: &str) -> Option
     None
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn dot026c_active_api_rechecks_after_passive_lock_miss() {
+    let fixture = quiet_fixture::Guard::device_hit("bound-fixture".to_owned());
+    let key = device_cache::API;
+    fixture.while_busy(|| {
+        assert_eq!(cached_openai("openai", "https://api.openai.com/v1", key), None);
+    });
+    assert_eq!(get_scoped_key(key, true).unwrap().as_deref(), Some("bound-fixture"));
+    assert_eq!(fixture.reads(), 0);
+}
+
 fn allow_plaintext(account: &str) -> bool {
     #[cfg(target_os = "macos")]
     if matches!(account, device_cache::API | crate::codex_auth::SECRET_REF) { return false; }
@@ -287,13 +327,23 @@ pub(crate) fn get_scoped_key(account: &str, official: bool) -> crate::errors::Re
 }
 
 fn get_key_normal(account: &str, _official: bool) -> crate::errors::Result<Option<String>> {
+    let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "macos")]
+    if _official && account == device_cache::API {
+        if let Some(secret) = cache_locked(account) {
+            return Ok(Some(secret));
+        }
+    }
     #[cfg(all(test, target_os = "macos"))]
     quiet_fixture::assert_no_real_io();
-    let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(value) = import_key(
         &fallback_keys_path(), &legacy_keys_path(), account,
         allow_plaintext(account), write_verified,
     )? {
+        #[cfg(target_os = "macos")]
+        if _official && account == device_cache::API {
+            device_cache::remember(account, &value);
+        }
         return Ok(Some(value));
     }
     let value = get_os_key(account)?;
@@ -305,17 +355,51 @@ fn get_key_normal(account: &str, _official: bool) -> crate::errors::Result<Optio
 }
 
 pub fn set_key(account: &str, value: &str) -> crate::errors::Result<()> {
-    crate::desktop_context::write_secret(|| set_key_normal(account, value))
+    crate::desktop_context::write_secret(|| set_key_normal(account, value, false))
 }
 
-fn set_key_normal(account: &str, value: &str) -> crate::errors::Result<()> {
+pub(crate) fn set_scoped_key(account: &str, value: &str, official: bool) -> crate::errors::Result<()> {
+    crate::desktop_context::write_secret(|| set_key_normal(account, value, official))
+}
+
+fn set_key_normal(account: &str, value: &str, _official: bool) -> crate::errors::Result<()> {
     #[cfg(all(test, target_os = "macos"))]
     quiet_fixture::assert_no_real_io();
     let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    store_key(
+    let stored = store_key(
         &fallback_keys_path(), &legacy_keys_path(), account, value,
         allow_plaintext(account), write_verified,
-    )
+    );
+    #[cfg(target_os = "macos")]
+    cache_saved_api(&stored, account, _official, || device_cache::remember(account, value));
+    stored
+}
+
+#[cfg(target_os = "macos")]
+fn cache_saved_api(
+    stored: &crate::errors::Result<()>,
+    account: &str,
+    official: bool,
+    remember: impl FnOnce(),
+) {
+    // Plaintext fallback is forbidden for this account. Success includes
+    // verified OS persistence and cleanup of both legacy maps.
+    if stored.is_ok() && official && account == device_cache::API {
+        remember();
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn dot026c_only_successful_official_api_writes_warm_the_cache() {
+    let key = device_cache::API;
+    let rejected = Err(crate::errors::AppError::Other("rejected".into()));
+    cache_saved_api(&rejected, key, true, || panic!("unverified"));
+    cache_saved_api(&Ok(()), key, false, || panic!("unbound"));
+    cache_saved_api(&Ok(()), crate::codex_auth::SECRET_REF, true, || panic!("login"));
+    let mut cached = false;
+    cache_saved_api(&Ok(()), key, true, || cached = true);
+    assert!(cached);
 }
 
 fn write_verified(account: &str, value: &str) -> crate::errors::Result<()> {

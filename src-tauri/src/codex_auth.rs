@@ -637,7 +637,9 @@ pub(crate) async fn observe_chatgpt_auth_on_startup(
 async fn valid_tokens_locked() -> Result<CodexTokens> {
     save_retry::check_pending()?;
     #[cfg(target_os = "macos")]
-    if let Some(grant) = cached_grant() { return Ok(grant); }
+    if let Some(json) = crate::secrets::active_chat_access().and_then(|v| cacheable_access(&v)) {
+        return Ok(serde_json::from_str(&json)?);
+    }
     let tokens = load_tokens()?.ok_or_else(|| AppError::Other("尚未登录 ChatGPT".into()))?;
     let needs_refresh = match jwt_exp(&tokens.access_token) {
         Some(exp) => now_secs() + REFRESH_SKEW_SECS >= exp,

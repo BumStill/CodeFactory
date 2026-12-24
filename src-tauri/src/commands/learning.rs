@@ -1448,6 +1448,25 @@ async fn validated_postmortem_cwd(
     Ok(Some(canonical_cwd))
 }
 
+// Triggered automatically after a turn. Never request an interactive key
+// or cache a background denial in the sender's credential broker.
+async fn postmortem_key(endpoint: &str, base: &str, key: &str) -> Result<Option<String>, AppError> {
+    if let Some(value) = crate::secrets::cached_openai(endpoint, base, key) {
+        return Ok(Some(value));
+    }
+    super::models::catalog_key(key.to_owned()).await
+        .map_err(|e| AppError::Other(format!("Failed to load API key: {}", e.message)))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn dot026c_background_postmortem_never_opens_interactive_keychain() {
+    let fixture = crate::secrets::quiet_fixture::Guard::new(None);
+    assert!(postmortem_key("openai", "https://api.openai.com/v1", "codefactory.endpoint.openai")
+        .await.is_err());
+    assert_eq!(fixture.reads(), 1);
+}
+
 /// Run a single post-mortem pass over a finished session. The model is given
 /// what's already known so it won't repeat it, exact-duplicate proposals are
 /// dropped on insert, and contradictions are flagged in the suggestion text.
@@ -1575,9 +1594,7 @@ observation CONTRADICTS one, still report it but prefix its suggestion with \
         .get(ep_name)
         .ok_or_else(|| AppError::Other(format!("Endpoint '{}' not configured", ep_name)))?;
     let api_key = if let Some(ref key_ref) = endpoint.key_ref {
-        crate::secrets::get_key(key_ref)
-            .map_err(|e| AppError::Other(format!("Failed to load API key: {e}")))?
-            .unwrap_or_default()
+        postmortem_key(ep_name, &endpoint.base_url, key_ref).await?.unwrap_or_default()
     } else {
         String::new()
     };

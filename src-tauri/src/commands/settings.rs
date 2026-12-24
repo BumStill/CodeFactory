@@ -148,9 +148,18 @@ pub async fn save_settings(
 }
 
 #[tauri::command]
-pub async fn save_api_key(key_ref: String, value: String) -> Result<(), AppError> {
+pub async fn save_api_key(
+    key_ref: String,
+    value: String,
+    endpoint_name: Option<String>,
+    base_url: Option<String>,
+) -> Result<(), AppError> {
+    // The edited route has not been persisted yet. A legacy IPC call or
+    // incomplete draft still saves to the OS, without populating the cache.
+    let official = endpoint_name.as_deref().zip(base_url.as_deref())
+        .is_some_and(|(name, base)| crate::secrets::is_official_openai(name, base, &key_ref));
     crate::credential_broker::CredentialBroker::global()
-        .put(&key_ref, &value)
+        .put(&key_ref, &value, official)
         .await
         .map(|_| ())
         .map_err(|error| AppError::Other(error.message))

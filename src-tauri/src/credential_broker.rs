@@ -35,7 +35,7 @@ enum CredentialSlot {
 }
 
 pub struct CredentialBroker {
-    slots: Arc<Mutex<HashMap<String, CredentialSlot>>>,
+    slots: Arc<Mutex<HashMap<(String, bool), CredentialSlot>>>,
     reader: Reader,
     timeout: Duration,
     fallback_policy: Option<fn() -> bool>,
@@ -98,6 +98,8 @@ impl CredentialBroker {
     }
 
     async fn get_under_policy(&self, key_ref: &str, policy: Option<bool>, official: bool) -> CredentialResult {
+        // Never share an in-flight, device-bound value with an unbound route.
+        let slot_key = (key_ref.to_owned(), official);
         let (receiver, launch) = {
             let mut slots = self.slots.lock().await;
             if let Some(enabled) = policy {
@@ -106,7 +108,7 @@ impl CredentialBroker {
                     slots.clear();
                 }
             }
-            match slots.get_mut(key_ref) {
+            match slots.get_mut(&slot_key) {
                 Some(CredentialSlot::Ready(result)) => return result.clone(),
                 Some(CredentialSlot::Loading(_, waiters)) => {
                     let (sender, receiver) = oneshot::channel();
@@ -116,7 +118,7 @@ impl CredentialBroker {
                 None => {
                     let (sender, receiver) = oneshot::channel();
                     let lookup = Arc::new(());
-                    slots.insert(key_ref.to_string(), CredentialSlot::Loading(lookup.clone(), vec![sender]));
+                    slots.insert(slot_key.clone(), CredentialSlot::Loading(lookup.clone(), vec![sender]));
                     (receiver, Some(lookup))
                 }
             }
@@ -125,9 +127,9 @@ impl CredentialBroker {
         if let Some(lookup) = launch {
             let slots = self.slots.clone();
             let reader = self.reader.clone();
-            let lookup_ref = key_ref.to_string();
+            let lookup_ref = slot_key;
             tokio::spawn(async move {
-                let blocking_ref = lookup_ref.clone();
+                let blocking_ref = lookup_ref.0.clone();
                 let result = tokio::task::spawn_blocking(move || reader(&blocking_ref, official))
                     .await
                     .unwrap_or_else(|error| {
@@ -143,7 +145,7 @@ impl CredentialBroker {
                             let waiters = std::mem::take(waiters);
                             // A changed/deleted Keychain item must not be served
                             // from an old Ready slot after its device binding failed.
-                            if cfg!(target_os="macos") && lookup_ref=="codefactory.endpoint.openai" && result.is_ok() {
+                            if cfg!(target_os="macos") && lookup_ref.0=="codefactory.endpoint.openai" && result.is_ok() {
                                 slots.remove(&lookup_ref);
                             } else {
                                 slots.insert(lookup_ref, CredentialSlot::Ready(result.clone()));
@@ -172,10 +174,10 @@ impl CredentialBroker {
         }
     }
 
-    pub async fn put(&self, key_ref: &str, value: &str) -> Result<(), CredentialError> {
+    pub async fn put(&self, key_ref: &str, value: &str, official: bool) -> Result<(), CredentialError> {
         let write_ref = key_ref.to_string();
         let write_value = value.to_string();
-        tokio::task::spawn_blocking(move || crate::secrets::set_key(&write_ref, &write_value))
+        tokio::task::spawn_blocking(move || crate::secrets::set_scoped_key(&write_ref, &write_value, official))
             .await
             .map_err(|error| CredentialError {
                 kind: CredentialErrorKind::Store,
@@ -185,7 +187,7 @@ impl CredentialBroker {
                 kind: CredentialErrorKind::Store,
                 message: error.to_string(),
             })?;
-        self.slots.lock().await.remove(key_ref);
+        self.invalidate(key_ref).await;
         Ok(())
     }
 
@@ -201,13 +203,13 @@ impl CredentialBroker {
                 kind: CredentialErrorKind::Store,
                 message: error.to_string(),
             })?;
-        self.slots.lock().await.remove(key_ref);
+        self.invalidate(key_ref).await;
         Ok(())
     }
 
     #[allow(dead_code)]
     pub async fn invalidate(&self, key_ref: &str) {
-        self.slots.lock().await.remove(key_ref);
+        self.slots.lock().await.retain(|(name, _), _| name != key_ref);
     }
 }
 
@@ -215,6 +217,22 @@ impl CredentialBroker {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn dot026c_scoped_results_never_fill_unscoped_slots() {
+        let broker = CredentialBroker::new(
+            Arc::new(|_, official| Ok(official.then(|| "bound-fixture".to_owned()))),
+            Duration::from_secs(1),
+        );
+        let key = "codefactory.endpoint.openai";
+        let (official, other) = tokio::join!(biased; broker.get_scoped(key, true), broker.get(key));
+        assert_eq!(official.unwrap().as_deref(), Some("bound-fixture"));
+        assert_eq!(other.unwrap(), None);
+        broker.invalidate(key).await;
+        let (other, official) = tokio::join!(biased; broker.get(key), broker.get_scoped(key, true));
+        assert_eq!(other.unwrap(), None);
+        assert_eq!(official.unwrap().as_deref(), Some("bound-fixture"));
+    }
 
     #[tokio::test]
     async fn concurrent_and_later_reads_share_one_store_lookup() {
@@ -265,7 +283,7 @@ mod tests {
         // amount of wall-clock time to pass on the blocking pool.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                if matches!(broker.slots.lock().await.get("deepseek"), Some(CredentialSlot::Ready(_))) {
+                if matches!(broker.slots.lock().await.get(&("deepseek".to_owned(), false)), Some(CredentialSlot::Ready(_))) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;

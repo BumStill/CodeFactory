@@ -76,6 +76,8 @@
     { "pattern": "src-tauri/src/agent/daily_spend_live.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/commands/costs.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/commands/settings.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/commands/learning.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src/stores/settings.ts", "scenario_id": "UI-015" },
     { "pattern": "src-tauri/src/commands/usage_acceptance_tests.rs", "scenario_id": "HLT-001" },
     { "pattern": "src/components/SubscriptionQuotaSection.tsx", "scenario_id": "HLT-001" },
     { "pattern": "src/lib/tauri.ts", "scenario_id": "HLT-001" },

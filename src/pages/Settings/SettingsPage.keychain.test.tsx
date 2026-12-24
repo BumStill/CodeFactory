@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { SettingsPage } from "./SettingsPage";
 
 const mocks = vi.hoisted(() => ({
@@ -124,6 +124,23 @@ describe("SettingsPage keychain handling", () => {
     settingsState.settings.default_endpoint = "deepseek";
     settingsState.settings.default_model = "deepseek-chat";
     settingsState.settings.theme = "dark";
+  });
+
+  it("binds replacement credentials to the edited route, not the previous URL", async () => {
+    render(<SettingsPage onBack={() => {}} initialTab="endpoints" />);
+    const edit = await screen.findByRole("button", { name: "编辑端点 deepseek" });
+    fireEvent.click(edit);
+    const url = screen.getByDisplayValue("https://api.deepseek.com");
+    expect(url).toBeVisible();
+    fireEvent.change(url, { target: { value: "https://example.invalid/v1" } });
+    fireEvent.change(screen.getByPlaceholderText("已保存，输入新密钥以替换"), {
+      target: { value: "synthetic" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(mocks.saveApiKey).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mocks.saveApiKey).toHaveBeenCalledWith(
+      "codefactory.endpoint.deepseek", "synthetic", "deepseek", "https://example.invalid/v1",
+    ));
   });
 
   it("shows a masked placeholder for a saved key instead of reading it back", async () => {
