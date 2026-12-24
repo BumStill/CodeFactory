@@ -537,6 +537,7 @@ pub(super) fn chatgpt_timeout_detail(error: &str) -> Option<(&str, &'static str)
 }
 
 fn subscription_http_interruption(message: &str) -> bool {
+    let message = message.strip_prefix(super::failover::TRANSIENT_IO).unwrap_or(message);
     message.starts_with("HTTP error: error sending request for url (")
         || message == "HTTP error: error decoding response body"
 }
@@ -554,6 +555,28 @@ fn stream_interruption_retry_delay(attempt: usize) -> std::time::Duration {
     std::time::Duration::from_millis(
         STREAM_INTERRUPTION_RETRY_BASE_MS.saturating_mul(2_u64.saturating_pow(exponent)),
     )
+}
+
+pub(super) fn classify_adapter_error(error: crate::errors::AppError) -> TransportError {
+    use std::error::Error;
+    if let crate::errors::AppError::Http(http) = &error {
+        let mut cause = http.source();
+        let mut interrupted = http.is_timeout();
+        while let Some(source) = cause {
+            if let Some(protocol) = source.downcast_ref::<hyper::Error>() {
+                interrupted |= protocol.is_incomplete_message() || protocol.is_timeout();
+            }
+            if let Some(io) = source.downcast_ref::<std::io::Error>() {
+                use std::io::ErrorKind::*;
+                interrupted |= matches!(io.kind(), ConnectionAborted | ConnectionRefused | ConnectionReset | BrokenPipe | TimedOut | UnexpectedEof);
+            }
+            cause = source.source();
+        }
+        if interrupted && http.status().is_none() {
+            return TransportError::Retryable(format!("{}{error}", super::failover::TRANSIENT_IO));
+        }
+    }
+    classify_transport_error(error.to_string())
 }
 
 fn classify_transport_error(message: String) -> TransportError {
@@ -2425,7 +2448,7 @@ impl ModelTransport for DesktopModelTransport {
                 let resp = self
                     .call_anthropic_model(messages, tools, opts.require_tool)
                     .await
-                    .map_err(|e| classify_transport_error(e.to_string()))?;
+                    .map_err(classify_adapter_error)?;
                 if !resp.cancelled && resp.text.trim().is_empty() && resp.tool_calls.is_empty() {
                     return Err(TransportError::Fatal("MODEL_OUTPUT_EMPTY: 模型没有返回可用内容或工具调用".into()));
                 }
@@ -2445,7 +2468,7 @@ impl ModelTransport for DesktopModelTransport {
                     ),
                 )
                 .await
-                .map_err(|e| classify_transport_error(e.to_string()))?;
+                .map_err(classify_adapter_error)?;
                 if !self.is_cancelled()
                     && text.trim().is_empty()
                     && tool_calls.is_empty()

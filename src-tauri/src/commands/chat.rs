@@ -1524,6 +1524,16 @@ async fn clear_chat_running_if_current(
     }
 }
 
+#[tokio::test]
+async fn dot027h_concurrent_resume_admission() {
+    let active = crate::ChatCancelMap::default();
+    let reserved = std::sync::atomic::AtomicBool::new(false);
+    let wake = || admit_chat_run(&active, &reserved, "dot027h-race", Arc::new(crate::ChatRunControl::pending()));
+    let (timer, restart) = tokio::join!(wake(), wake());
+    assert_ne!(timer.is_ok(), restart.is_ok());
+    assert_eq!(active.lock().await.len(), 1);
+}
+
 async fn admit_chat_run(
     chat_cancels: &crate::ChatCancelMap,
     update_restart_reserved: &std::sync::atomic::AtomicBool,
