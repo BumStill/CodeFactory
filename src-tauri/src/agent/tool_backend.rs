@@ -3696,7 +3696,12 @@ mod tests {
         assert!(!pm_result.is_error, "{}", pm_result.content);
         let ledger: (String, Option<String>) = sqlx::query_as("SELECT status,worker_session_id FROM pm_work_items WHERE pm_session_id=? AND client_key='pm1e-item'")
             .bind(&pm.session_id).fetch_one(&db).await.unwrap();
-        assert_eq!(ledger.0, "running");
+        assert_eq!(ledger.0, "queued");
+        let worker = ledger.1.as_deref().unwrap();
+        let item_id: String = sqlx::query_scalar("SELECT id FROM pm_work_items WHERE worker_session_id=? AND pm_session_id=?")
+            .bind(worker).bind(&pm.session_id).fetch_one(&db).await.unwrap();
+        let status = || crate::commands::pm_runtime::worker_status(&db, &pm.session_id, &item_id);
+        assert_eq!(status().await.unwrap().work_item.status, "queued");
         let cwd: String = sqlx::query_scalar("SELECT cwd FROM sessions WHERE id=?")
             .bind(ledger.1.as_deref().unwrap()).fetch_one(&db).await.unwrap();
         assert_eq!(std::path::Path::new(&cwd).canonicalize().unwrap(), dir.path().canonicalize().unwrap());
@@ -3710,11 +3715,28 @@ mod tests {
         assert_eq!(image_urls(&first), image_urls(&original));
         assert!(!first.contains("create item with attachments"));
 
+        use crate::commands::queued_delivery as queue;
+        let dispatch = queue::claim_next_background(&db, worker).await.unwrap().unwrap();
+        assert_eq!(dispatch.content, first);
+        assert_eq!(dispatch.status, "delivering");
+        assert_eq!(status().await.unwrap().work_item.status, "queued");
+        assert!(queue::claim_next_background(&db, worker).await.unwrap().is_none());
+        let admission = crate::commands::chat::admit_headless_chat_turn(&db, worker, &dispatch.content).await.unwrap();
+        assert_eq!(admission.objective.session_id.as_deref(), Some(worker));
+        let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE session_id=? AND root_turn_id=? AND objective_id=? AND status='active' AND settled_at IS NULL")
+            .bind(worker).bind(&admission.root_turn_id).bind(&admission.objective.id).fetch_one(&db).await.unwrap();
+        assert_eq!(active, 1);
+        queue::mark_delivered(&db, worker, &dispatch.id).await.unwrap();
+        let running = status().await.unwrap();
+        assert_eq!(running.work_item.status, "running");
+        assert_eq!(running.session_state, "running");
+
         let observed = backend.execute(&call("pm_observe"), &serde_json::json!({"subject":"ledger"}), &pm_ctx).await.unwrap();
         assert!(!observed.is_error, "{}", observed.content);
         let snapshot: serde_json::Value = serde_json::from_str(&observed.content).unwrap();
         assert_eq!(snapshot["pm"]["sessionId"], pm.session_id);
         assert_eq!(snapshot["items"][0]["workerSessionId"], ledger.1.as_deref().unwrap());
+        assert_eq!(snapshot["items"][0]["status"], "running");
         let rejected = backend.execute(&call("write_file"), &serde_json::json!({"path":"router-must-not-write.txt","content":"synthetic"}), &pm_ctx).await.unwrap_err();
         assert_eq!(rejected.message, "要改东西请先立工作项");
         assert!(!dir.path().join("router-must-not-write.txt").exists());

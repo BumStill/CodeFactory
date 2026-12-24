@@ -72,7 +72,7 @@ describe("machine-local digital human", () => {
     expect(invoke).not.toHaveBeenCalled();
     await act(async () => { fireEvent.click(entry()); fireEvent.click(entry()); });
     await act(async()=> { fireEvent.click(screen.getByText('稍后设置')); });
-    expect(invoke.mock.calls).toEqual([['pm_status'], ["pm_ensure", { project: cwd, model: "chosen", permissionMode: "standard", concurrencyLimit: 2 }]]);
+    expect(invoke.mock.calls).toEqual([['pm_status'], ["pm_ensure", { project: cwd, model: "chosen", permissionMode: "standard" }]]);
     context.activeSession = { id: "b", cwd: "/code/B", kind: "project", model_id: "other", permission_mode: "safe" };
     ui.rerender(view("b"));
     await act(async () => { fireEvent.click(entry()); });
@@ -87,7 +87,7 @@ describe("machine-local digital human", () => {
     render(view("d"));
     await act(async () => { fireEvent.click(entry()); });
     await act(async()=> { fireEvent.click(screen.getByText('稍后设置')); });
-    expect(invoke.mock.calls).toEqual([['pm_status'], ["pm_ensure", { project: "/code/A", model: "chosen", permissionMode, concurrencyLimit: 2 }]]);
+    expect(invoke.mock.calls).toEqual([['pm_status'], ["pm_ensure", { project: "/code/A", model: "chosen", permissionMode }]]);
   });
 
   it.each([{ kind: "anonymous" }, { kind: "quick" }, { kind: "pm_worker" }, { id: "unrelated" }, { cwd: " " }, { model_id: "" }])(
