@@ -174,7 +174,10 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
     const triggerRect = triggerRef.current?.getBoundingClientRect();
     if (!triggerRect) return;
     const viewportPadding = 8;
-    const width = Math.min(352, Math.max(0, window.innerWidth - viewportPadding * 2));
+    // A full viewport-width panel would overshoot an inset trigger on narrow
+    // windows. Keep the right edge aligned unless that would crush the details.
+    const availableWidth = Math.max(0, window.innerWidth - viewportPadding * 2);
+    const width = Math.min(352, availableWidth, Math.max(304, triggerRect.right - viewportPadding));
     const maxHeight = Math.max(0, triggerRect.top - viewportPadding * 2);
     const measuredHeight = detailRef.current?.getBoundingClientRect().height || 320;
     const visibleHeight = Math.min(measuredHeight, maxHeight);
@@ -250,7 +253,7 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
   return (
     <div
       data-testid="context-usage-bar"
-      className="relative inline-flex min-w-0 items-center gap-1"
+      className="relative inline-flex max-w-full flex-wrap items-center gap-1"
       data-context-tone={percent == null ? "unknown" : presentation.tone}
     >
       <button
@@ -260,6 +263,7 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
         className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-lg px-2 text-label transition-colors hover:bg-surface-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px] lg:min-w-[36px] ${
           percent == null ? "text-gray-500" : presentation.textClass
         }`}
+        title={`上下文占用 · ${meterText}`}
         aria-label={`打开上下文与用量详情，${meterText}`}
         aria-expanded={detailOpen}
         aria-controls={detailId}

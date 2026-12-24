@@ -80,7 +80,7 @@ async function main() {
     await page.waitForFunction(() => document.querySelector('[aria-label="Startup session probe"]')?.getAttribute('data-open-session') === 'latest-session');
     await page.getByRole("button", { name: "打开会话 你好" }).click();
     await page.waitForFunction(() => document.querySelector('[aria-label="Startup session probe"]')?.getAttribute('data-open-session') === 'older-session');
-    const composer = page.getByPlaceholder("描述任务或继续对话…");
+    const composer = page.getByPlaceholder("输入消息，或拖入文件");
     await composer.fill("继续");
     await page.getByRole("button", { name: "发送" }).click();
     await page.waitForFunction(() => document.querySelector('[aria-label="Startup session probe"]')?.getAttribute('data-streaming') === 'true');

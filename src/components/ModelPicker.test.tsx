@@ -145,6 +145,23 @@ describe("ModelPicker", () => {
     }
   });
 
+  it("shows just the catalog name in the toolbar and preserves policy and ID in the accessible name", async () => {
+    mocks.loadModels.mockResolvedValue(undefined);
+    chatState.activeSession.model_policy = "fixed";
+    const previousModels = chatState.models;
+    chatState.models = [{ id: "gpt-5.5", name: "Test Alias", context_length: 272000 }];
+    const user = userEvent.setup();
+    render(<ModelPicker inToolbar portal />);
+    const trigger = screen.getByRole("button", { name: /选择下一回合模型.*gpt-5.5.*固定/ });
+    expect(trigger).toHaveTextContent(/^Test Alias$/);
+    expect(trigger.querySelector("svg")).toBeNull();
+    await user.click(trigger);
+    const panel = screen.getByRole("dialog", { name: "选择下一回合模型" });
+    expect(within(panel).queryByRole("combobox", { name: "下一回合思考强度" })).toBeNull();
+    expect(within(panel).getByRole("combobox", { name: "模型策略" })).toHaveValue("fixed");
+    chatState.models = previousModels;
+  });
+
   it("promotes a non-default fixed policy beside the model", async () => {
     mocks.loadModels.mockResolvedValue(undefined);
     chatState.activeSession.model_policy = "fixed";
