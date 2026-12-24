@@ -57,6 +57,10 @@ pub fn parse_usage(value: &serde_json::Value, now_ms: i64) -> Option<EndpointQuo
     }
     Some(EndpointQuota {
         source: UsageSource::LiveQuery,
+        // A full display percentage can precede the service cutoff. A balance
+        // or a missing denial alone is not permission to consume paid credits.
+        provider_allows_usage: limits.get("allowed").and_then(|v| v.as_bool()) == Some(true)
+            && limits.get("limit_reached").and_then(|v| v.as_bool()) == Some(false),
         five_hour: five_hour.unwrap_or_else(WindowUsage::empty),
         weekly: weekly?,
         observed_at_ms: now_ms,
@@ -212,6 +216,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp_millis();
         super::super::quota_cap::shared_quota_ledger().record_server_usage(name, EndpointQuota {
             source: UsageSource::LiveQuery,
+            provider_allows_usage: false,
             five_hour: WindowUsage { used_ratio: 0.9, resets_at_ms: Some(now + 300_000) },
             weekly: WindowUsage { used_ratio: 0.9, resets_at_ms: Some(now + 600_000) },
             observed_at_ms: now,
@@ -246,6 +251,7 @@ mod tests {
             if case != "missing" {
                 super::super::quota_cap::shared_quota_ledger().record_server_usage(&name, EndpointQuota {
                     source: UsageSource::LiveQuery,
+                    provider_allows_usage: false,
                     five_hour: WindowUsage { used_ratio: 0.2, resets_at_ms: Some(if case == "reset" { now - 1 } else { now + 300_000 }) },
                     weekly: WindowUsage { used_ratio: 0.2, resets_at_ms: Some(now + 600_000) },
                     observed_at_ms: if case == "stale" { now - 120_001 } else { now },

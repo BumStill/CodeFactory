@@ -10073,6 +10073,7 @@ mod tests {
         let now = chrono::Utc::now().timestamp_millis();
         let server = |ratio: f64| EndpointQuota {
             source: UsageSource::ServerReported,
+            provider_allows_usage: false,
             five_hour: WindowUsage {
                 used_ratio: ratio,
                 resets_at_ms: Some(now + 1_800_000),
@@ -10167,6 +10168,7 @@ mod tests {
             BASE,
             EndpointQuota {
                 source: UsageSource::ServerReported,
+                provider_allows_usage: false,
                 five_hour: WindowUsage {
                     used_ratio: 0.85,
                     resets_at_ms: Some(now + 1_800_000),

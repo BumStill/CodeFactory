@@ -1689,6 +1689,7 @@ mod tests {
         });
         shared_quota_ledger().record_server_usage(&gpt.base_url, EndpointQuota {
             source: UsageSource::ServerReported,
+            provider_allows_usage: false,
             five_hour: WindowUsage { used_ratio: 1.0, resets_at_ms: Some(now + 6_180_000) },
             weekly: WindowUsage::empty(), observed_at_ms: now,
         });
@@ -1721,6 +1722,7 @@ mod tests {
         settings.write().await.model_usage_windows.insert(super::super::usage_windows::model_key("deepseek-m220", "pro"), super::super::usage_windows::presets().remove("deepseek_off_peak").unwrap());
         shared_quota_ledger().record_server_usage(&gpt.base_url, EndpointQuota {
             source: UsageSource::ServerReported,
+            provider_allows_usage: false,
             five_hour: WindowUsage { used_ratio: 1.0, resets_at_ms: Some(next_day + 3_600_000) },
             weekly: WindowUsage::empty(), observed_at_ms: next_day,
         });
@@ -1918,6 +1920,7 @@ mod tests {
         let ledger = super::super::quota_cap::shared_quota_ledger();
         ledger.record_server_usage(&primary.base_url, super::super::quota_cap::EndpointQuota {
             source: super::super::quota_cap::UsageSource::ServerReported,
+            provider_allows_usage: false,
             five_hour: super::super::quota_cap::WindowUsage { used_ratio: 1.0, resets_at_ms: Some(clock("23")) },
             weekly: super::super::quota_cap::WindowUsage::empty(), observed_at_ms: clock("17"),
         });
@@ -2270,6 +2273,7 @@ mod tests {
         state.attach_usage_settings(Arc::new(tokio::sync::RwLock::new(settings)));
         shared_quota_ledger().record_server_usage(&candidate.base_url, EndpointQuota {
             source: UsageSource::ServerReported,
+            provider_allows_usage: false,
             five_hour: WindowUsage { used_ratio: 1.0, resets_at_ms: Some(reset) },
             weekly: WindowUsage::empty(), observed_at_ms: now,
         });
@@ -2624,6 +2628,7 @@ mod tests {
         let now = crate::agent::usage_windows::now_ms();
         let quota = |ratio: f64| crate::agent::quota_cap::EndpointQuota {
             source: crate::agent::quota_cap::UsageSource::ServerReported,
+            provider_allows_usage: false,
             five_hour: crate::agent::quota_cap::WindowUsage {
                 used_ratio: ratio,
                 resets_at_ms: Some(now + 1_800_000),
@@ -2682,6 +2687,7 @@ mod tests {
         assert!(gpt.unavailable_cause(&config, now, false).is_none(), "estimates cannot reject a subscription");
         let report = |used_ratio, observed_at_ms| EndpointQuota {
             source: UsageSource::LiveQuery,
+            provider_allows_usage: false,
             five_hour: WindowUsage::empty(),
             weekly: WindowUsage { used_ratio, resets_at_ms: Some(now + 10000) },
             observed_at_ms,
@@ -2693,7 +2699,25 @@ mod tests {
         assert!(gpt.unavailable_cause(&config, now + 4, true).is_some(), "service exhaustion must bind even when bypassing schedules");
         ledger.record_server_usage(&gpt.base_url, report(0.999, now + 5));
         assert!(gpt.unavailable_cause(&config, now + 6, false).is_none(), "rounding and an older alias must not block");
-        ledger.record_server_usage(&gpt.base_url, report(1.0, now + 7));
+        let mut limits = serde_json::json!({
+            "allowed": true,
+            "limit_reached": false,
+            "primary_window": {"used_percent": 100, "limit_window_seconds": 604800, "reset_after_seconds": 10}
+        });
+        let live = |limits: &serde_json::Value, at| {
+            super::super::quota_live::parse_usage(&serde_json::json!({"rate_limit": limits}), at).unwrap()
+        };
+        let permitted = live(&limits, now + 7);
+        ledger.record_server_usage(&gpt.base_url, permitted);
+        assert_eq!(permitted.weekly.used_percent(now + 7), 100, "retain the provider percentage");
+        assert!(gpt.unavailable_cause(&config, now + 8, false).is_none(), "explicit provider permission takes precedence over 100%");
+        limits["limit_reached"] = true.into();
+        ledger.record_server_usage(&gpt.base_url, live(&limits, now + 9));
+        assert!(gpt.unavailable_cause(&config, now + 10, false).is_some(), "do not infer access from a conflicting or paid allowance");
+        limits["allowed"] = false.into();
+        ledger.record_server_usage(&gpt.base_url, live(&limits, now + 11));
+        assert!(gpt.unavailable_cause(&config, now + 12, false).is_some(), "real service denial must bind");
+        ledger.record_server_usage(&gpt.base_url, report(1.0, now + 13));
         assert!(gpt.unavailable_cause(&config, now + 10000, false).is_none(), "an expired window is not exhausted");
         ledger.clear(&gpt.endpoint_name);
         ledger.clear(&gpt.base_url);
@@ -2730,6 +2754,7 @@ mod tests {
         ] {
             ledger.record_server_usage(&gpt.base_url, super::super::quota_cap::EndpointQuota {
                 source: super::super::quota_cap::UsageSource::ServerReported,
+                provider_allows_usage: false,
                 five_hour: super::super::quota_cap::WindowUsage { used_ratio: five, resets_at_ms: Some(clock("14:00")) },
                 weekly: super::super::quota_cap::WindowUsage { used_ratio: week, resets_at_ms: Some(clock("16:00")) }, observed_at_ms: now,
             });
@@ -2745,6 +2770,7 @@ mod tests {
         }
         ledger.record_server_usage(&gpt.base_url, super::super::quota_cap::EndpointQuota {
             source: super::super::quota_cap::UsageSource::ServerReported,
+            provider_allows_usage: false,
             five_hour: super::super::quota_cap::WindowUsage { used_ratio: 1.0, resets_at_ms: Some(clock("14:00")) },
             weekly: super::super::quota_cap::WindowUsage::empty(), observed_at_ms: now,
         });

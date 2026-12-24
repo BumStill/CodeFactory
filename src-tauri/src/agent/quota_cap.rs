@@ -202,6 +202,9 @@ impl QuotaDecision {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EndpointQuota {
     pub source: UsageSource,
+    /// A live query explicitly allows ordinary use and reports no limit reached.
+    /// Percent-only response headers do not provide this signal.
+    pub provider_allows_usage: bool,
     pub five_hour: WindowUsage,
     pub weekly: WindowUsage,
     /// Epoch-ms when this snapshot was observed.
@@ -336,7 +339,7 @@ pub fn format_reset_hint(resets_at_ms: i64) -> Option<String> {
 /// Only the provider can report exhaustion. Compare the raw fraction before
 /// rounding for display. An expired window cannot authorize or reject a call.
 fn service_exhaustion(quota: &EndpointQuota, now_ms: i64) -> Option<CapBreach> {
-    if quota.source.is_estimate() {
+    if quota.source.is_estimate() || quota.provider_allows_usage {
         return None;
     }
     let mut breaches: Vec<CapBreach> = [QuotaWindowKind::FiveHour, QuotaWindowKind::Weekly]
@@ -431,6 +434,7 @@ where
     }
     Some(EndpointQuota {
         source: UsageSource::ServerReported,
+        provider_allows_usage: false,
         five_hour: five_hour.unwrap_or_else(WindowUsage::empty),
         weekly: weekly.unwrap_or_else(WindowUsage::empty),
         observed_at_ms: now_ms,
@@ -676,6 +680,7 @@ impl QuotaLedger {
             }
             Some(EndpointQuota {
                 source: UsageSource::Estimated,
+                provider_allows_usage: false,
                 five_hour: entry
                     .five_hour
                     .usage(budget.units_for(QuotaWindowKind::FiveHour), now_ms),
@@ -759,6 +764,7 @@ mod tests {
     fn server_quota(five_hour: f64, weekly: f64) -> EndpointQuota {
         EndpointQuota {
             source: UsageSource::ServerReported,
+            provider_allows_usage: false,
             five_hour: WindowUsage {
                 used_ratio: five_hour,
                 resets_at_ms: Some(NOW + 60_000),
