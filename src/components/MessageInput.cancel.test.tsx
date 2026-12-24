@@ -19,7 +19,7 @@ describe("MessageInput cancellation contract", () => {
       />,
     );
 
-    expect(screen.getByPlaceholderText("描述任务或继续对话…")).toBeInTheDocument();
+    expect(screen.getByPlaceholderText("输入消息，或拖入文件")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "附加文件" })).toHaveAttribute(
       "title",
       expect.stringContaining("pptx"),
@@ -27,11 +27,11 @@ describe("MessageInput cancellation contract", () => {
     expect(screen.getByRole("button", { name: "发送" })).toBeInTheDocument();
 
     const controlRow = screen.getByTestId("message-input-control-row");
-    const prompt = screen.getByPlaceholderText("描述任务或继续对话…");
+    const prompt = screen.getByPlaceholderText("输入消息，或拖入文件");
     expect(controlRow).toContainElement(prompt);
     expect(controlRow).toContainElement(screen.getByRole("toolbar"));
     expect(screen.getByRole("button", { name: "附加文件" })).toHaveClass("h-[44px]", "w-[44px]", "lg:h-[36px]", "lg:w-[36px]");
-    expect(prompt).toHaveClass("min-h-8", "py-1");
+    expect(prompt).toHaveClass("min-h-[55px]", "py-1");
     expect(screen.getByRole("button", { name: "发送" })).toHaveClass("h-[44px]", "w-[44px]", "lg:h-[36px]", "lg:w-[36px]");
   });
 

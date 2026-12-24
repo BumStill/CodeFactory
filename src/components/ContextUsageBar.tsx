@@ -33,6 +33,10 @@ export function formatContextTokens(n: number): string {
 
 interface Props {
   sessionId?: string | null;
+  onOpenInfo?: (button: HTMLButtonElement) => void;
+  infoOpen?: boolean;
+  infoHost?: HTMLDivElement | null;
+  onCloseInfo?: () => void;
   onOpenUsage?: (scope: "session" | "today") => void;
 }
 
@@ -92,7 +96,8 @@ function costDescription(summary: UsageSummary | null): string {
  * is deliberately limited to the current context pressure; cumulative token
  * and cost telemetry remains available from the keyboard-openable detail.
  */
-export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
+export function ContextUsageBar({ sessionId, onOpenUsage, onOpenInfo, infoOpen, infoHost, onCloseInfo }: Props) {
+  const embedded = infoOpen && infoHost;
   const usage = useChatStore((s) => (sessionId ? s.runtime?.[sessionId]?.contextUsage ?? null : null));
   const toast = useChatStore((s) => (sessionId ? s.runtime?.[sessionId]?.compressionToast ?? null : null));
 
@@ -174,7 +179,10 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
     const triggerRect = triggerRef.current?.getBoundingClientRect();
     if (!triggerRect) return;
     const viewportPadding = 8;
-    const width = Math.min(352, Math.max(0, window.innerWidth - viewportPadding * 2));
+    // A full viewport-width panel would overshoot an inset trigger on narrow
+    // windows. Keep the right edge aligned unless that would crush the details.
+    const availableWidth = Math.max(0, window.innerWidth - viewportPadding * 2);
+    const width = Math.min(352, availableWidth, Math.max(304, triggerRect.right - viewportPadding));
     const maxHeight = Math.max(0, triggerRect.top - viewportPadding * 2);
     const measuredHeight = detailRef.current?.getBoundingClientRect().height || 320;
     const visibleHeight = Math.min(measuredHeight, maxHeight);
@@ -221,6 +229,10 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
     };
   }, [closeDetail, detailOpen]);
 
+  useLayoutEffect(() => {
+    if (embedded) detailRef.current?.focus();
+  }, [embedded]);
+
   const sessionTokens = session ? session.input_tokens + session.output_tokens : 0;
   const todayTokens = today ? today.input_tokens + today.output_tokens : 0;
   const hasUsage = usage != null && usage.limit > 0;
@@ -250,7 +262,7 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
   return (
     <div
       data-testid="context-usage-bar"
-      className="relative inline-flex min-w-0 items-center gap-1"
+      className="relative inline-flex max-w-full flex-wrap items-center gap-1"
       data-context-tone={percent == null ? "unknown" : presentation.tone}
     >
       <button
@@ -260,10 +272,11 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
         className={`inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1.5 rounded-lg px-2 text-label transition-colors hover:bg-surface-3 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:min-h-[36px] lg:min-w-[36px] ${
           percent == null ? "text-gray-500" : presentation.textClass
         }`}
+        title={`上下文占用 · ${meterText}`}
         aria-label={`打开上下文与用量详情，${meterText}`}
-        aria-expanded={detailOpen}
-        aria-controls={detailId}
-        onClick={() => setDetailOpen((open) => !open)}
+        aria-expanded={onOpenInfo ? infoOpen : detailOpen}
+        aria-controls={onOpenInfo ? (infoOpen ? "workspace-auxiliary-pane" : undefined) : detailId}
+        onClick={(event) => onOpenInfo ? onOpenInfo(event.currentTarget) : setDetailOpen((open) => !open)}
       >
         {percent == null ? (
           <svg
@@ -333,27 +346,35 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
         </span>
       )}
 
-      {detailOpen && typeof document !== "undefined" && createPortal(
+      {(embedded || detailOpen) && typeof document !== "undefined" && createPortal(
         <div
           ref={detailRef}
           id={detailId}
           data-testid="context-usage-detail-portal"
-          role="dialog"
+          data-usage-detail={embedded ? true : undefined}
+          role={embedded ? "region" : "dialog"}
+          onKeyDown={embedded ? (event) => {
+            if (event.key !== "Escape" || event.nativeEvent.isComposing || event.defaultPrevented) return;
+            event.preventDefault();
+            event.stopPropagation();
+            onCloseInfo?.();
+            triggerRef.current?.focus({ preventScroll: true });
+          } : undefined}
           aria-label="上下文与用量详情"
           tabIndex={-1}
-          className="fixed z-[110] overflow-y-auto rounded-xl border border-border bg-surface-2 p-3 text-left text-label text-gray-300 shadow-2xl outline-none"
-          style={detailPosition}
+          className={embedded ? "mt-3 min-w-0 text-left text-label text-gray-300 [overflow-wrap:anywhere]" : "fixed z-[110] overflow-y-auto rounded-xl border border-border bg-surface-2 p-3 text-left text-label text-gray-300 shadow-2xl outline-none"}
+          style={embedded ? undefined : detailPosition}
         >
           <div className="mb-2 flex items-center justify-between gap-3">
             <h3 className="text-body font-semibold text-gray-200">上下文与用量详情</h3>
-            <button
+            {!embedded && <button
               type="button"
               aria-label="关闭上下文与用量详情"
               className="flex h-[44px] w-[44px] items-center justify-center rounded-lg text-gray-500 hover:bg-surface-3 hover:text-gray-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent lg:h-[36px] lg:w-[36px]"
               onClick={() => closeDetail()}
             >
               <X size={14} aria-hidden="true" />
-            </button>
+            </button>}
           </div>
           <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-2 tabular-nums">
             <dt className="text-gray-500">当前上下文</dt>
@@ -394,7 +415,7 @@ export function ContextUsageBar({ sessionId, onOpenUsage }: Props) {
             </div>
           )}
         </div>,
-        document.body,
+        embedded || document.body,
       )}
     </div>
   );

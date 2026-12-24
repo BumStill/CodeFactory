@@ -84,12 +84,12 @@ const updaterState = vi.hoisted(() => ({
   install: mocks.updaterInstall,
 }));
 
-vi.mock("../../stores/settings", () => {
+vi.mock("../../stores/settings", async (importOriginal) => {
   function useSettingsStore<T>(selector?: (state: typeof settingsState) => T) {
     return selector ? selector(settingsState) : settingsState;
   }
   useSettingsStore.getState = () => settingsState;
-  return { useSettingsStore };
+  return { ...await importOriginal<typeof import("../../stores/settings")>(), useSettingsStore };
 });
 
 vi.mock("../../stores/chat", () => {
@@ -135,6 +135,73 @@ async function openGeneralTab() {
 }
 
 describe("SettingsPage parallel-task controls", () => {
+  it("returns from endpoint settings using the first header button", () => {
+    const back = vi.fn();
+    render(<SettingsPage onBack={back} initialTab="endpoints" />);
+    expect(screen.getByText("API 端点")).toBeInTheDocument();
+    const button = screen.getByRole("button", { name: "完成并返回工作区" });
+    expect(document.querySelector("header button")).toBe(button);
+    expect(button).toHaveTextContent("完成");
+    fireEvent.click(button);
+    expect(back).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the approved category order and supports vertical keyboard navigation", () => {
+    const back = vi.fn();
+    render(<SettingsPage onBack={back} initialTab="appearance" />);
+    const tabs = screen.getAllByRole("tab");
+    expect(tabs.map(t => t.textContent)).toEqual(["通用", "外观", "功能", "关于", "端点", "用量与预算", "浏览器会话", "远程仓库", "钩子"]);
+    for (const name of ["浅色", "深色", "跟随系统"]) {
+      expect(screen.getByRole("button", { name })).toHaveAttribute("aria-pressed");
+    }
+    expect(screen.getByRole("slider", { name: "字号" })).toBeInTheDocument();
+    fireEvent.keyDown(tabs[1], { key: "ArrowUp" });
+    expect(tabs[0]).toHaveFocus();
+    fireEvent.keyDown(tabs[0], { key: "ArrowUp" });
+    expect(tabs[8]).toHaveFocus();
+    expect(tabs[8]).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(tabs[8], { key: "Home" });
+    expect(tabs[0]).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "完成并返回工作区" }));
+    expect(back).toHaveBeenCalledTimes(1);
+  });
+
+  it("can fold and restore the sidebar without discarding the selected page", () => {
+    render(<SettingsPage onBack={() => {}} initialTab="appearance" />);
+    const toggle = screen.getByRole("button", { name: "收起设置侧栏" });
+    fireEvent.click(toggle);
+    expect(screen.queryByRole("tablist")).toBeNull();
+    expect(screen.getByRole("tabpanel", { name: "外观" })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "展开设置侧栏" }));
+    expect(screen.getByRole("tab", { name: "外观" })).toHaveAttribute("aria-selected", "true");
+    expect(toggle).toHaveFocus();
+  });
+
+  it("keeps the sidebar return action outside the tab list", () => {
+    const back = vi.fn();
+    render(<SettingsPage onBack={back} initialTab="endpoints" />);
+    const close = screen.getByRole("button", { name: "返回工作区" });
+    expect(screen.getByRole("tablist")).not.toContainElement(close);
+    fireEvent.click(close);
+    expect(back).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves an endpoint edit across disclosure without saving or deleting", async () => {
+    render(<SettingsPage onBack={() => {}} initialTab="endpoints" />);
+    const toggle = await screen.findByRole("button", { name: "编辑端点 deepseek" });
+    const field = screen.getByDisplayValue("https://api.deepseek.com");
+    expect(field).not.toBeVisible();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(field).toBeVisible();
+    fireEvent.change(field, { target: { value: "https://example.test/api" } });
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(field).toHaveValue("https://example.test/api");
+    expect(mocks.save).not.toHaveBeenCalled();
+  });
+
   it("does not expose a global permissions tab", () => {
     render(<SettingsPage onBack={() => {}} />);
 

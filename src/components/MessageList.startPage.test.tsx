@@ -122,7 +122,7 @@ function startPageMarkup(seed: () => void): string {
   const draft = useChatStore.getState().beginDraft();
   const state = useChatStore.getState();
   expect(openSessionId(state)).toBe(draft.id);
-  const { container, unmount } = render(
+  const { container, unmount, getByRole } = render(
     <MessageList
       messages={activeRuntime(state).messages}
       streaming={false}
@@ -131,8 +131,10 @@ function startPageMarkup(seed: () => void): string {
       conversationKey={openSessionId(state)}
     />,
   );
+  expect(getByRole("heading", { name: "贝壳" })).toBeInTheDocument();
+  expect(getByRole("button", { name: "了解当前代码库" })).toHaveAttribute("title", expect.stringContaining("概览"));
   const markup = container.innerHTML;
-  expect(container.textContent).toContain("灵台");
+  expect(container.textContent).toContain("贝壳");
   expect(container.textContent).toContain("可以试试");
   expect(
     container.querySelector('[data-testid="conversation-reading-column"]'),
@@ -168,6 +170,13 @@ describe("new session start page", () => {
     }
   });
 
+  it("uses the digital person's identity for an empty digital-person session", () => {
+    useChatStore.setState({ activeSession: { ...SESSION, kind: "project_pm" }, draftSession: null });
+    const { getByRole } = render(<MessageList messages={[]} streaming={false} welcomeName="小贝" />);
+    expect(getByRole("heading", { name: "小贝" })).toBeInTheDocument();
+    expect(getByRole("region", { name: "小贝 欢迎" })).toBeInTheDocument();
+  });
+
   it("renders the start page for a history that has no displayable rows", () => {
     useChatStore.setState({
       sessions: [SESSION] as never,
@@ -187,7 +196,7 @@ describe("new session start page", () => {
         conversationKey={draft.id}
       />,
     );
-    expect(container.textContent).toContain("灵台");
+    expect(container.textContent).toContain("贝壳");
   });
 
   it("opens at its own top instead of inheriting the previous scroll offset", () => {
