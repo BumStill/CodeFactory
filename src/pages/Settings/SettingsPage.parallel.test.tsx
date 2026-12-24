@@ -294,6 +294,24 @@ describe("SettingsPage parallel-task controls", () => {
     expect(screen.queryByText(/每条消息都直接执行到交付物/)).toBeNull();
   });
 
+  it("distinguishes a failed browser inventory from an empty one and supports retry", async () => {
+    mocks.listBrowserSessions
+      .mockRejectedValueOnce(new Error("synthetic inventory failure"))
+      .mockResolvedValueOnce([]);
+
+    render(<SettingsPage onBack={() => {}} initialTab="browser" />);
+
+    expect(await screen.findByText(/synthetic inventory failure/)).toBeInTheDocument();
+    expect(screen.queryByText(/当前没有活动的|暂无运行中的会话/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+
+    expect(await screen.findByText("暂无运行中的会话")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "受管浏览器" })).toBeInTheDocument();
+    expect(screen.getByText("启动浏览器任务后，可在这里查看和结束会话。")).toBeInTheDocument();
+    expect(screen.queryByText(/synthetic inventory failure/)).toBeNull();
+    expect(mocks.closeBrowserSession).not.toHaveBeenCalled();
+  });
+
   it("shows and closes only CodeFactory-managed browser sessions", async () => {
     mocks.listBrowserSessions
       .mockResolvedValueOnce([
@@ -333,7 +351,7 @@ describe("SettingsPage parallel-task controls", () => {
     // polling cycle (a real cost on a contended runner) and proved nothing the
     // empty state does not already prove.
     expect(
-      await screen.findByText("当前没有活动的 CodeFactory 自动化浏览器。"),
+      await screen.findByText("暂无运行中的会话"),
     ).toBeInTheDocument();
     expect(mocks.closeBrowserSession).toHaveBeenCalledWith(
       "codefactory-task-123",
