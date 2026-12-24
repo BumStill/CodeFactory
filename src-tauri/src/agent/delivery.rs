@@ -11283,6 +11283,30 @@ pub fn github_remote_for(
     }))
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn dot026c_delivery_denial_is_not_missing() {
+    use crate::config::settings::{GitProvider, GitRemoteConfig};
+    use crate::secrets::quiet_fixture::Guard;
+    for provider in [GitProvider::Github, GitProvider::Gitlab] {
+        let mut remote = GitRemoteConfig {
+            id: "fixture".into(), name: "fixture".into(), provider,
+            base_url: "https://example.invalid".into(), default_repo: None,
+            token_ref: None, token: String::new(),
+        };
+        let denied = Guard::new(None);
+        assert!(delivery_token(&remote).unwrap().is_none());
+        assert_eq!(denied.reads(), 0);
+        remote.token_ref = Some("fixture.remote".into());
+        assert!(delivery_token(&remote).unwrap_err().to_string().contains("CREDENTIAL_PROBE_UNKNOWN"));
+        assert_eq!(denied.reads(), 1);
+        drop(denied);
+        let unlocked = Guard::new(Some("synthetic".into()));
+        assert_eq!(delivery_token(&remote).unwrap().as_deref(), Some("synthetic"));
+        assert_eq!(unlocked.reads(), 1);
+    }
+}
+
 fn delivery_token(remote: &crate::config::settings::GitRemoteConfig) -> crate::errors::Result<Option<String>> {
     #[cfg(target_os = "macos")]
     { remote.token_ref.as_deref().map(crate::secrets::passive_key).transpose().map(Option::flatten) }
