@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>贝壳 · 小贝 · 全部任务 · 交互设计稿</title>
+<style>
+*{box-sizing:border-box} :root{--bg:#fbfbfa;--rail:#f3f3f1;--muted:#727279;--ink:#212124;--hair:#e5e5e2;--brand:#5148ed;--tint:#eeefff;--paper:#fff;--amber:#ac6608}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased}
+button,input,textarea,select{color:inherit;font:inherit}button{cursor:pointer;background:none;border:0;padding:0;text-align:left;border-radius:8px}button:disabled{cursor:default}button:focus-visible{outline:2px solid var(--brand);outline-offset:1px}button:hover:not(:disabled){background:#8881}svg{width:17px;height:17px;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;fill:none;flex:none;vertical-align:middle}
+.row,button,.hd,.item,.mini{display:flex;align-items:center;gap:9px}.grow{flex:1}b,strong,h1,h2{font-weight:600}.muted,small{color:var(--muted);font-size:13px}.app{height:calc(100dvh - 54px);display:flex;position:relative;overflow:hidden}
+aside{width:264px;background:var(--rail);border-right:1px solid var(--hair);display:flex;flex-direction:column;padding:0 11px;flex:none}.lights,.hd{height:51px;flex:none}.lights{padding:0 7px;gap:8px}.lights i{width:12px;height:12px;border-radius:50%;background:#ff6258}.lights i+i{background:#ffbd42}.lights i+i+i{background:#27c941}
+.ico{padding:6px;color:var(--muted);justify-content:center}.pm{background:var(--tint);height:41px;border-radius:10px;padding:0 10px 0 13px;font-size:14px}.pm svg:first-child{color:var(--brand);width:21px;height:21px;stroke-width:1.95}.pm .ico svg{width:15px!important;height:15px!important;color:var(--muted)}
+.toggle{margin:17px 2px 12px;padding:3px;background:#e9e9e6;display:flex;gap:3px;border-radius:9px}.toggle button{flex:1;padding:4px 0;justify-content:center;font-size:13px;font-weight:500;color:var(--muted);border-radius:7px}.toggle button.on{background:var(--paper);box-shadow:0 1px 3px #0001;color:var(--ink);font-weight:600}
+#list{overflow:auto;flex:1;min-height:0}.group{margin-bottom:18px}.groupName{height:31px;padding:0 9px;font-size:12px;color:var(--muted);font-weight:500;gap:6px;width:100%;margin-bottom:2px}.groupName svg{width:12px;height:12px}.groupName em{font-style:normal;font-variant-numeric:tabular-nums}.item{width:100%;height:40px;padding:0 12px;text-overflow:ellipsis;white-space:nowrap;gap:10px}.item.selected{background:#e6e6e3;font-weight:500}.item svg{color:var(--muted);width:16px;height:16px}.label{min-width:0;overflow:hidden;text-overflow:ellipsis}.spin,.dot{margin-left:auto;flex:none}.spin{width:11px;height:11px;border:2.1px solid #1673e2;border-right-color:transparent;border-radius:50%;animation:spin 1s linear infinite}.dot{width:7px;height:7px;background:#e49422;border-radius:50%}@keyframes spin{to{transform:rotate(1turn)}}@media(prefers-reduced-motion:reduce){.spin{animation:none}}
+.foot{padding:9px 0 12px;border-top:1px solid var(--hair)}.foot button{width:100%;height:36px;padding:0 10px;font-size:13px}.foot svg{width:15px;height:15px}
+main{flex:1;min-width:0;display:flex;flex-direction:column}.hd{padding:0 21px;border-bottom:1px solid var(--hair);font-size:14px;gap:10px}.hd .ico{margin:0 -4px}
+.chat{overflow:auto;flex:1}.stream,.write{max-width:720px;width:calc(100% - 82px);margin:auto}.stream{padding:45px 0 36px}.ask{max-width:90%;width:fit-content;border-radius:18px;padding:11px 17px;background:#eaeae8;margin:0 0 36px auto}.by{font-size:14px;gap:10px}.by svg{width:21px;height:21px;stroke-width:2}.answer{margin:13px 0 0 31px;max-width:550px;line-height:1.85}.answer p{margin:0 0 16px}.card{display:flex;width:min(100%,422px);align-items:center;gap:13px;background:white;border:1px solid var(--hair);padding:13px 14px;border-radius:13px;box-shadow:0 1px 3px #24242b05;line-height:1.55}.card:hover:not(:disabled){background:#fff;border-color:#ccccdb}.card strong{font-size:14px;display:block}.card small{display:block;font-size:12px;margin-top:3px}.card .badge,.hero{background:var(--tint);color:var(--brand);display:grid;place-items:center;border-radius:11px;width:39px;height:39px;flex:none}.badge svg,.hero svg{width:21px;height:21px}.card>svg{color:var(--muted);width:14px}.tools{margin-top:17px;color:var(--muted);gap:16px}.tools svg{width:15px;height:15px}
+.write{padding-bottom:25px}.editor{background:white;border-radius:16px;border:1px solid #ccccc9;box-shadow:0 2px 5px #2f333908;padding:14px 14px 10px}.above,.editfoot{color:var(--muted);font-size:12px}.above{margin:0 5px 9px}.above svg,.editfoot svg{width:14px;height:14px}.editfoot{gap:13px}.editfoot .mini{gap:4px}.mini svg:last-child{width:12px}textarea{border:0;resize:none;width:100%;height:55px;background:none;outline:none;font-size:14px}textarea::placeholder{color:#aaa}.send{color:white;background:#242427;border-radius:50%;width:30px;height:30px;justify-content:center}.send svg{width:17px;height:17px}.send:hover:not(:disabled){background:#38383d}.send:disabled{opacity:.4}
+#detail{width:350px;display:flex;flex-direction:column;flex:none;border-left:1px solid var(--hair);background:var(--paper)}.body{padding:24px;overflow:auto;flex:1}.section{margin-top:25px;padding-top:21px;border-top:1px solid var(--hair)}h1{line-height:1.35;font-size:19px;margin:0 0 4px}h2{font-size:13px;margin:0 0 13px;display:flex;gap:6px;align-items:center}.hero{width:43px;height:43px}.title{gap:13px}.status{color:#247455;font-size:12px}.warm{color:var(--amber)}.blue{color:#2668b6}.info{display:grid;grid-template-columns:83px 1fr;gap:13px 7px;font-size:13px;margin:24px 0 0}.info label{color:var(--muted)}.info span{min-width:0;overflow-wrap:anywhere}.note{background:#f6f6f5;border-radius:10px;margin-top:18px;padding:12px 14px;color:#646469;font-size:13px;line-height:1.7}.callout{background:#fff6e8;color:#945809}.actions{display:flex;gap:9px;margin-top:20px}.btn{border:1px solid #dddeda;background:white;padding:7px 13px;justify-content:center;font-size:13px}.primary,.primary:hover:not(:disabled){background:#28282a;color:white;border-color:#28282a}.link{font-size:12px;color:#5951cb}.log{padding:11px 0;line-height:1.65;font-size:13px;margin:0;width:100%;gap:10px}.log+.log{border-top:1px solid #f0f0ef;border-radius:0}.log svg{width:14px;color:#96969d}.log small{font-size:12px}.log b{font-weight:500}.logMark{display:grid;place-items:center;width:19px;height:19px;border-radius:50%;background:#e9f7ef;color:#258356}.logMark svg{color:inherit;width:12px;stroke-width:2.1}.step{position:relative;min-height:50px;display:flex;gap:12px;align-items:flex-start;font-size:13px}.step:not(:last-child):after{content:"";position:absolute;background:var(--hair);height:calc(100% - 21px);width:1px;top:21px;left:9px}.step i{width:19px;height:19px;display:grid;place-items:center;border:1px solid var(--hair);border-radius:50%;font-style:normal;font-size:10px;color:var(--muted)}.step .spin{margin:4px}.step small{display:block;margin:3px 0 16px;line-height:1.6}
+.preview{height:54px;display:flex;align-items:center;justify-content:center;gap:8px;background:#f0f0f4;border-top:1px solid #dddde2;color:#656574;font-size:13px}.preview strong{margin-right:12px;color:#555561}.preview button{padding:5px 13px;white-space:nowrap;font-size:13px}.preview button.on{background:white;color:#3e35c6;box-shadow:0 1px 3px #0001}.preview small{margin-left:14px;font-size:12px}.tip{position:absolute;bottom:40px;left:50%;transform:translateX(-50%);padding:8px 15px;background:#242428;color:white;border-radius:12px;font-size:13px;z-index:5}.gone{display:none!important}.find{height:34px;border:1px solid var(--hair);border-radius:8px;padding:0 9px;background:#fafaf9;margin-bottom:10px;color:var(--muted);font-size:13px}.find input{min-width:0;border:none;outline:none;background:transparent}.form{display:grid;gap:10px;font-size:13px}.form input,.form select{border:1px solid var(--hair);padding:8px 10px;border-radius:8px;background:var(--paper);width:100%}
+@media(max-width:1120px){#detail{width:316px}.body{padding:20px}aside{width:238px}.stream,.write{width:calc(100% - 48px)}.preview small{display:none}}
+@media(max-width:970px){#detail{position:absolute;right:0;top:0;bottom:0;box-shadow:-8px 0 22px #0001;z-index:2;width:min(90%,350px)}.preview{overflow:auto;justify-content:flex-start;padding:0 9px}.preview strong{font-size:0;margin:0}.preview button{padding:5px 9px}}
+@media(max-width:650px){aside{position:absolute;top:0;left:0;height:100%;z-index:3;box-shadow:4px 0 20px #0001;width:min(89%,285px)}.stream,.write{width:calc(100% - 36px)}.answer{margin-left:0}.hd{padding:0 15px}.preview{gap:3px}.preview button{padding:5px 7px;font-size:12px}}
+#rail .find{margin:18px 1px 9px}#rail .find input{width:100%}#rail .item{font-size:14px}.item[hidden]{display:none}#rail .pm{margin:2px 0 0}.taskBtn{gap:6px;font-size:13px;padding:5px 10px;color:var(--muted);border:1px solid var(--hair)}.taskBtn.open{border-color:transparent;color:var(--brand);background:var(--tint)}.taskBtn svg{width:16px}.taskBtn .dot{width:6px;height:6px;margin-left:2px}
+#detail{width:372px}.filters{padding:16px 20px 5px}.filters .find{height:33px;flex:1;min-width:0;margin:0;background:#fbfbfa}.find input{width:100%}.filters select{border:none;color:#56565e;background:none;font-size:13px;cursor:pointer;outline-color:var(--brand)}.states{display:flex;gap:4px;padding:9px 15px 10px;border-bottom:1px solid var(--hair);justify-content:space-between}.states button{justify-content:center;color:#696971;font-size:13px;padding:4px 9px;white-space:nowrap}.states button.chosen{color:#24242a;background:#f0f0ee;font-weight:600}.num{font-size:12px;color:var(--muted);font-weight:400}.tasks{padding:2px 11px 18px;overflow:auto;flex:1}.taskrow{align-items:center;width:100%;padding:16px 10px;gap:12px;position:relative}.taskrow+.taskrow:before{content:'';position:absolute;top:0;left:10px;right:10px;height:1px;background:#eeeef0}.taskrow:hover{background:#f7f7f6}.taskrow b{font-size:14px;font-weight:500}.taskrow small{display:flex;align-items:center;gap:5px;font-size:12px;margin-top:4px;line-height:1.55}.taskrow small svg{width:13px;height:13px}.taskrow .grow{min-width:0}.taskrow .unit{display:flex;align-items:center;gap:7px;font-size:12px;white-space:nowrap}.unit svg{width:14px;height:14px}.unit .dot{width:6px;height:6px;background:#db8a18}.unit .spin{width:11px;height:11px}.taskrow .label{display:block}.taskrow .unit .spin{margin:0}.taskrow .done{color:#83838a}.empty{text-align:center;margin:50px auto;color:var(--muted);font-size:13px}.empty .link{margin:8px auto}.crumb{font-weight:500;color:var(--muted);font-size:13px;gap:3px}.crumb svg{width:15px}.divider{color:#c1c1c3}.hero{flex:none}.hd b{white-space:nowrap}
+@media(max-width:1120px){#detail{width:332px}.states button{padding:4px 6px}}@media(max-width:970px){#detail{width:min(100%,372px)}}@media(max-width:400px){.states button{padding:4px 5px}.filters{padding:12px 14px 5px}.taskrow{padding-left:5px;padding-right:5px}.preview strong{display:none}}
+@media(max-width:455px){.preview{justify-content:space-between;padding:0 4px;gap:0}.preview button{font-size:clamp(10px,3vw,12px);padding:7px 4px}.preview strong{display:none}}@media(max-width:350px){.preview button{padding:6px 2px}} 
+</style></head><body>
+<div class="app"><aside id="rail"><div id="lights" class="lights row"></div><div id="who" class="pm row"></div><div id="list"></div><div class="foot" id="foot"></div></aside>
+<main><div class="hd" id="top"></div><div class="chat"><div id="stream" class="stream"></div></div><div class="write" id="write"></div></main>
+<section id="detail" aria-label="小贝的任务"></section><div class="tip gone" id="toast" role="status"></div></div><div class="preview" id="preview"></div>
+<script>
+const icons={
+shell:'M4 15C0 9 5 3 12 3s12 6 8 12l-6 6h-4z M5 6l6 14M12 3v17M19 6l-6 14M3 11l7 9M21 11l-7 9M9 21h6',
+arrow:'M12 16V7m-4 4 4-4 4 4M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',
+up:'M12 19V5m-6 6 6-6 6 6',down:'M12 4v12m-5-5 5 5 5-5M4 16v4h16v-4',
+restart:'M4 6v5h5M4 11a8 8 0 1 1 1.2 5',check:'M8 12l3 3 5-6M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',
+folder:'M3 6Q3 4 5 4h5l2 3h7q2 0 2 2v9q0 2-2 2H5q-2 0-2-2z',plus:'M5 12h14M12 5v14',search:'M16 16l5 5M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0',
+gear:'M10 2h4l.6 2.6 2 .9 2.5-1.1 2 3.4-1.9 1.9.2 2.3-.2 2.3 1.9 1.9-2 3.4-2.5-1.1-2 .9L14 22h-4l-.6-2.6-2-.9-2.5 1.1-2-3.4 1.9-1.9-.2-2.3.2-2.3-1.9-1.9 2-3.4 2.5 1.1 2-.9zM15.4 12a3.4 3.4 0 1 1-6.8 0 3.4 3.4 0 1 1 6.8 0',
+close:'M6 6l12 12M18 6 6 18',clock:'M12 6v6l4 2m5-2a9 9 0 1 1-18 0 9 9 0 1 1 18 0',warn:'M12 7v6m0 3v.1M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0',right:'M9 6l6 6-6 6',left:'M15 6l-6 6 6 6',more:'M4 12h.1m7.9 0h.1m7.9 0h.1',copy:'M8 8h12v12H8zM5 16H3V3h13v2',panel:'M3 4h18v16H3zM15 4v16',chev:'M6 9l6 6 6-6',clip:'M8 12l7-7a3 3 0 0 1 4 4l-9 9a5 5 0 1 1-7-7l10-10',book:'M4 4h16v16H4zM8 4v16M12 9h5M12 13h4',shield:'M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8 12l3 3 5-6'}
+;
+Object.assign(icons,{
+calendar:'M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2zM3 10h18M7 3v4m10-4v4M8 15h.1m3.9 0h.1m3.9 0h.1',
+history:'M3 5v5h5M3 10a9 9 0 1 1 1 7M12 7v5l3.5 2',
+list:'M4 6h1m4 0h11M4 12h1m4 0h11M4 18h1m4 0h11',
+pause:'M8 5v14M16 5v14',doc:'M5 3h10l4 4v14H5zM14 3v6h5M9 13h6M9 17h4',
+play:'M6 4l13 8-13 8z',send:'M12 19V5m-6 6 6-6 6 6',x:'M6 6l12 12M18 6 6 18',
+back:'M15 6l-6 6 6 6',task:'M3 6l2 2 4-5M12 6h9M3 15l2 2 4-5M12 15h9',
+chat:'M4 4h16v13H9l-5 4z'
+});
+const $=x=>document.getElementById(x), I=k=>'<svg aria-hidden="true" viewBox="0 0 24 24"><path d="'+icons[k]+'"/></svg>',grow='<span class="grow"></span>',spin='<i class="spin" aria-label="运行中"></i>',mark='<i class="dot" aria-label="需要处理"></i>',ok='<span class="logMark">'+I('check')+'</span>';
+const btn=(a,t,c='',l='')=>'<button class="'+c+'" data-do="'+a+'" '+(l?'aria-label="'+l+'" title="'+l+'"':'')+'>'+t+'</button>',ico=(a,ic,l)=>btn(a,I(ic),'ico',l);
+let mode='inactive',tab='全部',kind='全部类型',query='',scrollYList=0,selected='daily',panel='list',hh='09:00',freq='每天',old='enabled',noteTimer,hidden=new Set(),wide=innerWidth>970;
+const names={list:'全部任务',inactive:'未生效',setup:'设置中',enabled:'已启用',running:'执行中',issue:'需处理',history:'执行记录'};
+const name=k=>({daily:'每日周报',pack:'检查 Windows 安装包',scan:'汇总项目待办',release:'整理版本更新说明',notes:'梳理项目待办',compare:'对比两个版本的变化',guide:'整理新手引导流程'})[k];
+const state=()=>({inactive:'未生效',setup:'正在设置',enabled:'已启用',running:'正在发送',issue:'需要处理',paused:'已暂停'})[mode];
+const timing=()=>freq+' '+hh, next=()=>(freq==='每天'?'明天':freq==='每个工作日'?'下个工作日':'下周一')+' '+hh;
+function say(t){$('toast').textContent=t;$('toast').classList.remove('gone');clearTimeout(noteTimer);noteTimer=setTimeout(()=>$('toast').classList.add('gone'),2400)}
+const sessions=['优化升级体验','复盘上周的发布流程','整理产品反馈','分析会话中断原因','准备季度会议材料','核对项目进度','设计数字人入口','讨论模型选择策略','梳理测试覆盖范围'];
+function sidebar(){
+ $('lights').innerHTML='<i></i><i></i><i></i>'+grow+ico('new','plus','新会话')+ico('hide','panel','收起侧栏');
+ $('who').innerHTML=I('shell')+btn('home','<b>小贝</b>')+grow+ico('options','more','数字人选项');
+ if(!$('list').innerHTML){
+ $('list').innerHTML='<div class="find row">'+I('search')+'<input aria-label="搜索会话" placeholder="搜索会话"></div><div id="results">'+sessions.map((n,i)=>btn('session','<span class="label">'+n+'</span>'+(i===2?spin:''),'item')).join('')+'</div>';
+ $('list').querySelector('input').oninput=e=>document.querySelectorAll('#results .item').forEach(x=>x.hidden=!x.textContent.includes(e.target.value))}
+ $('foot').innerHTML=btn('settings',I('gear')+'设置');
+}
+const phased=()=>({inactive:'需处理',setup:'进行中',enabled:'待执行',running:'进行中',issue:'需处理',paused:'已暂停'})[mode];
+function entries(){
+ return [['daily',phased(),true,timing()+' · '+({inactive:'未生效',setup:'正在设置',enabled:'下次 '+next(),running:'正在发送',issue:'本次未送达',paused:'已暂停'})[mode]],
+ ['pack','进行中',false,'贝壳桌面端 · 验证安装和启动'],
+ ['scan','进行中',true,'每个工作日 18:00 · 正在汇总'],
+ ['release','已完成',false,'贝壳桌面端 · 已生成文档'],['notes','已完成',false,'工作空间 · 已整理 6 项待办'],['compare','已完成',false,'贝壳桌面端 · 已生成对比结果'],['guide','已完成',false,'产品设计 · 已生成初稿']].sort((a,b)=>rank(a[1])-rank(b[1]))
+}
+function rank(v){return ['需处理','进行中','待执行','已暂停','已完成'].indexOf(v)}
+function inScope(e){return (!query||name(e[0]).toLowerCase().includes(query.trim().toLowerCase()))&&(kind==='全部类型'||e[2]===(kind==='定时'))}
+function filterRows(){
+ const data=entries().filter(inScope),results=data.filter(x=>tab==='全部'||x[1]===tab);
+ $('counter').textContent=results.length===entries().length?results.length:results.length+' / '+entries().length;
+ $('rows').innerHTML=results.map(([id,st,auto,desc])=>{
+ const [sign,cls]=({'进行中':[spin,'blue'],'需处理':[mark,'warm'],'待执行':['','muted'],'已暂停':['','muted'],'已完成':['','done']})[st];
+ return btn('item-'+id,'<span class="grow"><b class="label">'+name(id)+'</b><small>'+(auto?I('clock'):'')+desc+'</small></span><span class="unit '+cls+'">'+sign+st+'</span>','taskrow')
+ }).join('')||'<div class="empty">没有符合条件的任务'+btn('clear','清除筛选','link')+'</div>';
+}
+function taskList(d){
+ const statuses=['全部','进行中','需处理',mode==='paused'?'已暂停':'待执行','已完成'];
+ d.innerHTML='<div class="hd"><b>全部任务</b><span id="counter" class="num"></span>'+grow+ico('close','x','收起任务')+'</div><div class="row filters"><div class="find row">'+I('search')+'<input id="q" aria-label="搜索任务" placeholder="搜索任务"></div><select id="kind" aria-label="任务类型">'+['全部类型','单次','定时'].map(k=>'<option>'+k+'</option>').join('')+'</select></div><div class="states">'+statuses.map(x=>btn('tab-'+x,x,x===tab?'chosen':'')).join('')+'</div><div class="tasks" id="rows"></div>';
+ $('q').value=query;$('kind').value=kind;
+ $('q').oninput=e=>{query=e.target.value;scrollYList=0;filterRows()};
+ $('kind').onchange=e=>{kind=e.target.value;scrollYList=0;filterRows()};
+ filterRows();$('rows').scrollTop=scrollYList
+}
+function chat(){
+ $('top').innerHTML=($('rail').classList.contains('gone')?ico('hide','panel','展开侧栏'):'')+'<b>小贝</b>'+grow+btn('panel',I('task')+'任务'+(['inactive','issue'].includes(mode)?mark:''),'taskBtn'+(panel?' open':''))+ico('options','more','更多');
+ const msg={inactive:'每天早上 9 点发送周报的计划还没生效，明早的发送也没排上。',setup:'正在检查定时发送是否可用。计划还没生效，暂时不能保证明早会发。',enabled:'已安排好。'+timing()+' 我会把周报发到这个对话里。',running:'今天的周报已经整理好了，正在发送。',issue:'今天的周报已经生成，但发送失败了。报告已保留，可以直接补发。',paused:'已暂停自动发送。恢复后会从下一次计划时间开始。'};
+ const sub={inactive:'未生效 · 暂无下次执行时间',setup:'尚未生效 · 等待定时服务确认',enabled:'下次发送 · '+next(),running:'正在发送 · 今天 '+hh,issue:'发送失败 · 今天 '+hh,paused:'已暂停 · 暂无下次执行时间'};
+ $('stream').innerHTML='<div class="ask">每天早上 9 点发一份周报。</div><div class="by row">'+I('shell')+'<b>小贝</b></div><div class="answer"><p>'+msg[mode]+'</p>'+btn('item-daily','<span class="badge">'+I('calendar')+'</span><span><strong>每日周报</strong><small>'+sub[mode]+'</small></span>'+grow+(mode==='issue'?mark:'')+I('right'),'card')+'<div class="tools row">'+I('copy')+I('more')+'</div></div>';
+ if(!$('write').innerHTML)$('write').innerHTML='<div class="above row">'+I('folder')+'所有项目'+I('chev')+grow+'</div><div class="editor"><textarea aria-label="输入消息" placeholder="输入消息，或拖入文件"></textarea><div class="editfoot row">'+I('plus')+'<span class="mini">GPT-6.3 Astra '+I('chev')+'</span><span class="mini">思考 · 中 '+I('chev')+'</span><span class="mini">'+I('shield')+' 信任 '+I('chev')+'</span>'+grow+btn('send',I('send'),'send','发送')+'</div></div>';
+}
+const fields=a=>'<div class="info">'+a.map(([k,v])=>'<label>'+k+'</label><span>'+v+'</span>').join('')+'</div>';
+const section=(title,content,more='')=>'<div class="section"><h2>'+title+grow+more+'</h2>'+content+'</div>';
+const steps=a=>a.map(([kind,t,desc])=>'<div class="step">'+(kind==='ok'?ok:kind==='run'?'<span>'+spin+'</span>':'<i></i>')+'<div>'+t+'<small>'+desc+'</small></div></div>').join('');
+function record(i){
+ const bad=mode==='issue'&&i===0;
+ return btn('log-'+i,(bad?'<span class="warm">'+I('warn')+'</span>':ok)+'<span><b>'+(['今天','昨天','周一','上周日','上周六','上周五'][i]||'上周')+' '+hh+'</b><br><small>'+(bad?'未送达 · 可补发':'已送达本对话')+'</small></span>'+grow+I('right'),'log')
+}
+function info(){
+ const daily=selected==='daily', busy=selected==='pack',setup=mode==='setup',inactive=mode==='inactive',issue=mode==='issue',paused=mode==='paused';
+ let content='<div class="row title"><div class="hero">'+I(daily?'calendar':busy?'task':'doc')+'</div><div><h1>'+name(selected)+'</h1><span class="'+(daily?(issue||inactive?'warm':paused?'muted':['setup','running'].includes(mode)?'blue':'status'):busy?'blue':'status')+'">'+(daily?state():busy?'进行中':'已完成')+'</span></div></div>';
+ if(selected==='scan')return '<div class="row title"><div class="hero">'+I('calendar')+'</div><div><h1>汇总项目待办</h1><span class="blue">进行中</span></div></div>'+fields([['执行方式','定时'],['重复规则','每个工作日 18:00'],['范围','所有项目']])+section('本次执行',steps([['ok','读取各项目更新','已检查 3 个项目'],['run','汇总待办','正在检查重复项'],['','发送到当前对话','完成后会在这里回复']]))+btn('worker','查看执行会话','btn');
+ if(!daily)return content+fields([['所属项目','贝壳桌面端'],['负责人','小贝'],['执行方式','单次任务']])+section(busy?'当前进度':'执行结果',busy?steps([['ok','已下载安装包','已核对版本与文件摘要'],['run','验证安装和启动','正在检查首次启动'],['','汇总检查结果','完成后在会话中回复']]):'<div class="note">结果已整理完成，可在原会话中查看。</div>')+'<div class="actions">'+btn('worker','查看执行会话','btn')+'</div>';
+ content+=fields([['执行方式','定时'],['重复规则',timing()],['时区','北京时间'],['发送到','当前对话'],['下次执行',setup||inactive?'尚未安排':paused?'已暂停':next()]]);
+ if(inactive)return content+section('设置进度',steps([['ok','已收到要求','每天早上 9 点发送周报'],['','定时计划未创建','开发会话的验证失败，未收到定时服务的确认。'],['','等待启用','启用后才会显示下次执行时间。']]))+'<div class="actions">'+btn('retry','重新设置','btn primary')+btn('worker','查看执行会话','btn')+'</div>';
+ if(setup)return content+section('设置进度',steps([['ok','已收到要求','每天上午 9 点发送周报'],['run','检查定时服务','正在确认能否按时执行'],['','启用计划','确认后显示下一次执行时间']]))+btn('worker','查看执行会话 '+I('right'),'link');
+ if(issue)content+='<div class="note callout">今天的报告未送达。发送服务连接超时，重试前会先核对送达记录。</div>';
+ if(mode==='running')content+=section('本次执行',steps([['ok','已生成报告','今天 '+hh],['run','正在发送','等待送达确认']]));
+ content+='<div class="actions">'+(issue?btn('resend','补发本次','btn primary'):btn('pause',paused?'恢复计划':'暂停计划','btn'))+btn('edit','修改计划','btn')+'</div>';
+ const start=mode==='running'?1:0;
+ return content+section('最近执行',[start,start+1,start+2].map(record).join(''),btn('records','查看全部 '+I('right'),'link'));
+}
+function detail(){
+ const d=$('detail');d.classList.toggle('gone',!panel);if(!panel)return;
+ let h='任务详情',body='',back='info';
+ if(panel==='list')return taskList(d);if(panel==='info')body=info();
+ if(panel==='records'){h='执行记录';body='<h1>每日周报</h1><small>'+timing()+' · 北京时间</small><div style="margin-top:18px">'+[0,1,2,3,4,5].filter(i=>i||mode!=='running').map(record).join('')+'</div>'}
+ if(panel==='all'){h='全部执行记录';body=['release','notes','compare','guide'].map(k=>btn('item-'+k,ok+name(k)+grow+I('right'),'log')).join('');if(!['setup','inactive'].includes(mode))body+=btn('records',I('calendar')+'每日周报'+grow+I('right'),'log')}
+ if(panel.startsWith('log-')){
+  const i=+panel.slice(4),bad=i===0&&mode==='issue';h='执行详情';back='records';
+  body='<h1>每日周报</h1>'+fields([['执行时间',['今天','昨天','周一','上周日','上周六','上周五'][i]+' '+hh],['结果',bad?'未送达':'已送达'],['发送到','当前对话']])+section('执行过程',steps([['ok','已汇总本周进展','按项目整理本周的进展和待办'],['ok','已生成报告','周报已保存'],[bad?'':'ok',bad?'发送超时':'发送完成',bad?'报告已保留，可补发本次':'已收到送达回执']]))+(bad?btn('resend','补发本次','btn primary'):btn('report','查看报告','btn'));
+ }
+ if(panel==='report'){h='报告预览';back='records';body='<h1>本周工作进展</h1>'+section('已完成','<p>整理了本周版本更新说明，复核了安装包的文件摘要。</p>')+section('待跟进','<p>完成 Windows 安装后的首次启动验证。</p>')+'<div class="note">示例报告，未实际发送。</div>'}
+ if(panel==='edit'){h='修改计划';body='<div class="form"><b>每日周报</b><label>重复规则</label><select id="freq">'+['每天','每个工作日','每周一'].map(x=>'<option '+(x===freq?'selected':'')+'>'+x+'</option>').join('')+'</select><label>北京时间</label><input type="time" id="time" value="'+hh+'"><label>发送到</label><div>当前对话</div></div><div class="actions">'+btn('save','保存修改','btn primary')+btn('info','取消','btn')+'</div>'}
+ if(panel==='worker'){h='执行会话';body='<h1>'+name(selected)+'</h1>'+section('最近进展',selected==='daily'?({inactive:'开发会话的测试未通过。没有创建定时计划。',setup:'正在检查定时服务，尚未收到计划生效回执。',running:'已生成周报，正在等待送达确认。',issue:'周报发送失败。'}[mode]||state()):selected==='scan'?'正在核对项目待办。':selected==='pack'?'已核对安装包，正在检查首次启动。':'已整理完成。')+'<div class="note">这里只展示任务结果和实际进度。后续消息仍归原会话。</div>'}
+ d.innerHTML='<div class="hd">'+(panel==='info'?btn('list',I('back')+'全部任务','crumb')+'<span class="divider">/</span>':ico(back,'back','返回'))+'<b>'+h+'</b>'+grow+ico('close','x','收起详情')+'</div><div class="body">'+body+'</div>';
+}
+function draw(){if((tab==='已暂停'&&mode!=='paused')||(tab==='待执行'&&mode==='paused'))tab='全部';
+ sidebar();chat();detail();$('preview').innerHTML='<strong>设计预览</strong>'+Object.entries(names).map(([key,title])=>btn('demo-'+key,title,(panel==='list'?'list':panel==='records'?'history':mode)===key?'on':'')).join('')+'<small>模拟数据 · 操作不会实际发送</small>';
+}
+function openDetail(){if(innerWidth<650)$('rail').classList.add('gone')}
+document.addEventListener('click',e=>{
+ const a=e.target.closest('button')?.dataset.do;if(!a)return;
+ if($('rows'))scrollYList=$('rows').scrollTop;
+ if(a==='clear'){query='';kind='全部类型';tab='全部';scrollYList=0}
+ else if(a.startsWith('tab-')){tab=a.slice(4);scrollYList=0}
+ else if(a.startsWith('demo-')){
+  $('toast').classList.add('gone');mode=a.slice(5);panel=mode==='history'?'records':'info';if(mode==='history')mode='enabled';if(mode==='list'){mode='inactive';panel='list'}selected='daily';tab='全部';query='';kind='全部类型';scrollYList=0;hidden.clear();freq='每天';hh='09:00';openDetail();
+ }else if(a.startsWith('item-')){selected=a.slice(5);panel='info';openDetail()}
+ else if(a.startsWith('fold-')){const k=a.slice(5);hidden.has(k)?hidden.delete(k):hidden.add(k)}
+ else if(a==='tasks'||a==='sessions'){tab=+(a==='sessions')}
+ else if(a==='panel'||a==='close'||a==='home'){panel=a==='panel'?(panel==='list'?'':'list'):a==='home'?'list':'';openDetail()}
+ else if(a==='hide'){$('rail').classList.toggle('gone');if(innerWidth<650)panel=''}
+ else if(a==='pause'){if(mode==='paused')mode=old;else{old=mode;mode='paused'}say('预览 · '+state())}
+ else if(a==='retry'){mode='setup';say('预览 · 先核对已有计划，再重试设置')}
+ else if(a==='resend'){mode='enabled';panel='info';say('预览 · 已核对回执并模拟补发一次')}
+ else if(a==='save'){if(!$('time').value)return;hh=$('time').value;freq=$('freq').value;panel='info';say('预览 · 计划已修改')}
+ else if(['send','options','settings','session','new'].includes(a)){say('设计预览中不会执行真实操作');return}
+ else{panel=a;openDetail();if(a==='records')selected='daily'}
+ draw()
+});
+document.addEventListener('keydown',e=>{if(e.key==='Escape'){panel=panel==='info'?'list':'';draw()}});
+if(innerWidth<650)$('rail').classList.add('gone');if(!wide)panel='';
+draw();
+</script></body></html>
