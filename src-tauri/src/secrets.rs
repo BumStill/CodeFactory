@@ -265,12 +265,28 @@ fn cache_locked(account: &str) -> Option<String> {
     device_cache::lookup(account)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn active_chat_access() -> Option<String> {
-    crate::desktop_context::read_secret(|| {
-        let _guard = FALLBACK_FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(cache_locked(crate::codex_auth::SECRET_REF))
-    }).ok().flatten()
+pub(crate) fn save_rotation(account: &str, value: &str) -> LoginSave {
+    #[cfg(not(target_os = "macos"))]
+    { save_login(account, value) }
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(test)]
+        quiet_fixture::assert_no_real_io();
+        let mut outcome = LoginSave::Rejected;
+        let _ = crate::desktop_context::write_secret(|| {
+            let Ok(_guard) = FALLBACK_FILE_LOCK.try_lock() else { return Ok(()) };
+            device_cache::invalidate(account)?;
+            // Record acceptance before restoring UI policy: a restore error
+            // must never cause an already accepted write to be replayed.
+            let _ = quiet::without_ui(|| {
+                outcome = save_login_with(&fallback_keys_path(), &legacy_keys_path(), account, value, set_os_key, get_os_key);
+                Ok(())
+            });
+            if outcome == LoginSave::Verified { device_cache::remember(account, value); }
+            Ok(())
+        });
+        outcome
+    }
 }
 
 pub(crate) fn is_official_openai(endpoint: &str, base: &str, account: &str) -> bool {

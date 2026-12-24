@@ -308,7 +308,7 @@ async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
                 "release_only=true 不接受 title/body：本次没有要交付的改动，title/body 属于 commit/PR 内容。",
             ));
         }
-        let remote = delivery::resolve_delivery_remote(&ctx.cwd, &settings);
+        let remote = delivery::try_resolve_delivery_remote(&ctx.cwd, &settings)?;
         let outcome = delivery::deliver_release_only(
             &ctx.cwd,
             &opts,
@@ -414,7 +414,7 @@ async fn execute_inner(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
         db: db.clone(), id: run.id.clone(), process: run.process.clone(), epoch: run.claim_epoch, released: false,
     }));
     let result = async {
-        let remote = delivery::resolve_delivery_remote(&ctx.cwd, &settings);
+        let remote = delivery::try_resolve_delivery_remote(&ctx.cwd, &settings)?;
         if let (Some(db), Some(run)) = (ctx.db.as_ref(), durable.as_ref()) {
             // A foreground re-admission advances the epoch just like a startup
             // takeover. It must reconcile before the first mutation too.
@@ -2988,7 +2988,7 @@ pub(crate) async fn resume_claimed_delivery(
     process: ProcessIdentity,
 ) -> Result<()> {
     let cwd = std::path::PathBuf::from(&claimed.workspace_path);
-    let remote = delivery::resolve_delivery_remote(&cwd, &settings);
+    let remote = delivery::try_resolve_delivery_remote(&cwd, &settings)?;
     resume_claimed_delivery_with_remote(db, settings, claimed, process, remote.as_ref(), None, None)
         .await
 }
