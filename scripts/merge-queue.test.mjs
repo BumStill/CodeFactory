@@ -23,6 +23,73 @@ test('m147b: a body that kept the trailer still wins over the commit', () => {
   assert.doesNotMatch(body, /Release-Urgency: immediate/);
 });
 
+function catchUpFixture(kind) {
+  const candidate = pr({ mergeStateStatus: 'BEHIND' });
+  const calls = { updates: [], blocks: [], merges: [], guards: 0 };
+  const open = [candidate];
+  const adapter = {
+    ...fakeAdapter([]),
+    rulesetGuard: async () => { calls.guards++; },
+    listOpenPrs: async () => structuredClone(open),
+    updateBranch: async (number, sha) => {
+      calls.updates.push([number, sha]);
+      candidate.headSha = SHA_B;
+      candidate.mergeStateStatus = 'BLOCKED';
+      candidate.checks = greenChecks(kind === 'stale' ? SHA_A : SHA_B);
+      if (kind === 'missing') candidate.checks.shift();
+      if (kind === 'queued') Object.assign(candidate.checks[0], { status: 'queued', conclusion: null });
+      if (kind === 'failure') candidate.checks[0].conclusion = 'failure';
+    },
+    refreshPr: async () => structuredClone(candidate),
+    markBlocked: async (number, reason, details) => calls.blocks.push({ number, reason, details }),
+    merge: async (number, { expectedHead }) => {
+      calls.merges.push([number, expectedHead]);
+      open.splice(open.findIndex(p => p.number === number), 1);
+      return { merged: true, sha: expectedHead };
+    },
+  };
+  return { adapter, calls, candidate, open };
+}
+
+for (const kind of ['missing', 'queued', 'stale', 'stop', 'withdraw', 'hold', 'drift', 'rules']) {
+  test(`U31 catch-up: ${kind}`, async () => {
+    const { adapter, calls, candidate } = catchUpFixture(['queued', 'stale'].includes(kind) ? kind : 'missing');
+    const sleeps = [];
+    let stopped = false;
+    const run = watchQueue(adapter, {
+      maxPasses: 2, stopRequested: () => stopped,
+      sleep: async ms => {
+        sleeps.push(ms);
+        assert.deepEqual(calls.merges, []);
+        candidate.checks = greenChecks(SHA_B);
+        candidate.mergeStateStatus = 'CLEAN';
+        if (kind === 'stop') stopped = true;
+        if (kind === 'withdraw') candidate.labels = [];
+        if (kind === 'hold') candidate.labels.push(HOLD_LABEL);
+        if (kind === 'drift') candidate.headSha = 'c'.repeat(40);
+        if (kind === 'rules') adapter.rulesetGuard = async () => { throw new Error('rules changed'); };
+      },
+    });
+    if (kind === 'rules') await assert.rejects(run, /rules changed/);
+    else await run;
+    assert.deepEqual(calls.blocks, []);
+    assert.deepEqual(sleeps, [180000]);
+    assert.deepEqual(calls.updates, [[1, SHA_A]]);
+    assert.deepEqual(calls.merges, ['missing', 'queued', 'stale'].includes(kind) ? [[1, SHA_B]] : []);
+    assert.equal(calls.guards, ['stop', 'rules'].includes(kind) ? 1 : 2);
+  });
+}
+
+test('U31 catch-up: drain records the failed check and continues', async () => {
+  const { adapter, calls, candidate, open } = catchUpFixture('failure');
+  open.push(pr({ number: 2 }));
+  const { outcomes } = await drainQueue(adapter);
+  assert.deepEqual(outcomes.map(o => o.status), ['dropped', 'merged']);
+  assert.deepEqual(calls.blocks[0].details, { headSha: SHA_B, checkName: candidate.checks[0].name });
+  assert.ok(calls.blocks[0].reason.includes(candidate.checks[0].name));
+  assert.deepEqual(calls.merges, [[2, SHA_A]]);
+});
+
 // M141: a CI completion must not require another webhook to be observed.
 for (const pendingKind of ['running', 'missing', 'stale']) {
   test(`M141-R2: ${pendingKind} checks turn green without a new event`, async () => {
