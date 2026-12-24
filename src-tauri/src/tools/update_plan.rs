@@ -297,7 +297,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     if explanation_only {
         return Ok(ToolOutput::ok(format!(
             "Plan revision {revision}: explanation recorded; no work progress. {next} Please do not repeat update_plan just to rephrase the explanation."
-        )));
+        )).with_metadata(json!({"plan_change":"explanation_only"})));
     }
     Ok(ToolOutput::ok(format!("Plan revision {revision} saved.")))
 }
@@ -359,15 +359,33 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
                 error: None,
-                metadata: None,
+                metadata: out.metadata.clone(),
                 next_working_directory: None,
                 duration_ms: 1,
             };
             let mut gate = CompletionGate::default();
             let before = gate.evidence();
-            let mut tracker = ProgressTracker::new(8);
+            if !replies.is_empty() {
+                let mut shell_gate = CompletionGate::default();
+                let mut shell_tracker = ProgressTracker::new(1);
+                let mut shell_seq = 0;
+                policy::record_completion_outcome(
+                    &mut shell_gate,
+                    &mut shell_tracker,
+                    &mut shell_seq,
+                    dir.path(),
+                    "ordinary",
+                    &result,
+                );
+                assert!(
+                    shell_tracker.mutation_seen(),
+                    "same-name command bypassed gate"
+                );
+            }
+            let mut tracker = ProgressTracker::new(1);
             let mut seq = 0;
-            let record = policy::record_completion_outcome(
+            let record = policy::record_tool_completion(
+                "update_plan",
                 &mut gate,
                 &mut tracker,
                 &mut seq,
@@ -378,7 +396,43 @@ mod tests {
             assert!(record.succeeded);
             assert_eq!(tracker.mutation_seen(), replies.is_empty());
             if !replies.is_empty() {
-                assert_eq!(gate.evidence(), before);
+                assert!(tracker.read_only_exhausted());
+                for (name, marker, failed) in [
+                    ("bash", true, false),
+                    ("update_plan", false, false),
+                    ("update_plan", true, true),
+                ] {
+                    let mut fake = result.clone();
+                    if !marker {
+                        fake.metadata = None;
+                    }
+                    if failed {
+                        fake.is_error = true;
+                        fake.status = ToolExecutionStatus::Error;
+                    }
+                    let mut control = CompletionGate::default();
+                    let mut probe = ProgressTracker::new(1);
+                    let observed = policy::record_tool_completion(
+                        name,
+                        &mut control,
+                        &mut probe,
+                        &mut seq,
+                        dir.path(),
+                        "counterexample",
+                        &fake,
+                    );
+                    assert_eq!(observed.succeeded, !failed);
+                    if !failed {
+                        assert!(probe.mutation_seen());
+                    } else {
+                        assert_eq!(control.evidence().last_failure_sequence, Some(seq));
+                    }
+                }
+            }
+            if !replies.is_empty() {
+                let mut expected = before;
+                expected.outcome_count += 1;
+                assert_eq!(gate.evidence(), expected);
             }
             replies.push(out.content);
         }

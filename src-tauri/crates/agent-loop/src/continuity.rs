@@ -259,7 +259,15 @@ impl Facts {
                     self.record("unknown", &source, "unconfirmed; do not replay");
                 } else if call.function.name == "update_plan" {
                     // Never quote waiting_reason; emit only state and a strict numeric job reference.
-                    let note = crate::policy::note_revision(output.trim());
+                    // Historical text is for compacted context only, never gate decisions.
+                    let note = output.trim().strip_prefix("Plan revision ").and_then(|s| {
+                        let (id, rest) = s.split_once(": explanation recorded; no work progress. ")?;
+                        let action = rest.strip_suffix(" Please do not repeat update_plan just to rephrase the explanation.")?;
+                        if !matches!(action, "Wait for the indicated action before resuming." | "Report the verified result." | "Continue the current step or start the next pending step.") {
+                            return None;
+                        }
+                        id.parse::<i64>().ok().filter(|n| *n > 0 && n.to_string() == id)
+                    });
                     if let Some(revision) = output
                         .trim()
                         .strip_prefix("Plan revision ")

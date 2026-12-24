@@ -2757,7 +2757,8 @@ pub async fn run_agent_loop(
                 {
                     cwd = std::path::PathBuf::from(next);
                 }
-                let completion_record = crate::policy::record_completion_outcome(
+                let completion_record = crate::policy::record_tool_completion(
+                    &tc.function.name,
                     &mut completion_gate,
                     &mut progress_tracker,
                     &mut completion_sequence,
