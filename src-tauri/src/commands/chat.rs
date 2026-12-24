@@ -1261,6 +1261,69 @@ async fn consume_requested_chat_cancel(
     Ok(Some(settled))
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn normal_exit_closes_contended_outcome() {
+    use crate::agent::persistence::{close_failed_writes, contended_outcome, with_write_owner, UNKNOWN_WRITE};
+    for case in ["normal", "cancel", "race", "old", "sibling"] {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let url = format!("sqlite://{}?mode=rwc", dir.path().join("exit.db").display());
+    let db = crate::storage::db::connect(&url).await.unwrap();
+    sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('s','test','/synthetic','fixture',1,1,'thin')").execute(&db).await.unwrap();
+    let runs: crate::ChatCancelMap = Default::default();
+    let reserved = std::sync::atomic::AtomicBool::new(false);
+    let c = Arc::new(crate::ChatRunControl::pending());
+    admit_chat_run(&runs, &reserved, "s", c.clone()).await.unwrap();
+    register_chat_run_control(&db, &c, "s").await.unwrap();
+    admit_persisted_chat_turn_with_origin(&db, &c, "s", Some("r"), "test", crate::agent::objective::TurnOrigin::User).await.unwrap();
+    if case == "old" {
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('prior','s','assistant','',1)").execute(&db).await.unwrap();
+        crate::trajectory::record_tool_call_started(&db,"s","prior","one","fixture",&serde_json::json!({})).await.unwrap();
+    }
+    with_write_owner(Some(&c.cancel), contended_outcome(&db, &url)).await;
+    if case == "sibling" {
+        crate::trajectory::record_tool_call_started(&db,"s","m","other","fixture",&serde_json::json!({})).await.unwrap();
+    }
+    if case == "cancel" { request_chat_run_cancel(&db,&c.run_instance_id,"s").await.unwrap(); }
+    settle_chat_run_control(&db, &c.run_instance_id).await.unwrap();
+    close_failed_writes("s", &c).await;
+    let before: (String,Option<String>,Option<String>) = sqlx::query_as("SELECT status,result,error FROM tool_calls WHERE id='s:one'").fetch_one(&db).await.unwrap();
+    if case == "cancel" {
+        assert_eq!(before.0,"error");
+        assert!(before.1.is_none() && before.2.is_some());
+    } else {
+        assert_eq!(before, ("pending".into(),None,None));
+    }
+    assert_eq!(c.failed_writes.lock().unwrap().len(), usize::from(case != "old"));
+    if case == "race" {
+        crate::trajectory::record_terminal_tool_outcome(&db,"s","one","done",Some("saved"),None,1).await.unwrap();
+    }
+    clear_chat_running_if_current(&runs, "s", &c).await;
+    settle_chat_run_control(&db, &c.run_instance_id).await.unwrap();
+    close_failed_writes("s", &c).await;
+    drop(c);
+    assert_eq!(crate::session_executor_alive("s"), Some(false));
+    let status:String = sqlx::query_scalar("SELECT status FROM chat_run_controls WHERE session_id='s'").fetch_one(&db).await.unwrap();
+    assert_eq!(status, if case=="cancel" {"cancelled"} else {"completed"});
+    let row: (String, Option<String>, Option<String>) = sqlx::query_as("SELECT status,result,error FROM tool_calls WHERE id='s:one'").fetch_one(&db).await.unwrap();
+    match case {
+        "cancel" => assert_eq!(row, before),
+        "old" => assert_eq!(row, ("pending".into(),None,None)),
+        "race" => assert_eq!(row, ("done".into(),Some("saved".into()),None)),
+        _ => assert_eq!(row, ("error".into(), None, Some(UNKNOWN_WRITE.into()))),
+    }
+    if case=="sibling" {
+        assert!(sqlx::query_scalar::<_,bool>("SELECT status='pending' FROM tool_calls WHERE id='s:other'").fetch_one(&db).await.unwrap());
+    }
+    if case=="normal" || case=="cancel" {
+        db.close().await;
+        let reopened=crate::storage::db::connect(&url).await.unwrap();
+        assert_eq!(crate::agent::thin_restart::reconcile_interrupted_tool_calls_on_startup(&reopened).await.unwrap(),0);
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM messages WHERE role='tool'").fetch_one(&reopened).await.unwrap(),0);
+    }
+    }
+}
+
 async fn settle_chat_run_control(
     pool: &sqlx::SqlitePool,
     run_instance_id: &str,
@@ -1521,6 +1584,8 @@ async fn clear_chat_running_if_current(
     {
         flags.remove(session_id);
         crate::unregister_session_executor(session_id, completed_control);
+        drop(flags);
+        crate::agent::persistence::close_failed_writes(session_id, completed_control).await;
     }
 }
 
