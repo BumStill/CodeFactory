@@ -127,13 +127,17 @@ describe("SettingsPage keychain handling", () => {
   });
 
   it("binds replacement credentials to the edited route, not the previous URL", async () => {
-    render(<SettingsPage onBack={() => {}} />);
-    const url = await screen.findByDisplayValue("https://api.deepseek.com");
+    render(<SettingsPage onBack={() => {}} initialTab="endpoints" />);
+    const edit = await screen.findByRole("button", { name: "编辑端点 deepseek" });
+    fireEvent.click(edit);
+    const url = screen.getByDisplayValue("https://api.deepseek.com");
+    expect(url).toBeVisible();
     fireEvent.change(url, { target: { value: "https://example.invalid/v1" } });
     fireEvent.change(screen.getByPlaceholderText("已保存，输入新密钥以替换"), {
       target: { value: "synthetic" },
     });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(mocks.saveApiKey).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mocks.saveApiKey).toHaveBeenCalledWith(
       "codefactory.endpoint.deepseek", "synthetic", "deepseek", "https://example.invalid/v1",
     ));
