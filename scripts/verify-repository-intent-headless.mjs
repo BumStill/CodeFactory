@@ -153,13 +153,15 @@ async function assertWorkspace(page, tag) {
   for (const label of ["我的画像", "进化审查", "能力评测", "资源中心", "AI Coding OS"]) {
     assert((await header.getByRole("button", { name: label }).count()) === 0, `[${tag}] ${label} remains in workspace toolbar`);
   }
-  assert((await header.getByRole("button", { name: "设置" }).count()) === 1, `[${tag}] settings entry missing from workspace toolbar`);
+  assert((await sidebar.getByRole("button", { name: "设置", exact: true }).count()) === 1, `[${tag}] settings entry missing from session rail`);
+  assert((await header.getByRole("button", { name: "设置", exact: true }).count()) === 0, `[${tag}] duplicate settings entry in header`);
   assert((await page.getByText("拆任务", { exact: true }).count()) === 0, `[${tag}] decomposition UI remains`);
 
   const expandedWidth = await conversation.evaluate((element) => element.getBoundingClientRect().width);
   await sidebar.getByRole("button", { name: "收起会话侧栏" }).click();
   await sidebar.waitFor({ state: "detached" });
   assert((await header.getByRole("button", { name: "展开会话侧栏" }).count()) === 1, `[${tag}] restore control missing after collapse`);
+  assert((await header.getByRole("button", { name: "设置", exact: true }).count()) === 1, `[${tag}] collapsed rail lost settings entry`);
   const collapsedWidth = await conversation.evaluate((element) => element.getBoundingClientRect().width);
   assert(collapsedWidth > expandedWidth, `[${tag}] conversation did not reclaim sidebar width: ${expandedWidth} -> ${collapsedWidth}`);
   const collapsedOverflow = await page.evaluate(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth }));
@@ -279,7 +281,8 @@ async function run() {
     for (const theme of ["light", "dark"]) {
       await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
       await page.mouse.move(0, 0);
-      await assertUi3Surface(toolbar.locator(".ui3-project-chip"), "--side");
+      await assertUi3Surface(toolbar, "--panel");
+      await assertUi3Surface(toolbar.locator(".ui3-project-chip"), "--panel");
       await assertUi3Surface(page.locator(changes), "--panel");
       const selectedRow = page.getByRole("button", { name: "查看 src/example.ts 差异" });
       await assertUi3Surface(selectedRow.locator(".."), "--sel");
@@ -324,13 +327,27 @@ async function run() {
     await assertWorkspace(page, "minimum-width-workspace");
     const overflow = await page.evaluate(() => ({ width: innerWidth, scrollWidth: document.documentElement.scrollWidth }));
     assert(overflow.scrollWidth <= overflow.width, `minimum-width workspace horizontal overflow: ${JSON.stringify(overflow)}`);
+    await page.setViewportSize({ width: 390, height: 720 });
+    await toolbar.getByRole("button", { name: "展开会话侧栏" }).waitFor();
+    const title = await toolbar.getByText("repository-owned-intent", { exact: true }).boundingBox();
+    assert(title?.width >= 40, `compact layout lost session title: ${JSON.stringify(title)}`);
+    const menu = toolbar.getByRole("button", { name: "更多会话操作" });
+    await menu.click();
+    await toolbar.getByRole("button", { name: "工作区信息" }).click();
+    const info = await toolbar.locator(".ui3-workspace-info").boundingBox();
+    const shell = await toolbar.boundingBox();
+    assert(shell && info && info.x >= shell.x && info.x + info.width <= shell.x + shell.width,
+      `compact layout clips workspace details: ${JSON.stringify({ info, shell })}`);
+    await page.keyboard.press("Escape");
+    assert(await menu.evaluate(el => el === document.activeElement), "compact menu lost keyboard focus");
+    await page.screenshot({ path: path.join(artifactDir, "compact-workspace.png") });
     assert(pageErrors.length === 0, `browser page errors: ${pageErrors.join(" | ")}`);
 
     const receipt = {
       status: "pass",
       browser: executablePath,
       surfaces: ["workspace-header", "task-activity-drawer", "actionable-provider-blockers", "dense-session-sidebar", "compact-tool-activity", "local-git-drawer", "github-delivery-status", "remote-issue-detail"],
-      viewports: ["1366x768", "800x700 (configured minWidth)"],
+      viewports: ["1366x768", "800x700 (configured minWidth)", "390x720"],
       artifact_dir: artifactDir,
       interactive_desktop: "project picker reached; final Open action blocked by macOS lock",
     };

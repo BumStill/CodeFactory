@@ -61,7 +61,7 @@ const settings: Settings = {
   mono_font_family: "jetbrains-mono",
   font_size: 14,
   reasoning_effort: "medium",
-  onboarded: true,
+  onboarded: !new URLSearchParams(location.search).has("firstRun"),
 };
 
 const emptyPage: MessagePage = {
@@ -112,6 +112,7 @@ function installTauriMock() {
         case "list_models_for_endpoint": return [{ id: "test-model", name: "Test Model" }];
         case "get_turn_timing_profile": return null;
         case "get_git_status": return null;
+        case "delivery_channel_status": return { gh_cli: false, rest_token: false };
         case "list_tasks": return [];
         case "subscribe_tasks": return null;
         case "send_message": {

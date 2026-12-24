@@ -15,9 +15,11 @@ interface ModelPickerProps {
   portal?: boolean;
   /** Give the draft-context control a clearer visual affordance. */
   prominent?: boolean;
+  /** The composer has a separate effort control beside its usage meter. */
+  inToolbar?: boolean;
 }
 
-export function ModelPicker({ portal = false, prominent = false }: ModelPickerProps) {
+export function ModelPicker({ portal = false, prominent = false, inToolbar = false }: ModelPickerProps) {
   const {
     models,
     modelsEndpoint,
@@ -209,6 +211,10 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
   const policyLabel =
     activePolicy === "fixed" ? "固定" : activePolicy === "auto" ? "自动" : "首选";
   const showEndpoint = activeEndpoint !== (settings?.default_endpoint ?? activeEndpoint);
+  // A configured ID repeated as its own name must not mask the catalog's display name.
+  const alias = byId.get(activeModel)?.name?.trim();
+  const catalogName = catalogIsCurrent ? models.find((m) => m.id === activeModel)?.name?.trim() : null;
+  const toolbarLabel = alias && alias !== activeModel ? alias : catalogName || displayed;
   const triggerLabel = `${showEndpoint ? `${activeEndpoint} / ` : ""}${displayed}${
     activePolicy === "prefer" ? "" : ` · ${policyLabel}`
   }`;
@@ -243,7 +249,7 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
             <p className="px-0.5 text-label leading-5 text-gray-500">
               会话策略更改只从下一轮开始生效；当前运行中的回合不会改路。
             </p>
-            <ReasoningEffortPicker embedded />
+            {!inToolbar && <ReasoningEffortPicker embedded />}
           </>
         )}
         {endpointKeys.length > 1 && (
@@ -413,7 +419,7 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
   );
 
   return (
-    <div ref={ref} className="relative min-w-0 max-w-full">
+    <div ref={ref} className={inToolbar ? "composer-model relative min-w-0 max-w-full" : "relative min-w-0 max-w-full"}>
       <button
         ref={triggerRef}
         type="button"
@@ -430,9 +436,9 @@ export function ModelPicker({ portal = false, prominent = false }: ModelPickerPr
         title={`${activeEndpoint} / ${activeModel} · ${activePolicy}`}
       >
         <span className="max-w-[116px] truncate sm:max-w-[190px]">
-          {triggerLabel}
+          {inToolbar ? toolbarLabel : triggerLabel}
         </span>
-        <ChevronDown size={14} />
+        {!inToolbar && <ChevronDown size={14} />}
       </button>
 
       {open && menuContent}

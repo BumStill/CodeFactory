@@ -1,0 +1,174 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* 039E — the standalone pages share the V6 canvas and row geometry. */
+.extension-frame {
+  --drawer-width: 372px;
+  --ext-soft: #f6f7f9;
+  --ext-hair: #e9eaf0;
+  --ext-shadow: 0 2px 7px #232c490a, 0 1px 2px #232c4908;
+  --ext-hover: 0 1px 3px #1a26461c, 0 3px 10px #1a264611;
+  height: 100%;
+  padding: 8px;
+  background: #f2f3f6;
+  color: var(--ink);
+}
+:root:not([data-theme]) .extension-frame {
+  --panel: #202023;
+  --ink: #ececee;
+  --muted: #aaaab1;
+  --side: #141416;
+  --line: #2e2e32;
+  --ok: #3fcb7e;
+  --ok-50: #17301f;
+  --acc: #9994ff;
+}
+:is(.dark,[data-theme="dark"],:root:not([data-theme])) .extension-frame {
+  --ext-soft: #26262d;
+  --ext-hair: #373741;
+  --ext-shadow: 0 1px 5px #0002;
+  --ext-hover: 0 1px 3px #0005, 0 3px 12px #0003;
+  background: var(--side);
+}
+.extension-page {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 19px;
+  overflow: hidden;
+  background: var(--panel);
+  box-shadow: 0 3px 18px #222c4305, 0 1px 4px #222c4304;
+}
+.ext-header, .ext-bar, .ext-tabs, .ext-row, .ext-button, .ext-primary, .ext-link {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ext-header {
+  min-height: 49px;
+  flex-wrap: wrap;
+  padding: 6px 24px;
+}
+.ext-header h1 { margin-right: auto; font-size: calc(15px * var(--font-scale, 1)); font-weight: 600; }
+.ext-back { color: var(--muted); font-size: 13px; padding: 7px 10px; border-radius: 9px; }
+.extension-page > main {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.ext-column {
+  width: min(752px, 100% - 68px);
+  margin-inline: auto;
+  padding: 19px 0 40px;
+  overflow-wrap: anywhere;
+}
+.ext-title { font-size: calc(22px * var(--font-scale, 1)); font-weight: 600; letter-spacing: -.3px; }
+.ext-lead { margin: 8px 0 22px; font-size: calc(14px * var(--font-scale, 1)); color: var(--muted); }
+.ext-bar { flex-wrap: wrap; margin-bottom: 16px; }
+.ext-tabs { padding: 3px; gap: 3px; width: fit-content; max-width: 100%; flex-wrap: wrap; border-radius: 10px; background: var(--ext-soft); }
+.ext-tabs button {
+  padding: 6px 15px; border-radius: 7px; color: var(--muted); font-size: calc(13px * var(--font-scale, 1));
+}
+.ext-tabs button:is([aria-pressed="true"],[aria-selected="true"]) {
+  color: var(--ink); background: var(--panel); font-weight: 500; box-shadow: 0 1px 3px #0001;
+}
+.ext-box { border-radius: 14px; padding-inline: 18px; background: var(--ext-soft); }
+.ext-row { width: 100%; min-height: 69px; padding-block: 11px; gap: 14px; text-align: left; font-size: calc(14px * var(--font-scale, 1)); }
+.ext-row b { display: block; font-weight: 500; }
+.ext-row small { display: block; margin-top: 2px; color: var(--muted); font-size: calc(12px * var(--font-scale, 1)); }
+.ext-box > * + * { position: relative; }
+.ext-box > * + *::before {
+  content: ""; position: absolute; inset: 0 0 auto; height: 1px;
+  background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--muted) 14%, transparent), transparent);
+}
+.ext-mark { width: 35px; height: 35px; border-radius: 10px; flex: none; display: grid; place-items: center; background: var(--panel); color: var(--muted); }
+.ext-pill { flex: none; font-size: 12px; border-radius: 7px; padding: 3px 8px; background: var(--line); color: var(--muted); }
+.ext-pill-ok { color: #13733a; background: var(--ok-50); }
+:is(.dark,[data-theme="dark"],:root:not([data-theme])) .ext-pill-ok { color: var(--ok); }
+.ext-button, .ext-primary, .ext-link { padding: 7px 13px; font-size: calc(13px * var(--font-scale, 1)); border-radius: 9px; gap: 7px; }
+.ext-button { color: var(--ink); background: var(--panel); border: 1px solid var(--ext-hair); box-shadow: var(--ext-shadow); }
+.ext-primary { background: var(--ink); color: var(--panel); }
+.ext-link { padding-inline: 0; color: var(--acc); }
+.extension-page :is(button, input, textarea, select, summary):focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
+.extension-page :is(button,select):disabled { cursor: not-allowed; opacity: .5; }
+.ext-field {
+  min-width: 0; border: 1px solid var(--ext-hair); background: var(--panel); color: var(--ink);
+  font-size: calc(13px * var(--font-scale, 1)); padding: 8px 12px; border-radius: 9px;
+}
+select.ext-field { cursor: pointer; appearance: none; box-shadow: var(--ext-shadow); }
+textarea.ext-field { width: 100%; min-height: 88px; padding: 12px 15px; line-height: 1.75; resize: vertical; }
+.ext-metrics {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 114px), 1fr));
+  gap: 12px 0; margin: 12px 0 22px; padding-block: 16px; text-align: center;
+  background: var(--ext-soft); border-radius: 14px;
+}
+.ext-metrics > div { padding: 0 8px; min-width: 0; }
+.ext-metrics > div + div { border-left: 1px solid var(--ext-hair); }
+.ext-metrics > div > :first-child { font-size: calc(13px * var(--font-scale, 1)); }
+.ext-metrics > div > :last-child { font-size: calc(12px * var(--font-scale, 1)); margin-top: 5px; color: var(--muted); }
+.extension-page summary { cursor: pointer; list-style: none; }
+.extension-page summary::-webkit-details-marker { display: none; }
+.extension-page :is(button.ext-row, summary.ext-row) { border-radius: 10px; }
+@media (hover:hover) {
+  .extension-page :is(button.ext-row,summary.ext-row,.ext-button,.ext-back,.ext-tabs button,select.ext-field):hover:not(:disabled) {
+    background: var(--panel); color: var(--ink); box-shadow: var(--ext-hover);
+  }
+  .extension-page .ext-primary:hover:not(:disabled) { box-shadow: var(--ext-hover); opacity: .88; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .extension-page :is(.ext-row,.ext-button,.ext-primary,.ext-back,.ext-tabs button,select.ext-field) {
+    transition: box-shadow .14s ease, color .14s ease, background-color .14s ease;
+  }
+}
+@media (max-width:750px) {
+  .ext-column { width: calc(100% - 32px); padding-top: 12px; }
+  .ext-mark { display: none; }
+  .ext-header { padding-inline: 16px; }
+  .ext-row { gap: 8px; }
+  .ext-box { padding-inline: 13px; }
+  .ext-tabs button { padding-inline: 10px; }
+}
+@media (pointer:coarse) {
+  .extension-page :is(button,select) { min-height: 44px; }
+}
+.ext-metrics > div[data-severity] {
+  background: transparent;
+  border-width: 0;
+  border-radius: 0;
+}
+.ext-metrics > div[data-severity] + div { border-left: 1px solid var(--ext-hair); }
+.ext-metrics > div[data-severity] > :first-child {
+  text-transform: none;
+  letter-spacing: normal;
+  line-height: 1.5;
+  color: inherit;
+}
+.ext-metrics > div[data-severity] > :last-child { line-height: 1.5; font-weight: 400; }
+
+.ext-metrics > div[data-severity="risk"] > * { color: var(--bad); }
+
+/* The rail uses independent scrolling. Only reserve its width while it is open. */
+.ext-drawer {
+  overflow-wrap: anywhere;
+  position: fixed; z-index: 10; inset: 8px 8px 8px auto; width: min(100% - 16px, var(--drawer-width));
+  overflow-y: auto; overscroll-behavior: contain; border-radius: 19px; padding: 20px;
+  background: var(--panel); color: var(--ink); box-shadow: var(--ext-shadow);
+}
+.extension-page article.ext-drawer { margin-top: 0; }
+.ext-drawer .sm\:grid-cols-2 {
+  grid-template-columns: 1fr;
+}
+@media (max-width:1120px) {
+  .extension-frame { --drawer-width: 332px; }
+}
+@media (min-width:1024px) {
+  .extension-frame:has(form.ext-drawer,section.ext-skills,details[open] .ext-drawer,article.ext-drawer:not(.hidden),article.ext-drawer.lg\:block) {
+    padding-right: calc(var(--drawer-width) + 16px);
+  }
+}
+@media (max-width:1023px) {
+  .ext-drawer { box-shadow: 0 0 0 100vw #17213728, 0 4px 30px #17213714; }
+}
+@media (max-width:650px) {
+  .extension-frame { padding: 0; }
+  .extension-page { border-radius: 0; }
+}

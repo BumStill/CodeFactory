@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowLeft,
-  Brain,
-  Save,
+  Activity, CircleCheck, CodeXml, MessageSquare, Shield,
   Check,
   X,
-  FolderOpen,
   Sparkles,
   Loader2,
   Lightbulb,
   ShieldAlert,
 } from "lucide-react";
+import { ExtensionPage } from "../ExtensionPage";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { invoke } from "../../lib/tauri";
@@ -59,55 +57,35 @@ export function ProfilePage({ onBack, onOpenEvolution }: ProfilePageProps) {
   }, [initialCwd]);
 
   return (
-    <div className="h-full flex flex-col bg-surface-0">
-      <header className="flex items-center gap-3 px-4 py-2.5 border-b border-border bg-surface-1 shrink-0">
-        <button
-          onClick={onBack}
-          className="p-1 rounded text-gray-500 hover:text-gray-200 hover:bg-surface-3 transition-colors"
-          title="返回"
-        >
-          <ArrowLeft size={14} />
-        </button>
-        <Brain size={14} className="text-accent" />
-        <span className="text-body font-semibold text-gray-200">我的画像</span>
-      </header>
-
-      <div className="flex-1 overflow-y-auto">
-        <div className="max-w-3xl mx-auto p-6 space-y-8">
-
-          <PreferencesSection selectedCwd={selectedCwd} />
-
-          <ProjectMemorySection
-            sessions={sessions}
-            selectedCwd={selectedCwd}
-            onSelectCwd={setSelectedCwd}
-          />
-
-          <section className="rounded-lg border border-accent/30 bg-accent/5 p-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="min-w-0">
-                <h2 className="text-label font-semibold text-gray-400">进化审查</h2>
-                <p className="mt-1 text-label leading-relaxed text-gray-500">
-                  学习候选、人工采纳和端到端作业日志已迁移到独立工作台。
-                </p>
-              </div>
-              <button
-                onClick={() => onOpenEvolution?.(selectedCwd ?? undefined)}
-                disabled={!onOpenEvolution}
-                className="rounded bg-accent px-3 py-1.5 text-label text-white hover:bg-accent-hover disabled:opacity-50"
-              >
-                前往进化审查
-              </button>
+    <ExtensionPage title="我的画像" onBack={onBack}>
+      <div className="space-y-[22px]">
+        <PreferencesSection selectedCwd={selectedCwd} />
+        <ProjectMemorySection
+          key={selectedCwd}
+          sessions={sessions}
+          selectedCwd={selectedCwd}
+          onSelectCwd={setSelectedCwd}
+        />
+        <section className="ext-box">
+          <div className="ext-row">
+            <span className="ext-mark"><Activity size={16} /></span>
+            <div className="flex-1">
+              <b>进化审查</b>
+              <small>审核学习候选，查看评测与作业日志。</small>
             </div>
-          </section>
-
-          <SelfImprovementSection />
-
-          <ToolGateSection />
-
-        </div>
+            <button
+              onClick={() => onOpenEvolution?.(selectedCwd ?? undefined)}
+              disabled={!onOpenEvolution}
+              className="ext-button"
+            >
+              前往进化审查
+            </button>
+          </div>
+        </section>
+        <SelfImprovementSection />
+        <ToolGateSection />
       </div>
-    </div>
+    </ExtensionPage>
   );
 }
 
@@ -132,10 +110,15 @@ const PREF_LABELS: Record<string, { label: string; hint: string }> = {
   code_style:          { label: "代码风格", hint: "格式 / 命名 / 习惯偏好" },
 };
 
-const SOURCE_BADGE: Record<UserPreference["source"], { text: string; cls: string }> = {
-  user:    { text: "我设的",  cls: "bg-accent/15 text-accent" },
-  ai:      { text: "AI 学的", cls: "bg-purple-500/15 text-purple-700 dark:text-purple-300" },
-  default: { text: "默认",    cls: "bg-surface-3 text-gray-500" },
+const SOURCE_BADGE: Record<UserPreference["source"], string> = {
+  user: "我设的", ai: "AI 学的", default: "默认",
+};
+
+const PREF_ICON: Record<string, typeof Shield> = {
+  autonomy_level: Shield,
+  communication_style: MessageSquare,
+  testing_habit: CircleCheck,
+  code_style: CodeXml,
 };
 
 /** Sentinel cwd value matching `commands::preferences::GLOBAL_CWD` on the
@@ -145,70 +128,23 @@ const GLOBAL_CWD = "_global_";
 
 function PreferencesSection({ selectedCwd }: { selectedCwd: string | null }) {
   const [scope, setScope] = useState<"global" | "project">("global");
-  const [prefs, setPrefs] = useState<UserPreference[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
   // Resolve which cwd to query based on selected scope. When no project is
   // open, project tab is disabled — global is always available.
   const activeCwd = scope === "global" ? GLOBAL_CWD : selectedCwd;
-
-  const reload = async (cwd: string) => {
-    setLoading(true);
-    setError(null);
-    try {
-      const list = await invoke<UserPreference[]>("list_user_preferences", { cwd });
-      setPrefs(list);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    if (activeCwd) reload(activeCwd);
-  }, [activeCwd]);
-
-  const handleUpdate = async (key: string, value: string) => {
-    if (!activeCwd) return;
-    try {
-      await invoke("upsert_user_preference", {
-        cwd: activeCwd,
-        key,
-        value,
-        source: "user",
-      });
-      // Optimistic local patch; refresh would also work but feels laggy.
-      setPrefs((prev) =>
-        prev.map((p) =>
-          p.key === key
-            ? { ...p, value, source: "user" as const, updated_at: new Date().toISOString() }
-            : p,
-        ),
-      );
-    } catch (e) {
-      setError(String(e));
-    }
-  };
 
   const projectDisabled = !selectedCwd;
 
   return (
     <section>
-      <div className="flex items-center justify-between mb-3">
-        <h2 className="text-label font-semibold text-gray-400">
+      <div className="ext-bar justify-between">
+        <h2 className="ext-title">
           个人偏好
         </h2>
         {/* Scope tabs — global vs current project. */}
-        <div className="flex items-center rounded border border-border overflow-hidden text-caption">
+        <div className="ext-tabs">
           <button
             onClick={() => setScope("global")}
-            className={`px-2 py-0.5 transition-colors ${
-              scope === "global"
-                ? "bg-surface-3 text-accent"
-                : "text-gray-500 hover:text-gray-300 hover:bg-surface-3"
-            }`}
+            aria-pressed={scope === "global"}
             title="所有项目共享的偏好"
           >
             全局
@@ -216,27 +152,60 @@ function PreferencesSection({ selectedCwd }: { selectedCwd: string | null }) {
           <button
             onClick={() => !projectDisabled && setScope("project")}
             disabled={projectDisabled}
-            className={`px-2 py-0.5 transition-colors ${
-              scope === "project"
-                ? "bg-surface-3 text-accent"
-                : "text-gray-500 hover:text-gray-300 hover:bg-surface-3 disabled:opacity-40 disabled:cursor-not-allowed"
-            }`}
+            aria-pressed={scope === "project"}
             title={projectDisabled ? "选一个项目后才能设置项目级偏好" : "覆盖全局的项目级偏好"}
           >
             当前项目
           </button>
         </div>
       </div>
-      {scope === "project" && !selectedCwd ? (
+      {activeCwd ? (
+        <PreferenceList key={activeCwd} activeCwd={activeCwd} />
+      ) : (
         <p className="text-label text-gray-500 text-center py-6">选一个项目以查看项目偏好</p>
-      ) : loading ? (
+      )}
+    </section>
+  );
+}
+
+// Remount on scope changes so a late response cannot overwrite another project.
+function PreferenceList({ activeCwd }: { activeCwd: string }) {
+  const [editingKey, setEditingKey] = useState<string | null>(null);
+  const [prefs, setPrefs] = useState<UserPreference[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    invoke<UserPreference[]>("list_user_preferences", { cwd: activeCwd })
+      .then(setPrefs)
+      .catch((e) => setError(String(e)))
+      .finally(() => setLoading(false));
+  }, [activeCwd]);
+
+  const handleUpdate = async (key: string, value: string) => {
+    try {
+      await invoke("upsert_user_preference", { cwd: activeCwd, key, value, source: "user" });
+      setPrefs((prev) => prev.map((p) => p.key === key
+        ? { ...p, value, source: "user", updated_at: new Date().toISOString() }
+        : p));
+      setError(null);
+    } catch (e) {
+      setError(String(e));
+    }
+  };
+
+  return (
+    <>
+      {loading ? (
         <p className="text-label text-gray-500 text-center py-6">加载中…</p>
       ) : (
-        <div className="rounded-lg border border-border bg-surface-1 divide-y divide-border">
+        <div className="ext-box">
           {prefs.map((p) => (
             <PrefRow
               key={p.key}
               pref={p}
+              editing={editingKey === p.key}
+              onEdit={setEditingKey}
               label={PREF_LABELS[p.key]?.label ?? p.key}
               hint={PREF_LABELS[p.key]?.hint ?? "AI 学到的偏好"}
               onUpdate={(v) => handleUpdate(p.key, v)}
@@ -244,73 +213,81 @@ function PreferencesSection({ selectedCwd }: { selectedCwd: string | null }) {
           ))}
         </div>
       )}
-      <p className="mt-2 text-caption text-gray-500">
-        {scope === "global"
-          ? "全局偏好对所有项目生效。当前项目可在「当前项目」标签下覆盖。"
-          : "项目偏好覆盖同 key 的全局偏好；其他 key 仍继承全局。"}
-      </p>
-      {error && <p className="mt-2 text-label text-red-700 dark:text-red-300">{error}</p>}
-    </section>
+      {error && <p role="alert" className="mt-2 text-label text-red-700 dark:text-red-300">{error}</p>}
+    </>
   );
 }
 
 function PrefRow({
-  pref,
-  label,
-  hint,
-  onUpdate,
+  pref, label, hint, editing, onEdit, onUpdate,
 }: {
   pref: UserPreference;
   label: string;
   hint: string;
+  editing: boolean;
+  onEdit: (key: string | null) => void;
   onUpdate: (v: string) => void;
 }) {
   const [draft, setDraft] = useState(pref.value);
-  const [editing, setEditing] = useState(false);
+  const row = useRef<HTMLButtonElement>(null);
+  const Icon = PREF_ICON[pref.key] ?? Lightbulb;
 
-  useEffect(() => { setDraft(pref.value); }, [pref.value]);
-
-  const badge = SOURCE_BADGE[pref.source];
-
-  const commit = () => {
-    if (draft !== pref.value) onUpdate(draft);
-    setEditing(false);
+  const close = () => {
+    onEdit(null);
+    row.current?.focus();
   };
 
   return (
-    <div className="flex items-start gap-4 px-4 py-3">
-      <div className="w-24 shrink-0">
-        <div className="text-label font-medium text-gray-300">{label}</div>
-        <span className={`mt-1 inline-block text-caption px-1.5 py-0.5 rounded ${badge.cls}`}>
-          {badge.text}
+    <div>
+      <button
+        ref={row}
+        className="ext-row"
+        title={hint}
+        aria-expanded={editing}
+        onClick={() => { setDraft(pref.value); onEdit(pref.key); }}
+      >
+        <span className="ext-mark"><Icon size={16} /></span>
+        <span className="flex-1 min-w-0">
+          <b>{label}</b>
+          <small>{pref.value || "未设置"}</small>
         </span>
-      </div>
-      <div className="flex-1 min-w-0">
-        {editing ? (
-          <input
+        <span className="ext-pill">{SOURCE_BADGE[pref.source]}</span>
+      </button>
+      {editing && (
+        <form
+          className="ext-drawer"
+          aria-label="编辑偏好"
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if (e.key === "Escape") close();
+            if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) e.currentTarget.requestSubmit();
+          }}
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (draft !== pref.value) onUpdate(draft);
+            close();
+          }}
+        >
+          <div className="ext-bar justify-between">
+            <b>编辑偏好</b>
+            <button className="ext-back" type="button" aria-label="关闭" onClick={close}><X size={16} /></button>
+          </div>
+          <h2 className="ext-title">{label}</h2>
+          <p className="ext-lead">{hint}</p>
+          <textarea
             autoFocus
+            aria-label={label}
             value={draft}
+            rows={4}
             onChange={(e) => setDraft(e.target.value)}
-            onBlur={commit}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") commit();
-              else if (e.key === "Escape") {
-                setDraft(pref.value);
-                setEditing(false);
-              }
-            }}
-            className="w-full bg-surface-3 border border-border rounded px-2 py-1 text-body text-gray-200 outline-none focus:border-accent"
+            className="ext-field"
           />
-        ) : (
-          <button
-            onClick={() => setEditing(true)}
-            className="text-body text-gray-200 hover:text-accent text-left w-full"
-          >
-            {pref.value || <span className="text-gray-500 italic">（点击设置）</span>}
-          </button>
-        )}
-        <div className="text-caption text-gray-500 mt-0.5">{hint}</div>
-      </div>
+          <div className="ext-bar mt-4">
+            <button className="ext-primary" type="submit">保存</button>
+            <button className="ext-button" type="button" onClick={close}>取消</button>
+          </div>
+        </form>
+      )}
     </div>
   );
 }
@@ -388,18 +365,15 @@ function ProjectMemorySection({
 
   return (
     <section>
-      <h2 className="text-label font-semibold text-gray-400 mb-3">
-        项目记忆
-      </h2>
-      <div className="rounded-lg border border-border bg-surface-1 overflow-hidden">
-
-        {/* Project picker */}
-        <div className="px-4 py-3 border-b border-border bg-surface-2 flex items-center gap-2">
-          <FolderOpen size={14} className="text-gray-500 shrink-0" />
+      <div>
+        <div className="ext-bar">
+          <h2 className="mr-auto text-body font-semibold">项目记忆</h2>
           <select
+            className="ext-field max-w-[55%]"
+            aria-label="选择项目"
+            disabled={saving}
             value={selectedCwd ?? ""}
             onChange={(e) => onSelectCwd(e.target.value)}
-            className="flex-1 bg-surface-3 border border-border rounded px-2 py-1 text-label text-gray-200 outline-none focus:border-accent font-mono"
           >
             {projects.length === 0 && <option value="">（暂无项目）</option>}
             {projects.map((s) => (
@@ -408,10 +382,13 @@ function ProjectMemorySection({
               </option>
             ))}
           </select>
+          {savedAt > 0 && !dirty && <span role="status" className="ext-pill ext-pill-ok">已保存</span>}
+          <button className="ext-button" onClick={save} disabled={!dirty || loading || saving}>
+            {saving ? "保存中…" : "保存"}
+          </button>
         </div>
 
-        {/* Editor */}
-        <div className="p-4">
+        <div>
           {loading ? (
             <p className="text-label text-gray-500 text-center py-8">加载中…</p>
           ) : !selectedCwd ? (
@@ -423,9 +400,11 @@ function ProjectMemorySection({
               <textarea
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                rows={14}
+                aria-label="项目记忆"
+                disabled={!memory}
+                rows={3}
                 placeholder="还没有内容。试着写一些关于这个项目的事实，例如：&#10;- 这个项目使用 pnpm，不用 npm&#10;- API 错误码格式遵循 RFC 7807&#10;- 模型代码集中在 src/models/ 下"
-                className="w-full bg-surface-2 border border-border rounded px-3 py-2 text-body text-gray-200 font-mono leading-relaxed outline-none focus:border-accent resize-y"
+                className="ext-field"
               />
               <p className="mt-2 text-caption text-gray-500">
                 这份记忆会在该项目每次对话开始时自动注入到 AI 的系统提示。
@@ -443,24 +422,6 @@ function ProjectMemorySection({
           )}
         </div>
 
-        {/* Footer */}
-        {selectedCwd && (
-          <div className="flex items-center justify-end gap-2 px-4 py-3 border-t border-border bg-surface-2">
-            {savedAt > 0 && !dirty && (
-              <span className="text-caption text-green-700 dark:text-green-400 flex items-center gap-1">
-                <Check size={14} /> 已保存
-              </span>
-            )}
-            <button
-              onClick={save}
-              disabled={!dirty || saving}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded bg-accent hover:bg-accent-hover text-white text-label disabled:opacity-40 disabled:cursor-not-allowed"
-            >
-              <Save size={14} />
-              {saving ? "保存中…" : "保存记忆"}
-            </button>
-          </div>
-        )}
       </div>
     </section>
   );
@@ -589,7 +550,7 @@ export function LearningLogSection({ selectedCwd }: { selectedCwd: string | null
             )}
             分析跨会话模式
           </button>
-          <div className="flex items-center rounded border border-border overflow-hidden text-caption">
+          <div className="ext-tabs">
             {(["all", "memory", "preference", "pattern"] as const).map((f) => (
               <button
                 key={f}

@@ -216,7 +216,7 @@ async function main() {
     await page.screenshot({ path: path.join(artifactDir, "draft-project-picker-visible.png"), fullPage: true });
 
     await page.setViewportSize({ width: 1366, height: 768 });
-    await page.getByPlaceholder("描述任务或继续对话…").focus();
+    await page.getByPlaceholder("输入消息，或拖入文件").focus();
     const wideGeometry = await page.evaluate(() => {
       const control = document.querySelector('[data-testid="message-input-control-row"]');
       const shortcut = document.querySelector('[data-testid="composer-shortcut-hint"]');
@@ -234,7 +234,7 @@ async function main() {
     assert(wideGeometry.controlHeight <= 140, `wide composer must remain compact: ${JSON.stringify(wideGeometry)}`);
     assert(wideGeometry.focused && (wideGeometry.shortcutDisplay === "none") === wideGeometry.windows, `unexpected focused shortcut visibility: ${JSON.stringify(wideGeometry)}`);
     if (wideGeometry.windows) {
-      const input = page.getByPlaceholder("描述任务或继续对话…");
+      const input = page.getByPlaceholder("输入消息，或拖入文件");
       const send = page.getByTestId("composer-utility-toolbar").getByRole("button", { name: "发送", exact: true });
       const help = page.getByTestId("composer-shortcut-hint");
       await input.fill("草稿");
