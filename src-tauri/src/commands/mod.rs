@@ -32,6 +32,7 @@ pub mod objective_health;
 pub mod pending_approvals;
 pub mod preferences;
 pub mod pm_runtime;
+pub mod pm_tasks;
 pub mod session;
 pub mod session_liveness;
 #[cfg(test)]

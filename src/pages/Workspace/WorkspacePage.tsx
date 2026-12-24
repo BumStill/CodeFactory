@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { PmIcon } from "./PmIcon";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject, type PointerEvent as ReactPointerEvent } from "react";
 import {
   AlertTriangle,
@@ -17,16 +18,19 @@ import {
   Globe2,
   ExternalLink,
   FileText,
-  PanelRightOpen,
+  PanelRightOpen, ChevronDown,
   Ellipsis,
 } from "lucide-react";
+import "./PmWorkspace.css";
+import { readProfile, Avatar } from "./PmProfile";
 import { MessageList } from "../../components/MessageList";
 import { DocumentPreview, type DocumentTab } from "../../components/DocumentPreview";
 import { MessageInput, type MessageInputHandle } from "../../components/MessageInput";
 import { SessionSidebar } from "../../components/SessionSidebar";
 import { UpdateStatusPill } from "../../components/UpdateStatusPill";
+import { PmTasks, PmTaskCard } from "./PmTasks";
+import { usePmTasks } from "./usePmTasks";
 import { ProjectPmEntry } from "./ProjectPmEntry";
-import { readProfile } from "./PmProfile";
 import { DraftScopeBar } from "../../components/DraftScopeBar";
 import { ReasoningEffortPicker } from "../../components/ReasoningEffortPicker";
 import { ModelPicker } from "../../components/ModelPicker";
@@ -69,7 +73,7 @@ const detailTabs = [["tasks", "任务"], ["git", "变更"], ["info", "信息"]] 
 function isDetail(kind: AuxiliaryPaneKind | null): kind is DetailKind {
   return detailTabs.some(([id]) => id === kind);
 }
-type AuxiliaryPaneKind = DetailKind | "browser" | "document" | "delivery" | "evidence";
+type AuxiliaryPaneKind = DetailKind | "browser" | "document" | "delivery" | "evidence" | "pm";
 type AuxiliaryLayout = "dock" | "drawer" | "overlay";
 
 const AUXILIARY_PANE_DEFAULT_WIDTH = 520;
@@ -101,6 +105,7 @@ function auxiliaryPaneLabel(kind: AuxiliaryPaneKind): string {
     case "document": return "文档";
     case "info": return "会话信息";
     case "git": return "变更";
+    case "pm": return "全部任务";
     case "tasks": return "任务活动";
     case "delivery": return "交付详情";
     case "evidence": return "回合证据";
@@ -280,6 +285,7 @@ export function WorkspacePage({
     setTitleEditing(false);
     setRequestedAuxiliaryPane(initialTaskLogId ? "tasks" : null);
     setGitPanel(null);
+    setPmTaskId(null);
     setEvidenceId(null);
     setDeliveryState({ snapshot: null, unavailable: false });
   }, [initialTaskLogId, sessionId]);
@@ -456,7 +462,9 @@ export function WorkspacePage({
     : selectedRightTab?.startsWith("browser:")
       ? "browser"
       : null;
-  const auxiliaryPaneKind = requestedAuxiliaryPane ?? passiveAuxiliaryPane;
+  const pmSession = !activeDraft && activeSession?.kind === "project_pm" && activeSession.id === sessionId ? sessionId : null;
+  const [pmTaskId, setPmTaskId] = useState<string | null>(null);
+  const auxiliaryPaneKind = requestedAuxiliaryPane === "pm" && !pmSession ? null : requestedAuxiliaryPane ?? passiveAuxiliaryPane;
   const [infoHost, setInfoHost] = useState<HTMLDivElement | null>(null);
   const [detailSelection, setDetailSelection] = useState(false);
   const auxiliaryPaneHasContent = auxiliaryPaneKind !== "tasks"
@@ -464,7 +472,11 @@ export function WorkspacePage({
     : detailSelection || projectTasks === undefined || projectTaskCount > 0;
   const auxiliaryPaneOpen = Boolean(auxiliaryPaneKind) && !browserPaneCollapsed && auxiliaryPaneHasContent;
   const taskActivityOpen = auxiliaryPaneOpen && auxiliaryPaneKind === "tasks";
-  const auxiliaryLayout = isDetail(auxiliaryPaneKind)
+  const pmOpen = auxiliaryPaneOpen && auxiliaryPaneKind === "pm";
+  const pm = usePmTasks(pmSession, pmOpen, streaming);
+  const auxiliaryLayout = auxiliaryPaneKind === "pm"
+    ? viewportWidth > 970 ? "dock" : "overlay"
+    : isDetail(auxiliaryPaneKind)
     ? viewportWidth > 1040 ? "dock" : "overlay"
     : auxiliaryLayoutForWidth(viewportWidth);
   const selectedBrowserSessionId = selectedRightTab?.startsWith("browser:")
@@ -486,6 +498,11 @@ export function WorkspacePage({
     setRequestedAuxiliaryPane(kind);
     setBrowserPaneCollapsed(false);
   }, []);
+
+  const showPmTasks = (id: string | null) => {
+    setPmTaskId(id);
+    openAuxiliaryPane("pm");
+  };
 
   const collapseAuxiliaryPane = useCallback(() => {
     setBrowserPaneCollapsed(true);
@@ -693,6 +710,8 @@ export function WorkspacePage({
     }
   }, [auxiliaryPaneWidth]);
 
+  const [pmProject, setPmProject] = useState("");
+  const profile = pmSession ? readProfile() : null;
   // A non-modal drawer must leave the toolbar usable when it wraps.
   useEffect(() => {
     const toolbar = toolbarRef.current;
@@ -710,8 +729,8 @@ export function WorkspacePage({
     };
   }, [auxiliaryLayout, auxiliaryPaneKind, auxiliaryPaneOpen]);
 
-  const pmName = !activeDraft && activeSession?.kind === "project_pm"
-    ? readProfile()?.name || activeSession.title.trim() || "项目数字人"
+  const pmName = pmSession && activeSession
+    ? profile?.name || activeSession.title.trim() || "项目数字人"
     : undefined;
   const workspaceToolbar = (
       <header ref={toolbarRef} role="banner" aria-label="会话工具栏" className="ui3-toolbar relative flex min-h-[49px] shrink-0 flex-wrap items-center gap-2 px-3 py-1 sm:px-5">
@@ -757,7 +776,7 @@ export function WorkspacePage({
                   }
                 }}
               >
-                {activeSession?.title || "新会话"}
+                {pmSession ? pmName : activeSession?.title || "新会话"}
               </span>
             )}
             {activeDraft ? (
@@ -784,7 +803,7 @@ export function WorkspacePage({
                 匿名
               </span>
             )}
-            {!activeDraft && projectName && (
+            {!activeDraft && !pmSession && projectName && (
               <span className="ui3-project-chip inline-flex min-w-0 max-w-[40%] shrink-0 items-center gap-1 text-caption font-normal text-[color:var(--muted)]" title={sourceCwd ?? undefined}>
                 <Folder size={14} aria-hidden="true" className="shrink-0" />
                 <span className="truncate">{projectName}</span>
@@ -813,7 +832,7 @@ export function WorkspacePage({
         )}
         <div className="flex max-w-full items-center gap-1.5 max-sm:order-last">
           <SessionBackgroundTasks sessionId={sessionId} />
-          <GitStatusBar
+          {!pmSession && <GitStatusBar
             cwd={activeCwd}
             detailsId={auxiliaryPaneOpen && auxiliaryPaneKind === "git"
               ? "workspace-auxiliary-pane"
@@ -823,8 +842,8 @@ export function WorkspacePage({
               setGitPanel("changes");
               openAuxiliaryPane("git");
             }}
-          />
-          {!activeDraft && (
+          />}
+          {!pmSession && !activeDraft && (
             <WorkspaceDeliveryStatus
               cwd={activeCwd}
               sessionId={sessionId}
@@ -870,7 +889,16 @@ export function WorkspacePage({
             <span>{taskActivitySummary.count}</span>
           </button>
         )}
-        {browserPaneCollapsed && auxiliaryPaneKind && (
+        {pmSession && (
+          <button type="button" aria-label="任务" aria-expanded={pmOpen}
+            aria-controls={pmOpen ? "workspace-auxiliary-pane" : undefined}
+            className={`flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-note ${pmOpen ? "bg-accent/10 text-accent" : "text-gray-400 hover:bg-surface-3"}`}
+            onClick={() => pmOpen && !pmTaskId ? collapseAuxiliaryPane() : showPmTasks(null)}>
+            <PmIcon name="task" />任务
+            {pm.tasks?.some(t => t.status === "attention") && <span className="size-1.5 rounded-full bg-status-warning" />}
+          </button>
+        )}
+        {browserPaneCollapsed && auxiliaryPaneKind && auxiliaryPaneKind !== "pm" && (
           <button
             ref={auxiliaryRestoreButtonRef}
             type="button"
@@ -893,9 +921,13 @@ export function WorkspacePage({
           event.currentTarget.querySelector("summary")?.focus();
         }}>
           <summary role="button" aria-label="更多会话操作" className="flex h-11 w-11 cursor-pointer list-none items-center justify-center rounded-lg text-gray-500 hover:bg-surface-3 hover:text-gray-200 lg:h-9 lg:w-9">
-            <Ellipsis size={16} aria-hidden="true" />
+            {pmSession ? <PmIcon name="more"/> : <Ellipsis size={16} aria-hidden="true" />}
           </summary>
           <div className="ui3-workspace-info absolute right-3 top-full z-50 mt-1 max-h-[50vh] w-[min(22rem,calc(100%-1.5rem))] overflow-auto rounded-lg border border-border bg-surface-1 p-2 text-note text-gray-200 shadow-lg">
+            {pmSession && <>
+              <button type="button" onClick={()=>onNewConversation(null)} className="w-full rounded px-2 py-2 text-left">新建会话</button>
+              <button type="button" onClick={()=>onOpenSettings()} className="w-full rounded px-2 py-2 text-left">设置</button>
+            </>}
             <button type="button" aria-expanded={workspaceInfoOpen} onClick={() => setWorkspaceInfoOpen((open) => !open)} className="w-full rounded px-2 py-2 text-left hover:bg-surface-3">工作区信息</button>
             {workspaceInfoOpen && <dl className="space-y-2 px-2 py-1 text-caption">
                 {sourceCwd && <><dt>项目目录</dt><dd className="break-all font-mono">{sourceCwd}</dd></>}
@@ -924,7 +956,7 @@ export function WorkspacePage({
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col [--workspace-side:#f2f3f6] [[data-theme=dark]_&]:[--workspace-side:var(--side)] dark:[--workspace-side:var(--side)] bg-[color:var(--workspace-side)]">
+    <div className={(pmSession ? "pm-workspace " : "") + "flex h-full min-h-0 flex-col [--workspace-side:#f2f3f6] [[data-theme=dark]_&]:[--workspace-side:var(--side)] dark:[--workspace-side:var(--side)] bg-[color:var(--workspace-side)]"}>
 
       {/* ── Body: 3 columns ──────────────────────────────────────────────── */}
       <div className="relative flex min-h-0 flex-1">
@@ -948,6 +980,7 @@ export function WorkspacePage({
             }`}
           >
             <SessionSidebar
+              pmProject={pmSession ? pmProject : undefined}
               pinnedEntry={<ProjectPmEntry sessionId={sessionId} onOpen={async (id) => {
                 await useChatStore.getState().selectSession(id, "project_pm");
                 if (narrowViewport && useChatStore.getState().activeSession?.id === id) setNarrowSidebarOpen(false);
@@ -989,6 +1022,11 @@ export function WorkspacePage({
             <MessageList
               workspace={!pmName}
               welcomeName={pmName}
+            pmAuthor={pmSession ? <div className="pm-byline"><Avatar index={profile?.avatar ?? 0} placement="chat" /><b>{pmName}</b></div> : undefined}
+            messageAttachment={pmSession && pm.schedule?.schedule?.ack_message_id ? {
+              messageId: pm.schedule.schedule.ack_message_id,
+              content: <PmTaskCard task={pm.schedule} onOpen={() => showPmTasks(pm.schedule!.id)} />,
+            } : undefined}
               messages={messages}
               streaming={streaming}
               turnView={turnView}
@@ -1045,6 +1083,15 @@ export function WorkspacePage({
                     onToggleAnonymous={setDraftAnonymous}
                   />
                 </div>
+              )}
+              {pmSession && (
+                <label className="pm-scope">
+                  <PmIcon name="folder"/><span>{pmProject ? folderName(pmProject) : "所有项目"}</span><ChevronDown/>
+                  <select aria-label="按项目筛选会话" value={pmProject} onChange={e=>setPmProject(e.target.value)}>
+                    <option value="">所有项目</option>
+                    {draftProjects.map(p=><option key={p.cwd} value={p.cwd}>{p.name}</option>)}
+                  </select>
+                </label>
               )}
               <MessageInput
                 checkpointForUpdate
@@ -1143,7 +1190,10 @@ export function WorkspacePage({
             onCloseSession={(browserSessionId) => void closeBrowserPaneSession(browserSessionId)}
             onResize={setAuxiliaryPaneWidth}
             content={
-              auxiliaryPaneKind === "git" ? (
+              auxiliaryPaneKind === "pm" ? (
+                <PmTasks owner={pmName ?? "小贝"} key={pmSession} model={pm} selected={pmTaskId} select={setPmTaskId}
+                  close={collapseAuxiliaryPane} openSession={onOpenSession} />
+              ) : auxiliaryPaneKind === "git" ? (
                 gitPanel === "history" ? (
                   <GitHistoryPanel embedded onClose={() => {
                     setGitPanel("changes");
@@ -1314,7 +1364,9 @@ function WorkspaceAuxiliaryPane({ onSelectDetail, canOpenGit, paneRef, kind, lay
     document.addEventListener("pointerup", end);
   };
 
-  const paneStyle = layout === "overlay"
+  const paneStyle = kind === "pm"
+    ? { width: viewportSafeWidth() > 970 && viewportSafeWidth() <= 1120 ? "332px" : "372px", maxWidth: "100%" }
+    : layout === "overlay"
     ? { width: isDetail(kind) ? "min(360px, 91vw, 100%)" : "100%" }
     : { width: `${Math.min(effectiveWidth, viewportSafeWidth())}px`, maxWidth: "100%" };
   const paneClass = layout === "dock"
@@ -1328,7 +1380,7 @@ function WorkspaceAuxiliaryPane({ onSelectDetail, canOpenGit, paneRef, kind, lay
       data-testid="workspace-auxiliary-pane"
       data-pane-kind={kind}
       data-layout={layout}
-      aria-label={kind === "tasks" && layout !== "dock" ? "任务活动" : "辅助工作区"}
+      aria-label={kind === "pm" ? "小贝任务" : kind === "tasks" && layout !== "dock" ? "任务活动" : "辅助工作区"}
       role={layout === "dock" ? "complementary" : "dialog"}
       aria-modal={layout === "dock" ? undefined : layout === "overlay"}
       tabIndex={-1}
