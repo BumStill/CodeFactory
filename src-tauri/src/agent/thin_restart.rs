@@ -745,6 +745,107 @@ mod tests {
         );
     }
 
+    // CF-DOT-044: inject the transport failure at the persistence boundary, not a
+    // successful model response. Keep the real process identity across the gap.
+    async fn paused_thin_turn() -> (SqlitePool, i64) {
+        use crate::agent::thin_state as thin;
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES ('pause','fixture','/synthetic','model',1,1,'thin');
+            INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('root','pause','user','continue',2);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+            VALUES ('root','pause','working','active',2,2)")
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at)
+            VALUES ('run','pause','root','active',?,2,2)")
+            .bind(crate::agent::objective::current_process_instance()).execute(&db).await.unwrap();
+        let failure = thin::settle_error(&db, "pause", "root",
+            "provider_stream_interrupted_no_side_effect: ChatGPT Responses SSE idle deadline exceeded; retry the same turn")
+            .await.unwrap();
+        thin::project_turn(&db, "root", &failure).await.unwrap();
+        let at = sqlx::query_scalar::<_, i64>("SELECT max(t.updated_at,s.updated_at) FROM chat_turn_state t JOIN thin_session_state s ON t.session_id=s.session_id WHERE t.root_turn_id='root'")
+            .fetch_one(&db).await.unwrap();
+        (db, at)
+    }
+
+    #[tokio::test]
+    async fn dot044_same_process_idle_recovers_once() {
+        let (db, at) = paused_thin_turn().await;
+        let scan = ResumeOrigin::Heartbeat;
+        let back = at + 2 * 60 * 60 * 1000;
+        assert!(scan.candidates(&db, at, |_| false).await.unwrap().is_empty());
+        assert!(scan.candidates(&db, back, |_| true).await.unwrap().is_empty());
+        let recovered = scan.candidates(&db, back, |_| false).await.unwrap();
+        let first = claim_restart(&db, "pause", "root").await.unwrap();
+        let again = claim_restart(&db, "pause", "root").await.unwrap();
+        assert_eq!((recovered, first, again), (vec!["pause".to_owned()], Some("turn:root".to_owned()), None));
+    }
+
+    #[tokio::test]
+    async fn dot044_cancel_blocks_same_process_resume() {
+        let (db, at) = paused_thin_turn().await;
+        sqlx::query("INSERT INTO chat_session_cancel_intents(session_id,status,requested_at,updated_at) VALUES ('pause','requested',?,?)")
+            .bind(at).bind(at).execute(&db).await.unwrap();
+        assert!(ResumeOrigin::Heartbeat.candidates(&db, at + 7_200_000, |_| false).await.unwrap().is_empty());
+        assert!(claim_restart(&db, "pause", "root").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn dot044_receipts_never_become_tool_claims() {
+        for receipt in ["started", "committed"] {
+            let (db, at) = paused_thin_turn().await;
+            sqlx::raw_sql("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at)
+                VALUES ('o','local_mutation','pause','root','active','continue','chat','synthetic',2,2);
+                UPDATE chat_turn_state SET objective_id='o' WHERE root_turn_id='root';
+                INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m','pause','assistant','tool',3);
+                INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES ('k','m','write_file','{}','running',4)")
+                .execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO side_effect_receipts(id,objective_id,revision,action_fingerprint,idempotency_key,status,created_at,observed_at) VALUES ('r','o',1,'action','once',?,4,5)")
+                .bind(receipt).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO tool_recovery_call_links(receipt_id,tool_call_id,created_at) VALUES ('r','k',4)").execute(&db).await.unwrap();
+            let candidates = ResumeOrigin::Heartbeat.candidates(&db, at + 7_200_000, |_| false).await.unwrap();
+            let key = claim_restart(&db, "pause", "root").await.unwrap();
+            if receipt == "started" {
+                assert!(candidates.is_empty() && key.is_none());
+            }
+            assert_ne!(key.as_deref(), Some("tool:k"));
+            assert!(claim_restart(&db, "pause", "root").await.unwrap().is_none());
+            let stored: String = sqlx::query_scalar("SELECT r.status FROM side_effect_receipts r JOIN tool_recovery_call_links l ON l.receipt_id=r.id WHERE l.tool_call_id='k'")
+                .fetch_one(&db).await.unwrap();
+            assert_eq!(stored, receipt);
+        }
+    }
+
+    #[tokio::test]
+    async fn dot044_cancel_projects_terminal_finalizing() {
+        use crate::agent::thin_state as thin;
+        let (db, _) = paused_thin_turn().await;
+        let state = thin::settle_outcome(&db, "pause", "root", false, false, "", "Cancelled", None).await.unwrap();
+        thin::project_turn(&db, "root", &state).await.unwrap();
+        let projection: (String, bool) = sqlx::query_as("SELECT phase,completed_at IS NOT NULL FROM chat_turn_state WHERE root_turn_id='root'").fetch_one(&db).await.unwrap();
+        assert_eq!(projection, ("finalizing".into(), true));
+    }
+
+    #[tokio::test]
+    async fn dot044_uncovered_wait_expires_without_replay() {
+        use crate::agent::thin_state as thin;
+        let (db, _) = paused_thin_turn().await;
+        // Legacy row after the monitor vanished. Exercise the actual projector and sweeper.
+        sqlx::query("UPDATE thin_session_state SET state='waiting_wake',waiting_for='network',wake_source=NULL,updated_at=10 WHERE session_id='pause'")
+            .execute(&db).await.unwrap();
+        let wait = thin::load(&db, "pause").await.unwrap().unwrap();
+        thin::project_turn(&db, "root", &wait).await.unwrap();
+        let phase = "SELECT phase,completed_at IS NOT NULL FROM chat_turn_state WHERE root_turn_id='root'";
+        assert_eq!(sqlx::query_as::<_, (String, bool)>(phase).fetch_one(&db).await.unwrap(), ("waiting".into(), false));
+        let expiry = 10 + thin::WAKE_EXPIRY_MS;
+        assert_eq!(thin::sweep(&db, expiry - 1).await.unwrap(), 0);
+        assert_eq!(thin::sweep(&db, expiry).await.unwrap(), 1);
+        let ended = thin::load(&db, "pause").await.unwrap().unwrap();
+        thin::project_turn(&db, "root", &ended).await.unwrap();
+        assert_eq!(sqlx::query_as::<_, (String, bool)>(phase).fetch_one(&db).await.unwrap(), ("finalizing".into(), true));
+        assert!(ResumeOrigin::Heartbeat.candidates(&db, expiry, |_| false).await.unwrap().is_empty());
+    }
+
     async fn seed_interruption(db: &SqlitePool, id: &str, at: i64) {
         sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES (?,?,'running','running',?,?)")
             .bind(format!("root-{id}")).bind(id).bind(at).bind(at).execute(db).await.unwrap();
