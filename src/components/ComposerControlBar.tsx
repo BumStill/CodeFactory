@@ -13,6 +13,8 @@ interface ComposerControlBarProps {
  */
 export function ComposerControlBar({ children, shortcutHint }: ComposerControlBarProps) {
   const moveToolbarFocus = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Let native inputs use Home/End and arrows to change the current value.
+    if (event.target instanceof HTMLSelectElement || event.target instanceof HTMLInputElement) return;
     if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
     const items = Array.from(
       event.currentTarget.querySelectorAll<HTMLElement>(
@@ -39,7 +41,7 @@ export function ComposerControlBar({ children, shortcutHint }: ComposerControlBa
       role="toolbar"
       aria-label="输入工具"
       onKeyDown={moveToolbarFocus}
-      className="flex min-h-[44px] min-w-0 max-w-full flex-wrap items-center gap-1 overflow-x-clip px-2 py-1 lg:min-h-[36px]"
+      className="composer-tools flex min-h-[44px] min-w-0 max-w-full flex-wrap items-center gap-1 overflow-x-clip px-2 py-1 lg:min-h-[36px]"
     >
       {children}
       {shortcutHint && <span

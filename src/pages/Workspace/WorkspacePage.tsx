@@ -25,6 +25,7 @@ import { SessionSidebar } from "../../components/SessionSidebar";
 import { UpdateStatusPill } from "../../components/UpdateStatusPill";
 import { ProjectPmEntry } from "./ProjectPmEntry";
 import { DraftScopeBar } from "../../components/DraftScopeBar";
+import { ReasoningEffortPicker } from "../../components/ReasoningEffortPicker";
 import { ModelPicker } from "../../components/ModelPicker";
 import { PermissionModePicker } from "../../components/PermissionModePicker";
 import { PermissionDialog } from "../../components/PermissionDialog";
@@ -967,12 +968,12 @@ export function WorkspacePage({
             timingProfile={turnTimingProfile}
             externalJobs={externalJobs}
           />
-          <div data-testid="workspace-composer-shell" className="shrink-0 bg-surface-2 px-3 pb-3 pt-2">
-            <div className="mx-auto w-full max-w-[var(--reading-column)]">
+          <div data-testid="workspace-composer-shell" className="shrink-0 bg-surface-2 px-[18px] pb-[19px] pt-2">
+            <div className="mx-auto w-full max-w-[752px]">
               {queue.length > 0 && (
                 <QueueBadge queue={queue} onRemove={removeFromQueue} />
               )}
-              {activeDraft ? (
+              {activeDraft && (
                 <div className="mb-1">
                   <DraftScopeBar
                     cwd={activeDraft.cwd}
@@ -980,13 +981,6 @@ export function WorkspacePage({
                     projects={draftProjects}
                     onPickProject={setDraftProject}
                     onToggleAnonymous={setDraftAnonymous}
-                  />
-                </div>
-              ) : activeSession && (
-                <div className="mb-1 flex justify-end">
-                  <ContextUsageBar
-                    sessionId={activeSession.id}
-                    onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
                   />
                 </div>
               )}
@@ -1017,7 +1011,16 @@ export function WorkspacePage({
                 sessionId={activeSession?.id ?? activeDraft?.id ?? sessionId}
                 toolbar={(
                   <>
-                    <ModelPicker portal />
+                    <ModelPicker portal inToolbar />
+                    {!activeDraft && activeSession && (
+                      <>
+                        <ContextUsageBar
+                          sessionId={activeSession.id}
+                          onOpenUsage={onOpenUsage ? () => onOpenUsage() : undefined}
+                        />
+                        <ReasoningEffortPicker />
+                      </>
+                    )}
                     {!activeDraft && !isAnonymous && <PermissionModePicker />}
                   </>
                 )}
