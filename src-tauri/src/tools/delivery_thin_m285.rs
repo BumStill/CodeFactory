@@ -100,7 +100,7 @@ async fn guarded_args(args: &Value, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> 
     let raw = match crate::agent::delivery::bounded_delivery_output(
         crate::agent::delivery::dev_command_in("gh", &ctx.cwd).current_dir(&ctx.cwd).args([
             "pr", "list", "--head", &branch, "--state", "open", "--json",
-            "number,url,title,body,isDraft,labels,headRefOid,comments",
+            "number,title,body,isDraft,labels,headRefOid,comments,url",
         ]),
     ) {
         Ok(raw) => raw,
