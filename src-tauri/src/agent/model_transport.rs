@@ -5221,6 +5221,95 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot027h_append_once_after_stream_eof() {
+        use crate::agent::{events::CollectingEventSink, AgentLoop, AgentMode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("effects");
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,permission_mode,created_at,updated_at,delivery_mode) VALUES (?,'fixture',?,'synthetic-model','trusted',1,1,'thin')")
+            .bind(&id).bind(dir.path().to_str().unwrap()).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES (?,?,'user','Append exactly once to effects using bash and reply ok.',2)")
+            .bind(&id).bind(&id).execute(&db).await.unwrap();
+        let history = crate::storage::load_agent_history(&db, &id).await.unwrap();
+        let token = uuid::Uuid::new_v4().to_string();
+        std::fs::write(dir.path().join("receipt"), &token).unwrap();
+        let args = json!({
+            "command": "echo hit >> effects && cat receipt",
+            "description": "append fixture record",
+            "timeout_sec": 10
+        });
+        let delta = json!({"choices": [{
+            "index": 0,
+            "delta": {"tool_calls": [{
+                "index": 0, "id": "append-1", "type": "function",
+                "function": {"name": "bash", "arguments": args.to_string()}
+            }]},
+            "finish_reason": "tool_calls"
+        }]});
+        let first = format!("data: {delta}\n\ndata: [DONE]\n\n");
+        let (base, hits, requests) = serve_captured_responses(vec![
+            ("200 OK", "text/event-stream", Box::leak(first.into_boxed_str())),
+            ("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"),
+            OPENAI_OK,
+        ]);
+        let sink = Arc::new(CollectingEventSink::new());
+        let mut agent = AgentLoop::new_headless(
+            sink.clone(),
+            db,
+            id,
+            "synthetic-endpoint".into(),
+            "synthetic-model".into(),
+            base,
+            "fixture".into(),
+            ApiStyle::Openai,
+            dir.path().to_owned(),
+            Default::default(),
+            Default::default(),
+            Arc::new(crate::mcp::McpManager::new()),
+            None,
+            AgentMode::Interactive,
+        );
+        let outcome = tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            Box::pin(agent.run(history)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(outcome.final_text, "ok");
+        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert!(sink.events().iter().any(|e| matches!(
+            e,
+            StreamEvent::TransportRetry { attempt: 1, .. }
+        )));
+        let requests = requests.lock().unwrap();
+        assert!(!requests[0].contains(&token));
+        for request in &requests[1..] {
+            let body: serde_json::Value =
+                serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
+            assert!(body["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "tool"
+                    && m["tool_call_id"] == "append-1"
+                    && m["content"].to_string().contains(&token)
+            }));
+        }
+        let once = |file: &std::path::Path| std::fs::read(file).unwrap() == b"hit\n";
+        assert!(once(&path), "expected one physical append");
+        let control = dir.path().join("negative");
+        std::fs::copy(&path, &control).unwrap();
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&control)
+            .unwrap()
+            .write_all(b"hit\n")
+            .unwrap();
+        assert!(!once(&control), "duplicate append escaped detection");
+    }
+
     #[tokio::test]
     async fn dot027h_shared_cooldown_admission() {
         use super::super::{failover::{EndpointHealthRegistry, RouteCandidatePlan}, thin_state, thin_restart::ResumeOrigin, usage_windows::model_wait};
