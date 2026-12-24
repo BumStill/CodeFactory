@@ -2549,6 +2549,229 @@ mod tests {
         assert_eq!(mutation_count.load(Ordering::SeqCst), 1);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot018b_concurrent_permission_claim_starts_bash_once() {
+        use crate::agent::permission_intent::{
+            PermissionClaimAction, PermissionIntentRequest, PermissionIntentStatus,
+            PermissionIntentStore, PermissionPromptResponse, PermissionScope,
+        };
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        crate::agent::objective::ensure_schema(&pool).await.unwrap();
+        let store = ObjectiveStore::new(pool.clone());
+        let objective = store
+            .create(CreateObjective {
+                id: "7d3be932-1a8b-4654-8ead-84d19f2d0b68".into(),
+                kind: ObjectiveKind::LocalMutation,
+                session_id: Some("session-permission-auto-resume".into()),
+                root_turn_id: Some("turn-permission-auto-resume".into()),
+                domain: RecoveryDomain::Chat,
+                requested_acceptance: "validated_change".into(),
+                created_surface: "permission-supervisor-test".into(),
+            })
+            .await
+            .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        let binding_id = "binding-permission-auto-resume";
+        sqlx::query(
+            "INSERT INTO objective_bindings
+             (id, objective_id, domain, resource_kind, resource_id,
+              resource_generation, identity_digest, created_at, updated_at)
+             VALUES (?, ?, 'chat', 'chat_root_turn', ?, 1,
+                     'sha256:permission-auto-resume', ?, ?)",
+        )
+        .bind(binding_id)
+        .bind(&objective.id)
+        .bind(objective.root_turn_id.as_deref().unwrap())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let permission_store = PermissionIntentStore::new(pool.clone());
+        let interrupted = permission_store
+            .create_pending(
+                &PermissionIntentRequest {
+                    scope: PermissionScope {
+                        objective_id: objective.id.clone(),
+                        objective_revision: objective.revision,
+                        binding_id: binding_id.into(),
+                        resource_generation: 1,
+                    },
+                    session_id: objective.session_id.clone().unwrap(),
+                    provider_tool_call_id: "provider-permission-auto-resume".into(),
+                    tool_name: "bash".into(),
+                    args: serde_json::json!({"command": COMMAND}),
+                    bash_command: Some(COMMAND.into()),
+                    expires_at: now + 60_000,
+                    created_process_instance: "prior-process".into(),
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        permission_store
+            .record_interruption(
+                &interrupted.prompt_key(),
+                PermissionIntentStatus::ChannelClosed,
+                now + 1,
+            )
+            .await
+            .unwrap();
+        let waiting = DecisionRouter::route(
+            &objective,
+            RouteSignal::TechnicalFailure {
+                domain: RecoveryDomain::Permission,
+                failure_code: "permission_channel_closed".into(),
+                failure_signature: "sha256:permission-auto-resume".into(),
+                next_observation_at: now,
+                resume_cursor: objective.root_turn_id.clone(),
+            },
+        )
+        .unwrap();
+        store
+            .apply_decision(objective.revision, waiting)
+            .await
+            .unwrap();
+        let prompt_claim = store
+            .claim_due_remediations("permission-prompt-owner", 1, 30_000)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap();
+        let prompt_permit = mutation_permit(&prompt_claim, "permission-prompt-owner");
+        let projected = match permission_store
+            .observe_claimed_recovery(&prompt_permit, "current-process", now + 60_000, now + 2)
+            .await
+            .unwrap()
+        {
+            PermissionClaimAction::ProjectPrompt(observation) => observation,
+            other => panic!("expected prompt projection, got {other:?}"),
+        };
+        permission_store
+            .settle_projected_response(
+                &projected.snapshot.intent_id,
+                PermissionPromptResponse::Allow,
+                now + 3,
+            )
+            .await
+            .unwrap();
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let receipt = dir.path().join("started");
+        const COMMAND: &str = "printf S >> started && printf done";
+        let barrier = tokio::sync::Barrier::new(2);
+        let race = |owner: &'static str| {
+            let store = store.clone();
+            let gate = &barrier;
+            async move {
+                gate.wait().await;
+                store.claim_due_remediations(owner, 1, 30_000).await.unwrap()
+                    .into_iter().map(|c| (owner, c)).collect::<Vec<_>>()
+            }
+        };
+        let (mut winners, other) = tokio::join!(race("owner-a"), race("owner-b"));
+        winners.extend(other);
+        assert_eq!(winners.len(), 1);
+        let (owner, authorized_claim) = winners.pop().unwrap();
+        assert_eq!(authorized_claim.objective.id, objective.id);
+        let permit = mutation_permit(&authorized_claim, owner);
+        let ctx = crate::tools::ExecCtx::new(dir.path().canonicalize().unwrap(), None);
+        let marker = receipt.clone();
+        let ledger = pool.clone();
+        assert!(!receipt.try_exists().unwrap());
+        let adapter = DEFAULT_ADAPTER_REGISTRY
+            .adapter_for(RecoveryDomain::Permission)
+            .unwrap();
+        let mutation_count = Arc::new(AtomicUsize::new(0));
+        let observed_mutations = mutation_count.clone();
+        let observed_store = permission_store.clone();
+        let observed_permit = permit.clone();
+        let observed_action = projected.snapshot.action_signature.clone();
+        let observed_objective = authorized_claim.objective.clone();
+
+        drive_adapter(
+            adapter,
+            &store,
+            &authorized_claim,
+            &permit,
+            move |executor| async move {
+                assert_eq!(executor, AdapterExecutor::Permission);
+                assert_eq!(
+                    observed_store
+                        .observe_claimed_recovery(
+                            &observed_permit,
+                            "current-process",
+                            now + 60_000,
+                            now + 4,
+                        )
+                        .await
+                        .unwrap(),
+                    PermissionClaimAction::ResumeAuthorizedAction
+                );
+                let scope = PermissionScope {
+                    objective_id: observed_objective.id,
+                    objective_revision: observed_objective.revision,
+                    binding_id: observed_permit.binding_id.clone().unwrap(),
+                    resource_generation: observed_permit.resource_generation.unwrap(),
+                };
+                let mut stale = observed_permit.clone();
+                stale.claim_epoch -= 1;
+                let mut foreign = observed_permit.clone();
+                foreign.owner = "foreign".into();
+                let mut wrong = observed_permit.clone();
+                wrong.binding_id = Some("foreign-binding".into());
+                let deadline: i64 = sqlx::query_scalar("SELECT lease_expires_at FROM objective_remediations WHERE id=?")
+                    .bind(&observed_permit.remediation_id).fetch_one(&ledger).await.unwrap();
+                for (candidate, at) in [(&stale, now + 5), (&foreign, now + 5),
+                    (&wrong, now + 5), (&observed_permit, deadline), (&observed_permit, deadline + 1)] {
+                    assert!(!observed_store.reserve_exact_recovery_allow(
+                        &scope, &observed_action, candidate, at,
+                    ).await.unwrap());
+                    let clean: bool = sqlx::query_scalar(
+                        "SELECT status='available' AND consumed_at IS NULL AND consumer_owner IS NULL AND consumer_claim_epoch IS NULL FROM permission_action_receipts WHERE remediation_id=? AND action_signature=?",
+                    ).bind(&observed_permit.remediation_id).bind(&observed_action)
+                        .fetch_one(&ledger).await.unwrap();
+                    assert!(clean && !marker.try_exists().unwrap());
+                }
+                if observed_store
+                    .reserve_exact_recovery_allow(
+                        &scope,
+                        &observed_action,
+                        &observed_permit,
+                        now + 5,
+                    )
+                    .await
+                    .unwrap()
+                {
+                    let pending = crate::tools::dispatch("bash", serde_json::json!({"command": COMMAND}), &ctx);
+                    assert!(!marker.try_exists().unwrap());
+                    observed_mutations.fetch_add(1, Ordering::SeqCst);
+                    let result = pending.await.unwrap();
+                    assert!(!result.is_error && result.content.contains("done"));
+                }
+                assert!(!observed_store
+                    .reserve_exact_recovery_allow(
+                        &scope,
+                        &observed_action,
+                        &observed_permit,
+                        now + 6,
+                    )
+                    .await
+                    .unwrap());
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(mutation_count.load(Ordering::SeqCst), 1);
+        assert_eq!(std::fs::read(&receipt).unwrap_or_default(), b"S", "reservation is not a start receipt");
+    }
+
     #[test]
     fn missing_or_duplicate_domain_registration_fails_closed() {
         let missing_update = AdapterRegistry::new(&DOMAIN_ADAPTERS[..11]);
