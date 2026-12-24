@@ -12,6 +12,6 @@ const strokes = {
   shield:"M12 2 4 5v6q0 7 8 11 8-4 8-11V5zM8 12l3 3 5-6",
   up:"M12 19V5m-6 6 6-6 6 6",
 };
-export function PmIcon({name}:{name:keyof typeof strokes}) {
-  return <svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" fill="none"><path d={strokes[name]}/></svg>;
+export function PmIcon({name, size}:{name:keyof typeof strokes; size?:number}) {
+  return <svg width={size} height={size} aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.65" strokeLinecap="round" strokeLinejoin="round" fill="none"><path d={strokes[name]}/></svg>;
 }

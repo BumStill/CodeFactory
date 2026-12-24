@@ -83,7 +83,7 @@
 .pm-effort:focus-within {outline:2px solid var(--pm-brand)}
 .pm-workspace #workspace-session-sidebar label svg {flex:none}
 .pm-workspace #workspace-session-sidebar input[type=search]::placeholder {color:var(--pm-placeholder,#757575)}
-.pm-workspace #workspace-session-sidebar [aria-label=编辑数字人] svg {width:15px;height:15px;stroke-width:1.95}
+.pm-workspace #workspace-session-sidebar [aria-label=编辑数字人] svg {stroke-width:1.95}
 .pm-workspace #workspace-session-sidebar [aria-current=true] svg {stroke-width:1.95}
 .pm-workspace [data-session-slot]:has(svg.animate-spin) {width:11px;height:11px;border-radius:50%;border:2.1px solid #1673e2;border-right-color:transparent;animation:spin 1s linear infinite}
 .pm-workspace [data-session-slot] svg.animate-spin {display:none}

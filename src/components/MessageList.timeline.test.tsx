@@ -5,7 +5,7 @@
 // row renders in arrival order, mid-turn narration reads as light step
 // lines, and only settled long turns collapse their early steps.
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { render, screen, fireEvent } from "@testing-library/react";
 import { MessageList } from "./MessageList";
 import type { UIMessage, TurnSegment } from "../stores/chatEvents";
@@ -384,4 +384,24 @@ describe("MessageList turn timeline", () => {
     expect(screen.getByRole("button", { name: /命令.*npm test/ })).toBeInTheDocument();
   });
 
+});
+
+it("labels an answer once and copies the final message in the workspace", async () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+  Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+  try {
+    render(<MessageList messages={[
+      msg({ id: "question", role: "user", content: "任务" }),
+      msg({ id: "intermediate", content: "过程", completionState: "intermediate" }),
+      msg({ id: "answer", content: "结论", completionState: "final" }),
+    ]} streaming={false} workspace />);
+    expect(screen.getAllByText("贝壳")).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "复制回答" }));
+    expect(writeText).toHaveBeenCalledWith("结论");
+    expect(await screen.findByRole("button", { name: "已复制回答" })).toBeInTheDocument();
+  } finally {
+    if (original) Object.defineProperty(navigator, "clipboard", original);
+    else Reflect.deleteProperty(navigator, "clipboard");
+  }
 });

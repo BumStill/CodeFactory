@@ -22,8 +22,7 @@
 @tailwind utilities;
 
 /* UI-3 uses neutral readable text; semantic colors remain on status icons. */
-.ui3-toolbar { background: var(--bg); }
-.ui3-toolbar .ui3-project-chip { background: var(--side); }
+.ui3-toolbar, .ui3-toolbar .ui3-project-chip { background: var(--panel); }
 .ui3-toolbar .ui3-workspace-info,
 :is([data-pane-kind="git"], [data-pane-kind="delivery"]) { background: var(--panel); }
 :is(.ui3-toolbar, [data-pane-kind="git"], [data-pane-kind="delivery"]) {
@@ -68,7 +67,9 @@
 .composer-card {
   background: var(--panel);
   border: 1px solid var(--line);
+  --r-l: 18px;
   border-radius: var(--r-l);
+  box-shadow: 0 3px 14px #20294509, 0 1px 4px #20294504;
   color: var(--ink);
 }
 
@@ -91,9 +92,75 @@
   .composer-card .composer-control { min-width: 36px; }
 }
 
-.composer-card .composer-control:enabled:hover:not(:focus-visible) {
+/* CF-DOT-039 V6: keep adjacent controls reachable before wrapping a long model name. */
+.composer-tools {
+  container-type: inline-size;
+  column-gap: 3px;
+  padding: 6px 12px 10px;
+}
+.composer-tools .composer-model {
+  flex: 0 1 auto;
+  max-width: min(100%, max(64px, calc(100% - 244px)));
+}
+.composer-tools .composer-model button { width: 100%; }
+.composer-tools [data-context-tone] svg { width: 16px; height: 16px; }
+.composer-tools .composer-control,
+.composer-tools [data-testid="context-usage-ring"],
+.composer-project {
+  font-size: var(--text-caption, 12px);
+  cursor: pointer;
+  border-radius: 8px;
+  transition: box-shadow 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+@media (hover: hover) {
+  .composer-card .composer-control:enabled:hover:not(:focus-visible),
+  .composer-tools [data-testid="context-usage-ring"]:hover,
+  .composer-project:hover {
+    background: var(--panel);
+    box-shadow: 0 1px 3px #1a26461c, 0 3px 10px #1a264611;
+  }
+  .composer-card .composer-control:enabled:hover:not(:focus-visible) { color: var(--ink); }
+}
+.composer-tools [aria-expanded="true"] {
   background: var(--hover);
-  color: var(--ink);
+  box-shadow: 0 1px 3px #1a26461c, 0 3px 10px #1a264611;
+}
+.composer-card .composer-tools .composer-submit,
+.composer-card .composer-tools .composer-submit:enabled:hover:not(:focus-visible) {
+  background: var(--ink);
+  color: var(--panel);
+  border-radius: 50%;
+}
+@media (pointer: fine) and (min-width: 731px) {
+  .composer-card .composer-tools :is(.composer-control, [data-testid="context-usage-ring"]) {
+    min-width: 32px;
+    min-height: 32px;
+    height: 32px;
+  }
+  .composer-tools button.composer-control:not(.composer-model button, .composer-submit) { width: 32px; }
+  .composer-card .composer-tools button.composer-submit { width: 30px; min-width: 30px; height: 30px; min-height: 30px; }
+  .composer-tools .composer-model { max-width: min(100%, max(64px, calc(100% - 190px))); }
+}
+@media (max-width: 730px) {
+  .composer-tools { padding: 2px 10px; column-gap: 1px; }
+  .composer-tools .composer-control { font-size: 11px; }
+  .composer-tools .composer-model button { padding-inline: 4px; }
+}
+@container (max-width: 440px) {
+  .composer-tools [data-testid="context-usage-ring"] span { display: none; }
+}
+@media (pointer: coarse), (max-width: 730px) {
+  .composer-tools { padding-block: 2px; }
+  .composer-card .composer-tools :is(.composer-control, [data-testid="context-usage-ring"]) {
+    min-width: 44px;
+    min-height: 44px;
+    height: 44px;
+  }
+  .composer-tools button.composer-control:not(.composer-model button, .composer-submit) { width: 44px; }
+  .composer-tools .composer-model { max-width: min(100%, max(44px, calc(100% - 235px))); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .composer-tools :is(button, select), .composer-project { transition: none; }
 }
 
 .composer-card .composer-control:focus-visible {

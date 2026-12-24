@@ -618,9 +618,10 @@ pub(super) async fn acknowledge(
     use crate::agent::objective::{transition_objective_in_tx, DecisionType, ObjectiveStatus};
     let message = uuid::Uuid::new_v4().to_string();
     let changed=transition_objective_in_tx(tx,&objective.id,"local_router","local_schedule_receipt",at,
-        sqlx::query("UPDATE objectives SET status='completed',decision_type='complete',reached_acceptance=requested_acceptance,revision=revision+1,requires_user_action=0,
+        sqlx::query("UPDATE objectives SET status=?,decision_type=?,reached_acceptance=requested_acceptance,revision=revision+1,requires_user_action=0,
         recovery_owner=NULL,remediation_id=NULL,lease_owner=NULL,lease_expires_at=NULL,next_observation_at=NULL,
         completed_at=?,updated_at=?,evidence_ref=? WHERE id=? AND session_id=? AND root_turn_id=? AND revision=? AND status='active' AND revision=1 AND lease_owner IS NULL AND recovery_owner='objective-supervisor:chat'")
+        .bind(ObjectiveStatus::Completed.as_str()).bind(DecisionType::Complete.as_str())
         .bind(at).bind(at).bind(&message).bind(&objective.id).bind(id).bind(root).bind(objective.revision)).await?;
     if changed != 1 {
         return Err(AppError::Other("周报设置未提交，当前会话已变化".into()));

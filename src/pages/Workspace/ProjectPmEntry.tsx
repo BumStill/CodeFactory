@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-import { PmIcon } from "./PmIcon";
 import { useLayoutEffect, useRef, useState } from "react";
-import { Settings } from 'lucide-react';
+import { Ellipsis } from 'lucide-react';
 import { Avatar, initialProfile, ProfileDialog, readProfile, saveProfile, type Profile } from './PmProfile';
 import { invoke } from "../../lib/tauri";
 import { useChatStore } from "../../stores/chat";
@@ -105,10 +104,10 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
   };
 
   return (
-    <div className="shrink-0 p-3">
+    <div className="shrink-0 px-3 pb-4">
       <div className={`group flex h-10 items-center rounded-[10px] border ${selected
         ? 'border-[#dae7ff] bg-[#e2edff] text-[#194caa] [[data-theme=dark]_&]:border-[#355282] [[data-theme=dark]_&]:bg-[#203653] [[data-theme=dark]_&]:text-[#adceff]'
-        : 'border-[color:var(--line)] bg-[color:var(--panel)] text-[color:var(--ink)] hover:bg-[color:var(--hover)]'}`}>
+        : 'border-transparent text-[color:var(--ink)] hover:bg-[color:var(--panel)] hover:shadow-sm'}`}>
       <button ref={entry} aria-current={selected ? 'true' : undefined} type="button" onClick={() => void open()}
         onKeyDown={(event) => {
           if (event.key === "Escape" && error) {
@@ -117,15 +116,15 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
           }
         }}
         className="flex h-full min-w-0 flex-1 items-center gap-[9px] px-[10px] text-reading font-[550]">
-        <Avatar index={profile?.avatar ?? 0} placement={selected?"chat":"entry"}/><span className="truncate">{name}</span>
+        <Avatar index={profile?.avatar ?? 0} placement={selected ? "selectedEntry" : "entry"}/><span className="truncate">{name}</span>
       </button>
       <button type="button" ref={gear} aria-label="编辑数字人" title="编辑数字人" disabled={busy}
-        className="rounded-lg p-2 opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100"
+        className="rounded-lg p-2 text-[color:var(--muted)] hover:bg-[color:var(--hover)]"
         onClick={() => {
           setError('');
           if (!legacy && !profile && !created.current) { void open(undefined, true); return; }
           setMode('edit');
-        }}>{selected ? <PmIcon name="more"/> : <Settings size={16}/>}</button>
+        }}><Ellipsis size={16} aria-hidden="true" /></button>
       </div>
       {mode && <ProfileDialog first={mode === 'first'} busy={busy} error={error}
         value={profile ?? (legacy ? {...initialProfile,name} : initialProfile)}

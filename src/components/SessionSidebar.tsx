@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-import { PmIcon } from "../pages/Workspace/PmIcon";
 //
 // The default rail preserves recent order across receipt changes.
 // Project navigation remains available through the toolbar toggle.
@@ -20,7 +19,7 @@ import { PmIcon } from "../pages/Workspace/PmIcon";
 //      Clicking a folder expands it, nothing more.
 import { useTurnView } from "../lib/turnView";
 import { currentTurnOwnership } from "../lib/turnOwnership";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sessionAccessibleName } from "../lib/sessionLabel";
 import {
   Plus,
@@ -33,7 +32,7 @@ import {
   MoreHorizontal,
   Search,
   ShieldQuestion,
-  ChevronLeft,
+  PanelLeft,
 } from "lucide-react";
 import { useChatStore } from "../stores/chat";
 import { buildSessionRail, folderName, isProjectSession } from "../lib/projects";
@@ -72,6 +71,7 @@ interface SessionSidebarProps {
   pmProject?: string;
   /** The conversation currently open in the workspace (highlighted). */
   currentSessionId: string;
+  pinnedEntry?: ReactNode;
   /** Open an existing conversation (in-place; no Home round-trip). */
   onOpenSession: (id: string) => void;
   /** Start a blank conversation, optionally scoped to a project directory. */
@@ -85,6 +85,7 @@ interface SessionSidebarProps {
 export function SessionSidebar({
   pmProject,
   currentSessionId,
+  pinnedEntry,
   onOpenSession,
   onNewConversation,
   onCollapse,
@@ -187,48 +188,44 @@ export function SessionSidebar({
   }, [activeProjectCwd, currentSessionId]);
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col bg-[color:var(--side)] text-[var(--ink)] [font-family:var(--font)]">
+    <div className="flex min-h-0 flex-1 flex-col bg-[color:var(--workspace-side,var(--side))] text-[var(--ink)] [font-family:var(--font)]">
       {/* ── Toolbar: one unambiguous "new blank conversation" action. ──── */}
-      <div className="shrink-0 border-b border-border/80 px-2 pb-2">
-        {pmProject === undefined && <div className="flex h-11 items-center justify-between px-1">
-          <div className="flex min-w-0 items-center gap-1">
-            <span className="text-note font-semibold text-[color:var(--ink)]">会话</span>
-            {onCollapse && (
-              <button
-                type="button"
-                onClick={onCollapse}
-                aria-label={collapseLabel}
-                title={collapseLabel}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-gray-500 transition-colors hover:bg-surface-3 hover:text-gray-200"
-              >
-                <ChevronLeft size={16} aria-hidden="true" />
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-1">
+      <div className="flex h-[63px] shrink-0 items-center justify-end gap-1 px-4 text-[color:var(--muted)]">
+        <button
+          type="button"
+          aria-label="按项目查看会话"
+          aria-pressed={projectView}
+          title="按项目查看会话"
+          onClick={() => setProjectView((value) => !value)}
+          className="grid size-8 place-items-center rounded-lg hover:bg-[color:var(--panel)] hover:shadow-sm aria-pressed:bg-[color:var(--sel)]"
+        >
+          <Folder size={16} aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          onClick={() => onNewConversation(null)}
+          aria-label="新建会话"
+          title="新建会话（空白，可在输入框上方选择项目）"
+          className="grid size-8 place-items-center rounded-lg hover:bg-[color:var(--panel)] hover:shadow-sm"
+        >
+          <Plus size={16} aria-hidden="true" />
+        </button>
+        {onCollapse && (
           <button
             type="button"
-            aria-label="按项目查看会话"
-            aria-pressed={projectView}
-            title="按项目查看会话"
-            onClick={() => setProjectView((value) => !value)}
-            className="flex h-8 w-8 items-center justify-center rounded-[var(--r-s)] text-[var(--muted)] hover:bg-[color:var(--hover)] aria-pressed:bg-[color:var(--sel)]"
+            onClick={onCollapse}
+            aria-label={collapseLabel}
+            title={collapseLabel}
+            className="grid size-8 place-items-center rounded-lg hover:bg-[color:var(--panel)] hover:shadow-sm"
           >
-            <Folder size={16} aria-hidden="true" />
+            <PanelLeft size={16} aria-hidden="true" />
           </button>
-          <button
-            type="button"
-            onClick={() => onNewConversation(null)}
-            aria-label="新建会话"
-            title="新建会话（空白，可在输入框上方选择项目）"
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-gray-500 transition-colors hover:bg-surface-3 hover:text-gray-200"
-          >
-            <Plus size={16} />
-          </button>
-          </div>
-        </div>}
-        <label className="flex h-8 items-center gap-2 rounded-[var(--r-s)] border border-[color:var(--line)] bg-[color:var(--side)] px-2 text-[color:var(--ink)] focus-within:border-[color:var(--acc)]">
-          {pmProject !== undefined ? <PmIcon name="search"/> : <Search size={14} aria-hidden="true" className="shrink-0" />}
+        )}
+      </div>
+      {pinnedEntry}
+      <div className="shrink-0 px-3 pb-2">
+        <label className="flex h-[35px] items-center gap-2 rounded-[10px] bg-[color:var(--panel)] px-3 text-[color:var(--muted)] focus-within:ring-2 focus-within:ring-accent/30">
+          <Search size={14} aria-hidden="true" className="shrink-0" />
           <span className="sr-only">搜索会话</span>
           <input
             type="search"
@@ -238,7 +235,7 @@ export function SessionSidebar({
             placeholder="搜索会话"
             // Fills the 32px label rather than sitting as a 20px box inside it,
             // so the input's own target matches the control the user sees.
-            className="h-full min-w-0 flex-1 bg-transparent text-note text-[color:var(--ink)] placeholder:text-[color:var(--ink2)] placeholder:opacity-100 outline-none"
+            className="h-full min-w-0 flex-1 bg-transparent text-label text-[color:var(--ink)] placeholder:text-[color:var(--muted)] placeholder:opacity-100 outline-none"
           />
         </label>
       </div>
@@ -487,8 +484,8 @@ function SessionRow({
     <li>
       <div
         data-session-row={session.id}
-        className={`group relative flex h-10 w-full items-center rounded-[var(--r-s)] px-2.5 text-left ${
-          active ? "bg-[color:var(--sel)]" : "hover:bg-[color:var(--hover)]"
+        className={`group relative flex h-10 w-full items-center rounded-[11px] px-2.5 text-left ${
+          active ? "bg-[color:var(--panel)] shadow-sm" : "hover:bg-[color:var(--panel)] hover:shadow-sm"
         }`}
       >
         {editing ? (

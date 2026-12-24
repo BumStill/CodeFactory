@@ -2,6 +2,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { ContextUsageBar } from "./ContextUsageBar";
 
 const mocks = vi.hoisted(() => ({
@@ -54,6 +55,31 @@ const summary = (inputTokens: number, outputTokens: number) => ({
 });
 
 describe("ContextUsageBar compact ring", () => {
+  it.each(["click", "{Enter}", " "])("opens real project usage in one action: %s", async (key) => {
+    function Project() {
+      const [host, setHost] = useState<HTMLDivElement | null>(null);
+      const [open, setOpen] = useState(false);
+      return <><textarea defaultValue="draft" /><ContextUsageBar sessionId="s1" infoOpen={open}
+        onOpenInfo={() => setOpen(true)} infoHost={host} onCloseInfo={() => setOpen(false)} />
+        {open && <div ref={setHost} data-testid="info-host" />}</>;
+    }
+    const user = userEvent.setup();
+    render(<Project />);
+    const ring = screen.getByTestId("context-usage-ring");
+    ring.focus();
+    if (key === "click") await user.click(ring); else await user.keyboard(key);
+    const host = screen.getByTestId("info-host");
+    expect(host).toHaveTextContent("剩余预算");
+    expect(host).toHaveTextContent("58%");
+    expect(host).toHaveTextContent("会话累计");
+    expect(within(host).getByTestId("context-usage-detail-portal")).toHaveFocus();
+    expect(screen.getAllByTestId("context-usage-ring")).toHaveLength(1);
+    await user.keyboard("{Escape}");
+    expect(ring).toHaveFocus();
+    expect(ring).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("textbox")).toHaveValue("draft");
+  });
+
   beforeEach(() => {
     chatState.runtime.s1.contextUsage = { used: 58_000, limit: 100_000, maxLimit: 100_000 };
     chatState.runtime.s2.contextUsage = { used: 25_000, limit: 100_000, maxLimit: 100_000 };

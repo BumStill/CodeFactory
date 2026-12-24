@@ -161,7 +161,7 @@ async function run() {
       await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
     }
 
-    await page.getByRole("region", { name: "灵台 欢迎" }).waitFor();
+    await page.getByRole("region", { name: "贝壳 欢迎" }).waitFor();
     const welcomeCard = page.getByRole("region", { name: "今日用量与过去 4 周趋势" });
     const welcomeGrid = page.getByRole("grid", { name: "过去 4 周 Token 趋势" });
     await assertTrendGeometry(welcomeGrid, "1366px welcome trend");
@@ -206,7 +206,7 @@ async function run() {
 
     await page.setViewportSize({ width: 800, height: 600 });
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.getByRole("region", { name: "灵台 欢迎" }).waitFor();
+    await page.getByRole("region", { name: "贝壳 欢迎" }).waitFor();
     await assertTrendGeometry(page.getByRole("grid", { name: "过去 4 周 Token 趋势" }), "800px welcome trend");
     const minimumWelcomeCard = await page.getByRole("region", { name: "今日用量与过去 4 周趋势" }).boundingBox();
     assert(minimumWelcomeCard && minimumWelcomeCard.height <= 190, `800px welcome usage card is too tall: ${JSON.stringify(minimumWelcomeCard)}`);
@@ -244,7 +244,7 @@ async function run() {
 
     await page.setViewportSize({ width: 375, height: 812 });
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.getByRole("region", { name: "灵台 欢迎" }).waitFor();
+    await page.getByRole("region", { name: "贝壳 欢迎" }).waitFor();
     await assertTrendGeometry(page.getByRole("grid", { name: "过去 4 周 Token 趋势" }), "375px welcome trend");
     const narrowWelcomeCard = await page.getByRole("region", { name: "今日用量与过去 4 周趋势" }).boundingBox();
     // The contract is an eight-point-grid bound plus no document overflow,

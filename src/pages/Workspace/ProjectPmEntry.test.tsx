@@ -164,13 +164,16 @@ describe("machine-local digital human", () => {
     const renamed = screen.getByRole('button', {name:'改过名'});
     expect(renamed).toHaveAttribute('aria-current','true');
     expect(renamed.parentElement).toHaveClass('h-10','rounded-[10px]','border','bg-[#e2edff]');
-    expect(renamed.querySelector('svg')).toHaveAttribute('width','21');
-    expect(renamed.querySelector('svg')).toHaveAttribute('height','21');
+    expect(renamed.querySelector('svg')).toHaveAttribute('width','22');
+    expect(renamed.querySelector('svg')).toHaveAttribute('height','22');
+    const editIcon = screen.getByRole('button', { name: '编辑数字人' }).querySelector('svg');
+    expect(editIcon).toHaveAttribute('width', '16');
+    expect(editIcon).toHaveAttribute('height', '16');
     context.activeSession = {id:'a',kind:'project',title:'项目数字人'};
     ui.rerender(view('a'));
     expect(entry()).not.toHaveAttribute('aria-current','true');
     expect(entry().querySelector('svg')).toHaveAttribute('width','22');
-    expect(entry().parentElement).toHaveClass('bg-[color:var(--panel)]');
+    expect(entry().parentElement).toHaveClass('border-transparent', 'hover:bg-[color:var(--panel)]');
   });
 
   it('keeps first setup after creation failure and retries without leaking the raw message', async()=>{

@@ -18,8 +18,9 @@ export function saveProfile(profile: Profile) {
   localStorage.setItem(key, JSON.stringify(profile));
 }
 
-export function Avatar({ index, placement = 'entry' }: { index: number; placement?: 'entry' | 'picker' | 'chat' }) {
-  if (placement === 'chat' && !index) return <svg viewBox="0 0 24 24" width={21} height={21} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 15C0 9 5 3 12 3s12 6 8 12l-6 6h-4z M5 6l6 14M12 3v17M19 6l-6 14M3 11l7 9M21 11l-7 9M9 21h6"/></svg>;
+export function Avatar({ index, placement = 'entry' }: { index: number; placement?: 'entry' | 'picker' | 'chat' | 'selectedEntry' }) {
+  const shellSize = placement === 'selectedEntry' ? 22 : 21;
+  if ((placement === 'chat' || placement === 'selectedEntry') && !index) return <svg viewBox="0 0 24 24" width={shellSize} height={shellSize} fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M4 15C0 9 5 3 12 3s12 6 8 12l-6 6h-4z M5 6l6 14M12 3v17M19 6l-6 14M3 11l7 9M21 11l-7 9M9 21h6"/></svg>;
   const edge = placement === 'picker' ? 34 : 22;
   return <svg width={edge} height={edge} viewBox="0 0 48 48" aria-hidden="true" className="shrink-0">
     {[

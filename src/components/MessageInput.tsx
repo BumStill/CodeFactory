@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { PmIcon } from "../pages/Workspace/PmIcon";
 import { registerUpdateEditor, updateInput, finishWorkspaceRestore } from "../lib/updateWorkspace";
 import { useLayoutEffect, forwardRef, useRef, useState, useEffect, useId, useImperativeHandle, KeyboardEvent, ClipboardEvent, type ReactNode } from "react";
 import { recallHistory, pushHistory } from "./messageHistory";
-import { Send, Plus, Square, Paperclip, X, Loader2, Check } from "lucide-react";
+import { ArrowUp, Plus, Send, Square, X, Loader2, Check } from "lucide-react";
 import {
   filterSlashCommandSuggestions,
   parseSlashCommand,
@@ -63,7 +62,6 @@ function attachmentImageMarkdown(name: string, path: string): string {
 }
 
 interface Props {
-  pmLayout?: boolean;
   onSend: (text: string) => void;
   /** Route the primary input as an autonomous-run interjection instead of a chat turn. */
   onGuide?: (text: string) => Promise<void | { delivery: { status: "delivered" | "queued"; into?: "new_turn" | "current_run" } }>;
@@ -132,7 +130,7 @@ export function readComposerText(
   return stateValue.trim();
 }
 
-export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ pmLayout, checkpointForUpdate, loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
+export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ checkpointForUpdate, loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
   const [value, setValue] = useState(() => !checkpointForUpdate || loginSaveReply ? "" : updateInput(sessionId)?.text ?? "");
   const stopDescriptionId = useId();
   const shortcutId = useId();
@@ -621,7 +619,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     : hasContent && (!disabled || Boolean(commandCandidate));
 
   return (
-    <div className="group relative">
+    <div className="group relative mx-auto w-full min-w-0 max-w-[752px]">
       {dragOver && (
         <div
           role="status"
@@ -718,9 +716,9 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
       )}
       <div
         data-testid="message-input-control-row"
-        className="composer-card"
+        className="composer-card mx-auto max-w-[720px] rounded-2xl"
       >
-        <div className="flex px-3 pt-2">
+        <div className="flex px-[13px] pt-[14px]">
         <textarea
           ref={ref}
           value={value}
@@ -752,9 +750,9 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
               ? "当前步骤结束后读取…"
               : disabled
               ? "选择项目，或输入 /cwd <path>"
-              : pmLayout ? "输入消息，或拖入文件" : "描述任务或继续对话…"
+              : "输入消息，或拖入文件"
           }
-          className="composer-text min-h-8 max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-1 text-reading leading-6 outline-none disabled:opacity-40"
+          className="composer-text min-h-[55px] max-h-[200px] min-w-0 flex-1 resize-none bg-transparent py-1 text-reading leading-6 outline-none disabled:opacity-40"
         />
         </div>
         <ComposerControlBar shortcutHint={windows ? undefined : shortcut}>
@@ -766,7 +764,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
           className="composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]"
           title="附加文件（图片 / pptx / docx / pdf / xlsx）"
         >
-          {pmLayout ? <Plus size={17}/> : <Paperclip size={16} />}
+          <Plus size={16} />
         </button>
         {toolbar}
         {/* Keep the buttons anchored at the bottom right when help wraps. */}
@@ -789,7 +787,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
           onClick={streaming ? onCancel : () => void submit()}
           disabled={!streaming && !submitReady}
           aria-label={streaming ? "停止后续生成" : guidanceActive && steeringActive ? "引导当前执行" : guidanceActive ? "当前步骤结束后读取" : "发送"}
-          className={`${windows && !streaming ? "peer" : ""} composer-control flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]`}
+          className={`${windows && !streaming ? "peer" : ""} composer-control composer-submit flex h-[44px] w-[44px] shrink-0 items-center justify-center disabled:opacity-30 lg:h-[36px] lg:w-[36px]`}
           title={streaming ? "停止后续生成不会撤销已经完成的修改、提交或推送" : windows ? undefined : "Enter 发送 · Shift+Enter 换行"}
           aria-describedby={streaming ? stopDescriptionId : windows ? shortcutId : undefined}
         >
@@ -798,7 +796,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
           ) : guidanceState.kind === "pending" ? (
             <Loader2 size={16} className="animate-spin motion-reduce:animate-none" />
           ) : (
-            pmLayout ? <PmIcon name="up"/> : <Send size={16} />
+            <ArrowUp size={16} />
           )}
         </button>
         {windows && <span
