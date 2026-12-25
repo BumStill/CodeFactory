@@ -6299,12 +6299,33 @@ pub async fn deliver<R: DeliveryRemote>(
     // CF-TRUTH-R2: one canonical subject for the commit this delivery writes and
     // the PR title it opens — computed before the commit exists, so a placeholder
     // title cannot become the subject `main` ends up carrying after squash merge.
-    let receipt_title = match read_delivery_receipt(
+    let current_receipt = match read_delivery_receipt(
         &repo, &git(&repo.root, &["rev-parse", "HEAD"]).unwrap_or_default(),
     ) {
-        Ok(receipt) => receipt.and_then(|r| r.pr_title),
+        Ok(receipt) => receipt,
         Err(error) => return outcome.blocked_at(StepResult::blocked("receipt", error)),
     };
+    // Successful preflight steps say nothing about whether there is a patch.
+    if current_receipt.is_none()
+        && commit_plan.target_tree_sha == head_tree
+        && git(&repo.root, &["rev-parse", &format!("{remote_base}^{{tree}}")])
+            .is_ok_and(|tree| tree == head_tree)
+    {
+        let existing = match remote {
+            Some(provider) => match provider.observe_open_pr(&repo.branch, &repo.default_branch).await {
+                Ok(OpenPrObservation::Open(_)) => true,
+                Ok(_) => false,
+                Err(error) => return outcome.blocked_at(StepResult::blocked("pr", error)),
+            },
+            None => false,
+        };
+        if !existing {
+            let mut blocked = outcome.blocked_at(StepResult::blocked("commit", "没有需要交付的改动。".to_string()));
+            blocked.code = "no_delivery_diff".into();
+            return blocked;
+        }
+    }
+    let receipt_title = current_receipt.and_then(|r| r.pr_title);
     let delivery_subject = canonical_delivery_title(
         &repo.root,
         &repo.branch,
@@ -6501,16 +6522,6 @@ pub async fn deliver<R: DeliveryRemote>(
             .push(StepResult::skipped("commit", "无待提交改动(可能已提交)"));
     }
     outcome.commit_sha = git(&repo.root, &["rev-parse", "HEAD"]).ok();
-
-    // Nothing to deliver at all: branch has no commits beyond base and there
-    // was nothing to commit. Report a clean noop rather than open an empty PR.
-    if !branch_is_ahead_of(&repo.root, &repo.remote, &repo.default_branch, &repo.branch)
-        && outcome.steps.iter().all(|s| s.status == "skipped")
-    {
-        outcome.final_state = "noop".into();
-        outcome.summary = "没有需要交付的改动。".into();
-        return outcome;
-    }
 
     // ── Push ────────────────────────────────────────────────────────────────
     // CF-STOP-R1: a stop that arrived after the commit but before the push ends
