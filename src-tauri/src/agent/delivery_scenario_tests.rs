@@ -659,6 +659,38 @@ async fn run_delivery(world: &Path, forge: &FakeForge) -> DeliveryOutcome {
     result
 }
 
+#[tokio::test]
+async fn empty_delivery_has_no_remote_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let world = temp.path();
+    init_world(world);
+    let checkout = world.join("delivery-worktree");
+    std::fs::remove_file(checkout.join("feature.rs")).unwrap();
+    let forge = FakeForge::open(world).await;
+    let origin = world.join("origin.git");
+    git(&origin, &["config", "core.logAllRefUpdates", "true"]).unwrap();
+    let push_count = || {
+        std::fs::read_to_string(origin.join("logs/refs/heads/feat/synthetic"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let before = git(&checkout, &["rev-parse", "HEAD"]).unwrap();
+    let outcome = run_delivery(world, &forge).await;
+    assert_eq!((push_count(), forge.counts().await), (0, (0, 0, 0)));
+    assert_eq!(outcome.final_state, "blocked");
+    assert_eq!(outcome.code, "no_delivery_diff");
+    assert_eq!(git(&checkout, &["rev-parse", "HEAD"]).unwrap(), before);
+
+    std::fs::write(checkout.join("feature.rs"), "pub fn feature() {}\n").unwrap();
+    git(&checkout, &["add", "feature.rs"]).unwrap();
+    git(&checkout, &["commit", "-qm", "feat: synthetic change"]).unwrap();
+    let committed = git(&checkout, &["rev-parse", "HEAD"]).unwrap();
+    let delivered = run_delivery(world, &forge).await;
+    assert_eq!(delivered.commit_sha.as_deref(), Some(committed.as_str()));
+    assert_eq!((push_count(), forge.counts().await.0), (1, 1));
+}
+
 fn assert_blocked(outcome: &DeliveryOutcome) {
     assert!(
         matches!(outcome.final_state.as_str(), "blocked" | "waiting"),
