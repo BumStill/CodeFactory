@@ -69,7 +69,7 @@ export function ProjectPmEntry({ sessionId, onOpen }: {
       if (choice !== undefined && created.current) {
         pm = created.current;
       } else if (choice !== undefined && context) {
-        pm = await invoke<LocalPm>('pm_ensure', {...context, concurrencyLimit: 2});
+        pm = await invoke<LocalPm>('pm_ensure', {...context});
       } else {
         try {
           pm = (await invoke<{ pm: LocalPm }>('pm_status'))?.pm;
