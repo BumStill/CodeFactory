@@ -1417,26 +1417,45 @@ python3() {
             workflow,
             "the combined job is what made one Vitest flake skip every Rust gate",
         )
-        # Parallel, not chained: a `needs:` on the frontend job would rebuild
-        # the very coupling this split removes.
-        rust_job = workflow.split("\n  check-rust:\n", 1)[1].split("\n  ", 1)[0]
-        self.assertNotIn("needs:", rust_job, "check-rust must not wait on the frontend")
+        # Check the entire Rust graph, not just the required check's header:
+        # check-rust must wait for Rust jobs but never for a frontend job.
+        for job, prerequisites in {
+            "rust-scope": [],
+            "rust-build": ["rust-scope"],
+            "rust-shard": ["rust-build"],
+            "check-rust": ["rust-scope", "rust-build", "rust-shard"],
+        }.items():
+            header = workflow.split(f"\n  {job}:\n", 1)[1].split("\n    steps:", 1)[0]
+            declared = re.findall(r"(?m)^    needs: (.+)$", header)
+            self.assertEqual(
+                [dep.strip() for line in declared for dep in line.strip("[]").split(",")],
+                prerequisites,
+                f"{job} must not wait on the frontend",
+            )
 
-        steps = self._check_job_steps()
+        steps = self._check_job_steps("rust-build")
+        shards = self._check_job_steps("rust-shard")
         front = self._check_job_steps("check-frontend")
 
+        archive = steps["Build Rust test archive and full inventory"]
+        self.assertIn("cargo nextest archive", archive)
+        for package in ("codefactory", "codefactory-agent-core", "codefactory-agent-loop", "codefactory-agent-headless"):
+            self.assertRegex(archive, rf"-p {package}(?:\s|$)")
+        shard = shards["Run Windows Rust test partition"]
+        self.assertIn("run_flaky_retry.py --job check-rust", shard)
+        self.assertIn("--partition", shard)
+        self.assertNotIn("steps.deps.outcome", archive + shard)
+
         rust_steps = [
-            # `Cargo check` intentionally absent: `Cargo test` compiles the same
-            # manifest, so a separate check step only doubled the compile cost.
-            "Cargo test",
-            "Cargo test (agent-loop crate)",
-            "Cargo test (agent-headless crate)",
+            "Cargo doctests",
+            "Cargo doctests (agent-core crate)",
+            "Cargo doctests (agent-loop crate)",
             "Evolution executable closed-loop smoke",
             "Headless AgentLoop construction smoke",
             "Browser session lifecycle smoke",
         ]
         for name in rust_steps:
-            self.assertIn(name, steps, f"`check-rust` lost its {name!r} step")
+            self.assertIn(name, steps, f"`rust-build` lost its {name!r} step")
             block = steps[name]
             self.assertIn(
                 "!cancelled()",

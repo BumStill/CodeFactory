@@ -60,7 +60,7 @@ mod driver;
 test("required Windows CI executes the cross-process contract", async () => {
   const ci = await source(".github/workflows/ci.yml");
   for (const required of [
-    "Cargo test (agent-core crate)",
+    "cargo nextest archive --locked -p codefactory -p codefactory-agent-core",
     "Unattended long-task cross-process smoke",
     "--unattended-long-task-smoke",
     "user_message_count",
