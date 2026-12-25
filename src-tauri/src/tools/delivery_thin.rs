@@ -17,6 +17,7 @@ trait Commands {
     fn precheck_governance(&mut self) -> Result<(Vec<String>, u64), String> {
         Ok((Vec::new(), 0))
     }
+    fn staged_title(&mut self, title: String) -> String { title }
     fn reconcile_body(&mut self, _title: &str, body: &str, urgency: Option<ReleaseUrgency>) -> Result<String, String> {
         Ok(delivery::append_release_urgency(body.to_string(), urgency))
     }
@@ -28,6 +29,11 @@ impl Commands for Local<'_> {
     fn gh(&mut self, args: &[&str]) -> Result<String, String> {
         crate::util::github_cli::admit("thin_delivery", true)?;
         delivery::bounded_delivery_output(delivery::dev_command_in("gh", self.0).current_dir(self.0).args(args))
+    }
+    fn staged_title(&mut self, title: String) -> String {
+        let base = base_revision(self);
+        let Ok(tree) = self.git(&["write-tree"]) else { return title };
+        delivery::tree_delivery_title(self.0, &base, &tree, &title)
     }
     fn stage(&mut self, excludes: &[String]) -> Result<Vec<String>, String> { delivery::stage_scoped(self.0, excludes) }
     fn precheck_governance(&mut self) -> Result<(Vec<String>, u64), String> {
@@ -182,6 +188,7 @@ fn is_doc_path(path: &str) -> bool {
 fn is_test_path(path: &str) -> bool {
     let path = path.trim_start_matches("./");
     path.starts_with("tests/") || path.starts_with("test/") || path.contains("/tests/")
+        || delivery::is_vitest_path(path)
 }
 
 /// An explicit `feat:`/`feat(scope):` declaration — in the branch's own commits
@@ -283,8 +290,9 @@ fn run_guarded(commands: &mut impl Commands, args: &Value, commit_title: Option<
     // message is not — so the trailer is persisted here as the durable copy the
     // merge queue falls back to when the body carries none.
     let urgency = super::delivery::release_urgency_from_args(args)?;
-    let commit_message = delivery::append_release_urgency(title.clone(), urgency);
     let paths = commands.stage(excludes)?;
+    let title = commands.staged_title(title);
+    let commit_message = delivery::append_release_urgency(title.clone(), urgency);
     if !paths.is_empty() {
         commands.git(&["commit", "-m", &commit_message])?;
         log.step("commit", "created");
@@ -761,6 +769,48 @@ pub(super) fn m232_deliver_fixture(cwd: &Path) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot036_vitest_thin_titles() {
+        struct Probe<'a>(Local<'a>, Forge);
+        impl Commands for Probe<'_> {
+            fn git(&mut self, args: &[&str]) -> Result<String, String> {
+                match args[0] {
+                    "ls-remote" => self.0.git(&["rev-parse", "HEAD"]),
+                    "push" | "fetch" => panic!("offline fixture"),
+                    _ => self.0.git(args),
+                }
+            }
+            fn stage(&mut self, excludes: &[String]) -> Result<Vec<String>, String> { self.0.stage(excludes) }
+            fn staged_title(&mut self, title: String) -> String { self.0.staged_title(title) }
+            fn gh(&mut self, args: &[&str]) -> Result<String, String> { self.1.gh(args) }
+        }
+        for (files, input, expected) in [
+            ("src/stores/updater.test.ts", "test(updater): verify", "test(updater): verify"),
+            ("src/a.spec.tsx src/b.test.tsx src/c.spec.ts docs/a.md", "test(ui)!: verify", "test(ui)!: verify"),
+            ("src/a.test.ts src/a.ts", "test(ui)!: verify", "fix(ui)!: verify"),
+            ("src/a.test.ts.bak", "test(ui): verify", "fix(ui): verify"),
+            ("lib/a.spec.ts", "test(ui): verify", "fix(ui): verify"),
+            ("tools/release/check.py tools/release/test_check.py", "ci(release): verify", "fix(release): verify"),
+        ] {
+            let d = tempfile::tempdir().unwrap();
+            let git = |args: &[&str]| delivery::git(d.path(), args).unwrap();
+            git(&["init", "-q", "-b", "probe"]);
+            git(&["config", "user.name", "Fixture"]);
+            git(&["config", "user.email", "fixture@example.invalid"]);
+            git(&["commit", "--allow-empty", "-qm", "base"]);
+            git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            for file in files.split_whitespace() {
+                let path = d.path().join(file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "const value = 1;\n").unwrap();
+            }
+            let mut probe = Probe(Local(d.path()), Forge { number: Some(43), branch: "probe".into(), ..Default::default() });
+            run_guarded(&mut probe, &json!({}), Some(input), DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
+            assert_eq!(git(&["log", "-1", "--pretty=%s"]), expected, "{files}");
+            assert_eq!(probe.1.created_title.as_deref(), Some(expected), "{files}");
+        }
+    }
 
     pub(super) fn deliver_real_git_fixture(cwd: &Path) -> Value {
         struct Fixture<'a> { cwd: &'a Path, forge: Forge }
