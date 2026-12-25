@@ -2166,6 +2166,14 @@ pub async fn run_agent_loop(
                     Some(content)
                 } else if let Some(content) = admission_denial {
                     Some(content)
+                } else if completion_gate.has_failed_project_test()
+                    && (tc.function.name == "deliver_changes"
+                        || (tc.function.name == "bash"
+                            && crate::policy::is_delivery_command(&classified_command)))
+                {
+                    // A lower ceiling or a model-supplied claim never clears a failed test.
+                    // Keep the turn alive for repair and a matching or broader successful rerun.
+                    Some("交付前仍有未通过的项目测试。保留当前改动，在原任务修复并重跑失败测试的原范围或更大范围，验证通过后再交付。".into())
                 } else if let Some(denial) = inspection_denial.or_else(|| {
                     crate::policy::autonomous_budget_denial(
                         wall_budget,
@@ -4800,6 +4808,49 @@ mod tests {
             self.pending.store(false, Ordering::SeqCst);
             ScriptedTools.execute(call, args, ctx).await
         }
+    }
+
+    async fn after_failed_test(steps: Vec<ModelResponse>) -> Vec<String> {
+        let transport = Arc::new(ScriptedTransport::new(steps));
+        let tools = Arc::new(CountingTools::failing_first_verification());
+        let mut svc = services(transport, Arc::new(RecordingPersistence::default()), Arc::new(CollectingEventSink::new()));
+        svc.tools = tools.clone();
+        let mut cfg = config();
+        cfg.max_iterations = 6;
+        run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        tools.executed()
+    }
+
+    #[tokio::test]
+    async fn dot030_2_red_verification_blocks_delivery_until_matching_rerun() {
+        let check = "cargo test -p codefactory-agent-loop dot044_";
+        let unrelated = "cargo test -p codefactory-agent-core unrelated";
+        let bash = |id, command| call(id, "bash", serde_json::json!({"command":command}));
+        let deliver = |id, ceiling| call(id, "deliver_changes", serde_json::json!({
+            "ceiling":ceiling, "tests_passed":true, "allow_failed_tests":true
+        }));
+        let steps = vec![
+            response("", vec![bash("red", check), deliver("unsafe", "pr_only")], 0),
+            response("", vec![bash("other", unrelated), deliver("unsafe-again", "through_merge")], 1),
+            response("", vec![bash("green", check), deliver("ready", "pr_only")], 2),
+            response("done", vec![], 3),
+        ];
+        assert_eq!(after_failed_test(steps).await, [check, unrelated, check, "deliver_changes"]);
+    }
+
+    #[tokio::test]
+    async fn dot030_2_shared_cargo_failure_allows_inspection_but_not_remote_writes() {
+        let check = "pnpm cargo:shared test --manifest-path src-tauri/Cargo.toml --lib dot044_";
+        let rerun = "pnpm cargo:shared -- test --manifest-path src-tauri/Cargo.toml --lib dot044_";
+        let bash = |id, command| call(id, "bash", serde_json::json!({"command":command}));
+        let deliver = |id| call(id, "deliver_changes", serde_json::json!({"ceiling":"pr_only"}));
+        let steps = vec![
+            response("", vec![bash("red", check), deliver("unsafe")], 0),
+            response("", vec![bash("read", "gh pr view 10"), bash("write", "git push origin HEAD")], 1),
+            response("", vec![bash("green", rerun), deliver("ready")], 2),
+            response("done", vec![], 3),
+        ];
+        assert_eq!(after_failed_test(steps).await, [check, "gh pr view 10", rerun, "deliver_changes"]);
     }
 
     #[tokio::test]
