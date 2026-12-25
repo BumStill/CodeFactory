@@ -6372,12 +6372,33 @@ pub async fn deliver<R: DeliveryRemote>(
     // CF-TRUTH-R2: one canonical subject for the commit this delivery writes and
     // the PR title it opens — computed before the commit exists, so a placeholder
     // title cannot become the subject `main` ends up carrying after squash merge.
-    let receipt_title = match read_delivery_receipt(
+    let current_receipt = match read_delivery_receipt(
         &repo, &git(&repo.root, &["rev-parse", "HEAD"]).unwrap_or_default(),
     ) {
-        Ok(receipt) => receipt.and_then(|r| r.pr_title),
+        Ok(receipt) => receipt,
         Err(error) => return outcome.blocked_at(StepResult::blocked("receipt", error)),
     };
+    // Successful preflight steps say nothing about whether there is a patch.
+    if current_receipt.is_none()
+        && commit_plan.target_tree_sha == head_tree
+        && git(&repo.root, &["rev-parse", &format!("{remote_base}^{{tree}}")])
+            .is_ok_and(|tree| tree == head_tree)
+    {
+        let existing = match remote {
+            Some(provider) => match provider.observe_open_pr(&repo.branch, &repo.default_branch).await {
+                Ok(OpenPrObservation::Open(_)) => true,
+                Ok(_) => false,
+                Err(error) => return outcome.blocked_at(StepResult::blocked("pr", error)),
+            },
+            None => false,
+        };
+        if !existing {
+            let mut blocked = outcome.blocked_at(StepResult::blocked("commit", "没有需要交付的改动。".to_string()));
+            blocked.code = "no_delivery_diff".into();
+            return blocked;
+        }
+    }
+    let receipt_title = current_receipt.and_then(|r| r.pr_title);
     let delivery_subject = canonical_delivery_title(
         &repo.root,
         &repo.branch,
@@ -6582,16 +6603,6 @@ pub async fn deliver<R: DeliveryRemote>(
             .push(StepResult::skipped("commit", "无待提交改动(可能已提交)"));
     }
     outcome.commit_sha = git(&repo.root, &["rev-parse", "HEAD"]).ok();
-
-    // Nothing to deliver at all: branch has no commits beyond base and there
-    // was nothing to commit. Report a clean noop rather than open an empty PR.
-    if !branch_is_ahead_of(&repo.root, &repo.remote, &repo.default_branch, &repo.branch)
-        && outcome.steps.iter().all(|s| s.status == "skipped")
-    {
-        outcome.final_state = "noop".into();
-        outcome.summary = "没有需要交付的改动。".into();
-        return outcome;
-    }
 
     // ── Push ────────────────────────────────────────────────────────────────
     // CF-STOP-R1: a stop that arrived after the commit but before the push ends
@@ -15446,6 +15457,34 @@ Release-Urgency: hold"
             parse_observation_status("unsupported", None),
             ObservationStatus::Unsupported("not configured".into())
         );
+    }
+
+    #[test]
+    fn successor_auto_success_cannot_prove_publication_or_safe_replay() {
+        let target = ReleaseDispatchTarget {
+            workflow: "auto-release.yml".into(),
+            git_ref: "main".into(),
+            head_sha: "b".repeat(40),
+        };
+        // Identical Auto observations: A was active and B skipped, or B was
+        // dispatched and the independent Release listing is not visible yet.
+        let auto = serde_json::json!([{
+            "id": 42, "event": "workflow_dispatch", "head_branch": "main",
+            "head_sha": target.head_sha, "status": "completed", "conclusion": "success"
+        }]);
+        assert!(matches!(
+            parse_github_release_dispatch_runs(&auto, &target).unwrap(),
+            ReleaseDispatchObservation::Triggered { .. }
+        ));
+        let published = serde_json::json!({
+            "tag_name": "v1.2.3", "draft": false, "prerelease": false,
+            "published_at": "2026-01-01T00:00:00Z", "assets": [{"name": "latest.json"}]
+        });
+        let previous = github_release_live_from_value(&published, &target.head_sha, |tag| {
+            assert_eq!(tag, "v1.2.3");
+            Ok(false)
+        }).unwrap();
+        assert!(matches!(previous, ObservationStatus::Pending(_)));
     }
 
     #[test]

@@ -2027,6 +2027,8 @@ pub fn is_project_test_command(command: &str) -> bool {
             "vitest",
             "jest",
             "cargo test",
+            "pnpm cargo:shared test",
+            "pnpm cargo:shared -- test",
             "npm test",
             "npm run test",
             "pnpm test",
@@ -2486,6 +2488,8 @@ fn invokes_project_test_command(command: &str) -> bool {
                         "vitest",
                         "jest",
                         "cargo test",
+                        "pnpm cargo:shared test",
+                        "pnpm cargo:shared -- test",
                         "npm test",
                         "npm run test",
                         "pnpm test",
@@ -4043,6 +4047,14 @@ impl CompletionGate {
         }
     }
 
+    /// Failed local tests are repair work before remote delivery. A failed
+    /// forge observation must not prevent pushing the fix to that same PR.
+    pub fn has_failed_project_test(&self) -> bool {
+        self.failed_verifications.iter().any(|failed| {
+            invokes_project_test_command(&normalize_verification_command(&failed.command))
+        })
+    }
+
     pub fn evidence(&self) -> CompletionEvidence {
         let mut blockers = Vec::new();
         let mut blockers_structured: Vec<CompletionBlocker> = Vec::new();
@@ -4498,6 +4510,12 @@ fn strip_verification_output_wrapping(segment: &str) -> String {
 /// and neither could ever close the other's failure ticket.
 fn canonicalize_verification_runner(command: &str) -> String {
     let words = command.split_whitespace().collect::<Vec<_>>();
+    if let ["pnpm", "cargo:shared", rest @ ..] = words.as_slice() {
+        let args = rest.strip_prefix(&["--"]).unwrap_or(rest);
+        if args.first() == Some(&"test") {
+            return format!("cargo {}", args.join(" "));
+        }
+    }
     let shared_script = |word: &&str| word.ends_with("cargo-shared.mjs");
     if words.len() >= 2 && words[0].eq_ignore_ascii_case("node") && shared_script(&words[1]) {
         let mut canonical = vec!["cargo"];
@@ -4575,7 +4593,7 @@ const ADDITIVE_SELECTOR_FLAGS: &[&str] = &["-p:", "--package:", "--test:", "--bi
 /// Configuration flags that describe the *shape* of the artifact under test
 /// rather than the breadth of the run. A debug run cannot cover a failed
 /// release run, and a different target is a different binary.
-const BUILD_SHAPE_FLAGS: &[&str] = &["--release", "--profile", "--target"];
+const BUILD_SHAPE_FLAGS: &[&str] = &["--release", "--profile", "--target", "--manifest-path"];
 
 fn configuration_covers(wider: &BTreeSet<String>, narrower: &BTreeSet<String>) -> bool {
     let build_shape = |flags: &BTreeSet<String>| {
@@ -4775,6 +4793,22 @@ fn verification_scope(command: &str, working_directory: Option<&str>) -> Verific
                 | "--target"
         ) {
             record_value(&mut configuration);
+            continue;
+        }
+        if family.as_deref() == Some("cargo:test") {
+            // Cargo accepts a bare substring after flags, e.g. -p crate_a focused.
+            // Preserve the manifest and restricted targets even without a qualified test name.
+            match flag.as_str() {
+                "--manifest-path" => record_value(&mut configuration),
+                "--lib" | "--doc" | "--bins" | "--tests" | "--examples" | "--no-run"
+                | "--list" | "--ignored" | "--exact" => {
+                    restrictions.insert(flag);
+                }
+                _ if !token.starts_with('-') => {
+                    selectors.insert(format!("target:{token}"));
+                }
+                _ => {}
+            }
             continue;
         }
         let lower_token = token.to_ascii_lowercase();
@@ -7500,6 +7534,41 @@ mod tests {
         assert!(!gate.evidence().completed);
         gate.record(&outcome(2, ToolKind::Verification, 0));
         assert!(gate.evidence().completed);
+    }
+
+    #[test]
+    fn dot030_2_cargo_filters_and_manifests_cannot_launder_a_failure() {
+        let failed = verification_scope("cargo test --manifest-path src-tauri/Cargo.toml", None);
+        for other in [
+            "cargo test --manifest-path other/Cargo.toml",
+            "cargo test --manifest-path src-tauri/Cargo.toml --lib",
+            "cargo test --manifest-path src-tauri/Cargo.toml --no-run",
+            "cargo test --manifest-path src-tauri/Cargo.toml --lib dot044_",
+        ] {
+            assert!(!verification_scope(other, None).covers(&failed), "{other}");
+        }
+    }
+
+    #[test]
+    fn dot030_2_only_local_test_failures_block_delivery_until_covered() {
+        let mut gate = CompletionGate::new(false);
+        let mut failed = outcome(1, ToolKind::Verification, 1);
+        failed.command = "gh pr checks 10".into();
+        gate.record(&failed);
+        assert!(!gate.has_failed_project_test());
+
+        failed.sequence = 2;
+        failed.command = "pnpm cargo:shared test -p crate_a".into();
+        gate.record(&failed);
+        assert!(gate.has_failed_project_test());
+        let mut passing = outcome(3, ToolKind::Verification, 0);
+        passing.command = "cargo test -p crate_a focused".into();
+        gate.record(&passing);
+        assert!(gate.has_failed_project_test());
+        passing.sequence = 4;
+        passing.command = "cargo test -p crate_a".into();
+        gate.record(&passing);
+        assert!(!gate.has_failed_project_test());
     }
 
     #[test]

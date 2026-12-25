@@ -73,6 +73,82 @@ describe("updater safe restart gate", () => {
     });
   });
 
+  function arrangeLockTest() {
+    const binding = { targetVersion: "1.79.1", targetBuild: TARGET_BUILD };
+    const update = {
+      available: true, version: binding.targetVersion, rawJson: { build_git_sha: TARGET_BUILD },
+      download: mocks.download, install: mocks.install,
+    };
+    mocks.check.mockResolvedValue(update);
+    const preview = idleSafety({
+      locked: true, safe_to_restart: false, restart_reserved: false, update_install_state: null,
+    });
+    mocks.invoke.mockImplementation(async (command, args) => {
+      if (command === "preview_update_install") return { ...preview };
+      if (command === "reserve_update_install") {
+        // Model the supervisor only at the bridge boundary, never in the renderer.
+        await mocks.install(args.targetVersion, args.targetBuild);
+        await mocks.relaunch(args.targetVersion);
+        return idleSafety({ update_install_state: "applied", target_version: args.targetVersion });
+      }
+    });
+    const calls = (name: string) => mocks.invoke.mock.calls.filter(([cmd]) => cmd === name);
+    function expectDeferred() {
+      expect(calls("reserve_update_install")).toHaveLength(0);
+      expect(calls("force_update_install")).toHaveLength(0);
+      expect(calls("retry_update_install")).toHaveLength(0);
+      expect(mocks.install).not.toHaveBeenCalled();
+      expect(mocks.relaunch).not.toHaveBeenCalled();
+      expect(useUpdaterStore.getState()).toMatchObject({
+        currentVersion: "1.79.0", confirmingForce: false,
+        phase: { kind: "waiting_for_safe_restart", update, blockers: { ...preview } },
+      });
+    }
+    return { preview, binding, calls, expectDeferred };
+  }
+
+  it("CF038 keeps idle approval across a long lock and resumes once after work drains", async () => {
+    const { preview, binding, calls, expectDeferred } = arrangeLockTest();
+    const store = useUpdaterStore.getState();
+    await store.checkNow();
+    await store.install();
+    await vi.advanceTimersByTimeAsync(75_000);
+    expectDeferred();
+    expect(calls("preview_update_install").length).toBeGreaterThan(1);
+    Object.assign(preview, { locked: false, active_chat_turns: 1 });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expectDeferred();
+    Object.assign(preview, { active_chat_turns: 0, safe_to_restart: true });
+    await vi.advanceTimersByTimeAsync(75_000);
+    expect(calls("prepare_update_install")).toEqual([["prepare_update_install", binding]]);
+    expect(calls("reserve_update_install")).toEqual([["reserve_update_install", { ...binding, requireIdle: true }]]);
+    expect(calls("force_update_install")).toHaveLength(0);
+    expect(calls("retry_update_install")).toHaveLength(0);
+    expect(mocks.install.mock.calls).toEqual([[binding.targetVersion, TARGET_BUILD]]);
+    expect(mocks.relaunch.mock.calls).toEqual([[binding.targetVersion]]);
+    expect(useUpdaterStore.getState()).toMatchObject({
+      currentVersion: binding.targetVersion, phase: { kind: "up_to_date" }, confirmingForce: false,
+    });
+  });
+
+  it("CF038 rejects a pending force confirmation when locked even with the same token", async () => {
+    const { preview, expectDeferred } = arrangeLockTest();
+    Object.assign(preview, { locked: false, active_chat_turns: 1, force_token: "old-consent" });
+    const store = useUpdaterStore.getState();
+    await store.checkNow();
+    await store.install();
+    useUpdaterStore.setState({ panelOpen: true });
+    await store.prepareForce();
+    expect(useUpdaterStore.getState().confirmingForce).toBe(true);
+    preview.locked = true;
+    await store.forceInstall();
+    expectDeferred();
+    preview.locked = false;
+    await vi.advanceTimersByTimeAsync(10_000);
+    await store.forceInstall();
+    expectDeferred();
+  });
+
   it("counts active Objective leases and exposes their recovery owners", () => {
     const safety = idleSafety({
       safe_to_restart: false,

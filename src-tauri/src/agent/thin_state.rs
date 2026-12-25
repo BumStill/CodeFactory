@@ -387,6 +387,10 @@ async fn persist_technical_handoff(
 }
 
 pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str, error_text: &str) -> sqlx::Result<ThinState> {
+    settle_classified_error(db, session_id, root_turn_id, error_text, true).await
+}
+
+pub(crate) async fn settle_classified_error(db: &SqlitePool, session_id: &str, root_turn_id: &str, error_text: &str, allow_store_recovery: bool) -> sqlx::Result<ThinState> {
     if let Some(state) = load(db, session_id).await?.filter(|state| {
         state.state == SessionState::Ended
             && state.reason.as_deref().is_some_and(|reason| reason.starts_with("cancelled"))
@@ -412,6 +416,17 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
         return Ok(state);
     }
     if let Some(unavailable) = super::failover::ModelUnavailable::parse(error_text).filter(|wait| wait.notice.starts_with("m329:")) {
+        let floor = unavailable.resume_at_ms;
+        let (mut unavailable, exhausted) = super::usage_windows::model_wait::bound_transient(
+            db, session_id, error_text, unavailable,
+        ).await?;
+        if exhausted {
+            let state = ThinState::ended(&unavailable.notice, "本会话路由失败记录");
+            persist_model_failure(db, session_id, root_turn_id, &state).await?;
+            super::usage_windows::model_wait::clear(db, session_id).await?;
+            return Ok(state);
+        }
+        unavailable.resume_at_ms = unavailable.resume_at_ms.max(floor);
         let at = now();
         let notice = super::failover::plain_model_wait(&unavailable.notice);
         let state = ThinState {
@@ -467,7 +482,7 @@ pub async fn settle_error(db: &SqlitePool, session_id: &str, root_turn_id: &str,
         // the generic final-answer guard must not reopen this explicit result.
         project_turn(db, root_turn_id, &state).await?;
         return Ok(state);
-    } else if crate::storage::db::is_lock_contention_message(error_text) {
+    } else if allow_store_recovery && crate::storage::db::is_lock_contention_message(error_text) {
         // M231/R3: internal storage contention never enters model replay as a
         // failed tool result. Count durable retries separately from model waits.
         crate::commands::queued_delivery::ensure_schema(db).await.map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
@@ -1259,6 +1274,63 @@ mod m210_tests {
         assert_eq!(transcript, vec![("user".into(), "你好".into()), ("assistant".into(), unavailable.notice)]);
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wakeup_schedules").fetch_one(&db).await.unwrap();
         assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    async fn dot027h_bound_thin_wait() {
+        use super::super::usage_windows::model_wait;
+        let db = db().await;
+        use super::super::failover::{ActiveRouteState, EndpointHealthRegistry, RouteCandidate, RouteCandidatePlan};
+        let route = ActiveRouteState::from_plan_with_health(RouteCandidatePlan::new(RouteCandidate {
+            endpoint_name: "synthetic".into(), model_id: "fixed".into(),
+            base_url: "http://127.0.0.1".into(), credential_ref: Some("fixture".into()),
+            legacy_inline_api_key: Some("fixture".into()), supports_vision: true,
+            api_style: crate::config::settings::ApiStyle::Openai,
+        }), EndpointHealthRegistry::new(std::time::Duration::from_secs(60)));
+        for reason in ["HTTP 403 forbidden", "unknown", "暂时无法连接", "auth_missing"] {
+            let error = route.model_wait_error(reason);
+            settle_error(&db, "m210", "m210-root", &error).await.unwrap();
+            assert!(model_wait::load(&db, "m210").await.unwrap().unwrap().resume_at_ms.is_none());
+        }
+        let reset = now() + 900_000;
+        let quota = route.model_wait_error(&format!("subscription_quota_cap:{{\"resets_at_ms\":{reset}}}"));
+        settle_error(&db, "m210", "m210-root", &quota).await.unwrap();
+        assert_eq!(model_wait::load(&db, "m210").await.unwrap().unwrap().resume_at_ms, Some(reset+250));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let (result, _) = tokio::join!(client.get(url).send(), async {
+            let (socket, _) = listener.accept().await.unwrap();
+            socket.into_std().unwrap().shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let failure = super::super::model_transport::classify_adapter_error(result.unwrap_err().into());
+        let reason = failure.message();
+        for attempt in 1..=13 {
+            let before = now();
+            let error = route.model_wait_error(&reason);
+            let state = settle_error(&db, "m210", "m210-root", &error).await.unwrap();
+            let wait = model_wait::load(&db, "m210").await.unwrap();
+            if attempt == 13 {
+                assert_eq!(state.state, SessionState::Ended);
+                assert!(wait.is_none());
+            } else {
+                assert_eq!(state.state, SessionState::WaitingWake);
+                let at = wait.unwrap().resume_at_ms.expect("missing transient deadline");
+                let delay = [1,2,5,10,30][(attempt-1).min(4)] * 60_000 + 250;
+                assert!((before + delay..=now()+delay).contains(&at));
+                let origin = super::super::thin_restart::ResumeOrigin::ModelAvailability;
+                assert!(origin.candidates(&db, at-1, |_| false).await.unwrap().is_empty());
+                assert_eq!(origin.candidates(&db, at, |_| false).await.unwrap(), ["m210"]);
+                assert!(origin.candidates(&db, at, |_| true).await.unwrap().is_empty());
+                if attempt == 1 {
+                    sqlx::query("INSERT INTO chat_session_cancel_intents(session_id,status,requested_at,updated_at) VALUES('m210','requested',900,900)").execute(&db).await.unwrap();
+                    assert!(origin.candidates(&db, at, |_| false).await.unwrap().is_empty());
+                    sqlx::query("DELETE FROM chat_session_cancel_intents WHERE session_id='m210'").execute(&db).await.unwrap();
+                }
+                let count: i64 = sqlx::query_scalar("SELECT attempts FROM model_transient_retries WHERE session_id='m210' AND endpoint='synthetic'").fetch_one(&db).await.unwrap();
+                assert_eq!(count, attempt as i64);
+            }
+        }
     }
 
     #[tokio::test]
