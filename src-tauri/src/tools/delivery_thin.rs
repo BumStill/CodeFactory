@@ -1185,6 +1185,28 @@ mod tests {
         assert_eq!((forge.pushes,forge.creates,forge.merges), (0,0,0));
     }
     #[tokio::test]
+    async fn pr_only_reduces_before_tool_output() {
+        let ctx = ExecCtx::new(std::path::PathBuf::from("."), None);
+        let mut forge = Forge { pushed: true, pr: true, ..Default::default() };
+        for _ in 0..2 {
+            let mut log = Log::default();
+            let raw = run(&mut forge, &json!({"title":"fix: thin", "body":"synthetic"}),
+                DeliveryCeiling::PrOnly, &[], &mut log).unwrap();
+            assert_eq!(raw["state"], "waiting");
+            assert_eq!(raw["effective_ceiling"], "pr_only");
+            let reduced = wait_for_delivery_result(Ok(raw), &ctx, DeliveryCeiling::PrOnly).await;
+            let out = finish_result(reduced, &ctx, json!({"delivery_mode":"thin",
+                "gh_calls":log.gh_calls,"steps":log.steps}), 1, None).await.unwrap();
+            assert!(matches!(out.status, crate::tools::ToolExecutionStatus::Done));
+            assert!(!out.is_error);
+            let value: Value = serde_json::from_str(&out.content).unwrap();
+            assert_eq!(value["state"], "delivered");
+            assert_eq!(value["effective_ceiling"], "pr_only");
+            assert_eq!(out.metadata.unwrap()["delivery"], value);
+        }
+    }
+
+    #[tokio::test]
     async fn m326_same_turn_ci_stops_on_failure_and_times_out_without_claiming_success() {
         let ctx = ExecCtx::new(std::path::PathBuf::from("."), None);
         let pending = json!({"state":"waiting","pr_number":42,"ci":{"state":"OPEN"}});
