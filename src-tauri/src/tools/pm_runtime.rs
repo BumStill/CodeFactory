@@ -100,7 +100,18 @@ pub async fn execute(name:&str,args:Value,ctx:&ExecCtx)->crate::errors::Result<T
             "pm_message_worker"=>Ok(json!({"message_id":crate::commands::pm_runtime::message_worker(&db,&pm,&text(&args,"work_item_id").map_err(|e|crate::errors::AppError::Other(e.content))?,&text(&args,"client_key").map_err(|e|crate::errors::AppError::Other(e.content))?,&format!("{}\n\n{}", text(&args,"message").map_err(|e|crate::errors::AppError::Other(e.content))?, turn_attachment_links(ctx).await?)).await?})),
             "pm_observe" => observe(&db, &pm, &args).await,
             "pm_worker_status"=>Ok(serde_json::to_value(crate::commands::pm_runtime::worker_status(&db,&pm,&text(&args,"work_item_id").map_err(|e|crate::errors::AppError::Other(e.content))?).await?).unwrap()),
-            "pm_stop_worker"=>{let item=text(&args,"work_item_id").map_err(|e|crate::errors::AppError::Other(e.content))?; let reason=text(&args,"reason").map_err(|e|crate::errors::AppError::Other(e.content))?; let worker:String=sqlx::query_scalar("SELECT worker_session_id FROM pm_work_items WHERE id=? AND pm_session_id=?").bind(&item).bind(&pm).fetch_one(&db).await?; crate::commands::pm_runtime::stop_worker(&db,&worker,&reason).await?; crate::agent::objective::ObjectiveStore::new(db.clone()).request_chat_session_cancel(&worker).await.map_err(|e|crate::errors::AppError::Other(e.to_string()))?; Ok(serde_json::to_value(crate::commands::pm_runtime::worker_status(&db,&pm,&item).await?).unwrap())},
+            "pm_stop_worker" => {
+                let item = text(&args, "work_item_id").map_err(|e| crate::errors::AppError::Other(e.content))?;
+                let reason = text(&args, "reason").map_err(|e| crate::errors::AppError::Other(e.content))?;
+                let worker: String = sqlx::query_scalar("SELECT worker_session_id FROM pm_work_items WHERE id=? AND pm_session_id=?")
+                    .bind(&item).bind(&pm).fetch_one(&db).await?;
+                // A PM notification failure must never prevent the durable cancellation request.
+                let transition = crate::commands::pm_runtime::stop_worker(&db, &worker, &reason).await;
+                crate::agent::objective::ObjectiveStore::new(db.clone()).request_chat_session_cancel(&worker)
+                    .await.map_err(|e| crate::errors::AppError::Other(e.to_string()))?;
+                transition?;
+                Ok(serde_json::to_value(crate::commands::pm_runtime::worker_status(&db, &pm, &item).await?).unwrap())
+            }
             "pm_update_work_item"=>{let item=text(&args,"work_item_id").map_err(|e|crate::errors::AppError::Other(e.content))?; let status=args.get("status").and_then(Value::as_str).unwrap_or("blocked"); let detail=args.get("acceptance_evidence").and_then(Value::as_str); let worker:Option<String>=sqlx::query_scalar("SELECT worker_session_id FROM pm_work_items WHERE id=? AND pm_session_id=?").bind(&item).bind(&pm).fetch_optional(&db).await?; if let Some(worker)=worker {crate::commands::pm_runtime::worker_transition(&db,&worker,status,detail).await?;} else {sqlx::query("UPDATE pm_work_items SET status=?,pull_request=COALESCE(?,pull_request),acceptance_evidence=COALESCE(?,acceptance_evidence),updated_at=? WHERE id=? AND pm_session_id=?").bind(status).bind(args.get("pull_request").and_then(Value::as_str)).bind(detail).bind(chrono::Utc::now().timestamp_millis()).bind(item).bind(&pm).execute(&db).await?;} Ok(serde_json::to_value(crate::commands::pm_runtime::snapshot(&db,&pm).await?).unwrap())},
             _=>Ok(json!({"error":"unknown PM tool"}))
         }

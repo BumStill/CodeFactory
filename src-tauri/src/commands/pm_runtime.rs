@@ -358,9 +358,51 @@ pub async fn start_worker_with_links(db: &SqlitePool, pm: &str, item_id: &str, k
     Ok(WorkerStart { work_item_id: item_id.into(), worker_session_id: worker, permission_mode: permission })
 }
 
-async fn record_event(db: &SqlitePool, pm: &str, item: Option<&str>, worker: Option<&str>, kind: &str, detail: &str) -> Result<(), AppError> {
-    let now = now_ms(); let id = uuid::Uuid::new_v4().to_string();
-    sqlx::query("INSERT INTO pm_events VALUES(?,?,?,?,?,?,?)").bind(id).bind(pm).bind(item).bind(worker).bind(kind).bind(detail).bind(now).execute(db).await?; Ok(())
+// Only replay explicit pending receipts. Old terminal items may already have been delivered.
+pub(crate) async fn retry_worker_wakeups(db: &SqlitePool) -> Result<(), AppError> {
+    use super::queued_delivery as queue;
+    // The regular dispatch scan also runs while idle. Avoid a writer lock if no PM has room.
+    let parents: Vec<String> = sqlx::query_scalar(
+        "SELECT p.session_id FROM project_pm_sessions p JOIN sessions s ON s.id=p.session_id
+         WHERE p.merged_into IS NULL
+           AND EXISTS (SELECT 1 FROM pm_idempotency WHERE pm_session_id=p.session_id AND operation='pending_wakeup')
+           AND (SELECT COUNT(*) FROM queued_dispatch_messages
+                WHERE session_id=p.session_id AND status IN ('queued','delivering')) < ?"
+    ).bind(queue::QUEUED_DISPATCH_MAX).fetch_all(db).await?;
+    for pm in parents {
+        let mut tx = crate::storage::db::begin_write(db).await?;
+        // Recheck under the writer lock so racing drains cannot duplicate the queue row or event.
+        let rows = sqlx::query(
+            "SELECT i.id, i.worker_session_id, i.status, i.acceptance_evidence
+             FROM pm_idempotency r JOIN pm_work_items i
+               ON i.pm_session_id=r.pm_session_id AND i.id=r.client_key AND i.worker_session_id=r.result_id
+             WHERE r.pm_session_id=? AND r.operation='pending_wakeup'
+             ORDER BY r.rowid LIMIT ?"
+        ).bind(&pm).bind(queue::QUEUED_DISPATCH_MAX).fetch_all(&mut *tx).await?;
+        for row in rows {
+            let item: String = row.get("id");
+            let worker: String = row.get("worker_session_id");
+            let status: String = row.get("status");
+            let detail: Option<String> = row.get("acceptance_evidence");
+            let message = serde_json::json!({
+                "type": "pm_worker_transition", "workItemId": item, "workerSessionId": worker,
+                "status": status, "detail": detail.unwrap_or_default()
+            }).to_string();
+            let key = format!("pm-transition:{item}:{status}");
+            match queue::enqueue_in(&mut tx, &pm, &message, &key, None).await {
+                Ok(_) => {}
+                Err(AppError::Other(reason)) if reason == queue::QUEUE_FULL => break,
+                Err(error) => return Err(error),
+            }
+            sqlx::query("INSERT INTO pm_events VALUES(?,?,?,?,'worker_wakeup',?,?)")
+                .bind(uuid::Uuid::new_v4().to_string()).bind(&pm).bind(&item).bind(&worker)
+                .bind(format!("工作会话状态变为{status}")).bind(now_ms()).execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM pm_idempotency WHERE pm_session_id=? AND operation='pending_wakeup' AND client_key=?")
+                .bind(&pm).bind(&item).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+    }
+    Ok(())
 }
 
 pub async fn schedule_next_with_links(db: &SqlitePool, pm: &str, attachment: Option<(&str, &str)>) -> Result<Vec<WorkerStart>, AppError> {
@@ -426,16 +468,20 @@ async fn transition_worker(db: &SqlitePool, worker: &str, status: &str, detail: 
             AND (client_message_id GLOB 'pm-start:*' OR client_message_id GLOB 'pm-message:*')")
             .bind(status).bind(now).bind(worker).execute(&mut *tx).await?;
     }
-    tx.commit().await?;
-    if changed==0 { return Ok(()); }
-    let message=format!("{{\"type\":\"pm_worker_transition\",\"workItemId\":\"{item}\",\"workerSessionId\":\"{worker}\",\"status\":\"{status}\",\"detail\":{}}}",serde_json::to_string(&detail.unwrap_or("")).unwrap_or_else(|_|"\"\"".into()));
-    crate::commands::queued_delivery::enqueue(db,&pm,&message,&format!("pm-transition:{item}:{status}"),None).await?;
-    record_event(db,&pm,Some(&item),Some(worker),"worker_wakeup",&format!("工作会话状态变为{status}")).await?;
+    if changed == 0 {
+        tx.commit().await?;
+        return Ok(());
+    }
+    // The terminal result, decision and retry identity must survive the same crash boundary.
+    sqlx::query("INSERT INTO pm_idempotency VALUES(?,'pending_wakeup',?,?,?)")
+        .bind(&pm).bind(&item).bind(worker).bind(now).execute(&mut *tx).await?;
     if matches!(status,"failed"|"blocked") {
         let id=stable_id("decision",&format!("{pm}:{item}:{status}"));
         sqlx::query("INSERT OR IGNORE INTO pm_decisions(id,pm_session_id,work_item_id,summary,status,created_at) VALUES(?,?,?,?,'pending',?)")
-            .bind(id).bind(&pm).bind(&item).bind(detail.unwrap_or("需要决定下一步处理方式")).bind(now).execute(db).await?;
+            .bind(id).bind(&pm).bind(&item).bind(detail.unwrap_or("需要决定下一步处理方式")).bind(now).execute(&mut *tx).await?;
     }
+    tx.commit().await?;
+    retry_worker_wakeups(db).await?;
     schedule_next(db,&pm).await?; Ok(())
 }
 
@@ -495,6 +541,7 @@ pub async fn reconcile_runtime(db:&SqlitePool)->Result<usize,AppError>{
         worker_transition(db,&worker,status,reason.as_deref().or(objective_status.as_deref())).await?;
         count+=1;
     }
+    retry_worker_wakeups(db).await?;
     Ok(count)
 }
 
@@ -876,7 +923,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dot032fq_full_pm_queue_recovers_each_result_once_after_restart() {
+        use crate::commands::queued_delivery as queue;
+        let (dir, db) = real_db().await;
+        let path = dir.path().to_str().unwrap();
+        let pm = ensure_project_pm(&db, path, "model", "safe", 2).await.unwrap().session_id;
+        let outcomes = ["done", "review", "failed", "blocked", "done", "failed", "blocked"];
+        let mut workers = Vec::new();
+        for i in 0..outcomes.len() {
+            let key = format!("job-{i}");
+            create_work_item(&db, &pm, path, &key, &key, Some("fixture"), None, 1).await.unwrap();
+            workers.extend(schedule_next(&db, &pm).await.unwrap());
+        }
+        admit_workers(&db, &workers).await;
+        let ordinary = queue::enqueue(&db, &pm, "ordinary", "ordinary", None).await.unwrap();
+        for (worker, outcome) in workers.iter().zip(outcomes) {
+            worker_transition(&db, &worker.worker_session_id, outcome, Some("fixture")).await.unwrap();
+            worker_transition(&db, &worker.worker_session_id, "done", None).await.unwrap();
+        }
+        assert_eq!(queue::pending(&db, &pm).await.unwrap().len(), 5);
+        assert_eq!(snapshot(&db, &pm).await.unwrap().decisions.len(), 4);
+        db.close().await;
+        let file = dir.path().join("pm-runtime.sqlite");
+        let db = crate::storage::db::connect_startup(file.to_str().unwrap()).await.unwrap();
+        reconcile_runtime(&db).await.unwrap();
+        let first = queue::claim_next_background(&db, &pm).await.unwrap().unwrap();
+        assert_eq!(first.id, ordinary.id);
+        queue::mark_delivered(&db, &pm, &first.id).await.unwrap();
+        for (worker, outcome) in workers.iter().zip(outcomes) {
+            let (a, b) = tokio::join!(retry_worker_wakeups(&db), retry_worker_wakeups(&db));
+            a.unwrap();
+            b.unwrap();
+            assert!(queue::pending(&db, &pm).await.unwrap().len() <= 5);
+            let row = queue::claim_next_background(&db, &pm).await.unwrap().unwrap();
+            let payload: serde_json::Value = serde_json::from_str(&row.content).unwrap();
+            assert_eq!(payload["workItemId"], worker.work_item_id);
+            assert_eq!(payload["workerSessionId"], worker.worker_session_id);
+            assert_eq!(payload["status"], outcome);
+            assert_eq!(payload["detail"], "fixture");
+            queue::mark_delivered(&db, &pm, &row.id).await.unwrap();
+        }
+        reconcile_runtime(&db).await.unwrap();
+        assert!(queue::pending(&db, &pm).await.unwrap().is_empty());
+        let state = snapshot(&db, &pm).await.unwrap();
+        assert_eq!(state.events.iter().filter(|e| e.kind == "worker_wakeup").count(), outcomes.len());
+        assert_eq!(state.decisions.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn dot032fq_stop_reaches_worker_even_when_pm_queue_is_full() {
+        check_worker_stop(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn dot032fq_wakeup_write_failure_preserves_cancel_and_retries_atomically() {
+        check_worker_stop(false, true).await;
+    }
+
     #[tokio::test] async fn pm_stop_worker_sets_a_durable_stop_and_preserves_blocked_ledger_state(){
+        check_worker_stop(false, false).await;
+    }
+
+    async fn check_worker_stop(full: bool, fail_event: bool) {
         let (dir,db)=real_db().await;
         let pm=ensure_project_pm(&db,"/synthetic/stop","model-a","standard",1).await.unwrap();
         let item=create_work_item(&db,&pm.session_id,dir.path().to_str().unwrap(),"stop-item","Stop item",Some("Synthetic requirement"),None,1).await.unwrap();
@@ -887,8 +996,25 @@ mod tests {
         crate::commands::queued_delivery::mark_delivered(&db,&worker.worker_session_id,&sent).await.unwrap();
         let pending=message_worker(&db,&pm.session_id,&item.id,"pending","follow").await.unwrap();
         crate::agent::objective::ensure_schema(&db).await.unwrap();
+        if full {
+            for i in 0..5 {
+                queue::enqueue(&db, &pm.session_id, "ordinary", &format!("ordinary:{i}"), None).await.unwrap();
+            }
+        }
+        if fail_event {
+            sqlx::query("CREATE TRIGGER reject_wakeup BEFORE INSERT ON pm_events WHEN NEW.kind='worker_wakeup'
+                         BEGIN SELECT RAISE(ABORT, 'synthetic event fault'); END").execute(&db).await.unwrap();
+        }
         let output=crate::tools::pm_runtime::execute("pm_stop_worker",serde_json::json!({"work_item_id":item.id,"reason":"synthetic operator stop"}),&crate::tools::ExecCtx{cwd:std::path::PathBuf::from("/synthetic/stop"),db:Some(db.clone()),session_id:Some(pm.session_id.clone()),root_turn_id:None,task_id:None,outer_receipt_id:None,mutation_permit:None,knowledge_library_ids:None,settings:None}).await.unwrap();
-        assert!(!output.is_error,"{}",output.content);
+        if fail_event {
+            assert!(output.is_error && output.content.contains("synthetic event fault"), "{}", output.content);
+            assert!(queue::pending(&db, &pm.session_id).await.unwrap().is_empty());
+            sqlx::query("DROP TRIGGER reject_wakeup").execute(&db).await.unwrap();
+            reconcile_runtime(&db).await.unwrap();
+            assert_eq!(queue::pending(&db, &pm.session_id).await.unwrap().len(), 1);
+        } else {
+            assert!(!output.is_error, "{}", output.content);
+        }
         let ledger:String=sqlx::query_scalar("SELECT status FROM pm_work_items WHERE id=?").bind(&item.id).fetch_one(&db).await.unwrap();
         let stop:String=sqlx::query_scalar("SELECT status FROM chat_session_cancel_intents WHERE session_id=?").bind(&worker.worker_session_id).fetch_one(&db).await.unwrap();
         assert_eq!(ledger,"blocked"); assert_eq!(stop,"requested");
