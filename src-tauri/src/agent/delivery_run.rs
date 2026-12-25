@@ -1715,6 +1715,27 @@ pub async fn begin_delivery_mutation_intent(
     }
     let evidence_json = normalized_mutation_evidence(evidence_json, false)?;
     let mut tx = crate::storage::db::begin_write(pool).await?;
+    // Serialize release reservations across runs in this ledger. Never borrow
+    // another run's authority or interpret its dispatch as publication.
+    if rung == "provider_release_trigger" {
+        let occupied: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM delivery_runs current_run
+                JOIN delivery_runs owner ON owner.repo_identity=current_run.repo_identity
+                JOIN delivery_mutation_intents i ON i.run_id=owner.id
+                WHERE current_run.id=? AND i.rung=? AND i.operation_key=?
+            )",
+        )
+        .bind(run_id)
+        .bind(rung)
+        .bind(operation_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if occupied {
+            tx.commit().await?;
+            return Ok(false);
+        }
+    }
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO delivery_mutation_intents
          (intent_id, run_id, claim_epoch, rung, operation_key, status,
