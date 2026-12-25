@@ -958,6 +958,9 @@ pub fn start_runtime(app: tauri::AppHandle) {
                 tracing::warn!(%error, "queued dispatch restart recovery failed");
             }
             loop {
+                if let Err(error) = crate::commands::pm_runtime::retry_worker_wakeups(&queue_pool).await {
+                    tracing::warn!(%error, "PM worker notification deferred");
+                }
                 match crate::commands::queued_delivery::sessions_with_pending(&queue_pool).await {
                     Ok(sessions) => stream::iter(sessions).for_each_concurrent(8, |session| {
                         let db = &queue_pool;
