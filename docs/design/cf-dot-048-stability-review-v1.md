@@ -21,7 +21,7 @@
 | 证据 | 断点 | 整改方向 |
 |---|---|---|
 | 032F-Q，临时 SQLite 和实际停止工具在队列满时复现失败。见[工作项结算](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/commands/pm_runtime.rs#L412-L439)和[消息队列](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/commands/queued_delivery.rs#L174-L183)。 | 结果已经提交，通知随后才入队。再次调用时工作项已无变化。 | 同时保存结果和待通知标记。容量恢复、重启都可补投，收件端按键去重。 |
-| 038-R，旧版等待中手动重试及自动恢复都没有刷新清单。见[升级状态](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src/stores/updater.ts#L463-L536)。 | 已经确认升级、准备好的包、现在应安装的版本被混用。 | 先刷新可信清单，再核验本机、等待记录与包身份。旧回调不能覆盖新决策。 |
+| 038-R 历史缺陷。旧版处于等待状态时，无论由用户再次发起安装，还是由系统自动恢复，都没有刷新版本清单。见[升级状态](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src/stores/updater.ts#L463-L536)。 | 已经确认升级、准备好的包、现在应安装的版本被混用。 | 先刷新可信清单，再核验本机、等待记录与包身份。旧回调不能覆盖新决策。 |
 | Windows 企业模型在浏览器已读到正文后出现零用量结束。来自用户现场，尚缺同环境复测。 | 工具结束到下一轮模型结果之间存在待定位区间。单凭零用量无法归因。 | 分别注入断流、空终态、缺用量和宿主退出，核对工具结果落盘与模型收尾。 |
 | [#1324 的正式计划](https://github.com/BumStill/CodeFactory/actions/runs/51682194418) 选了 54 个目标，同基线合并已有映射回放选出 62 个。 | [声明](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/tools/governance/run_scenario_harness_gate.py#L304-L307)和[执行、核验](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/tools/governance/scenario_execution.py#L765-L817)读取的映射不同。计划与回执可以同时遗漏场景。 | 三处用同一经审核的映射。另用独立反例证明缺一个必测项就失败。保留可信校验。 |
 
@@ -58,7 +58,7 @@
 |---|---|---|
 | 用户目标 | 按主体、工作区、请求键去重。同键不同内容返回冲突。修改意图递增版本，旧版本不可改新结果。 | objectives、pm_work_items 和 [工作区绑定](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/execution_workspace.rs) |
 | 执行尝试 | 领取时条件更新目标版本、代次和进程租约。首次模型或工具证据后才计执行。旧代次只能归档迟到证据。 | chat_run_controls、session_liveness_leases、[恢复](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/thin_restart.rs) |
-| 授权和外部动作 | 动作键由目标版本、逻辑步骤、作用对象及参数摘要组成，跨重试保持。权限只对批准范围有效。 | [权限](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/permission_intent.rs)、[工具恢复](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/tool_recovery.rs) |
+| 授权和外部动作 | 动作键由目标版本、逻辑步骤、作用对象及参数摘要组成，同一步骤在系统自动续接时沿用原动作键。权限只对批准范围有效。 | [权限](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/permission_intent.rs)、[工具恢复](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/tool_recovery.rs) |
 | 工作结果与回传 | 结算事务中持久化结果与通知义务。收件端按工作项、版本、接收者、事件去重。只有收到持久确认才停止补投。 | 原工作项、幂等记录、queued_dispatch_messages |
 | 交付、升级 | 分别记录 PR、检查对应提交、合并、标签、发布资产摘要、本机应用版本和验收。交付失败保留先前成果。 | [交付](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/delivery_run.rs)、[升级安全](https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/commands/update_safety.rs) |
 
@@ -79,7 +79,7 @@
 |---|---|---|
 | 会话托管 | [ACP](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/acp/acp/README.md#L60-L84) 有创建、按工作区恢复、停止、关闭和权限请求。 | **直接使用上游 ACP 服务做首个试点。** 宿主用受控标准输入输出连接。先验证工作区、停止、恢复及子进程清理，不把缺失的历史重放当成功。 |
 | 多轮执行 | [SDK 协议](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/sdk/protocol/README.md#L35-L86) 有事件、入队回执、恢复、等待和提问。 | **通过官方 SDK 驱动上游循环。** 单独的第二阶段。入队只说明已收件，等待结束仍须查目标。事件会包含该运行时的其他会话，必须按归属隔离。 |
-| 中断重试 | [llm-retry](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/llm/llm-retry/src/index.ts) 按提供方选择策略，退避前记录计划，可中止等待。 | **随 DSH 引擎整体使用。** 它依赖上游会话、模型、事件与超时机制。贝壳只负责总期限、停止和外部动作核对，避免两层各重试三次。 |
+| 模型请求中断后自动续接 | `llm-retry`（[模型请求恢复模块源码](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/llm/llm-retry/src/index.ts)）按提供方选择策略，退避前记录计划，可中止等待。 | **随 DSH 引擎整体使用。** 它依赖上游会话、模型、事件与超时机制。贝壳只负责管理总期限、停止执行和核对外部操作回执。引擎统一安排自动重试，避免两层各自再发三次。 |
 | 日志和上下文 | [持久化](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/persistence.md)、[记录投影](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/session-projection.md)、[压缩](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/compaction.md)。 | **直接使用引擎自己的日志及压缩。** 贝壳保存引擎会话引用、目标和证据。先验长上下文、重启、图片和未完成工具调用，不复制全部原文。 |
 | 小贝与子任务 | [子任务](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/subagent.md)和[团队](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/agent-team.md#L28)在同一会话树里分派、认领和发消息。共享任务更新不会代替唤醒。 | **复用树内协作。** 跨项目身份、任务归属、回传和附件由小贝保留。验证时停掉上游自主派生，确认权限传递后再放开树内代理。 |
 | 目标与定时 | [Goal](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/goal.md) 支持修订，[Schedule](https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/schedule.md) 有七类时间表达，持久收件与模型完成分开。 | **优先验证上游时间计算与触发语义。** 同一个日程只有一个触发者。若计算逻辑无法独立使用，先共用测试向量。保留贝壳已有计划和实际交付回执。 |
