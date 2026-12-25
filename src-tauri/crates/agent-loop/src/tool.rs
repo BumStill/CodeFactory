@@ -109,11 +109,28 @@ impl std::fmt::Display for ToolError {
     }
 }
 
+/// Never derive this distinction from a diagnostic or tool payload.
+#[derive(Debug)]
+pub enum DispatchFailure {
+    LocalStoreContended,
+    Fatal(ToolError),
+}
+
+impl From<ToolError> for DispatchFailure {
+    fn from(error: ToolError) -> Self { Self::Fatal(error) }
+}
+
 impl std::error::Error for ToolError {}
 
 /// Where and how the loop's tool calls execute.
 #[async_trait::async_trait]
 pub trait ToolBackend: Send + Sync {
+    async fn dispatch_classified(
+        &self, call: &ToolCall, args: &serde_json::Value, ctx: &ToolCtx,
+    ) -> Result<ToolInvocationResult, DispatchFailure> {
+        self.execute(call, args, ctx).await.map_err(DispatchFailure::Fatal)
+    }
+
     /// Fact-based delivery guard, independent of the candidate answer text.
     async fn pending_delivery(&self, _session_id: &str, _cwd: &std::path::Path) -> Result<bool, ToolError> {
         Ok(false)

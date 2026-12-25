@@ -2166,6 +2166,14 @@ pub async fn run_agent_loop(
                     Some(content)
                 } else if let Some(content) = admission_denial {
                     Some(content)
+                } else if completion_gate.has_failed_project_test()
+                    && (tc.function.name == "deliver_changes"
+                        || (tc.function.name == "bash"
+                            && crate::policy::is_delivery_command(&classified_command)))
+                {
+                    // A lower ceiling or a model-supplied claim never clears a failed test.
+                    // Keep the turn alive for repair and a matching or broader successful rerun.
+                    Some("交付前仍有未通过的项目测试。保留当前改动，在原任务修复并重跑失败测试的原范围或更大范围，验证通过后再交付。".into())
                 } else if let Some(denial) = inspection_denial.or_else(|| {
                     crate::policy::autonomous_budget_denial(
                         wall_budget,
@@ -2343,7 +2351,7 @@ pub async fn run_agent_loop(
                 let activity_timer = crate::command_activity::CommandActivityTimer::new(execution_started_at_ms);
                 let mut execution = Box::pin(crate::services::REQUIRED_SANDBOX_ROOT.scope(
                     required_sandbox,
-                    tool_backend.execute(tc, &args, &tool_ctx),
+                    tool_backend.dispatch_classified(tc, &args, &tool_ctx),
                 ));
                 let mut heartbeat_emitted = false;
                 let exec_result = if let Some(interval) =
@@ -2432,7 +2440,10 @@ pub async fn run_agent_loop(
                 let duration_ms = tool_start.elapsed().as_millis() as u64;
                 let mut output = match exec_result {
                     Ok(result) => result,
-                    Err(error) => {
+                    Err(crate::tool::DispatchFailure::LocalStoreContended) => {
+                        return Err(LoopError::Persist(PersistError { message: "local_store_contended".into() }));
+                    }
+                    Err(crate::tool::DispatchFailure::Fatal(error)) => {
                         let error_text = error.to_string();
                         persistence
                             .record_tool_call_outcome(
@@ -2463,9 +2474,7 @@ pub async fn run_agent_loop(
                                 );
                             }
                         }
-                        return Err(LoopError::Tool(crate::tool::ToolError {
-                            message: error_text,
-                        }));
+                        return Err(LoopError::Tool(error));
                     }
                 };
                 let typed_command_failure = command_repair_code(&output).map(str::to_owned);
@@ -4801,6 +4810,49 @@ mod tests {
         }
     }
 
+    async fn after_failed_test(steps: Vec<ModelResponse>) -> Vec<String> {
+        let transport = Arc::new(ScriptedTransport::new(steps));
+        let tools = Arc::new(CountingTools::failing_first_verification());
+        let mut svc = services(transport, Arc::new(RecordingPersistence::default()), Arc::new(CollectingEventSink::new()));
+        svc.tools = tools.clone();
+        let mut cfg = config();
+        cfg.max_iterations = 6;
+        run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        tools.executed()
+    }
+
+    #[tokio::test]
+    async fn dot030_2_red_verification_blocks_delivery_until_matching_rerun() {
+        let check = "cargo test -p codefactory-agent-loop dot044_";
+        let unrelated = "cargo test -p codefactory-agent-core unrelated";
+        let bash = |id, command| call(id, "bash", serde_json::json!({"command":command}));
+        let deliver = |id, ceiling| call(id, "deliver_changes", serde_json::json!({
+            "ceiling":ceiling, "tests_passed":true, "allow_failed_tests":true
+        }));
+        let steps = vec![
+            response("", vec![bash("red", check), deliver("unsafe", "pr_only")], 0),
+            response("", vec![bash("other", unrelated), deliver("unsafe-again", "through_merge")], 1),
+            response("", vec![bash("green", check), deliver("ready", "pr_only")], 2),
+            response("done", vec![], 3),
+        ];
+        assert_eq!(after_failed_test(steps).await, [check, unrelated, check, "deliver_changes"]);
+    }
+
+    #[tokio::test]
+    async fn dot030_2_shared_cargo_failure_allows_inspection_but_not_remote_writes() {
+        let check = "pnpm cargo:shared test --manifest-path src-tauri/Cargo.toml --lib dot044_";
+        let rerun = "pnpm cargo:shared -- test --manifest-path src-tauri/Cargo.toml --lib dot044_";
+        let bash = |id, command| call(id, "bash", serde_json::json!({"command":command}));
+        let deliver = |id| call(id, "deliver_changes", serde_json::json!({"ceiling":"pr_only"}));
+        let steps = vec![
+            response("", vec![bash("red", check), deliver("unsafe")], 0),
+            response("", vec![bash("read", "gh pr view 10"), bash("write", "git push origin HEAD")], 1),
+            response("", vec![bash("green", rerun), deliver("ready")], 2),
+            response("done", vec![], 3),
+        ];
+        assert_eq!(after_failed_test(steps).await, [check, "gh pr view 10", rerun, "deliver_changes"]);
+    }
+
     #[tokio::test]
     async fn m160_final_answer_continues_delivery_without_user_message() {
         let transport = Arc::new(ScriptedTransport::new(vec![
@@ -5548,6 +5600,43 @@ mod tests {
             )),
             "the outer Objective arbiter is the only completed authority"
         );
+    }
+
+    #[tokio::test]
+    async fn dot024d_real_dispatch_branches() {
+        use crate::tool::{DispatchFailure, ToolInvocationResult, ToolExecutionStatus};
+        struct Probe(u8, std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl crate::tool::ToolBackend for Probe {
+            async fn list_schemas(&self) -> Vec<crate::types::ToolDefinition> { vec![] }
+            async fn dispatch_classified(&self, call: &crate::types::ToolCall, args: &serde_json::Value, ctx: &crate::tool::ToolCtx) -> Result<ToolInvocationResult, DispatchFailure> {
+                if self.0 == 0 { return Err(DispatchFailure::LocalStoreContended); }
+                self.execute(call, args, ctx).await.map_err(Into::into)
+            }
+            async fn execute(&self, _: &crate::types::ToolCall, _: &serde_json::Value, _: &crate::tool::ToolCtx) -> Result<ToolInvocationResult, ToolError> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let message = if self.0 == 3 { "specific dispatch cause" } else { "local_store_contended" }.to_owned();
+                if self.0 != 1 { return Err(ToolError { message }); }
+                Ok(ToolInvocationResult { content: message.clone(), status: ToolExecutionStatus::Error, is_error: true, command: "fixture".into(), kind: codefactory_agent_core::ToolKind::ReadOnly, return_code: Some(1), stderr: message, stdout: String::new(), error: None, metadata: None, next_working_directory: None, duration_ms: 1 })
+            }
+        }
+        for mode in 0..4 {
+            let transport = Arc::new(ScriptedTransport::new(vec![
+                response("", vec![call("probe", "bash", serde_json::json!({"command":"fixture"}))], 0),
+                response("finished", vec![], 1),
+            ]));
+            let probe = Arc::new(Probe(mode, std::sync::atomic::AtomicUsize::new(0)));
+            let mut svc = services(transport, Arc::new(RecordingPersistence::default()), Arc::new(CollectingEventSink::new()));
+            svc.tools = probe.clone();
+            let result = run_agent_loop(inputs(), config(), svc).await;
+            assert_eq!(probe.1.load(Ordering::SeqCst), usize::from(mode != 0));
+            match mode {
+                0 => assert!(matches!(result, Err(LoopError::Persist(_)))),
+                1 => assert!(result.is_ok()),
+                2 => assert!(matches!(result, Err(LoopError::Tool(e)) if e.message == "local_store_contended")),
+                _ => assert!(matches!(result, Err(LoopError::Tool(e)) if e.message == "specific dispatch cause")),
+            }
+        }
     }
 
     #[tokio::test]

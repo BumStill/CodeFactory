@@ -1,0 +1,345 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>贝壳如何独立完成一项工作 · 048 架构审核稿</title>
+<style>
+:root{--ink:#17263b;--muted:#556579;--line:#dde5eb;--blue:#195b72;--bg:#f2f7f8}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font:16px/1.8 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:var(--ink);background:white}
+main,nav{max-width:1040px;margin:auto;padding:0 34px}nav{display:flex;gap:20px;align-items:center;overflow:auto;white-space:nowrap;font-size:14px;height:58px}nav b{margin-right:auto;letter-spacing:1px;color:var(--blue)}header{border-bottom:1px solid var(--line);background:#fffffffa;position:sticky;top:0;z-index:1}a{color:var(--blue);text-underline-offset:4px;text-decoration-color:#9ac3cc}nav a{text-decoration:none}a:hover{color:#0d6592;text-decoration:underline}
+h1{font-size:clamp(30px,4vw,46px);letter-spacing:-.03em;line-height:1.23;margin:60px 0 14px}h1+p{color:var(--muted);font-size:14px}h2{margin:64px 0 20px;line-height:1.45;letter-spacing:-.02em;font-size:26px;border-top:1px solid var(--line);padding-top:28px;scroll-margin-top:63px}h3{font-size:20px;margin:34px 0 14px}
+p,li{max-width:54em;margin:13px 0}blockquote{margin:30px 0 38px;padding:12px 30px;font-size:19px;color:#164756;background:var(--bg);border-left:3px solid #27868c;border-radius:0 10px 10px 0}
+.scroll{overflow-x:auto;margin:20px 0 24px}table{border-collapse:collapse;width:100%;min-width:675px;text-align:left;font-size:15px;line-height:1.66}tr{break-inside:avoid}th,td{vertical-align:top;padding:15px 14px;border-bottom:1px solid var(--line)}th{background:var(--bg);color:#214d5e;font-size:14px}td:first-child{font-weight:600;width:20%}td:nth-child(2){width:34%}#s2+.scroll td:first-child{width:32%}
+figure{margin:28px 0;display:grid;gap:10px;grid-template-columns:repeat(3,1fr);border-radius:20px;background:#f3f6f8;padding:24px;text-align:center}figure div{background:white;padding:14px;border-radius:10px;border:1px solid var(--line);line-height:1.55}figure small{display:block;color:#4d6572;font-size:14px;margin-top:4px}figure .wide{grid-column:1/-1}figure .core{background:#124357;color:white}figure .core small{color:#d1eff6}figure .desc{font-size:14px;color:#386073;background:transparent;padding:0;border:0}
+li::marker{color:var(--blue);font-weight:bold}ol,ul{padding-left:1.5em}hr{border:0;border-top:1px solid var(--line);margin:56px 0 30px}hr~p{font-size:13px;color:var(--muted);overflow-wrap:anywhere}main{padding-bottom:80px}
+@media(max-width:690px){main,nav{padding:0 18px}h1{margin-top:35px}h2{font-size:22px;margin-top:36px}blockquote{font-size:17px;padding:6px 18px}table{min-width:0}thead{display:none}td,td:first-child,td:nth-child(2),tr{display:block;width:100%;border:none;padding:0}tr{padding:16px 2px;border-top:1px solid var(--line)}td+td{margin-top:7px}td+td:before{display:block;content:attr(data-key);font-weight:600;color:var(--blue);font-size:12px}figure{padding:14px;display:flex;flex-direction:column}main{padding-bottom:38px}}
+@media print{body{font-size:11pt}nav,header{display:none}h2,h3{break-after:avoid}h2{margin-top:20px}main{padding:0}figure,blockquote{break-inside:avoid}table{min-width:0;font-size:10pt}td,th{padding:8px}.scroll{overflow:visible}*{print-color-adjust:exact}}
+</style><header><nav><b>贝壳　/　048</b><a href="#s1">决策</a><a href="#s2">证据</a><a href="#s3">架构</a><a href="#s4">DSH</a><a href="#s5">验收</a><a href="#s6">目标</a><a href="#s7">排期</a></nav></header><main><h1>贝壳如何独立完成一项工作</h1>
+<p><strong>CF-DOT-048　整体架构整改方案　v1.0 待审核</strong>　｜　2026 年 12 月 25 日　｜　第一轮至 2027 年 1 月 7 日</p>
+<blockquote>
+<p>用户交代一次，离开电脑，回来能拿到可验证的结果。中途遇到断流、重启、队列拥堵或升级，已完成的步骤保留，未完成的步骤能继续，确实无法继续时说清原因。直到独立验收通过，贝壳不得修改自身。</p>
+</blockquote>
+<h2 id="s1">01　需要拍板的三件事</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>决策</th>
+<th>建议</th>
+<th>验收依据</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td data-key="决策">谁负责最终结果</td>
+<td data-key="建议">贝壳保留任务、权限、工具副作用、交付与升级的决定权。把执行循环隔离成可替换模块。</td>
+<td data-key="验收依据">进程消失后仍能从持久记录和外部事实判断做到哪一步。</td>
+</tr>
+<tr>
+<td data-key="决策">DSH 复用多深</td>
+<td data-key="建议">优先使用上游完整能力。先验证 ACP 隔离会话，再试 SDK 接管模型多轮调用、重试与上下文。达到同等可靠性才按场景扩大。</td>
+<td data-key="验收依据">同一任务、同模型、同预算做成对试验，附失败样本和回退记录。</td>
+</tr>
+<tr>
+<td data-key="决策">何时恢复贝壳自研</td>
+<td data-key="建议">用两个星期集中治稳定性，80% 投向主路径，20% 留给已批事项和必要交付。期满看证据，未达标继续由 Codex 修。</td>
+<td data-key="验收依据">两个平台、同一候选、外部验收。任何丢成果、重复写、越权或虚报成功直接判失败。</td>
+</tr>
+</tbody>
+</table></div>
+<p>本稿承接 <a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/docs/design/cf-dot-034-reliable-execution-v0.2.md">034A 可靠执行 v0.2</a>。本次建议批准任务状态收敛、独立验收和 034B 隔离验证。生产启用 DSH、变更凭据存储、受保护工作流和新界面另审。没有提出新看板或设置项。审核后归档到代码仓并保留版本记录。</p>
+<h2 id="s2">02　为什么越修越多</h2>
+<p><strong>共同原因是各层各自判定结束。</strong> 工具成功、工作项结束、消息送达、用户拿到结果之间都有缺口。单点修复能消除一个触发条件，遇到另外一种中断顺序还会复发。以下分开列出已验证事实与待验证假设。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>证据</th>
+<th>断点</th>
+<th>整改方向</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td data-key="证据">032F-Q，临时 SQLite 和实际停止工具在队列满时复现失败。见<a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/commands/pm_runtime.rs#L412-L439">工作项结算</a>和<a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/commands/queued_delivery.rs#L174-L183">消息队列</a>。</td>
+<td data-key="断点">结果已经提交，通知随后才入队。再次调用时工作项已无变化。</td>
+<td data-key="整改方向">同时保存结果和待通知标记。容量恢复、重启都可补投，收件端按键去重。</td>
+</tr>
+<tr>
+<td data-key="证据">038-R，旧版等待中手动重试及自动恢复都没有刷新清单。见<a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src/stores/updater.ts#L463-L536">升级状态</a>。</td>
+<td data-key="断点">已经确认升级、准备好的包、现在应安装的版本被混用。</td>
+<td data-key="整改方向">先刷新可信清单，再核验本机、等待记录与包身份。旧回调不能覆盖新决策。</td>
+</tr>
+<tr>
+<td data-key="证据">Windows 企业模型在浏览器已读到正文后出现零用量结束。来自用户现场，尚缺同环境复测。</td>
+<td data-key="断点">工具结束到下一轮模型结果之间存在待定位区间。单凭零用量无法归因。</td>
+<td data-key="整改方向">分别注入断流、空终态、缺用量和宿主退出，核对工具结果落盘与模型收尾。</td>
+</tr>
+<tr>
+<td data-key="证据"><a href="https://github.com/BumStill/CodeFactory/actions/runs/51682194418">#1324 的正式计划</a> 选了 54 个目标，同基线合并已有映射回放选出 62 个。</td>
+<td data-key="断点"><a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/tools/governance/run_scenario_harness_gate.py#L304-L307">声明</a>和<a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/tools/governance/scenario_execution.py#L765-L817">执行、核验</a>读取的映射不同。计划与回执可以同时遗漏场景。</td>
+<td data-key="整改方向">三处用同一经审核的映射。另用独立反例证明缺一个必测项就失败。保留可信校验。</td>
+</tr>
+</tbody>
+</table></div>
+<p>12 月 22 日至 25 日抽取的 200 次场景门禁运行有 161 次通过、31 次上游未成功或等待超时、6 次漏声明、2 次保护拦截。最近 100 次中的 14 次匹配到 Mac 未获执行机，6 次在等待超时后上游成功。<strong>这些数据描述交付效率，无法推算用户任务成功率。</strong> 先补分母，禁止用通过的 PR 数量代替稳定性。</p>
+<h2 id="s3">03　目标架构和边界</h2>
+<figure aria-label="任务运行与验收架构">
+<div class="wide"><b>统一收件</b><small>普通会话　·　小贝　·　定时触发　·　本机入口</small></div>
+<div class="wide desc">↓　校验身份、项目和意图版本</div>
+<div class="wide core"><b>贝壳任务协调器　＋　SQLite</b><small>归属与租约　·　取消与恢复　·　结果与通知同事务保存</small></div>
+<div class="wide desc">每次尝试只绑定一个引擎　↓　工具与交付必须经过宿主</div>
+<div><b>执行适配器</b><small>现有 Rust 或隔离 DSH<br>模型调用与工具意图</small></div>
+<div><b>受管动作</b><small>权限、文件、进程、GitHub<br>一次授权与动作回执</small></div>
+<div><b>状态与通知</b><small>待投、接收确认、去重<br>会话与小贝同步</small></div>
+<div class="wide desc">↓　外部事实回读</div>
+<div class="wide"><b>独立验收</b><small>任务预期、实际副作用、提交与产物、已安装版本</small></div>
+</figure>
+<p><strong>外部调度</strong>由 Codex 负责开发队列、资源、额度和顺序。所有真实执行连同手工任务合计最多三项，调度时计入，产品不硬编码数量和用量上限。普通会话按用户手选模型，受控试点不自动换通道。开发进度只进私有 GitHub Project，小贝只管理用户交给它的任务。</p>
+<p><strong>贝壳宿主</strong>沿用一个桌面应用和现有 SQLite。命令入口收敛到 <a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/commands/control_plane.rs">control_plane</a> 与 <a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/commands/pm_runtime.rs">pm_runtime</a> 的共用处理逻辑。前端只展示已提交状态。侧栏转圈必须有当前尝试的真实进展，静默等待必须有存活证明和到期时间。只改变内部判断，沿用已批界面。</p>
+<p><strong>模型执行器</strong>只接任务所需的最少上下文。每次尝试绑定引擎版本、项目实目录、会话、模型、权限范围和执行代次。执行器给出工具意图，宿主检查并落回执。任何上游工具能绕开宿主时，该组合只准在无凭据的隔离夹具中运行。</p>
+<p><strong>独立验收</strong>由 Codex 操作外部测试仓、进程观察器、正式包与 GitHub 回读。以预先封存的预期 diff、外部动作次数和目标产物为准。执行器的文字总结没有结单权。</p>
+<h3>事实归属与最小迁移</h3>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>对象</th>
+<th>唯一事实及约束</th>
+<th>现有落点</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td data-key="对象">用户目标</td>
+<td data-key="唯一事实及约束">按主体、工作区、请求键去重。同键不同内容返回冲突。修改意图递增版本，旧版本不可改新结果。</td>
+<td data-key="现有落点">objectives、pm_work_items 和 <a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/execution_workspace.rs">工作区绑定</a></td>
+</tr>
+<tr>
+<td data-key="对象">执行尝试</td>
+<td data-key="唯一事实及约束">领取时条件更新目标版本、代次和进程租约。首次模型或工具证据后才计执行。旧代次只能归档迟到证据。</td>
+<td data-key="现有落点">chat_run_controls、session_liveness_leases、<a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/thin_restart.rs">恢复</a></td>
+</tr>
+<tr>
+<td data-key="对象">授权和外部动作</td>
+<td data-key="唯一事实及约束">动作键由目标版本、逻辑步骤、作用对象及参数摘要组成，跨重试保持。权限只对批准范围有效。</td>
+<td data-key="现有落点"><a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/permission_intent.rs">权限</a>、<a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/tool_recovery.rs">工具恢复</a></td>
+</tr>
+<tr>
+<td data-key="对象">工作结果与回传</td>
+<td data-key="唯一事实及约束">结算事务中持久化结果与通知义务。收件端按工作项、版本、接收者、事件去重。只有收到持久确认才停止补投。</td>
+<td data-key="现有落点">原工作项、幂等记录、queued_dispatch_messages</td>
+</tr>
+<tr>
+<td data-key="对象">交付、升级</td>
+<td data-key="唯一事实及约束">分别记录 PR、检查对应提交、合并、标签、发布资产摘要、本机应用版本和验收。交付失败保留先前成果。</td>
+<td data-key="现有落点"><a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/agent/delivery_run.rs">交付</a>、<a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/src/commands/update_safety.rs">升级安全</a></td>
+</tr>
+</tbody>
+</table></div>
+<p>先用已有表、唯一键和查询验证，禁止再建第二套任务数据库。确有缺字段时单列兼容迁移，先增加可空字段，再只读比对及分批填充。历史状态不明标为待核，禁止自动重放。退版保留新增记录，旧版无法理解未完成动作时先隔离并排空。历史取消的 <a href="https://github.com/BumStill/CodeFactory/blob/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0/src-tauri/migrations/0030_retire_scheduled_wakeups.sql">0030 定时唤醒</a> 不得复活。</p>
+<h3>四条必须同时成立的规则</h3>
+<ol>
+<li><strong>一次任务只能有一个有效执行者。</strong> 入队、领取、运行、等待、核对、结算分别记录。心跳到期先核对真实进程、模型请求和外部动作，收回旧代次后才允许再领取。旧进程迟到的写入须在动作出口再次校验代次。</li>
+<li><strong>成功的工具结果直接复用。</strong> 动作开始前先写意图，执行后保存结果和校验信息。外部成功但本机断电时，先按远端键、文件摘要或受管进程回查。确认未执行才允许重发。无法判定的不可逆动作保持待核，不承诺跨系统天然只执行一次。</li>
+<li><strong>结果送达独立于队列容量。</strong> 通知写入失败时保留待投，容量释放或重启触发补偿，按收件人公平取出，退避并合并唤醒。收件后确认丢失可安全重投。显式停止阻止新执行，保留已提交成果。正常完成不得吞掉后续合法消息。</li>
+<li><strong>交付按证据逐级推进。</strong> 有效回复或可验证产物才可结束。已合并但发布失败只恢复发布，已发布但安装失败只恢复安装。任何阶段都不能根据一句完成或一条绿色状态跳级。</li>
+</ol>
+<h2 id="s4">04　对照 DeepSeek Harness，哪些直接拿来用</h2>
+<p>核对 <a href="https://github.com/deepseek-ai/deepseek-harness/releases">官方发布记录</a>和 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/README.md">rc.5 固定源码</a>，本轮从 034A 的 rc.1 更新到 2026 年 12 月 23 日发布的 dsh-v0.3.0-rc.5。它仍是预发布版，只作为对照与隔离试点基线。暂不引入 0.4 alpha。所有“复用”均指拟选方案，只有下方协议测试已经实际运行。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>能力</th>
+<th>DSH 已提供</th>
+<th>贝壳采用方式及筛选条件</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td data-key="能力">会话托管</td>
+<td data-key="DSH 已提供"><a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/acp/acp/README.md#L60-L84">ACP</a> 有创建、按工作区恢复、停止、关闭和权限请求。</td>
+<td data-key="贝壳采用方式及筛选条件"><strong>直接使用上游 ACP 服务做首个试点。</strong> 宿主用受控标准输入输出连接。先验证工作区、停止、恢复及子进程清理，不把缺失的历史重放当成功。</td>
+</tr>
+<tr>
+<td data-key="能力">多轮执行</td>
+<td data-key="DSH 已提供"><a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/sdk/protocol/README.md#L35-L86">SDK 协议</a> 有事件、入队回执、恢复、等待和提问。</td>
+<td data-key="贝壳采用方式及筛选条件"><strong>通过官方 SDK 驱动上游循环。</strong> 单独的第二阶段。入队只说明已收件，等待结束仍须查目标。事件会包含该运行时的其他会话，必须按归属隔离。</td>
+</tr>
+<tr>
+<td data-key="能力">中断重试</td>
+<td data-key="DSH 已提供"><a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/llm/llm-retry/src/index.ts">llm-retry</a> 按提供方选择策略，退避前记录计划，可中止等待。</td>
+<td data-key="贝壳采用方式及筛选条件"><strong>随 DSH 引擎整体使用。</strong> 它依赖上游会话、模型、事件与超时机制。贝壳只负责总期限、停止和外部动作核对，避免两层各重试三次。</td>
+</tr>
+<tr>
+<td data-key="能力">日志和上下文</td>
+<td data-key="DSH 已提供"><a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/persistence.md">持久化</a>、<a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/session-projection.md">记录投影</a>、<a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/compaction.md">压缩</a>。</td>
+<td data-key="贝壳采用方式及筛选条件"><strong>直接使用引擎自己的日志及压缩。</strong> 贝壳保存引擎会话引用、目标和证据。先验长上下文、重启、图片和未完成工具调用，不复制全部原文。</td>
+</tr>
+<tr>
+<td data-key="能力">小贝与子任务</td>
+<td data-key="DSH 已提供"><a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/subagent.md">子任务</a>和<a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/agent-team.md#L28">团队</a>在同一会话树里分派、认领和发消息。共享任务更新不会代替唤醒。</td>
+<td data-key="贝壳采用方式及筛选条件"><strong>复用树内协作。</strong> 跨项目身份、任务归属、回传和附件由小贝保留。验证时停掉上游自主派生，确认权限传递后再放开树内代理。</td>
+</tr>
+<tr>
+<td data-key="能力">目标与定时</td>
+<td data-key="DSH 已提供"><a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/goal.md">Goal</a> 支持修订，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/schedule.md">Schedule</a> 有七类时间表达，持久收件与模型完成分开。</td>
+<td data-key="贝壳采用方式及筛选条件"><strong>优先验证上游时间计算与触发语义。</strong> 同一个日程只有一个触发者。若计算逻辑无法独立使用，先共用测试向量。保留贝壳已有计划和实际交付回执。</td>
+</tr>
+<tr>
+<td data-key="能力">工具与授权</td>
+<td data-key="DSH 已提供"><a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/tools.md">工具</a>、<a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/approval.md">审批</a>、<a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/credentials.md">凭据</a>有独立运行时能力。</td>
+<td data-key="贝壳采用方式及筛选条件"><strong>适配审批事件，保留宿主裁决。</strong> 只暴露授权的受管工具。读写、浏览器、网络、GitHub 必须可拦截并记录。不能做到则不接真实任务。</td>
+</tr>
+<tr>
+<td data-key="能力">代码隔离和交付</td>
+<td data-key="DSH 已提供"><a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/worktrees.md">worktrees</a> 属于实验能力，<a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/docs/subsystems/workflow.md">workflow</a>可编排多步工作。</td>
+<td data-key="贝壳采用方式及筛选条件"><strong>继续使用仓库现有工作区、检查、合并队列和发布流程。</strong> 上游不持有生产权限、不决定合并，不重复建分支和工作区。</td>
+</tr>
+</tbody>
+</table></div>
+<h3>小贝 Router 的一次完整决策</h3>
+<p>用户说“每天九点汇总两个项目的进展”。先识别它是新日程、修改既有日程还是查询结果。根据可访问项目和现有会话解析两个独立实目录、时区及交付目标，只有歧义影响执行才追问。若用户更正时间，更新同一日程的版本，迟到的旧触发失效。保存后必须回读下次触发时间。</p>
+<p>到点按“日程版本、计划时刻、项目”分派唯一子任务。两个项目不可共享工作目录、工具授权或跨项目日志。每个结果先持久化再回传。一个项目失败只续接该项目，汇总时标明缺口，按“日程版本、计划时刻、交付目标”对账后交付。外发必须有授权和实际回执。应用离线时按既定错过策略补偿，不倒灌整段历史。<strong>小贝做跨项目决策，DSH 只承接经授权的单项执行。</strong></p>
+<h3>上游接入的四道验证</h3>
+<ol>
+<li><strong>传输验证，已做部分。</strong> 从官方 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/sdk/protocol/src/transport.ts">transport.ts</a> 原样转译，用仅内存双向流进行六项验证。乱序回复归属正确、中文逐字节分片无损、本地取消拒绝等待且未发送远端取消、迟到回复未污染下一次请求、输入结束拒绝未完成请求、关闭后拒绝新请求，6/6 通过。未运行引擎、真实模型、ACP 会话或安装包。</li>
+<li><strong>034B 隔离 ACP，待验证。</strong> 固定依赖与制品摘要，在无宿主凭据、无外部网络、只读合成目录启动一个受管无界面子进程。验证创建、发送、取消、关闭、进程强退和原目录恢复。ACP 的认证调用不提供宿主身份隔离。停止后仍可能有子消息，必须撤销旧代次并确认进程和输出收束。未证明离线条件或触发已拒绝操作时停在该边界。</li>
+<li><strong>SDK 多轮，待验证。</strong> ACP 与 SDK 是两条独立接口，不在同一会话混用。适配器统一 start、observe、cancel、resume、close 五类操作。入口做帧长、超时、项目归属及版本校验。SDK 的本地 Abort 不等于取消引擎。未验证远端停止和后代回收前禁止写入。默认 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/packages/bundle/sdk-minimal/README.md">sdk-minimal</a> 不视作只读环境，须核对实际加载的 shell、插件、日志和网络出口。</li>
+<li><strong>同条件比较，待验证。</strong> 从验收集取 60 个独立场景，每平台 30 组，旧引擎与 DSH 分别在全新副本执行。任务、输入、模型版本、权限、故障时刻和资源上限相同。记录逐对成败、人工介入、步骤、总耗时和用量。任何原成功现失败都要定因；安全项零退化，成功数不降，耗时和用量中位数若任一上升超过 10% 则解释并复审。无共同模型记作不可比较。普通 ChatGPT 订阅、GPT API、DeepSeek 和企业端点分别验证，不能偷换模型获得通过。</li>
+</ol>
+<p>设备仅有一个贝壳应用。试点禁止自动下载、对外监听、读取用户密钥、加载用户目录插件或上传日志。按 <a href="https://github.com/deepseek-ai/deepseek-harness/blob/42235f1263a2e7bd2e07617d27f498dcbb77a261/LICENSE">MIT 许可</a> 保留版权并复核实际打包依赖和签名。先固定上游、不维护长期分叉，若必须大改其状态或权限结构才可接入，停止扩面。升级上游时重新做协议、权限、两端制品和回退测试。</p>
+<h2 id="s5">05　用用户遇到过的故障验收</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>编号与故障注入</th>
+<th>必须观察到的结果</th>
+<th>失败时的动作</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td data-key="编号与故障注入">A　Windows 企业模型读完网页后断流、无结束帧或零用量</td>
+<td data-key="必须观察到的结果">已读正文仍在，下一轮使用原结果，浏览器没有第二次执行。合法回复即使用量缺失也能保留。</td>
+<td data-key="失败时的动作">仅对可恢复错误在原模型续接。耗尽后给出可定位错误和已保留成果。权限拒绝与显式停止不重试。</td>
+</tr>
+<tr>
+<td data-key="编号与故障注入">B　工作结束时前五条占满队列，第六条后崩溃</td>
+<td data-key="必须观察到的结果">已完成工作有证据。重启腾出容量后第六条只被接收一次。两路并发扫描也只有一次。</td>
+<td data-key="失败时的动作">通知重试，禁止重做工作。另测停止与完成竞态、收件后确认丢失。</td>
+</tr>
+<tr>
+<td data-key="编号与故障注入">C　工具已写入但进程在存回执前退出</td>
+<td data-key="必须观察到的结果">换宿主代次后对照外部记录，旧进程迟到不能再次写。</td>
+<td data-key="失败时的动作">未知结果先查询。无法消歧则明确原因，不能把不确定当失败直接重做。</td>
+</tr>
+<tr>
+<td data-key="编号与故障注入">D　同名目录、目录失效、恢复选到主目录</td>
+<td data-key="必须观察到的结果">只可回到已绑定的项目和工作区。检查未提交变更、附件、分支和文件摘要。</td>
+<td data-key="失败时的动作">保留检查点并停止写入，禁止用主目录兜底。</td>
+</tr>
+<tr>
+<td data-key="编号与故障注入">E　锁屏、升级、首次真正请求模型</td>
+<td data-key="必须观察到的结果">匹配正式包和签名，启动只读检查一次，再发授权的最小模型请求。没有重复授权、明文副本或自动重授。</td>
+<td data-key="失败时的动作">记录实际系统拒绝或弹窗。凭据不可用时停止重试，不弱化钥匙串保护。</td>
+</tr>
+<tr>
+<td data-key="编号与故障注入">F　旧目标长时间等待，出现新包、并发取消或原生已预约</td>
+<td data-key="必须观察到的结果">核对清单、版本、构建、签名、活动工作、预约和回执。真正安装中不换包，新包遵循原有策略。成功后回读实际进程版本。</td>
+<td data-key="失败时的动作">保留已保存的会话和有效安装凭据。清单失败、包损坏、锁屏及无法判断的回执各自回归。</td>
+</tr>
+<tr>
+<td data-key="编号与故障注入">G　定时跨项目，某项目晚到或错过一次</td>
+<td data-key="必须观察到的结果">核对计划、实际启动、每项结果、汇总与投递。收件回执不能当作报告已发。</td>
+<td data-key="失败时的动作">只续缺项，避免重复发报和重复触发。</td>
+</tr>
+<tr>
+<td data-key="编号与故障注入">H　PR 已推送后断网，Mac 无执行机，发布后本地仍旧版</td>
+<td data-key="必须观察到的结果">精确提交、检查、合并、正式资产和实际安装逐级核查。独立验证发现遗漏必须拒绝。</td>
+<td data-key="失败时的动作">恢复原 PR 或原发布运行，不另起并行发版，未装的设备保留待验。</td>
+</tr>
+</tbody>
+</table></div>
+<p>每个已知问题至少一条修前失败和修后通过的自动化回归。高风险场景还要在真实宿主、SQLite、进程和签名包路径核验成功与边界。历史输入只提取匿名结构。结果记录只含匿名场景、平台、版本、步骤时间、故障点、预期、观测和脱敏证据摘要。</p>
+<h2 id="s6">06　达到什么标准才能独立工作</h2>
+<p>以下是<strong>拟定的验收门槛</strong>。当前没有统一的线上样本分母，暂不报达成率。先冻结任务集、版本、时间预算与失败规则，后看结果。修复后重新跑受影响的整组，首次失败和重试成功分别保留。</p>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>指标</th>
+<th>建议门槛</th>
+<th>怎么测</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td data-key="指标">一次交代后独立完成</td>
+<td data-key="建议门槛">每平台至少 95/100，任一类至少 18/20</td>
+<td data-key="怎么测">各 20 项代码修复、跨项目协作、工具后续接、长任务恢复、向独立测试仓交付。每题只给一条指令，追加提示、人工代做、超时、缺产物均算失败。</td>
+</tr>
+<tr>
+<td data-key="指标">无解释中断</td>
+<td data-key="建议门槛">低于 0.1%</td>
+<td data-key="怎么测">同一候选每平台 3,000 次分层故障回放要求零次静默结束。另报真实会话的分子与分母。故障回放无法证明线上发生率。</td>
+</tr>
+<tr>
+<td data-key="指标">崩溃恢复</td>
+<td data-key="建议门槛">每平台至少 999/1,000</td>
+<td data-key="怎么测">在领取、工具前后、提交结果、通知和交付中途随机断进程。重启后 60 秒内找回正确任务并安全续接，最终也须完成。不可逆结果未知另组测安全停留。</td>
+</tr>
+<tr>
+<td data-key="指标">重复写、成果丢失、越权、虚报交付</td>
+<td data-key="建议门槛">各为零</td>
+<td data-key="怎么测">工作区摘要、远端记录、测试侧动作计数独立核验。任一命中不放行，不能被平均成功率抵消。</td>
+</tr>
+<tr>
+<td data-key="指标">假运行</td>
+<td data-key="建议门槛">零次</td>
+<td data-key="怎么测">仅入队、过期代次、进程退出等反例逐个断言。真实存活但暂时无输出另测。失去有效归属后 30 秒内撤销运行展示。</td>
+</tr>
+<tr>
+<td data-key="指标">普通升级</td>
+<td data-key="建议门槛">每平台至少 99/100，丢工作为零</td>
+<td data-key="怎么测">使用真实打包应用和隔离安装环境，覆盖前两版及已知卡住版本。核对重启、版本、工作区、首次模型请求。当场受保护的等待另跑解除保护后续接。</td>
+</tr>
+<tr>
+<td data-key="指标">PR 到正式包</td>
+<td data-key="建议门槛">每次符合立即发布条件的批次低于 30 分钟，另报中位数和 P95</td>
+<td data-key="怎么测">从首次提交可审 PR 到正式资产可下载并验签，含排队、重新检查和打包。只扣有证据的用户关机时段。常规批次另报等待时间，最长 24 小时。</td>
+</tr>
+</tbody>
+</table></div>
+<h3>恢复自研资格</h3>
+<ul>
+<li><strong>第一道门是能力。</strong> 在双平台同一源提交的正式候选上通过前六行，至少连续 7 天有日常任务样本，每天每平台至少 3 项独立工作，覆盖工具、恢复和交付。独立任务在非贝壳项目执行。按端点分层，企业环境缺证据显式留空。没有验过的通道不进入自研路径。</li>
+<li><strong>第二道门是结果。</strong> 独立验收者从样本中每平台随机复核 10 项，并查全部失败。所有影响主路径的严重缺陷均已修复且通过实测。未拿到可核实产物、版本不一致或缺少平台样本时维持禁派。交付时延单列工程目标，外部执行机故障不得伪装成模型失败。</li>
+<li><strong>第三道门是受控恢复。</strong> 满足前两道后由 Codex 核验证据并单独记录恢复决定，先限一张可回退、无界面和无权限变更的小单，连续五单独立验收通过再逐步扩大。仍由外部确认交付。再出现重复副作用、失联、错误成功、成果丢失或越权，立即暂停新单并保存现场。订阅恢复、自动定时和日期到期均不授予资格。</li>
+</ul>
+<p>真实审批、用户取消、平台拒绝不是独立成功。预置需要拒绝的安全场景另算，未经预期的审批弹窗按干预失败计入分母。任务超时预算按任务类型预先登记，异常不得在事后挪出样本。固定试验可用隔离模型替身复现故障，但独立工作验收必须有真实模型、执行器与外部结果。</p>
+<h2 id="s7">07　两周推进与退出机制</h2>
+<div class="scroll"><table>
+<thead>
+<tr>
+<th>北京时间</th>
+<th>稳定性主线</th>
+<th>并行工作及交付</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td data-key="北京时间">12 月 25–26 日</td>
+<td data-key="稳定性主线">048 立项、阻断自改、复现 032F-Q 与 038-R。整理工作区、模型、钥匙串、定时任务和升级反例。</td>
+<td data-key="并行工作及交付">Codex 在原任务推进修复、检查、合并和正常发布。补真实安装后证据。</td>
+</tr>
+<tr>
+<td data-key="北京时间">12 月 27–31 日</td>
+<td data-key="稳定性主线">审核后按任务归属、停止、工具回执、结果回传拆分小 PR。先接已有表与恢复路径，再做跨进程故障注入。</td>
+<td data-key="并行工作及交付">034B 按隔离条件做 ACP 能力表。036 系列针对选测、等待、执行机分开验证。治理修改须独立审批。</td>
+</tr>
+<tr>
+<td data-key="北京时间">1 月 1–7 日</td>
+<td data-key="稳定性主线">冻结候选，双平台跑真实任务、重启、升级与连续观察。失败在原单修复重测。</td>
+<td data-key="并行工作及交付">输出每项分母、失败分布、DSH 同条件结果、是否具备自研资格。若候选变化导致观察期不足，顺延资格评估。</td>
+</tr>
+</tbody>
+</table></div>
+<p><strong>交付规则。</strong> 确定缺陷不等架构评审，修复先红后绿，独立检查后走正式 PR、CI、顺序合并。紧急修复和大能力按已批规则立即发，常规合并按批次发。发布前查相同标签、运行、整批 hold 和实际主线。先验正式资产，随后做安装专项。小范围变更只选命中模块、契约与受影响场景，跨模块、迁移和安全边界追加对应检查，保留受信门禁。</p>
+<p><strong>故障回退。</strong> 新代码上线前先用匿名事件做只读比对，输出差异，不重复执行。只让新任务进入已验引擎，旧任务仍由原引擎处理。异常时关闭新单入口，保留日志和未结动作，对照远端收尾。旧版能读且不会重做时才允许回退。中途换引擎必须重新建立明确检查点，不转移历史权限。</p>
+<p><strong>可审计交付物。</strong> 每张卡关联原始反例、修复提交、测试范围、未覆盖项、正式包、实际安装与外部验收。每份样本绑定源提交、制品摘要、操作系统、引擎与协议版本、模型路由、触发条件和预期。GitHub 只放脱敏摘要，不上传私有会话与用户目录。</p>
+<hr />
+<p>贝壳基线 <a href="https://github.com/BumStill/CodeFactory/commit/b039d9ea48c07b4b9e923bcc8eae4c1396d076e0">b039d9ea4</a>　｜　DSH 基线 <a href="https://github.com/deepseek-ai/deepseek-harness/commit/42235f1263a2e7bd2e07617d27f498dcbb77a261">42235f126</a></p>
+<p>协议源文件 SHA-256 <code>ed13ba6e37ef84aadd684e97eb42a5369e56d08172e7d5928764c472ef152fab</code>。本次离线实验没有调用模型，没有更改贝壳应用或接入生产数据。</p></main></html>

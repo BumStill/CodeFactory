@@ -7918,6 +7918,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn successor_same_target_has_one_dispatch() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let db = sqlx::sqlite::SqlitePoolOptions::new().max_connections(3)
+            .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(file.path())).await.unwrap();
+        delivery_run::ensure_schema(&db).await.unwrap();
+        let make = |id: &'static str| {
+            let db = db.clone();
+            async move {
+                let process = ProcessIdentity::new(id, "1", "1");
+                let run = NewDeliveryRun {
+                    id: id.into(), objective_id: id.into(), run_kind: "deliver_changes".into(),
+                    session_id: Some(id.into()), root_turn_id: Some(id.into()), task_segment_id: Some(id.into()),
+                    task_id: Some(id.into()), workspace_path: format!("/{id}"), worktree_identity: id.into(),
+                    repo_identity: "offline/repo".into(), base_branch: "main".into(), head_branch: id.into(),
+                    change_set_digest: id.into(), expected_head_sha: "a".repeat(40), canonical_pr_number: None,
+                    canonical_pr_url: None, canonical_head_sha: None, requested_ceiling: "through_release".into(),
+                    reached_ceiling: "merged".into(), stage: "release".into(), status: "waiting".into(),
+                    wait_class: None, next_action: None, next_action_authorized: true, autonomous_completion: true,
+                };
+                let claim_epoch = delivery_run::create_delivery_run(&db, &run, &process, chrono::Utc::now().timestamp_millis(), 60_000).await.unwrap();
+                DurableDeliveryMutationPermit { db, run_id: run.id, process, claim_epoch,
+                    pause_after_begin: None, pause_after_commit: None, pause_before_materialize: None }
+            }
+        };
+        let a = make("first").await;
+        let b = make("second").await;
+        let target = delivery::ReleaseDispatchTarget { workflow: "auto-release.yml".into(), git_ref: "main".into(), head_sha: "b".repeat(40) };
+        let key = target.operation_key();
+        let envelope = serde_json::to_string(&target).unwrap();
+        let rung = "provider_release_trigger";
+        let (x, y) = tokio::join!(a.begin_external_mutation(rung, &key, &envelope), b.begin_external_mutation(rung, &key, &envelope));
+        let mut sent = 0;
+        for (permit, result) in [(&a, x), (&b, y)] {
+            if let Ok(DeliveryMutationBegin::Dispatch(Some(token))) = result {
+                sent += 1;
+                permit.mark_external_mutation_unknown(&token, "fake remote lost response").await.unwrap();
+            }
+        }
+        assert_eq!(sent, 1);
+        for permit in [&a, &b] {
+            assert!(permit.begin_external_mutation(rung, &key, &envelope).await.is_err());
+        }
+    }
+
+    #[tokio::test]
     async fn in_flight_release_post_reconciles_only_the_exact_workflow_ref_head_without_redispatch()
     {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

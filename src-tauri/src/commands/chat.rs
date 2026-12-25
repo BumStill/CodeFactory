@@ -1589,6 +1589,16 @@ async fn clear_chat_running_if_current(
     }
 }
 
+#[tokio::test]
+async fn dot027h_concurrent_resume_admission() {
+    let active = crate::ChatCancelMap::default();
+    let reserved = std::sync::atomic::AtomicBool::new(false);
+    let wake = || admit_chat_run(&active, &reserved, "dot027h-race", Arc::new(crate::ChatRunControl::pending()));
+    let (timer, restart) = tokio::join!(wake(), wake());
+    assert_ne!(timer.is_ok(), restart.is_ok());
+    assert_eq!(active.lock().await.len(), 1);
+}
+
 async fn admit_chat_run(
     chat_cancels: &crate::ChatCancelMap,
     update_restart_reserved: &std::sync::atomic::AtomicBool,
@@ -1877,15 +1887,57 @@ pub(crate) async fn publish_committed_objective_transition(
 /// Await the actual agent future through a JoinHandle so panics and runtime
 /// cancellation cannot disappear when the outer fire-and-forget task is
 /// detached from the command response.
-async fn supervise_chat_task<F, T>(future: F) -> Result<T, String>
+#[derive(Debug, Clone)]
+struct ChatFailure {
+    text: String,
+    dispatch: bool,
+}
+impl std::ops::Deref for ChatFailure {
+    type Target = str;
+    fn deref(&self) -> &str { &self.text }
+}
+impl std::fmt::Display for ChatFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.text) }
+}
+impl From<AppError> for ChatFailure {
+    fn from(error: AppError) -> Self {
+        Self { dispatch: false, text: error.to_string() }
+    }
+}
+impl From<crate::agent::ChatRunError> for ChatFailure {
+    fn from(error: crate::agent::ChatRunError) -> Self {
+        let dispatch = matches!(error, crate::agent::ChatRunError::Loop(codefactory_agent_loop::run::LoopError::Tool(_)));
+        Self { dispatch, text: error.into_app_error().to_string() }
+    }
+}
+async fn supervise_chat_task<F, T, E>(future: F) -> Result<T, ChatFailure>
 where
-    F: std::future::Future<Output = Result<T, AppError>> + Send + 'static,
+    E: Into<ChatFailure> + Send + 'static,
+    F: std::future::Future<Output = Result<T, E>> + Send + 'static,
     T: Send + 'static,
 {
     match tokio::spawn(future).await {
         Ok(Ok(value)) => Ok(value),
-        Ok(Err(error)) => Err(error.to_string()),
-        Err(join_error) => Err(format!("后台执行异常:{join_error}")),
+        Ok(Err(error)) => Err(error.into()),
+        Err(join_error) => Err(ChatFailure { text: format!("后台执行异常:{join_error}"), dispatch: false }),
+    }
+}
+
+#[tokio::test]
+async fn dot024d_dispatch_preserves_reason_without_storage_reclassification() {
+    for text in [uuid::Uuid::new_v4().to_string(), crate::storage::db::LOCAL_STORE_CONTENDED.to_owned()] {
+        let message = text.clone();
+        let failure = supervise_chat_task(async move {
+            Err::<(), _>(crate::agent::ChatRunError::Loop(codefactory_agent_loop::run::LoopError::Tool(
+                codefactory_agent_loop::tool::ToolError { message },
+            )))
+        }).await.unwrap_err();
+        let legacy: AppError = codefactory_agent_loop::run::LoopError::Tool(
+            codefactory_agent_loop::tool::ToolError { message: text.clone() },
+        ).into();
+        assert!(matches!(legacy, AppError::Other(ref reason) if reason == &text));
+        assert!(failure.dispatch);
+        assert_eq!(failure.to_string(), text);
     }
 }
 
@@ -2383,9 +2435,10 @@ async fn settle_chat_objective_from_error(
     expected_revision: i64,
     root_turn_id: &str,
     auth_expired: bool,
-    error_text: &str,
+    failure: &ChatFailure,
     mutation_permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
 ) -> Result<crate::agent::objective::ObjectiveSnapshot, AppError> {
+    let error_text = failure.text.as_str();
     use crate::agent::objective::{DecisionRouter, RecoveryDomain, RouteSignal};
     let store = crate::agent::objective::ObjectiveStore::new(db.clone());
     let current = store
@@ -2401,7 +2454,7 @@ async fn settle_chat_objective_from_error(
     // no model is a wait for the model's own recovery, not a failure.
     if let Some(session) = current.session_id.as_deref() {
         if crate::agent::thin::is_thin(db, session).await {
-            let thin = crate::agent::thin_state::settle_error(db, session, root_turn_id, error_text)
+            let thin = crate::agent::thin_state::settle_classified_error(db, session, root_turn_id, error_text, !failure.dispatch)
                 .await.map_err(|error| AppError::Other(error.to_string()))?;
             crate::agent::thin_state::close_objective(db, objective_id, &thin)
                 .await.map_err(|error| AppError::Other(error.to_string()))?;
@@ -2462,7 +2515,7 @@ async fn settle_chat_objective_from_error(
         // loop error. The generic class earns the growing transient ladder;
         // this one cannot improve on its own, so it converges fast to a settled
         // state the user can act on instead of showing "等待中" for minutes.
-        let failure_code = chat_failure_code_for_error(error_text);
+        let failure_code = if failure.dispatch { "agent_loop_error" } else { chat_failure_code_for_error(error_text) };
         let failure_signature = format!("sha256:{:x}", Sha256::digest(error_text.as_bytes()));
         // The signature makes repeats countable; it does not make them
         // readable. Keep a bounded, redacted copy so the next person to meet
@@ -4440,7 +4493,7 @@ async fn send_message_with_origin(
             .with_failover_plan(route_plan)
             .with_cancel(cancel_flag)
             .with_steer(interjections);
-            agent.run(history).await
+            agent.run_for_chat(history).await
         })
         .await;
         let mut deferred_title_job = None;
@@ -4926,7 +4979,7 @@ pub(crate) async fn resume_thin_running_session(
         .with_failover_plan(route_plan)
         .with_cancel(cancel_flag)
         .with_steer(interjections);
-        agent.run(history).await
+        agent.run_for_chat(history).await
     })
     .await;
 
@@ -5421,7 +5474,7 @@ async fn resume_chat_objective_inner(
         .with_failover_plan(route_plan)
         .with_cancel(cancel_flag)
         .with_steer(interjections);
-        agent.run(history).await
+        agent.run_for_chat(history).await
     })
     .await;
 
@@ -5686,7 +5739,7 @@ pub async fn send_message_anonymous(
                 .emit(
                     &event_name,
                     StreamEvent::Error {
-                        message: error_text,
+                        message: error_text.text,
                     },
                 )
                 .ok();
@@ -6549,7 +6602,7 @@ mod tests {
         let held = marker.clone();
         let owner = old.clone();
         let child = supervise_chat_task(async move {
-            Ok(tokio::spawn(async move {
+            Ok::<_, AppError>(tokio::spawn(async move {
                 std::fs::write(&held, []).unwrap();
                 started.send(()).unwrap();
                 hold.await.unwrap();

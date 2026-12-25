@@ -494,11 +494,21 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
       // main, then require the checks to go green on the *combined* head.
       await adapter.updateBranch(head.number, head.headSha);
       target = await adapter.refreshPr(head.number);
+      if (stopRequested?.()) {
+        outcomes.push({ status: 'stopped' });
+        break;
+      }
       const verdict = evaluateEligibility(target);
       if (!verdict.eligible) {
-        const reason = `combined-state verification failed: ${verdict.reason}`;
-        await adapter.markBlocked(target.number, reason, { headSha: target.headSha });
-        outcomes.push({ number: target.number, status: 'dropped', reason: verdict.reason });
+        // As on initial listing, unfinished checks belong to the bounded watcher.
+        if (verdict.terminal) {
+          const reason = `combined-state verification failed: ${verdict.reason}`;
+          await adapter.markBlocked(target.number, reason, {
+            headSha: target.headSha,
+            checkName: verdict.failedCheck,
+          });
+        }
+        outcomes.push({ number: target.number, status: verdict.terminal ? 'dropped' : 'not-eligible', reason: verdict.reason });
         seen.add(target.number);
         continue;
       }
