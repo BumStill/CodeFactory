@@ -220,6 +220,19 @@ const target = (update: Update) => ({ targetVersion: update.version, targetBuild
 const identity = (update: Update) => JSON.stringify(target(update));
 const preview = (update: Update) => invoke<UpdateSafetyStatus>("preview_update_install", target(update));
 const available = (update: Update) => ({ kind: "available" as const, update, checkedAt: Date.now() });
+function newerRelease(candidate: Update, current: Update) {
+  const release = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+  return candidate.available && /^[0-9a-f]{40}$/.test(targetBuildIdentity(candidate) ?? "")
+    && release.test(candidate.version) && release.test(current.version)
+    && candidate.version.localeCompare(current.version, "en", { numeric:true }) > 0;
+}
+
+function idleForReplacement(safety: UpdateSafetyStatus | null, update: Update) {
+  return safety?.safe_to_restart === true && safety.restart_reserved === false && safety.locked === false
+    && countUpdateBlockers(safety) === 0 && safety.update_install_state === null && !safety.update_receipt_id
+    && safety.target_version === update.version && safety.target_build === targetBuildIdentity(update);
+}
+
 const initialAttempt = {
   stopping: false, prepared: false, committed: false, confirmingForce: false, forceRequested: false, safety: null,
   waitingSince: null, preparationError: null, safeRetryHandle: null, downloadIntent: "install" as const,
@@ -243,11 +256,14 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
     if (get().confirmingForce) return;
     set({ safeRetryHandle: window.setTimeout(() => {
       set({ safeRetryHandle: null });
-      const {phase}=get();
+      const {phase, waitingSince, forceRequested}=get();
       if (phase.kind==="waiting_for_safe_restart" && unresolved(phase.blockers)) {
         void get().recheckInstall().then(() => {
           if (get().phase===phase && Date.now()-(get().waitingSince??0)<60000) reschedule();
         });
+      } else if (waitingSince != null && Date.now() - waitingSince >= UPDATE_AUTO_RETRY_MS
+          && isUpdateStalled(phase, waitingSince, forceRequested)) {
+        void get().retryInstall();
       } else void advance("install");
     }, SAFE_RESTART_RETRY_MS) });
   }
@@ -290,6 +306,68 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
     if (get().phase === phase && !executing && !get().confirmingForce) set({ safety });
   }
 
+  async function offer(update: Update) {
+    set({...initialAttempt,phase:available(update)});
+    const mode = get().mode;
+    if (mode !== "notify" && preference(skipKey) !== identity(update)) {
+      await advance(mode === "idle" ? "install" : "cache");
+    } else if (get().panelOpen) await inspect(update);
+  }
+
+  // "committed" also covers a queued objective. Only a fresh native preview
+  // can tell whether the old target is still idle, with no pending receipt.
+  async function retry(checkOnly = false): Promise<void> {
+    const { phase, committed, waitingSince, forceRequested, confirmingForce } = get();
+    if (phase.kind !== "waiting_for_safe_restart" || executing || confirmingForce || unresolved(phase.blockers)) return;
+    const { update, blockers } = phase;
+    const refresh = !forceRequested && !blockers?.restart_reserved && !blockers?.update_receipt_id
+      && (blockers?.update_install_state == null || blockers.update_install_state === "queued")
+      && isUpdateStalled(phase, waitingSince, forceRequested);
+    if (checkOnly && !refresh) return;
+
+    const epoch = ++generation;
+    executing = true;
+    stopTimer();
+    let candidate: Update | null = null;
+    try {
+      if (refresh) {
+        candidate = await check({timeout: 10_000}).catch(() => null);
+        if (get().phase !== phase) return;
+        if (candidate && newerRelease(candidate, update)) {
+          const safety = await preview(update).catch(() => null);
+          if (get().phase !== phase) return;
+          if (!idleForReplacement(safety, update)) {
+            set({ waitingSince:Date.now() });
+            wait(update, safety, safety ? null : "无法核对当前工作状态，稍后将自动重试。");
+            return;
+          }
+          const replacement = candidate;
+          candidate = null;
+          void update.close?.().catch(() => {});
+          executing = false;
+          // Re-enter the normal offer path. Neither consent nor the cached
+          // verification, checkpoint or install request transfers to this build.
+          return offer(replacement);
+        }
+      }
+      if (checkOnly) { reschedule(); return; }
+      if (committed && targetBuildIdentity(update)) {
+        await invoke("retry_update_install",target(update));
+        if (get().phase !== phase) return;
+      }
+      set({waitingSince:Date.now()});
+      executing = false;
+      return advance("install");
+    } catch {
+      if (get().phase !== phase) return;
+      set({preparationError:"安装状态暂时不可用，将自动核对。", waitingSince:Date.now()});
+      reschedule();
+    } finally {
+      if (generation === epoch) executing = false;
+      if (candidate && candidate !== update) void candidate.close?.().catch(() => {});
+    }
+  }
+
   function recoverDownload(update: Update, intent: Intent, cause: unknown) {
     const invalid = /signature|签名|校验|manifest.*mismatch|different target/i.test(String(cause));
     const delay = [5000,30000,120000][downloadFailures++];
@@ -313,7 +391,7 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
     });
   }
 
-  async function advance(intent: Intent, consent?: string, recovering=false) {
+  async function advance(intent: Intent, consent?: string, recovering=false): Promise<void> {
     const { phase } = get();
     if (executing || (phase.kind !== "available" && phase.kind !== "waiting_for_safe_restart")) return;
     if (get().confirmingForce && !consent) return;
@@ -410,8 +488,10 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
       const state = get();
       if (state.waitingSince != null && Date.now() - state.waitingSince >= UPDATE_AUTO_RETRY_MS &&
           isUpdateStalled(state.phase, state.waitingSince, state.forceRequested) && !unresolved(safety)) {
-        await invoke("retry_update_install", binding);
-        set({ waitingSince: Date.now() });
+        // Work can finish during the safety poll, after the timer checked
+        // for a stall. Use the same refresh path in that race.
+        executing = false;
+        return retry();
       }
     } catch {
       if (stale()) return;
@@ -462,6 +542,7 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
     },
     checkNow: async () => {
       const { phase } = get();
+      if (phase.kind === "waiting_for_safe_restart") return retry(true);
       if (executing || phase.kind === "checking" || ("update" in phase && phase.kind !== "available") ||
           phase.kind === "ready" || get().confirmingForce || get().prepared) return;
       set({phase:{kind:"checking"}});
@@ -471,11 +552,7 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
           set({phase:{kind:"up_to_date",checkedAt:Date.now()}});
           return;
         }
-        set({...initialAttempt,phase:available(update)});
-        const mode = get().mode;
-        if (mode !== "notify" && preference(skipKey) !== identity(update)) {
-          await advance(mode === "idle" ? "install" : "cache");
-        } else if (get().panelOpen) await inspect(update);
+        await offer(update);
       } catch {
         set({phase:{kind:"error",message:"暂时无法检查更新，网络恢复后会按计划检查。",checkedAt:Date.now()}});
       }
@@ -527,20 +604,7 @@ export const useUpdaterStore = create<UpdaterStore>((set, get) => {
       try { await invoke("cancel_update_download",binding); } catch { /* No install admitted. */ }
       if (typeof indexedDB !== "undefined") await discardUpdateWorkspace().catch(()=>{});
     },
-    retryInstall: async () => {
-      const {phase,committed}=get();
-      if (phase.kind !== "waiting_for_safe_restart" || executing || unresolved(phase.blockers)) return;
-      if (committed && targetBuildIdentity(phase.update)) {
-        try { await invoke("retry_update_install",target(phase.update)); }
-        catch {
-          set({preparationError:"安装状态暂时不可用，将自动核对。", waitingSince:Date.now()});
-          reschedule();
-          return;
-        }
-      }
-      set({waitingSince:Date.now()});
-      await advance("install");
-    },
+    retryInstall: () => retry(),
     setUpdateMinimized: minimized => get().setPanelOpen(!minimized),
     dismiss: () => {
       const {phase}=get();

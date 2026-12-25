@@ -945,6 +945,8 @@ impl ActiveRouteState {
                 let unavailable = ModelUnavailable::from_decision(decision);
                 if !transient_blocked.is_empty() {
                     let mut payload = serde_json::to_value(&unavailable).expect("availability serializes");
+                    // Only this local admission branch owns the health registry deadline.
+                    payload["notice"] = serde_json::json!(format!("m329:{}", unavailable.notice));
                     payload["transient_endpoints"] = serde_json::json!(transient_blocked);
                     payload["restriction_resume_at_ms"] = serde_json::json!(restricted_at);
                     payload["transient_not_before_ms"] = serde_json::json!(transient_until);
@@ -1192,7 +1194,17 @@ impl ActiveRouteState {
             details.push(format!("{label} {reason}"));
         }
         // The marker identifies a notice constructed only from fixed copy and configured labels.
-        ModelUnavailable { resume_at_ms: reset.map(|at| at.saturating_add(250)), notice: format!("m329:当前没有可用模型：{}", details.join("；")) }.encode()
+        let wait = ModelUnavailable { resume_at_ms: reset.map(|at| at.saturating_add(250)), notice: format!("m329:当前没有可用模型：{}", details.join("；")) };
+        let current = &inner.candidates[inner.current_index];
+        if final_reason.starts_with(TRANSIENT_IO)
+            && current.unavailable_cause(config, now, false).is_none()
+        {
+            let mut payload = serde_json::to_value(&wait).expect("availability serializes");
+            payload["transient_endpoints"] = serde_json::json!([current.endpoint_name]);
+            payload["transient_not_before_ms"] = serde_json::json!(wait.resume_at_ms);
+            return format!("{}{}", ModelUnavailable::MARKER, payload);
+        }
+        wait.encode()
     }
 
     pub fn exhausted_error(&self, final_reason: &str) -> String {
@@ -1318,6 +1330,8 @@ impl ActiveRouteState {
         )
     }
 }
+
+pub(super) const TRANSIENT_IO: &str = "CF_TRANSIENT_IO:";
 
 pub(crate) fn is_transient_failure(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();

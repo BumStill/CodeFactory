@@ -711,11 +711,8 @@ impl Persistence for SqlitePersistence {
         if self.anonymous {
             return Ok(());
         }
-        // M231: dispatch/preflight storage errors abort into internal recovery;
-        // never turn them into a tool message in the provider's replay history.
-        if error.is_some_and(crate::storage::db::is_lock_contention_message) {
-            return Err(perr(crate::storage::db::LOCAL_STORE_CONTENDED));
-        }
+        // Only completed tool outputs reach this boundary. Their text is data,
+        // never evidence of a local storage failure.
         let write = crate::trajectory::record_terminal_tool_outcome(
             &self.db,
             &self.session_id,
@@ -824,15 +821,87 @@ mod tests {
     use sqlx::sqlite::SqlitePoolOptions;
 
     #[tokio::test]
-    async fn m231_internal_contention_never_enters_model_tool_history() {
+    async fn dot024d_external_failure_origin() {
         let db = pool().await;
+        let p = SqlitePersistence { db: db.clone(), session_id: "synthetic".into(), anonymous: false };
+        for (i, text) in ["ordinary child exit".to_string(),
+            format!("{}: {} {} {}", uuid::Uuid::new_v4(), "database", "is", "locked"),
+            crate::storage::db::LOCAL_STORE_CONTENDED.to_string(),
+            format!("child: {} (fixture)", crate::storage::db::LOCAL_STORE_CONTENDED),
+        ].into_iter().enumerate() {
+            let tc: ToolCall = serde_json::from_value(serde_json::json!({"id":format!("child-{i}"),"type":"function","function":{"name":"bash","arguments":"{}"}})).unwrap();
+            p.record_tool_call_started("synthetic-message", &tc).await.unwrap();
+            p.tool_execution_started_at_ms(&tc, 1000).await.unwrap();
+            p.record_tool_call_outcome(&tc,"error",None,Some(&text),1).await.unwrap();
+            let trace = crate::trajectory::trace_record_id("synthetic", &tc.id);
+            let row: (String,Option<String>,Option<String>) = sqlx::query_as("SELECT status,result,error FROM tool_calls WHERE id=?").bind(&trace).fetch_one(&db).await.unwrap();
+            assert_eq!(row, ("error".into(), None, Some(text.clone())));
+            let replay:String = sqlx::query_scalar("SELECT json_extract(content,'$.content') FROM messages WHERE id=? AND role='tool'").bind(format!("{trace}:result")).fetch_one(&db).await.unwrap();
+            assert_eq!(replay,text);
+        }
+    }
+
+    #[tokio::test]
+    async fn dot024d_post_execution_writeback() {
+        use std::time::Duration;
+        for exhaust in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let url = format!("sqlite://{}?mode=rwc", dir.path().join("writeback.db").display());
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('s','test','/synthetic','fixture',1,1,'thin'); INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('msg','s','assistant','',2);").execute(&db).await.unwrap();
+            let writer = SqlitePoolOptions::new().max_connections(1).connect_with(
+                url.parse::<sqlx::sqlite::SqliteConnectOptions>().unwrap().busy_timeout(Duration::ZERO)
+            ).await.unwrap();
+            let p = SqlitePersistence { db: writer, session_id: "s".into(), anonymous: false };
+            let tc: ToolCall = serde_json::from_value(serde_json::json!({
+                "id":"one", "type":"function", "function":{"name":"fixture","arguments":"{}"}
+            })).unwrap();
+            p.record_tool_call_started("msg", &tc).await.unwrap();
+            p.tool_execution_started_at_ms(&tc, 1000).await.unwrap();
+            let calls = std::cell::Cell::new(0);
+            let fake = || { calls.set(calls.get()+1); uuid::Uuid::new_v4().to_string() };
+            let output = fake();
+            let holder = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let write = p.record_tool_call_outcome(&tc, "done", Some(&output), None, 1);
+            tokio::pin!(write);
+            assert!(tokio::time::timeout(Duration::from_millis(25), &mut write).await.is_err());
+            if exhaust {
+                let failure = write.await.unwrap_err();
+                assert!(crate::storage::db::is_lock_contention_message(&failure.message));
+                holder.rollback().await.unwrap();
+            } else {
+                holder.rollback().await.unwrap();
+                write.await.unwrap();
+            }
+            let row: (String,Option<String>,Option<String>,i64) = sqlx::query_as("SELECT status,result,error,json_extract(metadata,'$.execution_started_at_ms') FROM tool_calls WHERE message_id='msg'").fetch_one(&db).await.unwrap();
+            let replay: Vec<String> = sqlx::query_scalar("SELECT json_extract(content,'$.content') FROM messages WHERE role='tool'").fetch_all(&db).await.unwrap();
+            assert_eq!(calls.get(), 1);
+            if exhaust {
+                assert_eq!(row, ("pending".into(), None, None, 1000));
+                assert!(replay.is_empty());
+            } else {
+                assert_eq!(row, ("done".into(), Some(output.clone()), None, 1000));
+                assert_eq!(replay, vec![output.clone()]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn m231_internal_contention_never_enters_model_tool_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("internal.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        let writer = SqlitePoolOptions::new().max_connections(1).connect_with(
+            url.parse::<sqlx::sqlite::SqliteConnectOptions>().unwrap().busy_timeout(std::time::Duration::ZERO)
+        ).await.unwrap();
         let tool: ToolCall = serde_json::from_value(serde_json::json!({
             "id":"m231", "type":"function", "function":{"name":"bash","arguments":"{}"}
         })).unwrap();
-        let p = SqlitePersistence { db: db.clone(), session_id: "synthetic".into(), anonymous: false };
-        p.record_tool_call_started("synthetic-message", &tool).await.unwrap();
-        let error = p.record_tool_call_outcome(&tool, "error", None, Some("Database error (code: 5) database is locked"), 1).await.unwrap_err();
-        assert_eq!(error.message, "local_store_contended");
+        let p = SqlitePersistence { db: writer, session_id: "synthetic".into(), anonymous: false };
+        let holder = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let error = p.record_tool_call_started("synthetic-message", &tool).await.unwrap_err();
+        holder.rollback().await.unwrap();
+        assert!(crate::storage::db::is_lock_contention_message(&error.message));
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE role='tool'").fetch_one(&db).await.unwrap(), 0);
     }
 

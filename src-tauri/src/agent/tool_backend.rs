@@ -13,6 +13,15 @@
 //! `run_openai`/`run_anthropic`, which the test EXE dead-strips.
 
 use codefactory_agent_core::ToolKind;
+use codefactory_agent_loop::tool::DispatchFailure;
+
+fn dispatch_db_error(error: sqlx::Error) -> DispatchFailure {
+    if matches!(&error, sqlx::Error::Database(db) if db.code().and_then(|c| c.parse::<i32>().ok()).is_some_and(|n| matches!(n & 255, 5 | 6))) {
+        DispatchFailure::LocalStoreContended
+    } else {
+        DispatchFailure::Fatal(ToolError { message: error.to_string() })
+    }
+}
 use codefactory_agent_loop::tool::{
     ToolBackend, ToolCtx, ToolError, ToolExecutionStatus, ToolInvocationResult,
 };
@@ -1333,7 +1342,7 @@ impl DesktopToolBackend {
         command: &str,
         kind: ToolKind,
         is_mcp_tool: bool,
-    ) -> Result<MutationAdmission, ToolError> {
+    ) -> Result<MutationAdmission, DispatchFailure> {
         if super::thin::is_thin(&self.db, ctx.session_id.as_deref().unwrap_or("")).await {
             return Ok(MutationAdmission::Dispatch { receipt_id: None, browser_execution: None });
         }
@@ -1455,9 +1464,7 @@ impl DesktopToolBackend {
         // lock up front and retries bounded contention in place.
         let mut tx = crate::storage::db::begin_write(&self.db)
             .await
-            .map_err(|error| ToolError {
-                message: format!("begin mutation preflight: {error}"),
-            })?;
+            .map_err(dispatch_db_error)?;
         let objective_id = if is_task {
             sqlx::query_scalar::<_, Option<String>>(
                 "SELECT objective_id FROM task_runs WHERE id=?",
@@ -1568,7 +1575,7 @@ impl DesktopToolBackend {
                 message: format!(
                     "normalized tool call {trace_id} is missing or has conflicting Objective attribution"
                 ),
-            });
+            }.into());
         }
 
         match (objective_status.as_str(), ctx.mutation_permit.as_ref()) {
@@ -1723,7 +1730,7 @@ impl DesktopToolBackend {
                 return Err(ToolError {
                     message: "provider Tool call identity is already linked to another receipt"
                         .into(),
-                });
+                }.into());
             }
             if matches!(status.as_str(), "committed" | "reconciled") {
                 // A settled receipt is authority over a *repeat of an external
@@ -1805,7 +1812,7 @@ impl DesktopToolBackend {
                     if reopened.rows_affected() != 1 || reopened_contract.rows_affected() != 1 {
                         return Err(ToolError {
                             message: "settled local receipt changed before re-dispatch".into(),
-                        });
+                        }.into());
                     }
                     tx.commit().await.map_err(|error| ToolError {
                         message: format!("commit local re-dispatch: {error}"),
@@ -1825,7 +1832,7 @@ impl DesktopToolBackend {
                 if summary.get("status").and_then(|value| value.as_str()) != Some("done") {
                     return Err(ToolError {
                         message: "committed mutation receipt has an invalid status".into(),
-                    });
+                    }.into());
                 }
                 let replay = replay_result(command, kind, None);
                 tx.commit().await.map_err(|error| ToolError {
@@ -2706,13 +2713,22 @@ impl ToolBackend for DesktopToolBackend {
         args: &serde_json::Value,
         ctx: &ToolCtx,
     ) -> Result<ToolInvocationResult, ToolError> {
+        self.dispatch_classified(call, args, ctx).await.map_err(|failure| match failure {
+            DispatchFailure::Fatal(error) => error,
+            DispatchFailure::LocalStoreContended => ToolError { message: crate::storage::db::LOCAL_STORE_CONTENDED.into() },
+        })
+    }
+
+    async fn dispatch_classified(
+        &self, call: &ToolCall, args: &serde_json::Value, ctx: &ToolCtx,
+    ) -> Result<ToolInvocationResult, DispatchFailure> {
         let mcp_server = self.mcp_manager.find_tool_server(&call.function.name).await;
         if let Some(session) = ctx.session_id.as_deref() {
             use crate::commands::pm_runtime::{is_local_router, router_tool_allowed, ROUTER_DENIAL};
             if (mcp_server.is_some() || !router_tool_allowed(&call.function.name))
                 && is_local_router(&self.db, session).await.unwrap_or(true)
             {
-                return Err(ToolError { message: ROUTER_DENIAL.into() });
+                return Err(ToolError { message: ROUTER_DENIAL.into() }.into());
             }
         }
         let is_mcp_tool = mcp_server.is_some()
@@ -2726,7 +2742,7 @@ impl ToolBackend for DesktopToolBackend {
             }))
             .unwrap_or(false)
         {
-            return Err(ToolError { message: "强制沙箱调用的工具或工作区不匹配，未执行。".into() });
+            return Err(ToolError { message: "强制沙箱调用的工具或工作区不匹配，未执行。".into() }.into());
         }
         let (command, native_kind) = desktop_command_and_kind(&call.function.name, args);
         let kind = if is_mcp_tool {
@@ -2830,8 +2846,9 @@ impl ToolBackend for DesktopToolBackend {
                     if let Some(receipt_id) = receipt_id.as_deref() {
                         self.settle_mutation_receipt(receipt_id, None, ctx).await?;
                     }
-                    return Err(ToolError {
-                        message: error.to_string(),
+                    return Err(match error {
+                        crate::errors::AppError::Db(db) => dispatch_db_error(db),
+                        other => DispatchFailure::Fatal(ToolError { message: other.to_string() }),
                     });
                 }
             }
@@ -3696,7 +3713,12 @@ mod tests {
         assert!(!pm_result.is_error, "{}", pm_result.content);
         let ledger: (String, Option<String>) = sqlx::query_as("SELECT status,worker_session_id FROM pm_work_items WHERE pm_session_id=? AND client_key='pm1e-item'")
             .bind(&pm.session_id).fetch_one(&db).await.unwrap();
-        assert_eq!(ledger.0, "running");
+        assert_eq!(ledger.0, "queued");
+        let worker = ledger.1.as_deref().unwrap();
+        let item_id: String = sqlx::query_scalar("SELECT id FROM pm_work_items WHERE worker_session_id=? AND pm_session_id=?")
+            .bind(worker).bind(&pm.session_id).fetch_one(&db).await.unwrap();
+        let status = || crate::commands::pm_runtime::worker_status(&db, &pm.session_id, &item_id);
+        assert_eq!(status().await.unwrap().work_item.status, "queued");
         let cwd: String = sqlx::query_scalar("SELECT cwd FROM sessions WHERE id=?")
             .bind(ledger.1.as_deref().unwrap()).fetch_one(&db).await.unwrap();
         assert_eq!(std::path::Path::new(&cwd).canonicalize().unwrap(), dir.path().canonicalize().unwrap());
@@ -3710,11 +3732,28 @@ mod tests {
         assert_eq!(image_urls(&first), image_urls(&original));
         assert!(!first.contains("create item with attachments"));
 
+        use crate::commands::queued_delivery as queue;
+        let dispatch = queue::claim_next_background(&db, worker).await.unwrap().unwrap();
+        assert_eq!(dispatch.content, first);
+        assert_eq!(dispatch.status, "delivering");
+        assert_eq!(status().await.unwrap().work_item.status, "queued");
+        assert!(queue::claim_next_background(&db, worker).await.unwrap().is_none());
+        let admission = crate::commands::chat::admit_headless_chat_turn(&db, worker, &dispatch.content).await.unwrap();
+        assert_eq!(admission.objective.session_id.as_deref(), Some(worker));
+        let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_run_controls WHERE session_id=? AND root_turn_id=? AND objective_id=? AND status='active' AND settled_at IS NULL")
+            .bind(worker).bind(&admission.root_turn_id).bind(&admission.objective.id).fetch_one(&db).await.unwrap();
+        assert_eq!(active, 1);
+        queue::mark_delivered(&db, worker, &dispatch.id).await.unwrap();
+        let running = status().await.unwrap();
+        assert_eq!(running.work_item.status, "running");
+        assert_eq!(running.session_state, "running");
+
         let observed = backend.execute(&call("pm_observe"), &serde_json::json!({"subject":"ledger"}), &pm_ctx).await.unwrap();
         assert!(!observed.is_error, "{}", observed.content);
         let snapshot: serde_json::Value = serde_json::from_str(&observed.content).unwrap();
         assert_eq!(snapshot["pm"]["sessionId"], pm.session_id);
         assert_eq!(snapshot["items"][0]["workerSessionId"], ledger.1.as_deref().unwrap());
+        assert_eq!(snapshot["items"][0]["status"], "running");
         let rejected = backend.execute(&call("write_file"), &serde_json::json!({"path":"router-must-not-write.txt","content":"synthetic"}), &pm_ctx).await.unwrap_err();
         assert_eq!(rejected.message, "要改东西请先立工作项");
         assert!(!dir.path().join("router-must-not-write.txt").exists());
