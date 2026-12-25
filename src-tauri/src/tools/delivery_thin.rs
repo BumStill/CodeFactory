@@ -519,7 +519,7 @@ fn scenario_candidate(snapshot: &Value, mode: Option<&str>) -> Result<String, St
     let ci: Value = if recovered.is_some() {
         pr.clone()
     } else {
-        let raw = scoped(log, &["pr", "view", &number_arg, "--json", "state,statusCheckRollup"])?;
+        let raw = scoped(log, &["pr", "view", &number_arg, "--json", "state,statusCheckRollup,headRefOid"])?;
         serde_json::from_str(&raw).map_err(|e| e.to_string())?
     };
     log.step("ci", "observed once");
@@ -669,9 +669,17 @@ async fn wait_for_delivery_result(result: Result<Value, String>, ctx: &ExecCtx, 
             crate::util::github_cli::admit("thin_delivery_poll", false)?;
             delivery::bounded_delivery_output(delivery::dev_command_in("gh", &cwd)
                 .current_dir(&cwd)
-                .args(["pr", "view", &pr, "--json", if pr.starts_with("https://") { RECOVERY_FIELDS } else { "state,statusCheckRollup,mergeable,labels" }]))
+                .args(["pr", "view", &pr, "--json", if pr.starts_with("https://") { RECOVERY_FIELDS } else { "state,statusCheckRollup,mergeable,labels,headRefOid" }]))
         }).await.map_err(|error| error.to_string())?
     }, DELIVERY_POLL_INTERVAL).await
+}
+
+fn blocked_receipt(mut value: Value, number: u64, reason: &str, summary: &str) -> Value {
+    value["state"] = json!("blocked");
+    value["blocked_reason"] = json!(reason);
+    value["next_action_owner"] = json!("system");
+    value["next_action"] = json!(format!("PR #{number}：{summary}。本回合已停止等待，最后可证状态见 ci，未确认达到交付目标。技术跟进由系统负责，后续处理须复用原 PR，不新建 PR；未安排持续监控。"));
+    value
 }
 
 async fn wait_for_delivery_result_with<F, Fut>(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling, mut observe: F, interval: std::time::Duration) -> Result<Value, String>
@@ -680,7 +688,10 @@ where
     Fut: std::future::Future<Output = Result<String, String>>,
 {
     let mut value = result?;
-    let Some(number) = value["pr_number"].as_u64().filter(|_| value["state"] == "waiting") else { return Ok(value); };
+    let Some(number) = value["pr_number"].as_u64() else { return Ok(value); };
+    // The same-head fast path proves a merge but carries no check results.
+    let already_merged = value["state"] == "delivered" && value["ci"].is_null();
+    if !already_merged && value["state"] != "waiting" { return Ok(value); }
     let ceiling = value["effective_ceiling"].as_str()
         .and_then(DeliveryCeiling::from_label)
         .filter(|effective| effective.rank() <= ceiling.rank())
@@ -690,28 +701,48 @@ where
         value["next_action"] = json!("本轮授权只到打开 PR；未承诺检查通过或合并。");
         return Ok(value);
     }
+    if already_merged {
+        value["ci"] = json!({"state":"MERGED"});
+        return Ok(blocked_receipt(value, number, "ci_unconfirmed", "已合并，未确认 CI 成功"));
+    }
+    let expected = value["commit_sha"].as_str().map(str::to_owned);
     let recovered = value["recovered"] == true;
     let number_arg = if recovered {
         value["pr_url"].as_str().ok_or("missing recovered PR URL")?.to_owned()
     } else { number.to_string() };
     for attempt in 0..=5 {
         let facts = &value["ci"];
+        if let Some(expected) = expected.as_deref() {
+            if facts["headRefOid"].as_str() != Some(expected) {
+                let changed = facts["headRefOid"].as_str().is_some();
+                value["observation_error"] = json!(if changed { "PR head changed" } else { "missing PR head" });
+                return Ok(blocked_receipt(value, number, if changed { "head_changed" } else { "observation_error" }, "无法确认检查属于当前提交"));
+            }
+        }
         let checks = facts["statusCheckRollup"].as_array();
-        let ci_green = checks.is_some_and(|checks| !checks.is_empty() && checks.iter().all(|check| {
-            matches!(check["conclusion"].as_str().or_else(|| check["state"].as_str()), Some("SUCCESS" | "NEUTRAL" | "SKIPPED"))
-        }));
+        fn outcome(check: &Value) -> Option<&str> {
+            check["conclusion"].as_str().or_else(|| check["state"].as_str())
+        }
+        let ci_green = checks.is_some_and(|checks| checks.iter().any(|c| outcome(c) == Some("SUCCESS"))
+            && checks.iter().all(|c| matches!(outcome(c), Some("SUCCESS" | "SKIPPED" | "NEUTRAL"))));
         let ci_failed = checks.is_some_and(|checks| checks.iter().any(|check| {
-            matches!(check["conclusion"].as_str().or_else(|| check["state"].as_str()), Some("FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"))
+            matches!(outcome(check), Some("FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"))
         }));
         let merge_ceiling = ceiling.rank() >= DeliveryCeiling::ThroughMerge.rank();
-        if (ceiling != DeliveryCeiling::ThroughRelease && facts["state"] == "MERGED") || (!merge_ceiling && ci_green) {
-            value["state"] = json!("delivered");
-            value["next_action"] = if merge_ceiling { json!("已确认 PR 合并；请在本回合核对授权边界并收尾。") } else { json!("本回合已确认 CI 全绿。") };
-            return Ok(value);
+        let blocker = if ci_failed { Some(("ci_failed", "检查明确失败")) }
+            else if facts["state"] == "CLOSED" { Some(("pr_closed", "PR 已关闭")) }
+            else if facts["mergeable"] == "CONFLICTING" { Some(("merge_conflict", "存在合并冲突")) }
+            else if facts["labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label["name"] == "merge-queue: blocked")) { Some(("queue_blocked", "合并队列阻塞")) }
+            else { None };
+        if let Some((reason, summary)) = blocker {
+            return Ok(blocked_receipt(value, number, reason, summary));
         }
-        if facts["state"] == "CLOSED" || facts["mergeable"] == "CONFLICTING" || ci_failed || facts["labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label["name"] == "merge-queue: blocked")) {
-            value["state"] = json!("blocked");
-            value["next_action"] = json!("PR 已关闭、检查失败、存在冲突或队列拒绝；根据当前结果在本回合诊断，不要报告已交付。");
+        if ceiling != DeliveryCeiling::ThroughRelease && facts["state"] == "MERGED" && !ci_green {
+            return Ok(blocked_receipt(value, number, "ci_unconfirmed", "已合并，未确认 CI 成功"));
+        }
+        if ci_green && (!merge_ceiling || (ceiling != DeliveryCeiling::ThroughRelease && facts["state"] == "MERGED")) {
+            value["state"] = json!("delivered");
+            value["next_action"] = if merge_ceiling { json!("已确认 PR 合并；请在本回合核对授权边界并收尾。") } else { json!("本次观察到的检查结果满足当前 CI 门禁，逐项结论见 ci。") };
             return Ok(value);
         }
         if attempt == 5 { break; }
@@ -723,21 +754,51 @@ where
             }
         }
         tokio::time::sleep(interval).await;
-        match observe(ctx.cwd.clone(), number_arg.clone()).await {
-            Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(facts) if recovered && !same_recovered_identity(&value["ci"], &facts) => {
-                    value["observation_error"] = json!("PR identity or queue protection changed");
-                    break;
+        match observe(ctx.cwd.clone(), number_arg.clone()).await
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).map_err(|e| e.to_string())) {
+            Ok(facts) if recovered && !same_recovered_identity(&value["ci"], &facts) => {
+                value["observed_pr_state"] = facts["state"].clone();
+                value["observed_head"] = facts["headRefOid"].clone();
+                if facts["headRefOid"].is_string() && facts["headRefOid"] != value["commit_sha"] {
+                    value["observation_error"] = json!("PR head changed");
+                    return Ok(blocked_receipt(value, number, "head_changed", "PR 提交已变化，原检查不适用于新提交"));
                 }
-                Ok(facts) => value["ci"] = facts,
-                Err(error) => { value["observation_error"] = json!(error.to_string()); break; }
-            },
-            Err(error) => { value["observation_error"] = json!(error); break; }
+                value["observation_error"] = json!("PR identity or queue protection changed");
+            }
+            Ok(facts) if matches!(facts["state"].as_str(), Some("OPEN" | "CLOSED" | "MERGED")) => {
+                let checks_valid = facts["statusCheckRollup"].as_array().is_some_and(|checks| {
+                    !checks.is_empty() && checks.iter().all(|c| outcome(c).filter(|s| !s.is_empty()).or_else(|| c["status"].as_str()).is_some_and(|s| !s.is_empty()))
+                });
+                let head = facts["headRefOid"].as_str();
+                if (expected.is_some() && head != expected.as_deref()) || !checks_valid {
+                    // Never evaluate an earlier green rollup against a later PR state.
+                    value["observed_pr_state"] = facts["state"].clone();
+                    value["observed_head"] = facts["headRefOid"].clone();
+                    if expected.is_some() && head.is_some() && head != expected.as_deref() {
+                        value["observation_error"] = json!("PR head changed");
+                        return Ok(blocked_receipt(value, number, "head_changed", "PR 提交已变化，原检查不适用于新提交"));
+                    }
+                    value["observation_error"] = json!(if !checks_valid { "missing or invalid check rollup" } else { "missing PR head" });
+                    if facts["state"] == "OPEN" && attempt < 4 && facts["mergeable"] != "CONFLICTING"
+                        && !facts["labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label["name"] == "merge-queue: blocked")) {
+                        continue;
+                    }
+                } else {
+                    if let Some(receipt) = value.as_object_mut() {
+                        receipt.remove("observation_error");
+                        receipt.remove("observed_pr_state");
+                        receipt.remove("observed_head");
+                    }
+                    value["ci"] = facts;
+                    continue;
+                }
+            }
+            Ok(_) => value["observation_error"] = json!("invalid PR state"),
+            Err(error) => value["observation_error"] = json!(error),
         }
+        return Ok(blocked_receipt(value, number, "observation_error", "本次查询未取得有效结果"));
     }
-    value["state"] = json!("blocked");
-    value["next_action"] = json!(format!("本回合已停止等待 PR #{number}；最后确认的状态见 ci，未确认达到交付目标。GitHub 仍负责已入队的工作；需要再次处理时，应先重新查验该 PR，而不是新建 PR。"));
-    Ok(value)
+    Ok(blocked_receipt(value, number, "observation_budget_exhausted", "本回合查询次数已用尽，交付结果仍未确定"))
 }
 
 pub(in crate::tools) async fn finish_result(result: Result<Value, String>, ctx: &ExecCtx, mut metadata: Value, now: i64, reset: Option<i64>) -> crate::errors::Result<ToolOutput> {
@@ -871,6 +932,56 @@ mod tests {
         let args = session_release_args(&json!({"release_urgency":"immediate"}), "hold");
         assert_eq!(args["release_urgency"], "immediate");
         assert!(super::super::delivery::release_urgency_from_args(&session_release_args(&json!({"release_urgency":"hold"}), "default")).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn r2_eof_and_normal_creation_observe_same_head() {
+        let row = json!({"number":9,"url":"https://github.com/a/r/pull/9","state":"OPEN",
+            "headRefName":"feature","baseRefName":"trunk","headRefOid":"a".repeat(40),
+            "isCrossRepository":false,"isDraft":false,"labels":[]});
+        let ctx = ExecCtx::new(".".into(), None);
+        for eof in [true, false] {
+            let mut forge = Forge { fault: eof.then(|| ("GraphQL EOF", json!([row]).to_string())), ..Default::default() };
+            let initial = deliver(&mut forge).unwrap();
+            assert_eq!(forge.creates, 1);
+            assert_eq!(initial["ci"]["headRefOid"], initial["commit_sha"]);
+            let target = if eof { initial["pr_url"].as_str().unwrap().to_owned() } else { initial["pr_number"].to_string() };
+            let mut last = initial["ci"].clone();
+            last["statusCheckRollup"] = json!([{"state":"PENDING"}]);
+            for (field, change, reason) in [
+                ("headRefOid", json!("b".repeat(40)), "head_changed"),
+                ("headRefOid", Value::Null, "observation_error"),
+                ("statusCheckRollup", Value::Null, "observation_error"),
+                ("url", json!("https://github.com/b/r/pull/9"), "observation_error"),
+                ("baseRefName", json!("other"), "observation_error"),
+                ("headRefName", json!("other"), "observation_error"),
+                ("number", json!(10), "observation_error"),
+                ("isDraft", json!(true), "observation_error"),
+                ("isCrossRepository", json!(true), "observation_error"),
+                ("labels", json!([{"name":"merge-queue: hold"}]), "observation_error"),
+                ("labels", json!([{"name":"merge-queue: blocked"}]), "observation_error"),
+                ("pending", Value::Null, "observation_budget_exhausted"),
+                ("failed", Value::Null, "ci_failed"), ("green", Value::Null, ""),
+            ] {
+                if !eof && !matches!(field, "headRefOid" | "statusCheckRollup" | "pending" | "failed" | "green") { continue; }
+                let mut next = last.clone();
+                if field != "pending" {
+                    next["state"] = json!("MERGED");
+                    next["statusCheckRollup"] = json!([{"state":if field == "failed" {"FAILURE"} else {"SUCCESS"}}]);
+                    if !matches!(field,"failed" | "green") { next[field] = change; }
+                }
+                let mut calls = 0;
+                let result = wait_for_delivery_result_with(Ok(initial.clone()), &ctx, DeliveryCeiling::ThroughMerge, |_, pr| {
+                    assert_eq!(pr, target);
+                    calls += 1;
+                    std::future::ready(Ok(if calls == 1 { last.to_string() } else { next.to_string() }))
+                }, std::time::Duration::ZERO).await.unwrap();
+                assert_eq!(result["state"], if reason.is_empty() {"delivered"} else {"blocked"}, "{field}: {result}");
+                if !reason.is_empty() { assert_eq!(result["blocked_reason"], reason, "{field}"); }
+                if !matches!(field, "failed" | "green") { assert_eq!(result["ci"], last); }
+                assert_eq!(calls, if field == "pending" {5} else {2});
+            }
+        }
     }
 
     #[tokio::test]
@@ -1106,7 +1217,11 @@ mod tests {
                 "run" => { self.dispatched = true; Ok(String::new()) },
                 "view" if a.contains(&"labels") => Ok(json!({"labels":if self.armed {vec![json!({"name":"merge-queue: armed"})]} else {vec![]}}).to_string()),
                 "view" if a.contains(&"number,url") => Ok(pr.to_string()),
-                "view" => Ok(json!({"state":"OPEN","statusCheckRollup":[{"status":"IN_PROGRESS"}]}).to_string()),
+                "view" => {
+                    let mut facts = json!({"state":"OPEN","statusCheckRollup":[{"status":"IN_PROGRESS"}]});
+                    if a.last().unwrap().split(',').any(|field| field == "headRefOid") { facts["headRefOid"] = json!("abc123"); }
+                    Ok(facts.to_string())
+                },
                 "merge" => {self.merges+=1; Err("must never merge".into())},
                 _ => Err(format!("unexpected {a:?}")),
             }
@@ -1198,8 +1313,114 @@ mod tests {
             assert_eq!(result["state"], expected);
             assert_eq!(result["ci"]["statusCheckRollup"][0]["state"], check);
             assert_eq!(observed, calls);
+            assert_eq!(result["pr_number"], 42);
+            match check {
+                "FAILURE" => assert_eq!(result["blocked_reason"], "ci_failed"),
+                "PENDING" => {
+                    assert_eq!(result["blocked_reason"], "observation_budget_exhausted");
+                    assert_eq!(result["next_action_owner"], "system");
+                    assert!(result.get("system_watch").is_none());
+                    let action = result["next_action"].as_str().unwrap();
+                    assert!(action.contains("PR #42") && action.contains("本回合已停止") && !action.contains("请"));
+                }
+                _ => assert!(result.get("blocked_reason").is_none()),
+            }
         }
         assert_eq!(DELIVERY_POLL_INTERVAL.as_secs(), 180);
+    }
+
+    #[tokio::test]
+    async fn r2_last_valid_snapshot_survives_observation_errors() {
+        let ctx = ExecCtx::new(".".into(), None);
+        for error in [Err("offline".to_string()), Ok("{".to_string()), Ok("null".to_string())] {
+            let last = json!({"state":"OPEN","statusCheckRollup":[{"status":"IN_PROGRESS"}]});
+            let mut replies = [Ok(last.to_string()), error].into_iter();
+            let result = wait_for_delivery_result_with(Ok(json!({"state":"waiting","pr_number":73,"ci":{"state":"OPEN"}})), &ctx, DeliveryCeiling::ThroughCiGreen, |_, pr| {
+                assert_eq!(pr, "73");
+                std::future::ready(replies.next().unwrap())
+            }, std::time::Duration::ZERO).await.unwrap();
+            assert_eq!(result["ci"], last);
+            assert_eq!(result["state"], "blocked");
+            assert_eq!(result["blocked_reason"], "observation_error");
+            assert!(result["observation_error"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_merge_or_skips_alone_do_not_prove_green() {
+        let ctx = ExecCtx::new(".".into(), None);
+        for check in ["SKIPPED", "NEUTRAL", "PENDING", "FAILURE"] {
+            let facts = json!({"state":"MERGED","statusCheckRollup":[{"conclusion":check}]});
+            let result = wait_for_delivery_result_with(Ok(json!({"state":"waiting","pr_number":17,"ci":facts})), &ctx, DeliveryCeiling::ThroughCiGreen,
+                |_, _| std::future::ready(Ok(facts.to_string())), std::time::Duration::ZERO).await.unwrap();
+            assert_eq!(result["state"], "blocked", "{check}");
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_mixed_rollup_does_not_claim_all_green() {
+        let ctx = ExecCtx::new(".".into(), None);
+        for other in ["SKIPPED", "NEUTRAL"] {
+            let facts = json!({"state":"OPEN","headRefOid":"abc","statusCheckRollup":[{"conclusion":"SUCCESS"},{"conclusion":other}]});
+            let input = json!({"state":"waiting","pr_number":9,"commit_sha":"abc","ci":facts});
+            let result = wait_for_delivery_result_with(Ok(input), &ctx, DeliveryCeiling::ThroughCiGreen,
+                |_, _| async { panic!("unexpected poll") }, std::time::Duration::ZERO).await.unwrap();
+            assert_eq!(result["state"], "delivered"); // Preserve the existing gate.
+            assert_eq!(result["ci"], facts);
+            assert!(!result["next_action"].as_str().unwrap().contains("全绿"));
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_proven_merge_replay_preserves_receipt() {
+        let ctx = ExecCtx::new(".".into(), None);
+        let input = json!({"state":"waiting","pr_number":9,"commit_sha":"abc","ci":{"state":"MERGED","headRefOid":"abc","statusCheckRollup":[{"conclusion":"SUCCESS"}]}});
+        let settle = |value| wait_for_delivery_result_with(Ok(value), &ctx, DeliveryCeiling::ThroughMerge,
+            |_, _| async { panic!("unexpected poll") }, std::time::Duration::ZERO);
+        let proof = settle(input).await.unwrap();
+        assert_eq!(proof["state"], "delivered");
+        assert_eq!(settle(proof.clone()).await.unwrap(), proof);
+    }
+
+    #[tokio::test]
+    async fn r2_incomplete_snapshot_cannot_erase_prior_checks() {
+        let ctx = ExecCtx::new(".".into(), None);
+        let prior = json!({"state":"OPEN","headRefOid":"abc","statusCheckRollup":[{"state":"SUCCESS"}]});
+        for next in [json!({"state":"MERGED","headRefOid":"abc"}), json!({"state":"OPEN","headRefOid":"abc","statusCheckRollup":null}), json!({"state":"OPEN","headRefOid":"abc","statusCheckRollup":[{}]}), json!({"state":"MERGED","headRefOid":"abc","statusCheckRollup":[]})] {
+            let result = wait_for_delivery_result_with(Ok(json!({"state":"waiting","pr_number":9,"commit_sha":"abc","ci":prior})), &ctx, DeliveryCeiling::ThroughMerge,
+                |_, _| std::future::ready(Ok(next.to_string())), std::time::Duration::ZERO).await.unwrap();
+            assert_eq!(result["ci"], prior);
+            assert_eq!(result["blocked_reason"], "observation_error");
+            assert_eq!(result["observed_pr_state"], next["state"]);
+            assert!(result["observation_error"].is_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_changed_head_or_pending_check_never_inherits_success() {
+        let ctx = ExecCtx::new(".".into(), None);
+        for (head, check) in [("def", "SUCCESS"), ("abc", "PENDING")] {
+            let prior = json!({"state":"OPEN","headRefOid":"abc","statusCheckRollup":[{"state":"SUCCESS"}]});
+            let next = json!({"state":"MERGED","headRefOid":head,"statusCheckRollup":[{"state":check}]});
+            let result = wait_for_delivery_result_with(Ok(json!({"state":"waiting","pr_number":9,"commit_sha":"abc","ci":prior})), &ctx, DeliveryCeiling::ThroughMerge,
+                |_, _| std::future::ready(Ok(next.to_string())), std::time::Duration::ZERO).await.unwrap();
+            assert_eq!(result["state"], "blocked");
+            if head == "abc" { assert_eq!(result["ci"], next); }
+            else { assert_eq!(result["ci"], prior); assert_eq!(result["blocked_reason"], "head_changed"); }
+        }
+    }
+
+    #[tokio::test]
+    async fn r2_same_head_receipt_does_not_infer_ci_or_poll() {
+        let ctx = ExecCtx::new(".".into(), None);
+        let mut forge = Forge { pushed:true, pr:true, merged:true, ..Default::default() };
+        let initial = deliver(&mut forge).unwrap();
+        let result = wait_for_delivery_result_with(Ok(initial.clone()), &ctx, DeliveryCeiling::ThroughMerge,
+            |_, _| async { panic!("unexpected poll") }, std::time::Duration::ZERO).await.unwrap();
+        assert_eq!(result["pr_number"], initial["pr_number"]);
+        assert_eq!(result["ci"]["state"], "MERGED");
+        assert_eq!(result["blocked_reason"], "ci_unconfirmed");
+        assert_eq!(result["state"], "blocked");
     }
 
     #[test]

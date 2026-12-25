@@ -58,7 +58,7 @@ ARMED=$(cat "$A"); DRAFT=$(cat "$D"); HOLD=$(cat "$H"); BLOCKED=$(cat "$B"); BLO
 if [ -f "$BASE.fail_list_once" ] && [ "$1 $2" = "pr list" ] && [ ! -f "$BASE.failed_once" ]; then touch "$BASE.failed_once"; exit 2; fi
 case "$1 $2" in
  "pr list") echo "$@" >> "$L"; LABELS='[]'; [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]'; [ "$BLOCKED" = true ] && LABELS='[{{"name":"merge-queue: blocked"}}]'; [ "$HOLD" = true ] && LABELS='[{{"name":"merge-queue: hold"}}]'; COMMENTS='[]'; [ "$BLOCKED_HEAD" != none ] && COMMENTS='[{{"body":"<!-- merge-queue:blocked head='"$BLOCKED_HEAD"' at=2026-11-27T00:00:00Z -->"}}]'; echo "[{{\"number\":101,\"url\":\"https://forge.invalid/pr/101\",\"title\":\"fix: remote\",\"body\":\"R | 是否完成 | 证据\",\"state\":\"OPEN\",\"headRefOid\":\"$BLOCKED_HEAD\",\"isDraft\":$DRAFT,\"labels\":$LABELS,\"comments\":$COMMENTS}}]";;
- "pr view") echo "$@" >> "$L"; if echo "$@" | grep -q labels; then [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]' || LABELS='[]'; echo "{{\"labels\":$LABELS}}"; elif echo "$@" | grep -q number,url; then echo '{{"number":101,"url":"https://forge.invalid/pr/101"}}'; else echo '{{"state":"MERGED","statusCheckRollup":[{{"status":"COMPLETED","conclusion":"SUCCESS"}}]}}'; fi;;
+ "pr view") echo "$@" >> "$L"; if echo "$@" | grep -q labels; then [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]' || LABELS='[]'; echo "{{\"labels\":$LABELS}}"; elif echo "$@" | grep -q number,url; then echo '{{"number":101,"url":"https://forge.invalid/pr/101"}}'; else PR_HEAD=$(git rev-parse --verify HEAD) || exit 2; echo '{{"state":"MERGED","headRefOid":"'"$PR_HEAD"'","statusCheckRollup":[{{"status":"COMPLETED","conclusion":"SUCCESS"}}]}}'; fi;;
  "pr edit") echo "$@" >> "$L"; echo "$@" | grep -q -- --add-label && echo true > "$A" || :; echo "$@" | grep -q -- --remove-label && echo false > "$B" || :;;
  "pr ready") echo "$@" >> "$L";;
  "pr create") echo "$@" >> "$L";;
@@ -103,7 +103,10 @@ if "%1 %2"=="pr view" (
   echo %*>>"!L!"
   echo %*| findstr /C:"labels" >nul && (set "LABELS=[]" & if "!ARMED!"=="true" set "LABELS=[{""name"":""merge-queue: armed""}]" & echo {"labels":!LABELS!} & exit /b 0)
   echo %*| findstr /C:"number,url" >nul && (echo {"number":101,"url":"https://forge.invalid/pr/101"} & exit /b 0)
-  echo {"state":"MERGED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
+  set "PR_HEAD="
+  for /f %%G in ('git rev-parse --verify HEAD') do set "PR_HEAD=%%G"
+  if not defined PR_HEAD exit /b 2
+  echo {"state":"MERGED","headRefOid":"!PR_HEAD!","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
   exit /b 0
 )
 if "%1 %2"=="pr edit" (
@@ -367,6 +370,10 @@ exit /b 3
             "{}",
             o.content
         );
+        let receipt: serde_json::Value = serde_json::from_str(&o.content).unwrap();
+        let head = crate::agent::delivery::git(d.path(), &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(receipt["commit_sha"], head.trim());
+        assert_eq!(receipt["ci"]["headRefOid"], head.trim());
         assert!(fs::read_to_string(state.with_extension("log"))
             .unwrap_or_default()
             .contains("--add-label"));
