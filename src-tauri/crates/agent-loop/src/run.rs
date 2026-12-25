@@ -2343,7 +2343,7 @@ pub async fn run_agent_loop(
                 let activity_timer = crate::command_activity::CommandActivityTimer::new(execution_started_at_ms);
                 let mut execution = Box::pin(crate::services::REQUIRED_SANDBOX_ROOT.scope(
                     required_sandbox,
-                    tool_backend.execute(tc, &args, &tool_ctx),
+                    tool_backend.dispatch_classified(tc, &args, &tool_ctx),
                 ));
                 let mut heartbeat_emitted = false;
                 let exec_result = if let Some(interval) =
@@ -2432,7 +2432,10 @@ pub async fn run_agent_loop(
                 let duration_ms = tool_start.elapsed().as_millis() as u64;
                 let mut output = match exec_result {
                     Ok(result) => result,
-                    Err(error) => {
+                    Err(crate::tool::DispatchFailure::LocalStoreContended) => {
+                        return Err(LoopError::Persist(PersistError { message: "local_store_contended".into() }));
+                    }
+                    Err(crate::tool::DispatchFailure::Fatal(error)) => {
                         let error_text = error.to_string();
                         persistence
                             .record_tool_call_outcome(
@@ -2463,9 +2466,7 @@ pub async fn run_agent_loop(
                                 );
                             }
                         }
-                        return Err(LoopError::Tool(crate::tool::ToolError {
-                            message: error_text,
-                        }));
+                        return Err(LoopError::Tool(error));
                     }
                 };
                 let typed_command_failure = command_repair_code(&output).map(str::to_owned);
@@ -5548,6 +5549,43 @@ mod tests {
             )),
             "the outer Objective arbiter is the only completed authority"
         );
+    }
+
+    #[tokio::test]
+    async fn dot024d_real_dispatch_branches() {
+        use crate::tool::{DispatchFailure, ToolInvocationResult, ToolExecutionStatus};
+        struct Probe(u8, std::sync::atomic::AtomicUsize);
+        #[async_trait::async_trait]
+        impl crate::tool::ToolBackend for Probe {
+            async fn list_schemas(&self) -> Vec<crate::types::ToolDefinition> { vec![] }
+            async fn dispatch_classified(&self, call: &crate::types::ToolCall, args: &serde_json::Value, ctx: &crate::tool::ToolCtx) -> Result<ToolInvocationResult, DispatchFailure> {
+                if self.0 == 0 { return Err(DispatchFailure::LocalStoreContended); }
+                self.execute(call, args, ctx).await.map_err(Into::into)
+            }
+            async fn execute(&self, _: &crate::types::ToolCall, _: &serde_json::Value, _: &crate::tool::ToolCtx) -> Result<ToolInvocationResult, ToolError> {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                let message = if self.0 == 3 { "specific dispatch cause" } else { "local_store_contended" }.to_owned();
+                if self.0 != 1 { return Err(ToolError { message }); }
+                Ok(ToolInvocationResult { content: message.clone(), status: ToolExecutionStatus::Error, is_error: true, command: "fixture".into(), kind: codefactory_agent_core::ToolKind::ReadOnly, return_code: Some(1), stderr: message, stdout: String::new(), error: None, metadata: None, next_working_directory: None, duration_ms: 1 })
+            }
+        }
+        for mode in 0..4 {
+            let transport = Arc::new(ScriptedTransport::new(vec![
+                response("", vec![call("probe", "bash", serde_json::json!({"command":"fixture"}))], 0),
+                response("finished", vec![], 1),
+            ]));
+            let probe = Arc::new(Probe(mode, std::sync::atomic::AtomicUsize::new(0)));
+            let mut svc = services(transport, Arc::new(RecordingPersistence::default()), Arc::new(CollectingEventSink::new()));
+            svc.tools = probe.clone();
+            let result = run_agent_loop(inputs(), config(), svc).await;
+            assert_eq!(probe.1.load(Ordering::SeqCst), usize::from(mode != 0));
+            match mode {
+                0 => assert!(matches!(result, Err(LoopError::Persist(_)))),
+                1 => assert!(result.is_ok()),
+                2 => assert!(matches!(result, Err(LoopError::Tool(e)) if e.message == "local_store_contended")),
+                _ => assert!(matches!(result, Err(LoopError::Tool(e)) if e.message == "specific dispatch cause")),
+            }
+        }
     }
 
     #[tokio::test]

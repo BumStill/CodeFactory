@@ -13,6 +13,15 @@
 //! `run_openai`/`run_anthropic`, which the test EXE dead-strips.
 
 use codefactory_agent_core::ToolKind;
+use codefactory_agent_loop::tool::DispatchFailure;
+
+fn dispatch_db_error(error: sqlx::Error) -> DispatchFailure {
+    if matches!(&error, sqlx::Error::Database(db) if db.code().and_then(|c| c.parse::<i32>().ok()).is_some_and(|n| matches!(n & 255, 5 | 6))) {
+        DispatchFailure::LocalStoreContended
+    } else {
+        DispatchFailure::Fatal(ToolError { message: error.to_string() })
+    }
+}
 use codefactory_agent_loop::tool::{
     ToolBackend, ToolCtx, ToolError, ToolExecutionStatus, ToolInvocationResult,
 };
@@ -1333,7 +1342,7 @@ impl DesktopToolBackend {
         command: &str,
         kind: ToolKind,
         is_mcp_tool: bool,
-    ) -> Result<MutationAdmission, ToolError> {
+    ) -> Result<MutationAdmission, DispatchFailure> {
         if super::thin::is_thin(&self.db, ctx.session_id.as_deref().unwrap_or("")).await {
             return Ok(MutationAdmission::Dispatch { receipt_id: None, browser_execution: None });
         }
@@ -1455,9 +1464,7 @@ impl DesktopToolBackend {
         // lock up front and retries bounded contention in place.
         let mut tx = crate::storage::db::begin_write(&self.db)
             .await
-            .map_err(|error| ToolError {
-                message: format!("begin mutation preflight: {error}"),
-            })?;
+            .map_err(dispatch_db_error)?;
         let objective_id = if is_task {
             sqlx::query_scalar::<_, Option<String>>(
                 "SELECT objective_id FROM task_runs WHERE id=?",
@@ -1568,7 +1575,7 @@ impl DesktopToolBackend {
                 message: format!(
                     "normalized tool call {trace_id} is missing or has conflicting Objective attribution"
                 ),
-            });
+            }.into());
         }
 
         match (objective_status.as_str(), ctx.mutation_permit.as_ref()) {
@@ -1723,7 +1730,7 @@ impl DesktopToolBackend {
                 return Err(ToolError {
                     message: "provider Tool call identity is already linked to another receipt"
                         .into(),
-                });
+                }.into());
             }
             if matches!(status.as_str(), "committed" | "reconciled") {
                 // A settled receipt is authority over a *repeat of an external
@@ -1805,7 +1812,7 @@ impl DesktopToolBackend {
                     if reopened.rows_affected() != 1 || reopened_contract.rows_affected() != 1 {
                         return Err(ToolError {
                             message: "settled local receipt changed before re-dispatch".into(),
-                        });
+                        }.into());
                     }
                     tx.commit().await.map_err(|error| ToolError {
                         message: format!("commit local re-dispatch: {error}"),
@@ -1825,7 +1832,7 @@ impl DesktopToolBackend {
                 if summary.get("status").and_then(|value| value.as_str()) != Some("done") {
                     return Err(ToolError {
                         message: "committed mutation receipt has an invalid status".into(),
-                    });
+                    }.into());
                 }
                 let replay = replay_result(command, kind, None);
                 tx.commit().await.map_err(|error| ToolError {
@@ -2706,13 +2713,22 @@ impl ToolBackend for DesktopToolBackend {
         args: &serde_json::Value,
         ctx: &ToolCtx,
     ) -> Result<ToolInvocationResult, ToolError> {
+        self.dispatch_classified(call, args, ctx).await.map_err(|failure| match failure {
+            DispatchFailure::Fatal(error) => error,
+            DispatchFailure::LocalStoreContended => ToolError { message: crate::storage::db::LOCAL_STORE_CONTENDED.into() },
+        })
+    }
+
+    async fn dispatch_classified(
+        &self, call: &ToolCall, args: &serde_json::Value, ctx: &ToolCtx,
+    ) -> Result<ToolInvocationResult, DispatchFailure> {
         let mcp_server = self.mcp_manager.find_tool_server(&call.function.name).await;
         if let Some(session) = ctx.session_id.as_deref() {
             use crate::commands::pm_runtime::{is_local_router, router_tool_allowed, ROUTER_DENIAL};
             if (mcp_server.is_some() || !router_tool_allowed(&call.function.name))
                 && is_local_router(&self.db, session).await.unwrap_or(true)
             {
-                return Err(ToolError { message: ROUTER_DENIAL.into() });
+                return Err(ToolError { message: ROUTER_DENIAL.into() }.into());
             }
         }
         let is_mcp_tool = mcp_server.is_some()
@@ -2726,7 +2742,7 @@ impl ToolBackend for DesktopToolBackend {
             }))
             .unwrap_or(false)
         {
-            return Err(ToolError { message: "强制沙箱调用的工具或工作区不匹配，未执行。".into() });
+            return Err(ToolError { message: "强制沙箱调用的工具或工作区不匹配，未执行。".into() }.into());
         }
         let (command, native_kind) = desktop_command_and_kind(&call.function.name, args);
         let kind = if is_mcp_tool {
@@ -2830,8 +2846,9 @@ impl ToolBackend for DesktopToolBackend {
                     if let Some(receipt_id) = receipt_id.as_deref() {
                         self.settle_mutation_receipt(receipt_id, None, ctx).await?;
                     }
-                    return Err(ToolError {
-                        message: error.to_string(),
+                    return Err(match error {
+                        crate::errors::AppError::Db(db) => dispatch_db_error(db),
+                        other => DispatchFailure::Fatal(ToolError { message: other.to_string() }),
                     });
                 }
             }
