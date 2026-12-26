@@ -117,6 +117,36 @@ describe("page script — reading", () => {
     expect(page.readable().markdown).toBe("public[link](/details)\n\n" + "```\ncode\n```");
   });
 
+  it.each([
+    '<main role="main">receipt</main>',
+    "<main><article>receipt</article></main>",
+    '<article><div role="main">receipt</div></article>',
+  ])("does not fall back to the entire body for overlapping roots in %s", (html) => {
+    setBody(html + "<div>advertisement</div>");
+    const page = inject();
+    expect(page.readable().markdown).toBe("receipt");
+    expect(page.find("advertisement")).toEqual([]);
+  });
+
+  it("keeps non-overlapping short articles in order without the intervening banner", () => {
+    setBody("<article>receipt 1</article><div>banner</div><article>receipt 2</article>");
+    const page = inject();
+    expect(page.readable().markdown).toBe("receipt 1\n\nreceipt 2");
+    expect(page.find("banner")).toEqual([]);
+    expect(page.find("receipt").map((hit) => hit.snippet)).toEqual(["receipt 1", "receipt 2"]);
+    expect(page.find("receipt", 1)).toHaveLength(1);
+  });
+
+  it("does not let hidden or script text outscore the visible receipt", () => {
+    setBody(
+      '<div><span hidden>' + "secret ".repeat(40) + "</span><script>ignored</script></div>" +
+        "<section>visible receipt</section>",
+    );
+    const page = inject();
+    expect(page.readable().markdown).toBe("visible receipt");
+    expect(page.find("receipt")).toHaveLength(1);
+  });
+
   it("does not treat a hidden section as page content", () => {
     setBody(`
       <article><p>Visible body text that is long enough to be the content root.</p></article>

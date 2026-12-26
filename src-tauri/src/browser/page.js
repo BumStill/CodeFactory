@@ -54,35 +54,45 @@
     return true;
   }
 
-  /** The subtree that holds the page's actual content. */
-  function contentRoot() {
-    let shortRoot;
-    for (const selector of ["article", "main", "[role='main']"]) {
-      for (const el of document.querySelectorAll(selector)) {
-        if (!readableBranch(el)) continue;
-        const length = inlineText(el, true).trim().length;
-        if (length > 200) return el;
-        // Keep a short receipt ahead of unrelated template blocks. If several
-        // short articles share a page, keep them all in document order.
-        if (length) shortRoot = shortRoot ? document.body : el;
+  /** Select the same visible roots for reading and search. */
+  function contentRoots() {
+    // Score visible text only. Share the count across nested candidates so a
+    // large page does not require rendering every subtree once per ancestor.
+    const sizes = new WeakMap();
+    function size(node) {
+      if (node.nodeType === 3) return node.nodeValue.trim().length;
+      if (node.nodeType !== 1) return 0;
+      if (sizes.has(node)) return sizes.get(node);
+      let count = 0;
+      if (visible(node) && !node.matches(STRIP)) {
+        for (const child of node.childNodes) count += size(child);
       }
+      sizes.set(node, count);
+      return count;
     }
-    if (shortRoot) return shortRoot;
-    // No semantic container: pick the block with the most text, which beats
-    // dumping <body> on template-heavy pages.
+
+    // A selector list visits each element only once, in document order.
+    // Keep the existing preference for a long article. For short receipts
+    // retain disjoint sections without picking up a surrounding banner.
+    const roots = [];
+    for (const el of document.querySelectorAll("article,main,[role='main']")) {
+      if (!readableBranch(el) || !size(el)) continue;
+      if (el.matches("article") && size(el) > 200) return [el];
+      if (!roots.length || !roots[roots.length - 1].contains(el)) roots.push(el);
+    }
+    if (roots.length) return roots;
+
     let best = document.body;
     let bestScore = 0;
     for (const el of document.querySelectorAll("div,section")) {
       if (!readableBranch(el)) continue;
-      const text = (el.textContent || "").trim();
-      // Prefer dense blocks over wrappers that merely contain everything.
-      const score = text.length / (1 + el.querySelectorAll("div,section").length);
+      const score = size(el) / (1 + el.querySelectorAll("div,section").length);
       if (score > bestScore) {
         bestScore = score;
         best = el;
       }
     }
-    return best || document.body;
+    return [best];
   }
 
   function inlineNode(node, plain) {
@@ -91,7 +101,7 @@
     const tag = node.tagName.toLowerCase();
     if (tag === "br") return "\n";
     const link = tag === "a" && node.getAttribute("href");
-    const text = inlineText(node, plain || link || tag === "code");
+    const text = inlineText(node, plain || !!link || tag === "code");
     if (plain) return text;
     if (link) return text.trim() ? "[" + text.trim() + "](" + link + ")" : "";
     if (tag === "code") return text.trim() ? "`" + text.trim() + "`" : "";
@@ -165,8 +175,7 @@
   }
 
   function readable() {
-    const root = contentRoot();
-    const full = toMarkdown(root);
+    const full = contentRoots().map(toMarkdown).filter(Boolean).join("\n\n");
     const truncated = full.length > MAX_CHARS;
     return {
       url: location.href,
@@ -186,25 +195,27 @@
     const cap = Math.max(1, Math.min(Number(limit) || 10, 50));
     if (!needle) return [];
 
-    const root = contentRoot();
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
     const hits = [];
-    let node;
-    while ((node = walker.nextNode()) && hits.length < cap) {
-      const text = node.nodeValue || "";
-      const at = text.toLowerCase().indexOf(needle);
-      if (at === -1) continue;
-      const holder = node.parentElement;
-      if (!holder || !readableBranch(holder)) continue;
-      const from = Math.max(0, at - 80);
-      const to = Math.min(text.length, at + needle.length + 80);
-      hits.push({
-        ref: refFor(holder),
-        snippet:
-          (from > 0 ? "…" : "") +
-          text.slice(from, to).replace(/\s+/g, " ").trim() +
-          (to < text.length ? "…" : ""),
-      });
+    for (const root of contentRoots()) {
+      if (hits.length >= cap) break;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      let node;
+      while ((node = walker.nextNode()) && hits.length < cap) {
+        const text = node.nodeValue || "";
+        const at = text.toLowerCase().indexOf(needle);
+        if (at === -1) continue;
+        const holder = node.parentElement;
+        if (!holder || !readableBranch(holder)) continue;
+        const from = Math.max(0, at - 80);
+        const to = Math.min(text.length, at + needle.length + 80);
+        hits.push({
+          ref: refFor(holder),
+          snippet:
+            (from > 0 ? "…" : "") +
+            text.slice(from, to).replace(/\s+/g, " ").trim() +
+            (to < text.length ? "…" : ""),
+        });
+      }
     }
     return hits;
   }
