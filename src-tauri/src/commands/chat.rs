@@ -3227,6 +3227,18 @@ async fn admit_persisted_chat_turn_with_origin(
     content: &str,
     origin: crate::agent::objective::TurnOrigin,
 ) -> Result<ChatAdmissionReceipt, AppError> {
+    admit_turn_with_queue_claim(pool, control, session_id, requested_root_turn_id, content, origin, None).await
+}
+
+async fn admit_turn_with_queue_claim(
+    pool: &sqlx::SqlitePool,
+    control: &crate::ChatRunControl,
+    session_id: &str,
+    requested_root_turn_id: Option<&str>,
+    content: &str,
+    origin: crate::agent::objective::TurnOrigin,
+    claim: Option<(&str, i64)>,
+) -> Result<ChatAdmissionReceipt, AppError> {
     if content.trim().is_empty() {
         return Err(AppError::Other("chat input cannot be empty".into()));
     }
@@ -3285,10 +3297,20 @@ async fn admit_persisted_chat_turn_with_origin(
     }
     // A new user intent supersedes a previous workspace-recovery conclusion.
     if origin.is_user() {
-        let already_delivered: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND root_turn_id=? AND status='delivered')")
-            .bind(session_id).bind(&root_turn_id).fetch_one(&mut *tx).await?;
-        if already_delivered {
-            return Err(AppError::Other("CHAT_RUN_BUSY: queued user message was already delivered".into()));
+        // A PM stop can retire a claimed dispatch before its consumer reaches admission.
+        // Check the exact root under the writer lock, not the worker's terminal status:
+        // ordinary completion still allows a queued follow-up.
+        let terminal: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM queued_dispatch_messages WHERE session_id=?1 AND root_turn_id=?2
+             AND (status='delivered' OR (status='failed' AND failure_reason='blocked'
+                  AND (client_message_id GLOB 'pm-start:*' OR client_message_id GLOB 'pm-message:*')
+                  AND EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND kind='pm_worker')))
+             LIMIT 1")
+            .bind(session_id).bind(&root_turn_id).fetch_optional(&mut *tx).await?;
+        if let Some(status) = terminal {
+            let reason = if status == "delivered" { "queued user message was already delivered" }
+                else { "stopped worker dispatch" };
+            return Err(AppError::Other(format!("CHAT_RUN_BUSY: {reason}")));
         }
         sqlx::query("DELETE FROM workspace_recovery_budget WHERE session_id=?")
             .bind(session_id).execute(&mut *tx).await?;
@@ -3863,8 +3885,18 @@ async fn admit_persisted_chat_turn_with_origin(
             .bind(now).bind(session_id).execute(&mut *tx).await?;
     }
     if origin.is_user() {
-        sqlx::query("UPDATE queued_dispatch_messages SET status='delivered', delivered_at=?, updated_at=?, failure_reason=NULL WHERE session_id=? AND root_turn_id=? AND content=? AND status IN ('queued','delivering')")
-            .bind(now).bind(now).bind(session_id).bind(&root_turn_id).bind(content).execute(&mut *tx).await?;
+        // A background consumer must still own exactly the row and attempt it claimed.
+        // A lost claim rolls the entire admission back, including the message and turn.
+        let (id, attempt) = claim.unzip();
+        let receipt = sqlx::query(
+            "UPDATE queued_dispatch_messages SET status='delivered', delivered_at=?1, updated_at=?1, failure_reason=NULL
+             WHERE session_id=?2 AND root_turn_id=?3 AND content=?4 AND status IN ('queued','delivering')
+               AND (?5 IS NULL OR (id=?5 AND status='delivering' AND attempts=?6))")
+            .bind(now).bind(session_id).bind(&root_turn_id).bind(content)
+            .bind(id).bind(attempt).execute(&mut *tx).await?;
+        if claim.is_some() && receipt.rows_affected() != 1 {
+            return Err(AppError::Other("CHAT_RUN_BUSY: queued dispatch claim expired".into()));
+        }
     }
     if let Some(ack) = local_ack {
         if control_status != "active" || control.cancel.load(Ordering::SeqCst) {
@@ -4052,7 +4084,7 @@ pub(crate) async fn deliver_queued_head(
         };
         Box::pin(send_message_with_origin(
             app.clone(), session_id.to_owned(), row.content, Some(row.root_turn_id),
-            origin, state, app.state::<Arc<McpManager>>(),
+            origin, Some((row.id, row.attempts)), state, app.state::<Arc<McpManager>>(),
         ))
     }).await
 }
@@ -4100,6 +4132,7 @@ pub async fn send_message(
         content,
         root_turn_id,
         crate::agent::objective::TurnOrigin::User,
+        None,
         state,
         mcp,
     )
@@ -4112,6 +4145,7 @@ async fn send_message_with_origin(
     content: String,
     root_turn_id: Option<String>,
     origin: crate::agent::objective::TurnOrigin,
+    claim: Option<(String, i64)>,
     state: State<'_, AppState>,
     mcp: State<'_, Arc<McpManager>>,
 ) -> Result<(), AppError> {
@@ -4134,13 +4168,14 @@ async fn send_message_with_origin(
     );
     let db = state.db.read().await.clone();
     running_setup_guard.attach_durable_db(db.clone());
-    let admission = admit_persisted_chat_turn_with_origin(
+    let admission = admit_turn_with_queue_claim(
         &db,
         &run_control,
         &session_id,
         root_turn_id.as_deref(),
         &content,
         origin,
+        claim.as_ref().map(|(id, attempt)| (id.as_str(), *attempt)),
     )
     .await?;
     tracing::debug!(stage = "admission", elapsed_ms = preparation_started.elapsed().as_millis() as u64, "first request preparation");
@@ -7670,10 +7705,123 @@ mod tests {
 
 
     #[tokio::test]
+    async fn dot048b_background_claim_cannot_move_between_workers_or_attempts() {
+        use super::super::{pm_runtime as pm, queued_delivery as queue};
+        use crate::agent::objective::TurnOrigin;
+
+        async fn admit(db: &sqlx::SqlitePool, worker: &str, row: &queue::QueuedDispatchMessage) -> Result<String, AppError> {
+            let control = crate::ChatRunControl::pending();
+            Box::pin(admit_turn_with_queue_claim(db, &control, worker, Some(&row.root_turn_id),
+                &row.content, TurnOrigin::User, Some((&row.id, row.attempts)))).await?;
+            Ok(control.run_instance_id.clone())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let db = crate::storage::db::connect_startup(&format!("sqlite:{path}/pm.db")).await.unwrap();
+        let session = pm::ensure_project_pm(&db, path, "model", "safe", 2).await.unwrap().session_id;
+        for key in ["a", "b"] {
+            pm::create_work_item(&db, &session, path, key, "job", Some("fixture"), None, 1).await.unwrap();
+        }
+        let workers = pm::schedule_next(&db, &session).await.unwrap();
+        let a = &workers[0].worker_session_id;
+        let b = &workers[1].worker_session_id;
+        let old = queue::claim_next_background(&db, a).await.unwrap().unwrap();
+        queue::release_claim(&db, &old).await.unwrap();
+        let current = queue::claim_next_background(&db, a).await.unwrap().unwrap();
+        assert_eq!(current.attempts, old.attempts + 1);
+        assert!(admit(&db, a, &old).await.is_err(), "superseded claim admitted");
+        assert!(admit(&db, b, &current).await.is_err(), "cross-worker claim admitted");
+        let mut fake = current.clone();
+        fake.id = uuid::Uuid::new_v4().to_string();
+        assert!(admit(&db, a, &fake).await.is_err(), "unknown claim admitted");
+        let mut changed = current.clone();
+        changed.content.push('!');
+        assert!(admit(&db, a, &changed).await.is_err(), "different body admitted");
+        let deleted = queue::claim_next_background(&db, b).await.unwrap().unwrap();
+        sqlx::query("DELETE FROM queued_dispatch_messages WHERE id=?")
+            .bind(&deleted.id).execute(&db).await.unwrap();
+        assert!(admit(&db, b, &deleted).await.is_err(), "deleted claim admitted");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_turn_state WHERE session_id IN (?,?)")
+            .bind(a).bind(b).fetch_one(&db).await.unwrap();
+        assert_eq!(count, 0);
+        let run = admit(&db, a, &current).await.unwrap();
+        assert_eq!(queue::status_of(&db, a, &current.id).await.unwrap().unwrap().status, "delivered");
+        let item = &workers[0].work_item_id;
+        pm::message_worker(&db, &session, item, "continue", "ordinary follow-up").await.unwrap();
+        pm::worker_transition(&db, a, "done", Some("accepted")).await.unwrap();
+        settle_chat_run_control(&db, &run).await.unwrap();
+        let follow = queue::claim_next_background(&db, a).await.unwrap().unwrap();
+        admit(&db, a, &follow).await.unwrap();
+        assert_eq!(queue::status_of(&db, a, &follow.id).await.unwrap().unwrap().status, "delivered");
+        Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
+            b, None, "new user request", TurnOrigin::User)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot048b_stop_fences_a_worker_claimed_before_admission() {
+        check_stopped_worker_claim(false).await;
+        check_stopped_worker_claim(true).await;
+    }
+
+    async fn check_stopped_worker_claim(follow: bool) {
+        use super::super::{pm_runtime as pm, queued_delivery as queue};
+        use crate::agent::objective::TurnOrigin;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let db = crate::storage::db::connect_startup(&format!("sqlite:{path}/pm.db")).await.unwrap();
+        let session = pm::ensure_project_pm(&db, path, "model", "safe", 2).await.unwrap().session_id;
+        let item = pm::create_work_item(&db, &session, path, "job", "job", Some("fixture"), None, 1).await.unwrap();
+        let worker = pm::start_worker(&db, &session, &item.id, "start", None).await.unwrap().worker_session_id;
+        if follow {
+            let start = queue::claim_next_background(&db, &worker).await.unwrap().unwrap();
+            Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
+                &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User)).await.unwrap();
+            pm::message_worker(&db, &session, &item.id, "follow", "follow-up").await.unwrap();
+            pm::worker_transition(&db, &worker, "done", Some("accepted")).await.unwrap();
+        }
+        let claim = queue::claim_next_background(&db, &worker).await.unwrap().unwrap();
+        assert_eq!(claim.client_message_id, if follow { "pm-message:follow" } else { "pm-start:start" });
+        let stopped = crate::tools::pm_runtime::execute("pm_stop_worker",
+            serde_json::json!({"work_item_id":item.id,"reason":"operator stop"}),
+            &crate::tools::ExecCtx {
+                cwd: dir.path().into(), db: Some(db.clone()), session_id: Some(session.clone()),
+                root_turn_id: None, task_id: None, outer_receipt_id: None, mutation_permit: None,
+                knowledge_library_ids: None, settings: None,
+            }).await.unwrap();
+        assert!(!stopped.is_error, "{}", stopped.content);
+        assert_eq!(queue::status_of(&db, &worker, &claim.id).await.unwrap().unwrap().status, "failed");
+
+        // The queue consumer still has the row in memory. The stop won the race.
+        let late = Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
+            &worker, Some(&claim.root_turn_id), &claim.content, TurnOrigin::User)).await;
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM messages WHERE id=?1),
+                    (SELECT COUNT(*) FROM chat_turn_state WHERE root_turn_id=?1),
+                    (SELECT COUNT(*) FROM chat_run_controls WHERE root_turn_id=?1)")
+            .bind(&claim.root_turn_id).fetch_one(&db).await.unwrap();
+        assert_eq!(counts, (0, 0, 0), "stopped dispatch must not admit a turn");
+        assert!(matches!(late, Err(err) if err.to_string().contains("stopped worker dispatch")));
+        let terminal = pm::worker_status(&db, &session, &item.id).await.unwrap().work_item;
+        let expected = if follow { ("done", Some("accepted")) } else { ("blocked", Some("operator stop")) };
+        assert_eq!((terminal.status.as_str(), terminal.acceptance_evidence.as_deref()), expected);
+    }
+
+    #[tokio::test]
     async fn dot048b_pm_sixth_result_survives_claim_and_ack_interruptions_once() {
         use super::super::{pm_runtime as pm, queued_delivery as queue};
         use crate::agent::objective::TurnOrigin;
         use crate::storage::db::connect_startup;
+        use crate::util::no_window::NoWindow;
+        const CHILD: &str = "CF_DOT048B_CRASH_WORKER";
+        if let Ok(worker) = std::env::var(CHILD) {
+            assert_eq!(std::fs::read_to_string("worker.fixture").unwrap(), worker);
+            let db = connect_startup("sqlite:pm.db").await.unwrap();
+            pm::worker_transition(&db, &worker, "done", Some("accepted")).await.unwrap();
+            // Process exit skips pool shutdown and Rust destructors after the receipt commit.
+            std::process::exit(71);
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
         let url = format!("sqlite:{path}/pm.db");
@@ -7687,8 +7835,13 @@ mod tests {
         for i in 0..5 {
             queue::enqueue(&db, &session, "ordinary", &format!("ordinary:{i}"), None).await.unwrap();
         }
-        pm::worker_transition(&db, &worker, "done", Some("accepted")).await.unwrap();
         db.close().await;
+        std::fs::write(dir.path().join("worker.fixture"), &worker).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap()).no_window()
+            .current_dir(dir.path()).env(CHILD, &worker)
+            .args(["--exact", "commands::chat::tests::dot048b_pm_sixth_result_survives_claim_and_ack_interruptions_once", "--nocapture"])
+            .status().unwrap();
+        assert_eq!(status.code(), Some(71));
 
         let db = connect_startup(&url).await.unwrap();
         pm::reconcile_runtime(&db).await.unwrap();
@@ -7699,9 +7852,11 @@ mod tests {
         let old = queue::fail_pending(&db, &session, "fixture retired").await.unwrap();
         assert_eq!(old.len(), 5);
         assert!(old.iter().all(|row| row.content == "ordinary"));
-        let (a, b) = tokio::join!(pm::retry_worker_wakeups(&db), pm::retry_worker_wakeups(&db));
+        let peer = connect_startup(&url).await.unwrap();
+        let (a, b) = tokio::join!(pm::retry_worker_wakeups(&db), pm::retry_worker_wakeups(&peer));
         a.unwrap();
         b.unwrap();
+        peer.close().await;
         let claim = queue::claim_next_background(&db, &session).await.unwrap().unwrap();
         assert_eq!(claim.client_message_id, format!("pm-transition:{}:done", item.id));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&claim.content).unwrap()["detail"], "accepted");
@@ -7717,8 +7872,8 @@ mod tests {
             let db = &db;
             let session = &session;
             async move {
-                Box::pin(admit_persisted_chat_turn_with_origin(db, &crate::ChatRunControl::pending(),
-                    session, Some(&row.root_turn_id), &row.content, TurnOrigin::User)).await?;
+                Box::pin(admit_turn_with_queue_claim(db, &crate::ChatRunControl::pending(),
+                    session, Some(&row.root_turn_id), &row.content, TurnOrigin::User, Some((&row.id, row.attempts)))).await?;
                 Err(AppError::Other("synthetic lost reply after commit".into()))
             }
         });
