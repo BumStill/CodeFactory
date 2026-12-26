@@ -11,7 +11,7 @@ use tauri::{AppHandle, Emitter};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::agent::failover::RouteCandidate;
-use crate::agent::{generate_bounded_text, InternalTextOutput};
+use crate::agent::{generate_bounded_title, InternalTextOutput};
 use crate::commands::costs::{record_usage_event, UsageEventInput};
 use crate::openrouter::types::{ChatMessage, MessageContent};
 use crate::storage::Session;
@@ -714,7 +714,7 @@ pub(crate) fn spawn_title_generation(
         let started_at = Instant::now();
         let attempt_endpoint = route.endpoint_name.clone();
         let attempt_model = route.model_id.clone();
-        let mut generated = generate_bounded_text(
+        let mut generated = generate_bounded_title(
             route.clone(),
             &session_id,
             title_messages(input.clone()),
@@ -730,7 +730,7 @@ pub(crate) fn spawn_title_generation(
             if is_transient_title_failure(error) {
                 tracing::debug!("session title generation retrying after transient failure");
                 tokio::time::sleep(TITLE_RETRY_DELAY).await;
-                generated = generate_bounded_text(
+                generated = generate_bounded_title(
                     route,
                     &session_id,
                     title_messages(input.clone()),
