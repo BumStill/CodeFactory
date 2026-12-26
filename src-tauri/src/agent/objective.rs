@@ -4739,6 +4739,15 @@ impl ObjectiveStore {
         &self,
         permit: &codefactory_agent_loop::tool::MutationPermit,
     ) -> anyhow::Result<bool> {
+        let mut conn = self.pool.acquire().await?;
+        Self::claim_is_current_in(&mut conn, permit).await
+    }
+
+    /// Share the lease fence with writes that must validate it in their transaction.
+    pub(super) async fn claim_is_current_in(
+        conn: &mut sqlx::SqliteConnection,
+        permit: &codefactory_agent_loop::tool::MutationPermit,
+    ) -> anyhow::Result<bool> {
         if permit.binding_id.is_some() != permit.resource_generation.is_some() {
             bail!("mutation permit binding and resource generation must be paired");
         }
@@ -4764,7 +4773,7 @@ impl ObjectiveStore {
         .bind(&permit.binding_id)
         .bind(&permit.owner)
         .bind(now)
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         if claimed != 1 {
             return Ok(false);
@@ -4776,7 +4785,7 @@ impl ObjectiveStore {
             )
             .bind(binding_id)
             .bind(&permit.objective_id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *conn)
             .await?;
             if generation != permit.resource_generation {
                 bail!("mutation permit binding generation changed while claim was live");
