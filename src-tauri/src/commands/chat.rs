@@ -4909,23 +4909,20 @@ async fn adopt_restart_preparation(
     Ok(Some(key))
 }
 
-async fn start_restart_dispatch(
-    db: &sqlx::SqlitePool,
+fn owns_restart(session: &str, control: &crate::ChatRunControl) -> bool {
+    !control.cancel.load(Ordering::SeqCst)
+        && crate::session_executor_run(session).as_deref() == Some(control.run_instance_id.as_str())
+}
+
+async fn restart_matches(
+    conn: &mut sqlx::SqliteConnection,
     session: &str,
     key: &str,
     control: &crate::ChatRunControl,
+    phase: &str,
 ) -> sqlx::Result<bool> {
-    let current = || {
-        !control.cancel.load(Ordering::SeqCst)
-            && crate::session_executor_run(session).as_deref()
-                == Some(control.run_instance_id.as_str())
-    };
-    if !current() {
-        return Ok(false);
-    }
-    let mut tx = crate::storage::db::begin_write(db).await?;
-    let changed = sqlx::query("UPDATE thin_restart_preparations SET phase='started'
-        WHERE claim_key=? AND run_instance_id=? AND phase='preparing' AND transfers<=1
+    let eligible: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM thin_restart_preparations
+        WHERE claim_key=? AND run_instance_id=? AND phase=? AND transfers<=1
           AND EXISTS (SELECT 1 FROM chat_run_controls r JOIN objectives o ON o.id=r.objective_id
                       JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id AND t.session_id=r.session_id
                       WHERE r.run_instance_id=thin_restart_preparations.run_instance_id
@@ -4934,15 +4931,171 @@ async fn start_restart_dispatch(
                        AND o.revision=r.objective_revision AND o.status IN ('active','waiting_system')
                        AND t.objective_id=o.id AND t.completed_at IS NULL AND t.terminal_reason IS NULL
                        AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop
-                            WHERE stop.session_id=r.session_id AND (stop.status='requested' OR stop.requested_at>=t.started_at)))")
-        .bind(key).bind(&control.run_instance_id).bind(crate::agent::objective::current_process_instance())
-        .bind(session).execute(&mut *tx).await?;
-    if changed.rows_affected() != 1 || !current() {
+                            WHERE stop.session_id=r.session_id AND (stop.status='requested' OR stop.requested_at>=t.started_at))))")
+        .bind(key).bind(&control.run_instance_id).bind(phase)
+        .bind(crate::agent::objective::current_process_instance())
+        .bind(session).fetch_one(conn).await?;
+    Ok(eligible && owns_restart(session, control))
+}
+
+async fn start_restart_dispatch(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    key: &str,
+    control: &crate::ChatRunControl,
+) -> sqlx::Result<bool> {
+    if !owns_restart(session, control) {
+        return Ok(false);
+    }
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    if !restart_matches(&mut tx, session, key, control, "preparing").await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let changed = sqlx::query(
+        "UPDATE thin_restart_preparations SET phase='started'
+        WHERE claim_key=? AND run_instance_id=? AND phase='preparing' AND transfers<=1",
+    )
+    .bind(key)
+    .bind(&control.run_instance_id)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() != 1 || !owns_restart(session, control) {
         tx.rollback().await?;
         return Ok(false);
     }
     tx.commit().await?;
-    Ok(current())
+    Ok(owns_restart(session, control))
+}
+
+// A rejected restart no longer owns the turn. The ordinary setup error
+// handler writes a projection, which could overwrite the replacement's work.
+// Retire only this transport and consume an explicit, still pending user stop.
+async fn release_rejected_restart(
+    db: &sqlx::SqlitePool,
+    guard: &mut ChatRunningSetupGuard,
+) -> Result<(), AppError> {
+    guard.disarm();
+    let control = &guard.control;
+    let session = &guard.session_id;
+    let result = async {
+        let stopping: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chat_session_cancel_intents
+               WHERE session_id=? AND status='requested')",
+        )
+        .bind(session)
+        .fetch_one(db)
+        .await?;
+        if stopping
+            && crate::session_executor_run(session).as_deref()
+                == Some(control.run_instance_id.as_str())
+        {
+            crate::agent::objective::ObjectiveStore::new(db.clone())
+                .consume_chat_session_cancel(session)
+                .await
+                .map_err(|e| AppError::Other(e.to_string()))?;
+        } else if crate::chat_run_stop_is_internal(&control.run_instance_id) {
+            persist_internal_chat_run_stop(db, &control.run_instance_id, session).await?;
+        }
+        settle_chat_run_control(db, &control.run_instance_id).await?;
+        Ok::<(), AppError>(())
+    }
+    .await;
+    clear_chat_running_if_current(&guard.chat_cancels, session, control).await;
+    result
+}
+
+async fn prepare_restart_dispatch(
+    db: &sqlx::SqlitePool,
+    guard: &mut ChatRunningSetupGuard,
+    key: &str,
+) -> Result<bool, AppError> {
+    if !start_restart_dispatch(db, &guard.session_id, key, &guard.control).await? {
+        release_rejected_restart(db, guard).await?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+// Route lookup and workspace setup can both outlive the executor. In
+// particular, even a setup error must not settle the replacement's turn.
+async fn retain_restart(
+    db: &sqlx::SqlitePool,
+    guard: &mut ChatRunningSetupGuard,
+    key: &str,
+    phase: &str,
+) -> Result<bool, AppError> {
+    let current = {
+        let mut conn = db.acquire().await?;
+        restart_matches(&mut conn, &guard.session_id, key, &guard.control, phase).await?
+    };
+    if !current {
+        release_rejected_restart(db, guard).await?;
+    }
+    Ok(current)
+}
+
+async fn finish_restart_setup(
+    db: &sqlx::SqlitePool,
+    guard: &mut ChatRunningSetupGuard,
+    key: &str,
+    interrupted_at: i64,
+    history: &mut Vec<crate::storage::Message>,
+) -> Result<bool, AppError> {
+    // The ownership check, tool settlement and acknowledgement must commit
+    // together. A user stop or a newer invocation must not slip between them.
+    let session = &guard.session_id;
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    if !restart_matches(&mut tx, session, key, &guard.control, "started").await? {
+        tx.rollback().await?;
+        release_rejected_restart(db, guard).await?;
+        return Ok(false);
+    }
+    let (message, tool) = thin_resume_prompt(&mut tx, session, key, interrupted_at).await?;
+    if let Some(id) = key.strip_prefix("tool:") {
+        sqlx::query(
+            "UPDATE tool_calls SET status='error', error=?
+            WHERE id=? AND message_id IN (SELECT id FROM messages WHERE session_id=?)
+              AND status IN ('pending','approved','running','waiting')
+              AND (result IS NULL OR TRIM(result)='')",
+        )
+        .bind(crate::agent::thin_restart::INTERRUPTED_TOOL_NOTE)
+        .bind(id)
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
+        crate::storage::persist_turn_notice_once_in_tx(
+            &mut tx,
+            session,
+            &format!("resume-interrupt:{key}"),
+            &interrupt_notice_text(tool.as_deref()),
+        )
+        .await?;
+    } else if let Some(root) = key.strip_prefix("turn:") {
+        // Startup already settled the interrupted tool. Keep its single
+        // factual notice and acknowledge continuation only at real dispatch.
+        sqlx::query(
+            "UPDATE messages SET content=rtrim(content,'。') || ?
+             WHERE session_id=? AND role='system' AND completion_state='turn_notice'
+               AND content NOT LIKE '%已自动继续%' AND id=(
+                 SELECT message_id FROM gate_events WHERE session_id=?
+                 AND kind='notice_marker' AND content=?)",
+        )
+        .bind(RESUMED_SUFFIX)
+        .bind(session)
+        .bind(session)
+        .bind(format!("startup-interrupted-tools:{root}"))
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !owns_restart(session, &guard.control) {
+        tx.rollback().await?;
+        release_rejected_restart(db, guard).await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    history.push(message);
+    Ok(true)
 }
 
 async fn admit_thin_resume(
@@ -5407,10 +5560,36 @@ mod restart_admission_tests {
     }
 
     #[tokio::test]
-    async fn losing_local_ownership_or_stopping_cannot_dispatch() {
-        let mut lost = Vec::new();
-        for session in ["internal-stop", "slot-gone", "durable-stop"] {
+    async fn startup_reconciliation_does_not_announce_an_unstarted_resume() {
+        for resume in [true, false] {
+            let session = if resume {
+                "actual-startup"
+            } else {
+                "aborted-startup"
+            };
             let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a',?,'assistant','',2)")
+                .bind(session).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES ('call','a','read_file','{}','pending',2)")
+                .execute(&db).await.unwrap();
+            assert_eq!(
+                crate::agent::thin_restart::reconcile_interrupted_tool_calls_on_startup(&db)
+                    .await
+                    .unwrap(),
+                1
+            );
+            let before: (String, String) = sqlx::query_as(
+                "SELECT id,content FROM messages WHERE completion_state='turn_notice'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert!(
+                before.1.contains("read_file")
+                    && before.1.contains("结果未知")
+                    && !before.1.contains("已自动继续"),
+                "startup announced an unstarted resume"
+            );
             let runs = crate::ChatCancelMap::default();
             let owner = Arc::new(crate::ChatRunControl::pending());
             let (mut guard, key) = admit_thin_resume(
@@ -5425,6 +5604,133 @@ mod restart_admission_tests {
             .await
             .unwrap()
             .unwrap();
+            guard.attach_durable_db(db.clone());
+            let mut history = crate::storage::load_agent_history(&db, session)
+                .await
+                .unwrap();
+            assert!(prepare_restart_dispatch(&db, &mut guard, &key)
+                .await
+                .unwrap());
+            if !resume {
+                clear_chat_running_if_current(&runs, session, &owner).await;
+            }
+            assert_eq!(
+                finish_restart_setup(&db, &mut guard, &key, 2, &mut history)
+                    .await
+                    .unwrap(),
+                resume
+            );
+            let notices: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id,content FROM messages WHERE completion_state='turn_notice'",
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            assert_eq!(
+                notices,
+                vec![(
+                    before.0,
+                    if resume {
+                        interrupt_notice_text(Some("read_file"))
+                    } else {
+                        before.1
+                    }
+                )]
+            );
+            clear_chat_running_if_current(&runs, session, &owner).await;
+            guard.disarm();
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_local_ownership_or_stopping_cannot_dispatch() {
+        let mut lost = Vec::new();
+        for session in [
+            "internal-stop",
+            "slot-gone",
+            "durable-stop",
+            "lost-during-setup",
+            "granted",
+        ] {
+            let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('call',?,'assistant','',2)")
+                .bind(session).execute(&db).await.unwrap();
+            sqlx::query(
+                "INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at)
+                VALUES ('tool','call','bash','{}','pending',2)",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+            let runs = crate::ChatCancelMap::default();
+            let owner = Arc::new(crate::ChatRunControl::pending());
+            let (mut guard, key) = admit_thin_resume(
+                &db,
+                &runs,
+                &AtomicBool::new(false),
+                session,
+                "root",
+                Some((&job, rev)),
+                owner.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            guard.attach_durable_db(db.clone());
+            assert_eq!(key, "tool:tool");
+            let mut history = crate::storage::load_agent_history(&db, session)
+                .await
+                .unwrap();
+            if session == "granted" || session == "lost-during-setup" {
+                assert!(prepare_restart_dispatch(&db, &mut guard, &key)
+                    .await
+                    .unwrap());
+                if session == "lost-during-setup" {
+                    clear_chat_running_if_current(&runs, session, &owner).await;
+                }
+                if session == "granted" {
+                    sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at,metadata) VALUES ('other','call','newer_tool','{}','pending',3,json_object('write_owner',json_object('run','other-run')))")
+                        .execute(&db).await.unwrap();
+                }
+                let accepted = finish_restart_setup(&db, &mut guard, &key, 2, &mut history)
+                    .await
+                    .unwrap();
+                let notices: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM messages WHERE content LIKE '%已自动继续%'",
+                )
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                let prompts = history
+                    .iter()
+                    .filter(|m| m.completion_state.as_deref() == Some("thin_resume"))
+                    .count();
+                assert_eq!(accepted, session == "granted");
+                assert_eq!(
+                    (notices, prompts),
+                    (accepted as i64, accepted as usize),
+                    "{session}"
+                );
+                if accepted {
+                    let untouched: String =
+                        sqlx::query_scalar("SELECT status FROM tool_calls WHERE id='other'")
+                            .fetch_one(&db)
+                            .await
+                            .unwrap();
+                    assert_eq!(untouched, "pending", "resume touched another invocation");
+                    assert!(
+                        history.last().unwrap().content.contains("bash")
+                            && !history.last().unwrap().content.contains("newer_tool")
+                    );
+                    assert!(!persist_resume_interrupt_notice(&db, session, &key)
+                        .await
+                        .unwrap());
+                    clear_chat_running_if_current(&runs, session, &owner).await;
+                    guard.disarm();
+                }
+                assert!(!guard.armed);
+                continue;
+            }
             match session {
                 "internal-stop" => assert!(crate::request_chat_run_stop_internal(
                     &owner.run_instance_id
@@ -5437,16 +5743,53 @@ mod restart_admission_tests {
                         .unwrap();
                 }
             }
-            if start_restart_dispatch(&db, session, &key, &owner)
+            let before: (String,Option<String>,Option<i64>)=sqlx::query_as(
+                "SELECT status,terminal_reason,completed_at FROM chat_turn_state WHERE root_turn_id='root'")
+                .fetch_one(&db).await.unwrap();
+            if prepare_restart_dispatch(&db, &mut guard, &key)
                 .await
                 .unwrap()
             {
                 lost.push(session);
             }
-            clear_chat_running_if_current(&runs, session, &owner).await;
-            guard.disarm();
+            assert!(!guard.armed);
+            let after:(String,Option<String>,Option<i64>)=sqlx::query_as(
+                "SELECT status,terminal_reason,completed_at FROM chat_turn_state WHERE root_turn_id='root'")
+                .fetch_one(&db).await.unwrap();
+            let (control, intent, tool, notices): (String, Option<String>, String, i64) =
+                sqlx::query_as(
+                    "SELECT
+                (SELECT status FROM chat_run_controls WHERE run_instance_id=?),
+                (SELECT status FROM chat_session_cancel_intents LIMIT 1),
+                (SELECT status FROM tool_calls WHERE id='tool'),
+                (SELECT count(*) FROM messages WHERE content LIKE '%已自动继续%')",
+                )
+                .bind(&owner.run_instance_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert!(!history
+                .iter()
+                .any(|m| m.completion_state.as_deref() == Some("thin_resume")));
+            if (session != "durable-stop" && after != before)
+                || (session == "durable-stop"
+                    && (intent.as_deref() != Some("settled")
+                        || !after
+                            .1
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("cancelled"))))
+                || (session != "durable-stop" && (intent.is_some() || tool != "pending"))
+                || notices > 0
+                || !runs.lock().await.is_empty()
+                || control == "active"
+            {
+                lost.push(session);
+            }
         }
-        assert!(lost.is_empty(), "unexpected dispatch: {lost:?}");
+        assert!(
+            lost.is_empty(),
+            "rejected restart changed the turn or leaked ownership: {lost:?}"
+        );
     }
 
     #[tokio::test]
@@ -5748,21 +6091,12 @@ pub(crate) async fn resume_thin_running_session(
         .bind(&session_id)
         .fetch_one(&db)
         .await?;
-    let mut history = crate::storage::load_agent_history(&db, &session_id).await?;
+    let history = crate::storage::load_agent_history(&db, &session_id).await?;
     let interrupt_at = if last_progress_at > 0 {
         last_progress_at
     } else {
         thin.updated_at
     };
-    // M189: the claim is keyed by the interrupted invocation, never updated_at.
-    // Pure model-stage recovery has no interrupted tool to announce.
-    if resume_key.starts_with("tool:") {
-        persist_resume_interrupt_notice(&db, &session_id, &resume_key).await?;
-    }
-    if !model_resume {
-        push_thin_resume_prompt(&db, &session_id, &resume_key, interrupt_at, &mut history).await?;
-    }
-
     let requires_vision = history.iter().any(|message| {
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
     });
@@ -5784,6 +6118,9 @@ pub(crate) async fn resume_thin_running_session(
             // 只留一行日志：thin_session_state 永远 running、chat_turn_state 永远
             // working、零模型调用，用户的下一条消息被排在一个死回合后面。
             // 现在原子结算成可解释的等待，完整原因写进会话与日志。
+            if !model_resume && !retain_restart(&db, &mut running_guard, &resume_key, "preparing").await? {
+                return Ok(());
+            }
             let reason = error.to_string();
             if let Err(settle_error) = running_guard.settle_now(Some(&reason)).await {
                 tracing::error!(
@@ -5822,8 +6159,7 @@ pub(crate) async fn resume_thin_running_session(
     );
     // Workspace setup can already write files. Consume the durable authorization
     // before doing that work, not after the first model or tool response.
-    if !model_resume && !start_restart_dispatch(&db, &session_id, &resume_key, &run_control).await? {
-        running_guard.settle_now(Some("恢复任务的执行状态已变更，已停止重复操作")).await?;
+    if !model_resume && !prepare_restart_dispatch(&db, &mut running_guard, &resume_key).await? {
         return Ok(());
     }
     let effective_cwd = match resolve_chat_execution_cwd(
@@ -5843,6 +6179,9 @@ pub(crate) async fn resume_thin_running_session(
             // leaving chat_turn_state at `working` with zero model calls — the
             // session then showed "working" forever. Settle the admitted turn
             // atomically, with a human reason, before surfacing the error.
+            if !model_resume && !retain_restart(&db, &mut running_guard, &resume_key, "started").await? {
+                return Ok(());
+            }
             let reason = setup_failure_reason(&error);
             if let Err(settle_error) = running_guard.settle_now(Some(&reason)).await {
                 tracing::error!(
@@ -5855,7 +6194,21 @@ pub(crate) async fn resume_thin_running_session(
         }
     };
 
-    let source_cwd_for_run = session.cwd.clone();
+    let mut history = match stage_chat_documents(history, &session.cwd, &effective_cwd, contract.capability).await {
+        Ok(history) => history,
+        Err(error) => {
+            if !model_resume && !retain_restart(&db, &mut running_guard, &resume_key, "started").await? {
+                return Ok(());
+            }
+            running_guard.settle_now(Some(&setup_failure_reason(&error))).await?;
+            return Err(error);
+        }
+    };
+    if !model_resume && !finish_restart_setup(
+        &db, &mut running_guard, &resume_key, interrupt_at, &mut history,
+    ).await? {
+        return Ok(());
+    }
     let event_name = format!("stream:{session_id}");
     let app_for_run = app.clone();
     let db_for_run = db.clone();
@@ -5863,7 +6216,6 @@ pub(crate) async fn resume_thin_running_session(
     let session_for_error = session_id.clone();
     let interjections_cleanup = interjections.clone();
     let loop_result = supervise_chat_task(async move {
-        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, contract.capability).await?;
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
             db_for_run,
@@ -5998,12 +6350,32 @@ pub(crate) async fn push_thin_resume_prompt(
     interrupted_at: i64,
     history: &mut Vec<crate::storage::Message>,
 ) -> Result<(), AppError> {
+    let (message, _) = thin_resume_prompt(&mut *db.acquire().await?,session_id,key,interrupted_at).await?;
+    // 阶段 2 P0/R2：重启后不可能再拿到真实结果的工具调用必须显式标成中断，
+    // 而不是继续挂在 pending 上让界面显示“正在执行”。
+    if let Err(error) = crate::agent::thin_restart::mark_interrupted_tool_calls(db, session_id).await
+    {
+        tracing::warn!(%error, session = %session_id, "thin restart: failed to mark interrupted tool calls");
+    }
+    history.push(message);
+    Ok(())
+}
+
+async fn thin_resume_prompt(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    key: &str,
+    interrupted_at: i64,
+) -> Result<(crate::storage::Message, Option<String>), AppError> {
     let last: Option<(String, String, i64, String)> = sqlx::query_as(
-        "SELECT tool.tool_name, tool.arguments, tool.created_at, tool.status FROM tool_calls tool JOIN messages message ON message.id=tool.message_id WHERE message.session_id=? ORDER BY tool.created_at DESC LIMIT 1",
+        "SELECT tool.tool_name, tool.arguments, tool.created_at, tool.status FROM tool_calls tool JOIN messages message ON message.id=tool.message_id WHERE message.session_id=? AND (? IS NULL OR tool.id=?) ORDER BY tool.created_at DESC,tool.id DESC LIMIT 1",
     )
     .bind(session_id)
-    .fetch_optional(db)
+    .bind(key.strip_prefix("tool:"))
+    .bind(key.strip_prefix("tool:"))
+    .fetch_optional(conn)
     .await?;
+    let name = last.as_ref().map(|row| row.0.clone());
     let (summary, at) = last
         .map(|(name, arguments, at, status)| {
             let arguments = arguments.chars().take(500).collect::<String>();
@@ -6017,14 +6389,13 @@ pub(crate) async fn push_thin_resume_prompt(
             }
         })
         .unwrap_or_else(|| ("模型请求（结果未知）".into(), interrupted_at));
-    // 阶段 2 P0/R2：重启后不可能再拿到真实结果的工具调用必须显式标成中断，
-    // 而不是继续挂在 pending 上让界面显示“正在执行”。
-    if let Err(error) = crate::agent::thin_restart::mark_interrupted_tool_calls(db, session_id).await
-    {
-        tracing::warn!(%error, session = %session_id, "thin restart: failed to mark interrupted tool calls");
-    }
-    history.push(thin_resume_message(key, session_id, at, &summary));
-    Ok(())
+    Ok((thin_resume_message(key, session_id, at, &summary), name))
+}
+
+const RESUMED_SUFFIX: &str = "，系统已自动继续，不需要你再补一句。";
+
+pub(crate) fn interrupted_step_text(tool: &str) -> String {
+    format!("上一轮执行在 {tool} 这一步被应用重启中断（结果未知）。")
 }
 
 /// M170 R1：重启续跑时对话里那句人话说明。
@@ -6033,9 +6404,7 @@ pub(crate) async fn push_thin_resume_prompt(
 /// JSON 都不进对话），也不出现 `thin`/`objective`/`completion_state` 这类内部词汇。
 pub(crate) fn interrupt_notice_text(tool_name: Option<&str>) -> String {
     match tool_name {
-        Some(tool) => format!(
-            "上一轮执行在 {tool} 这一步被应用重启中断（结果未知），系统已自动继续，不需要你再补一句。"
-        ),
+        Some(tool) => format!("{}{RESUMED_SUFFIX}", interrupted_step_text(tool).trim_end_matches('。')),
         None => "上一轮执行在模型回复阶段被应用重启中断（结果未知），系统已自动继续，不需要你再补一句。"
             .to_string(),
     }

@@ -352,14 +352,39 @@ pub(crate) async fn reconcile_interrupted_tool_calls_on_startup(
         .bind(&session_id)
         .fetch_all(&mut *tx)
         .await?;
-        if let Some((_, _, tool_name)) = marked.iter().max() {
-            crate::storage::persist_turn_notice_once_in_tx(
-                &mut tx,
-                &session_id,
-                "startup-interrupted-tools",
-                &crate::commands::chat::interrupt_notice_text(Some(tool_name)),
-            )
-            .await?;
+        if let Some((at, _, tool_name)) = marked.iter().max() {
+            // Startup proves interruption, not that a resume will be admitted.
+            // Only a captured, unsettled root may later promote its own notice.
+            let captured: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_restart_interruptions')",
+            ).fetch_one(&mut *tx).await?;
+            let root: Option<String> = if captured && !has_live_writer {
+                sqlx::query_scalar(
+                    "SELECT t.root_turn_id FROM thin_restart_interruptions i
+                     JOIN chat_turn_state t USING(session_id,root_turn_id)
+                     WHERE t.session_id=? AND t.started_at<=?
+                       AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                     ORDER BY t.started_at DESC, t.rowid DESC LIMIT 1",
+                ).bind(&session_id).bind(at).fetch_optional(&mut *tx).await?
+            } else { None };
+            let marker = root.as_ref().map_or_else(
+                || "startup-interrupted-tools".to_owned(),
+                |root| format!("startup-interrupted-tools:{root}"),
+            );
+            let inserted = crate::storage::persist_turn_notice_once_in_tx(
+                &mut tx, &session_id, &marker,
+                &crate::commands::chat::interrupted_step_text(tool_name),
+            ).await?;
+            // persist_turn_notice_once_in_tx inserts the message last. Bind
+            // its exact row, never a session-wide "most recent" message.
+            if inserted && root.is_some() {
+                sqlx::query(
+                    "UPDATE gate_events SET message_id=(
+                         SELECT id FROM messages WHERE rowid=last_insert_rowid()
+                           AND session_id=? AND role='system' AND completion_state='turn_notice')
+                     WHERE session_id=? AND kind='notice_marker' AND content=?",
+                ).bind(&session_id).bind(&session_id).bind(&marker).execute(&mut *tx).await?;
+            }
         }
         tx.commit().await?;
         reconciled += marked.len();
@@ -985,8 +1010,8 @@ mod tests {
             "SELECT session_id,content FROM messages WHERE completion_state='turn_notice' ORDER BY session_id")
             .fetch_all(&db).await.unwrap();
         assert_eq!(notices, vec![
-            ("dead".into(), crate::commands::chat::interrupt_notice_text(Some("legacy_tool"))),
-            ("mixed".into(), crate::commands::chat::interrupt_notice_text(Some("old_tool"))),
+            ("dead".into(), crate::commands::chat::interrupted_step_text("legacy_tool")),
+            ("mixed".into(), crate::commands::chat::interrupted_step_text("old_tool")),
         ]);
         assert_eq!(reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 0);
     }
@@ -1058,6 +1083,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(notices, 1, "startup interruption notice must be visible and idempotent");
+        let text: String = sqlx::query_scalar("SELECT content FROM messages WHERE completion_state='turn_notice'").fetch_one(&db).await.unwrap();
+        assert!(text.contains("结果未知") && !text.contains("自动继续"), "ended session announced an unstarted resume");
     }
 
     /// R2：重启后不可能再拿到真实结果的工具调用必须写成「中断，结果未知」，
