@@ -141,9 +141,25 @@ pub async fn persist_turn_notice_once(
     marker: &str,
     content: &str,
 ) -> Result<bool, sqlx::Error> {
+    let mut tx = crate::storage::db::begin_write(pool).await?;
+    let inserted = persist_turn_notice_once_in_tx(&mut tx, session_id, marker, content).await?;
+    if inserted {
+        tx.commit().await?;
+    } else {
+        tx.rollback().await?;
+    }
+    Ok(inserted)
+}
+
+/// A duplicate marker suppresses the notice, not any other state changes in this transaction.
+pub(crate) async fn persist_turn_notice_once_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    marker: &str,
+    content: &str,
+) -> Result<bool, sqlx::Error> {
     let marker_id = format!("notice-marker:{session_id}:{marker}");
     let now = chrono::Utc::now().timestamp_millis();
-    let mut tx = crate::storage::db::begin_write(pool).await?;
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO gate_events (id, session_id, kind, content, message_id, created_at) \
          VALUES (?,?,'notice_marker',?,NULL,?)",
@@ -152,11 +168,10 @@ pub async fn persist_turn_notice_once(
     .bind(session_id)
     .bind(marker)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if inserted == 0 {
-        tx.rollback().await?;
         return Ok(false);
     }
     sqlx::query(
@@ -167,9 +182,8 @@ pub async fn persist_turn_notice_once(
     .bind(session_id)
     .bind(content)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(true)
 }
 
