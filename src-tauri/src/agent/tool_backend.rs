@@ -1491,7 +1491,14 @@ impl DesktopToolBackend {
                                 =json_extract(?, '$.command'), 1)))))
                    AND NOT EXISTS (SELECT 1 FROM messages steer WHERE steer.session_id=m.session_id
                         AND steer.role='user' AND steer.completion_state IS NULL
-                        AND steer.seq>m.seq AND steer.seq<request.seq)
+                        AND steer.seq>m.seq AND steer.seq<request.seq
+                        AND NOT EXISTS (SELECT 1 FROM gate_events e JOIN chat_run_controls actor
+                            ON actor.run_instance_id=e.content AND actor.session_id=e.session_id
+                            WHERE e.session_id=m.session_id AND e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery') AND e.message_id=steer.id
+                              AND actor.root_turn_id=old.root_turn_id AND actor.objective_id=old.objective_id
+                              AND actor.created_process_instance=i.process_instance
+                              AND actor.status='completed' AND actor.settled_at IS NOT NULL
+                              AND actor.cancel_requested_at IS NULL))
                  ORDER BY m.seq DESC LIMIT 1")
                 .bind(&action).bind(&cwd).bind(&message)
                 .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action)
@@ -7198,6 +7205,8 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                     let replay = tools.dispatch_classified(repeated, &args, &ctx).await.unwrap();
                     let expected = if interrupt { ToolExecutionStatus::Waiting } else { ToolExecutionStatus::Done };
                     assert_eq!(replay.status, expected, "a restarted call can have the original provider id");
+                    assert_eq!(std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count(), 1,
+                        "a prior steer must not let the same native operation run twice");
                     let metadata = replay.metadata.unwrap();
                     if interrupt {
                         assert_eq!(metadata["code"], "tool_result_unknown");
@@ -7413,7 +7422,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             return;
         }
 
-        for interrupt in [true, false] {
+        for (interrupt, steered) in [(true, false), (false, false), (false, true), (true, true)] {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path().join("isolated");
             let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
@@ -7427,6 +7436,16 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             assert_eq!(writer.status.code(), Some(if interrupt { 73 } else { 0 }), "{writer:?}");
             assert_eq!(count(), 1);
             let db = crate::storage::db::connect(&url).await.unwrap();
+            if steered {
+                // An applied correction from the old owner is already in the
+                // interrupted context. It cannot authorize another dispatch.
+                sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at)
+                    VALUES ('applied','thin-replay-fixture','user','Report the result only.',3);
+                    INSERT INTO gate_events(id,session_id,kind,content,message_id,created_at)
+                    SELECT 'marker',session_id,'applied_steer_local',run_instance_id,'applied',3
+                    FROM chat_run_controls WHERE root_turn_id='first' AND status='active';")
+                    .execute(&db).await.unwrap();
+            }
             thin_restart::capture_restart_interruptions(&db).await.unwrap();
             assert_eq!(thin_restart::reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), usize::from(interrupt));
             assert_eq!(objective::ObjectiveStore::new(db.clone())

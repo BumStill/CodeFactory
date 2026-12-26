@@ -760,6 +760,80 @@ impl Persistence for SqlitePersistence {
         Ok(wire)
     }
 
+    async fn persist_steer(
+        &self,
+        root_turn_id: Option<&str>,
+        capability: super::TurnCapability,
+        content: &str,
+    ) -> PersistResult<Option<String>> {
+        if self.anonymous {
+            return Ok(None);
+        }
+        let owner = OWNER.try_with(|o| (o.session.clone(), o.run.clone())).ok();
+        let (Some(root), Some((session, run))) = (root_turn_id, owner) else {
+            return self
+                .persist_message("user", content, None, None, None, None, None, None, None)
+                .await;
+        };
+        if self.session_id != session {
+            return Err(perr("steer session changed"));
+        }
+        // Only thin turns consume restart provenance. Legacy sessions may
+        // legitimately lack a chat_run_controls binding.
+        let mode: String = sqlx::query_scalar("SELECT delivery_mode FROM sessions WHERE id=?")
+            .bind(&session)
+            .fetch_one(&self.db)
+            .await
+            .map_err(perr)?;
+        if mode == "legacy" {
+            return self
+                .persist_message("user", content, None, None, None, None, None, None, None)
+                .await;
+        }
+        // A durable message without its original executor is indistinguishable
+        // from a new request. Write the two together, storing no second copy
+        // of user text in the provenance event.
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp_millis();
+        let mut tx = crate::storage::db::begin_write(&self.db)
+            .await
+            .map_err(perr)?;
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at) VALUES (?,?,'user',?,?)",
+        )
+        .bind(&id)
+        .bind(&session)
+        .bind(crate::trajectory::redact_derived_message_for_storage(
+            content,
+        ))
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(perr)?;
+        let kind = match capability {
+            super::TurnCapability::ReviewOnly => "applied_steer_review",
+            super::TurnCapability::Implement => "applied_steer_local",
+            super::TurnCapability::Deliver => "applied_steer_delivery",
+        };
+        let linked = sqlx::query(
+            "INSERT INTO gate_events(id,session_id,kind,content,message_id,created_at)
+             SELECT ?,r.session_id,?,r.run_instance_id,?,?
+             FROM chat_run_controls r JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
+             WHERE r.session_id=? AND r.run_instance_id=? AND r.root_turn_id=?
+               AND r.created_process_instance=? AND r.status='active' AND r.settled_at IS NULL
+               AND r.cancel_requested_at IS NULL AND t.completed_at IS NULL AND t.terminal_reason IS NULL")
+            .bind(Uuid::new_v4().to_string()).bind(kind).bind(&id).bind(now)
+            .bind(&session).bind(run).bind(root).bind(crate::agent::objective::current_process_instance())
+            .execute(&mut *tx).await.map_err(perr)?;
+        if linked.rows_affected() != 1 {
+            tx.rollback().await.map_err(perr)?;
+            return Err(perr("steer owner changed"));
+        }
+        tx.commit().await.map_err(perr)?;
+        self.touch_session(now).await;
+        Ok(Some(id))
+    }
+
     async fn persist_message(
         &self,
         role: &str,
@@ -1291,6 +1365,100 @@ mod tests {
         })).unwrap();
         (SqlitePersistence { db, session_id: "s".into(), anonymous: false }, call,
          Owner { session: "s".into(), run: "r".into(), failed: Default::default(), fresh: Default::default() })
+    }
+
+    #[tokio::test]
+    async fn legacy_steer_does_not_require_a_thin_restart_owner() {
+        let (p, _, owner) = receipt_fixture().await;
+        OWNER
+            .scope(owner, async {
+                let msg = p
+                    .persist_steer(
+                        Some("unbound"),
+                        crate::agent::TurnCapability::Implement,
+                        "continue",
+                    )
+                    .await;
+                assert!(matches!(msg, Ok(Some(_))));
+                let events: i64 = sqlx::query_scalar("SELECT count(*) FROM gate_events")
+                    .fetch_one(&p.db)
+                    .await
+                    .unwrap();
+                assert_eq!(events, 0);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn applied_steer_requires_the_live_turn_and_records_its_authority() {
+        let (p, _, owner) = receipt_fixture().await;
+        sqlx::query("UPDATE sessions SET delivery_mode='thin' WHERE id='s'")
+            .execute(&p.db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO messages(id,session_id,role,content,created_at)
+            VALUES ('turn','s','user','Make a local change',2);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+            VALUES ('turn','s','running','running',2,2);",
+        )
+        .execute(&p.db)
+        .await
+        .unwrap();
+        let job = crate::agent::objective::ObjectiveStore::new(p.db.clone())
+            .ensure_chat_objective(
+                "s",
+                "turn",
+                crate::agent::objective::ObjectiveKind::LocalMutation,
+                "validated_change",
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_turn_state SET objective_id=?")
+            .bind(&job.id)
+            .execute(&p.db)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_run_controls SET root_turn_id='turn',objective_id=?,objective_revision=?,created_process_instance=?")
+            .bind(&job.id).bind(job.revision).bind(crate::agent::objective::current_process_instance())
+            .execute(&p.db).await.unwrap();
+        OWNER
+            .scope(owner, async {
+                let id = p
+                    .persist_steer(
+                        Some("turn"),
+                        crate::agent::TurnCapability::ReviewOnly,
+                        "先别修改，继续分析",
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let marker: (String, String) = sqlx::query_as(
+                    "SELECT kind,content FROM gate_events WHERE session_id='s' AND message_id=?",
+                )
+                .bind(id)
+                .fetch_one(&p.db)
+                .await
+                .unwrap();
+                sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=5")
+                    .execute(&p.db)
+                    .await
+                    .unwrap();
+                let stale = p
+                    .persist_steer(
+                        Some("turn"),
+                        crate::agent::TurnCapability::Implement,
+                        "new instruction",
+                    )
+                    .await;
+                let users: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE role='user'")
+                    .fetch_one(&p.db)
+                    .await
+                    .unwrap();
+                assert_eq!((stale.is_err(), users), (true, 2));
+                assert_eq!(marker, ("applied_steer_review".into(), "r".into()));
+            })
+            .await;
     }
 
     #[tokio::test]

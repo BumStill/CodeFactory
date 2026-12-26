@@ -1180,17 +1180,7 @@ pub async fn run_agent_loop(
                     .await?;
                 }
                 let message_id = persistence
-                    .persist_message(
-                        "user",
-                        &steer_text,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
+                    .persist_steer(root_turn_id.as_deref(), turn_capability, &steer_text)
                     .await?;
                 messages.push(crate::types::ChatMessage {
                     role: "user".into(),

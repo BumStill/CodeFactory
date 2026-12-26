@@ -4761,6 +4761,52 @@ async fn claim_and_register_restart(
     Ok(Some(key))
 }
 
+// Reconstruct only the restrictions of applied instructions. Do not infer
+// authority by parsing stored prose again or by accepting a later user turn.
+async fn restore_steer_limits(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    history: &mut [crate::storage::Message],
+    mut limit: crate::agent::TurnCapability,
+) -> sqlx::Result<Option<crate::agent::TurnCapability>> {
+    use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+    let Some(start) = history
+        .iter()
+        .position(|m| m.id == root && m.role == "user" && m.completion_state.is_none())
+    else {
+        return Ok(None);
+    };
+    for steer in history[start + 1..].iter_mut().filter(|m| m.role == "user") {
+        let markers: Vec<String> = sqlx::query_scalar(
+            "SELECT e.kind FROM gate_events e
+             JOIN chat_run_controls r ON r.run_instance_id=e.content AND r.session_id=e.session_id
+             JOIN chat_turn_state t ON t.session_id=r.session_id AND t.root_turn_id=r.root_turn_id
+             WHERE e.session_id=? AND e.message_id=? AND r.root_turn_id=? AND t.objective_id=r.objective_id
+               AND r.status='completed' AND r.settled_at IS NOT NULL AND r.cancel_requested_at IS NULL
+               AND e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery')",
+        )
+        .bind(session)
+        .bind(&steer.id)
+        .bind(root)
+        .fetch_all(db)
+        .await?;
+        let [kind] = &markers[..] else {
+            return Ok(None);
+        };
+        match kind.as_str() {
+            "applied_steer_review" => limit = ReviewOnly,
+            "applied_steer_local" if limit == Deliver => limit = Implement,
+            "applied_steer_local" | "applied_steer_delivery" => {}
+            _ => return Ok(None),
+        }
+        // Only mark the reconstructed history. Keep the instruction in the
+        // model context, without making it the root of a new conversation.
+        steer.completion_state = Some("applied_steer".into());
+    }
+    Ok(Some(limit))
+}
+
 // A previous process exiting does not authorize an old turn to supersede a
 // newer request. Sequence numbers, unlike wall time, survive clock rollback.
 async fn restart_still_current(
@@ -4800,7 +4846,16 @@ async fn restart_still_current(
            AND NOT EXISTS (SELECT 1 FROM permission_intents i WHERE i.session_id=t.session_id
                AND (i.status='pending' OR (i.status='denied' AND i.objective_id=t.objective_id)))
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id=t.session_id AND m.seq>u.seq
-               AND (m.role='user' OR (m.role='assistant' AND trim(m.content)<>''
+               AND ((m.role='user' AND NOT EXISTS (
+                     SELECT 1 FROM gate_events e
+                     JOIN chat_run_controls prior ON prior.run_instance_id=e.content AND prior.session_id=e.session_id
+                     JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
+                     WHERE e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery') AND e.session_id=m.session_id AND e.message_id=m.id
+                       AND prior.root_turn_id=t.root_turn_id AND prior.objective_id=t.objective_id
+                       AND prior.objective_revision=o.revision AND prior.created_process_instance=i.process_instance
+                       AND prior.status='completed' AND prior.settled_at IS NOT NULL
+                       AND prior.cancel_requested_at IS NULL))
+                 OR (m.role='assistant' AND trim(m.content)<>''
                  AND coalesce(m.tool_calls,'') IN ('','[]') AND coalesce(m.completion_state,'') IN ('','final')
                  AND NOT EXISTS (SELECT 1 FROM tool_calls call WHERE call.message_id=m.id)))))",
     )
@@ -4891,8 +4946,6 @@ async fn adopt_restart_preparation(
            AND NOT EXISTS (SELECT 1 FROM chat_run_controls newer
               WHERE newer.session_id=c.session_id AND newer.rowid>r.rowid)
            AND NOT EXISTS (SELECT 1 FROM model_availability_waits w WHERE w.session_id=c.session_id)
-           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id=c.session_id
-              AND m.role='user' AND m.seq>u.seq)
            AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=c.session_id AND n.rowid>t.rowid)
            AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop WHERE stop.session_id=t.session_id
               AND (stop.status='requested' OR stop.requested_at>=t.started_at))
@@ -4916,6 +4969,9 @@ async fn adopt_restart_preparation(
     let Some((key, transfers, uncertain, claimed_at)) = pending else {
         return Ok(None);
     };
+    if !restart_still_current(&mut tx, session, root).await? {
+        return Ok(None);
+    }
     if uncertain || transfers != 0 {
         // Do not overwrite a live wake source. These two tables are optional
         // on a fresh installation, so query them only if already present.
@@ -5108,6 +5164,27 @@ async fn finish_restart_setup(
         release_rejected_restart(db, guard).await?;
         return Ok(false);
     }
+    // Under this write lock restart_matches has authenticated every later
+    // user row as an applied steer. Keep those instructions in model history
+    // without switching the loop's root, grants or tool owner to a steer.
+    let users: Vec<String> = sqlx::query_scalar(
+        "SELECT m.id FROM thin_restart_claims c
+         JOIN messages u ON u.id=c.root_turn_id AND u.session_id=c.session_id
+         JOIN messages m ON m.session_id=c.session_id AND m.seq>=u.seq AND m.role='user'
+         WHERE c.session_id=? AND c.claim_key=? ORDER BY m.seq",
+    )
+    .bind(session)
+    .bind(key)
+    .fetch_all(&mut *tx)
+    .await?;
+    let start = history.iter().position(|m| Some(&m.id) == users.first());
+    if !start.is_some_and(|i| {
+        history[i..].iter().filter(|m| m.role == "user").map(|m| &m.id).eq(users.iter())
+    }) {
+        tx.rollback().await?;
+        release_rejected_restart(db, guard).await?;
+        return Ok(false);
+    };
     let (message, tool) = thin_resume_prompt(&mut tx, session, key, interrupted_at).await?;
     if let Some(id) = key.strip_prefix("tool:") {
         sqlx::query(
@@ -5317,6 +5394,86 @@ mod restart_admission_tests {
             .await
             .unwrap();
         (db, job.id, job.revision)
+    }
+
+    #[tokio::test]
+    async fn restart_only_recovers_steers_of_the_interrupted_owner() {
+        let session = "applied-steer";
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query("UPDATE chat_run_controls SET objective_id=?,objective_revision=? WHERE run_instance_id='old'")
+            .bind(&job).bind(rev).execute(&db).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at)
+            VALUES ('note',?,'user','Report the result only.',2)",
+        )
+        .bind(session)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert!(!restart_still_current(&mut conn, session, "root")
+            .await
+            .unwrap());
+        for (owner, kind, valid) in [
+            ("other", "applied_steer_review", false),
+            ("old", "notice_marker", false),
+            ("old", "applied_steer_review", true),
+        ] {
+            sqlx::query(
+                "INSERT OR REPLACE INTO gate_events(id,session_id,kind,content,message_id,created_at)
+                VALUES ('event',?,?,?,'note',2)",
+            )
+            .bind(session)
+            .bind(kind)
+            .bind(owner)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            assert_eq!(
+                restart_still_current(&mut conn, session, "root")
+                    .await
+                    .unwrap(),
+                valid,
+                "{owner}/{kind}"
+            );
+        }
+        drop(conn);
+        use crate::agent::TurnCapability::{Deliver, ReviewOnly};
+        let mut history = crate::storage::load_agent_history(&db, session)
+            .await
+            .unwrap();
+        assert_eq!(
+            restore_steer_limits(&db, session, "root", &mut history, Deliver)
+                .await
+                .unwrap(),
+            Some(ReviewOnly)
+        );
+        assert_eq!(
+            history.last().unwrap().completion_state.as_deref(),
+            Some("applied_steer")
+        );
+        let mut conn = db.acquire().await.unwrap();
+        // The same words can be a new turn. No inference from text or timestamps.
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at)
+            SELECT 'new',session_id,role,content,created_at FROM messages WHERE id='note'",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert!(!restart_still_current(&mut conn, session, "root")
+            .await
+            .unwrap());
+        drop(conn);
+        let mut history = crate::storage::load_agent_history(&db, session)
+            .await
+            .unwrap();
+        assert!(
+            restore_steer_limits(&db, session, "root", &mut history, Deliver)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -6491,7 +6648,7 @@ pub(crate) async fn resume_thin_running_session(
         .bind(&session_id)
         .fetch_one(&db)
         .await?;
-    let history = crate::storage::load_agent_history(&db, &session_id).await?;
+    let mut history = crate::storage::load_agent_history(&db, &session_id).await?;
     let interrupt_at = if last_progress_at > 0 {
         last_progress_at
     } else {
@@ -6549,7 +6706,7 @@ pub(crate) async fn resume_thin_running_session(
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)")
             .bind(&root_turn_id).fetch_one(&db).await?
     } else { false };
-    let (contract, _) = crate::agent::resolve_turn_delivery_authorization(
+    let (mut contract, _) = crate::agent::resolve_turn_delivery_authorization(
         None,
         if system_wake { "" } else { &original_content },
         crate::agent::TurnIntent {
@@ -6557,6 +6714,16 @@ pub(crate) async fn resume_thin_running_session(
         },
         crate::agent::fetch_session_delivery_authorized(&db, &session_id).await,
     );
+    let Some(limit) = restore_steer_limits(
+        &db, &session_id, &root_turn_id, &mut history, contract.capability,
+    ).await? else {
+        release_rejected_restart(&db, &mut running_guard).await?;
+        return Ok(());
+    };
+    contract.capability = limit;
+    if limit == crate::agent::TurnCapability::ReviewOnly {
+        contract.grants.explicit_read_only = true;
+    }
     // Workspace setup can already write files. Consume the durable authorization
     // before doing that work, not after the first model or tool response.
     if !model_resume && !prepare_restart_dispatch(&db, &mut running_guard, &resume_key).await? {
