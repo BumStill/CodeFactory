@@ -158,7 +158,7 @@ pub use dispatch::{
     steer_capability_override_with_authorization, with_persisted_delivery_authorization,
     DeliveryAuthorizationUpdate, TurnGrants, TurnIntent,
 };
-pub(crate) use internal_text::{generate_bounded_text, InternalTextOutput};
+pub(crate) use internal_text::{generate_bounded_title, InternalTextOutput};
 
 #[cfg(test)]
 use codefactory_agent_core::CompletionEvidence;
