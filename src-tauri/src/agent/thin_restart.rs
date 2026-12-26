@@ -428,7 +428,12 @@ impl ResumeOrigin {
                 ).bind(now_ms).fetch_all(db).await?;
                 Ok(rows.into_iter().filter(|session| !has_live_executor(session)).collect())
             }
-            Self::Startup => running_interrupted_by_restart(db, now_ms, has_live_executor).await,
+            // Startup is a single scan. Queue only captured interruptions even
+            // if a local slot is temporarily occupied. Actual admission waits
+            // for its release and fences the exact root again before dispatch.
+            Self::Startup => running_interrupted_by_restart(db, now_ms, |session| {
+                crate::session_executor_alive(session).is_none()
+            }).await,
             Self::Heartbeat => {
                 running_without_executor(
                     db,

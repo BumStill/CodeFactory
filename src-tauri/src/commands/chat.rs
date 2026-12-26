@@ -4761,6 +4761,37 @@ async fn claim_and_register_restart(
     Ok(Some(key))
 }
 
+// A previous process exiting does not authorize an old turn to supersede a
+// newer request. Sequence numbers, unlike wall time, survive clock rollback.
+async fn restart_still_current(
+    conn: &mut sqlx::SqliteConnection,
+    session: &str,
+    root: &str,
+) -> sqlx::Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_turn_state t
+         JOIN sessions s ON s.id=t.session_id AND s.delivery_mode='thin'
+         JOIN messages u ON u.id=t.root_turn_id AND u.session_id=t.session_id AND u.role='user'
+         JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id
+         WHERE t.session_id=? AND t.root_turn_id=? AND t.terminal_revision IS NULL
+           AND t.visible_final_message_id IS NULL AND (o.root_turn_id=t.root_turn_id OR o.resume_cursor=t.root_turn_id)
+           AND NOT EXISTS (SELECT 1 FROM thin_session_state state
+               WHERE state.session_id=t.session_id AND state.state<>'running')
+           AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=t.session_id AND n.rowid>t.rowid)
+           AND NOT EXISTS (SELECT 1 FROM model_availability_waits w WHERE w.session_id=t.session_id)
+           AND NOT EXISTS (SELECT 1 FROM permission_intents i WHERE i.session_id=t.session_id
+               AND (i.status='pending' OR (i.status='denied' AND i.created_at>=t.started_at)))
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id=t.session_id AND m.seq>u.seq
+               AND (m.role='user' OR (m.role='assistant' AND trim(m.content)<>''
+                 AND coalesce(m.tool_calls,'') IN ('','[]') AND coalesce(m.completion_state,'') IN ('','final')
+                 AND NOT EXISTS (SELECT 1 FROM tool_calls call WHERE call.message_id=m.id)))))",
+    )
+    .bind(session)
+    .bind(root)
+    .fetch_one(conn)
+    .await
+}
+
 async fn register_restart_owner(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session: &str,
@@ -4769,6 +4800,9 @@ async fn register_restart_owner(
     control: &crate::ChatRunControl,
     now: i64,
 ) -> sqlx::Result<bool> {
+    if !restart_still_current(tx, session, root).await? {
+        return Ok(false);
+    }
     let cancelled = control.cancel.load(Ordering::SeqCst);
     let bound = sqlx::query(
         "INSERT INTO chat_run_controls
@@ -4922,21 +4956,25 @@ async fn restart_matches(
     control: &crate::ChatRunControl,
     phase: &str,
 ) -> sqlx::Result<bool> {
-    let eligible: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM thin_restart_preparations
+    let root: Option<String> = sqlx::query_scalar("SELECT c.root_turn_id FROM thin_restart_preparations JOIN thin_restart_claims c USING (claim_key)
         WHERE claim_key=? AND run_instance_id=? AND phase=? AND transfers<=1
           AND EXISTS (SELECT 1 FROM chat_run_controls r JOIN objectives o ON o.id=r.objective_id
                       JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id AND t.session_id=r.session_id
                       WHERE r.run_instance_id=thin_restart_preparations.run_instance_id
+                       AND r.root_turn_id=c.root_turn_id AND r.session_id=c.session_id
                        AND r.created_process_instance=? AND r.session_id=? AND r.status='active'
                        AND r.settled_at IS NULL AND r.cancel_requested_at IS NULL
                        AND o.revision=r.objective_revision AND o.status IN ('active','waiting_system')
                        AND t.objective_id=o.id AND t.completed_at IS NULL AND t.terminal_reason IS NULL
                        AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop
-                            WHERE stop.session_id=r.session_id AND (stop.status='requested' OR stop.requested_at>=t.started_at))))")
+                            WHERE stop.session_id=r.session_id AND (stop.status='requested' OR stop.requested_at>=t.started_at)))")
         .bind(key).bind(&control.run_instance_id).bind(phase)
         .bind(crate::agent::objective::current_process_instance())
-        .bind(session).fetch_one(conn).await?;
-    Ok(eligible && owns_restart(session, control))
+        .bind(session).fetch_optional(&mut *conn).await?;
+    let Some(root) = root else {
+        return Ok(false);
+    };
+    Ok(restart_still_current(conn, session, &root).await? && owns_restart(session, control))
 }
 
 async fn start_restart_dispatch(
@@ -5099,6 +5137,65 @@ async fn finish_restart_setup(
     Ok(true)
 }
 
+async fn admit_scheduled_resume(
+    db: &sqlx::SqlitePool,
+    runs: &crate::ChatCancelMap,
+    reserved: &std::sync::atomic::AtomicBool,
+    session_id: &str,
+    root_turn_id: &str,
+    restart: Option<(&str, i64)>,
+    run_control: Arc<crate::ChatRunControl>,
+) -> Result<Option<(ChatRunningSetupGuard, String)>, AppError> {
+    if restart.is_none() {
+        // Model availability has its own timer and owner checks.
+        return admit_thin_resume(
+            db,
+            runs,
+            reserved,
+            session_id,
+            root_turn_id,
+            restart,
+            run_control,
+        )
+        .await;
+    }
+    // Only the captured turn may wait. Subscribe under the admission lock,
+    // never hold it across a wait, and do not follow a replacement owner.
+    let mut released_owner = false;
+    loop {
+        let mut active = runs.lock().await;
+        if let Some(owner) = active.get(session_id) {
+            if released_owner
+                || crate::session_executor_run(session_id).as_deref()
+                    != Some(owner.run_instance_id.as_str())
+            {
+                return Ok(None);
+            }
+            let mut released = owner.released.subscribe();
+            let cancelled = owner.cancel.clone();
+            drop(active);
+            if released.wait_for(|done| *done).await.is_err() || cancelled.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            released_owner = true;
+            continue;
+        }
+        if crate::session_executor_alive(session_id) != Some(false) {
+            return Ok(None);
+        }
+        if !reserved.load(Ordering::SeqCst) {
+            crate::register_session_executor(session_id, &run_control);
+            active.insert(session_id.to_owned(), run_control.clone());
+            break;
+        }
+        // The updater exposes only a flag. Recheck it without scanning the
+        // database or retrying any tool while a restart is reserved.
+        drop(active);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    finish_thin_resume(db, runs, session_id, root_turn_id, restart, run_control).await
+}
+
 async fn admit_thin_resume(
     db: &sqlx::SqlitePool,
     runs: &crate::ChatCancelMap,
@@ -5114,6 +5211,17 @@ async fn admit_thin_resume(
         tracing::info!(session = %session_id, %error, "thin restart: admission deferred");
         return Ok(None);
     }
+    finish_thin_resume(db, runs, session_id, root_turn_id, restart, run_control).await
+}
+
+async fn finish_thin_resume(
+    db: &sqlx::SqlitePool,
+    runs: &crate::ChatCancelMap,
+    session_id: &str,
+    root_turn_id: &str,
+    restart: Option<(&str, i64)>,
+    run_control: Arc<crate::ChatRunControl>,
+) -> Result<Option<(ChatRunningSetupGuard, String)>, AppError> {
     let mut guard =
         ChatRunningSetupGuard::new(runs.clone(), session_id.to_owned(), run_control.clone());
     let Some(target) = restart else {
@@ -5150,6 +5258,14 @@ mod restart_admission_tests {
         sqlx::query(
             "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
                      VALUES (?,'fixture','/synthetic','model',1,1,'thin')",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at)
+            VALUES ('root',?,'user','Write the requested artifact once.',1)",
         )
         .bind(session)
         .execute(&db)
@@ -5311,14 +5427,6 @@ mod restart_admission_tests {
             dir.path().join("recovery-fixture.db").display()
         );
         let (db, job, revision) = interrupted_session(&url, SESSION).await;
-        sqlx::query(
-            "INSERT INTO messages(id,session_id,role,content,created_at)
-            VALUES ('root',?,'user','Write the requested artifact once.',1)",
-        )
-        .bind(SESSION)
-        .execute(&db)
-        .await
-        .unwrap();
         crate::agent::thin_state::save(
             &db,
             SESSION,
@@ -5452,7 +5560,6 @@ mod restart_admission_tests {
             let session = format!("handoff-{case}");
             let session = session.as_str();
             let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
-            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('root',?,'user','Run once',1)").bind(session).execute(&db).await.unwrap();
             crate::agent::thin_state::save(
                 &db,
                 session,
@@ -5839,6 +5946,182 @@ mod restart_admission_tests {
         assert_eq!(counts, (0, 0));
     }
 
+    // A startup scan is one-shot. No second invocation or database reopen
+    // should be needed after a transient reservation or a competing local slot.
+    async fn deferred_startup(case: &str) {
+        use crate::agent::thin_restart::ResumeOrigin;
+        use std::time::Duration;
+        let session = format!("deferred-restart-{case}");
+        let (db, job, rev) = interrupted_session("sqlite::memory:", &session).await;
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(case == "update");
+        let owner = Arc::new(crate::ChatRunControl::pending());
+        if case == "busy" {
+            admit_chat_run(&runs, &reserved, &session, owner.clone())
+                .await
+                .unwrap();
+        }
+        let pending = ResumeOrigin::Startup
+            .candidates(&db, Utc::now().timestamp_millis(), |s| {
+                crate::session_executor_alive(s) != Some(false)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            pending,
+            [session.as_str()],
+            "startup forgot an occupied session"
+        );
+        if case != "busy" && case != "update" {
+            admit_chat_run(&runs, &reserved, &session, owner.clone())
+                .await
+                .unwrap();
+        }
+
+        let next = Arc::new(crate::ChatRunControl::pending());
+        let attempt = admit_scheduled_resume(
+            &db,
+            &runs,
+            &reserved,
+            &session,
+            "root",
+            Some((&job, rev)),
+            next.clone(),
+        );
+        tokio::pin!(attempt);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut attempt)
+                .await
+                .is_err(),
+            "startup returned while the original slot was unavailable"
+        );
+        if case == "update" {
+            reserved.store(false, Ordering::SeqCst);
+        } else {
+            assert!(Arc::ptr_eq(&runs.lock().await[&session], &owner));
+            match case {
+                "stop" => {
+                    crate::agent::objective::ObjectiveStore::new(db.clone())
+                        .request_chat_session_cancel(&session)
+                        .await
+                        .unwrap();
+                }
+                "later" | "answer" => {
+                    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('later',?,?,'Later',0)")
+                        .bind(&session).bind(if case == "later" { "user" } else { "assistant" }).execute(&db).await.unwrap();
+                }
+                "revision" => {
+                    sqlx::query("UPDATE objectives SET revision=revision+1 WHERE id=?")
+                        .bind(&job)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                }
+                "ended" => {
+                    crate::agent::thin_state::save(
+                        &db,
+                        &session,
+                        &crate::agent::thin_state::ThinState::ended("cancelled", "synthetic"),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "model-wait" => {
+                    sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',9999999999999,2)")
+                        .bind(&session).execute(&db).await.unwrap();
+                }
+                "next-turn" => {
+                    sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                        VALUES ('later',?,'running','running',0,0)")
+                        .bind(&session).execute(&db).await.unwrap();
+                }
+                "cancel" => owner.cancel.store(true, Ordering::SeqCst),
+                "busy" | "race" | "replace" | "late-answer" => {}
+                _ => unreachable!(),
+            }
+            clear_chat_running_if_current(&runs, &session, &owner).await;
+        }
+        let other = Arc::new(crate::ChatRunControl::pending());
+        if case == "replace" {
+            admit_chat_run(&runs, &reserved, &session, other.clone())
+                .await
+                .unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut attempt)
+            .await
+            .expect("original startup did not wake")
+            .unwrap();
+        if case == "replace" {
+            assert!(Arc::ptr_eq(&runs.lock().await[&session], &other));
+            clear_chat_running_if_current(&runs, &session, &other).await;
+        }
+        let expected = matches!(case, "busy" | "update" | "race" | "late-answer");
+        assert_eq!(result.is_some(), expected, "{case}");
+        if let Some((mut guard, key)) = result {
+            assert_eq!(key, "turn:root");
+            if case == "late-answer" {
+                sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('answer',?,'assistant','Done',0)")
+                    .bind(&session).execute(&db).await.unwrap();
+            }
+            assert_eq!(
+                start_restart_dispatch(&db, &session, &key, &next)
+                    .await
+                    .unwrap(),
+                case != "late-answer"
+            );
+            assert!(!start_restart_dispatch(&db, &session, &key, &next)
+                .await
+                .unwrap());
+            clear_chat_running_if_current(&runs, &session, &next).await;
+            guard.disarm();
+        }
+        assert!(runs.lock().await.is_empty());
+        let registered: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat_run_controls WHERE run_instance_id<>'old'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(registered, i64::from(expected));
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_waits_for_busy_slot() {
+        deferred_startup("busy").await;
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_waits_for_update() {
+        deferred_startup("update").await;
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_lost_admission_race() {
+        deferred_startup("race").await;
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_does_not_revive_stale_work() {
+        for case in [
+            "stop",
+            "cancel",
+            "later",
+            "answer",
+            "revision",
+            "replace",
+            "model-wait",
+            "next-turn",
+            "late-answer",
+        ] {
+            deferred_startup(case).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_keeps_an_ended_session_closed() {
+        deferred_startup("ended").await;
+    }
+
     async fn refused_then_restarted(session: &str, busy: bool) {
         let temp = tempfile::tempdir().unwrap();
         let url = format!(
@@ -6033,7 +6316,7 @@ pub(crate) async fn resume_thin_running_session(
     let state = app.state::<AppState>();
     let run_control = Arc::new(crate::ChatRunControl::pending());
     let cancel_flag = run_control.cancel.clone();
-    let Some((mut running_guard, resume_key)) = admit_thin_resume(
+    let Some((mut running_guard, resume_key)) = admit_scheduled_resume(
         &db,
         &state.chat_cancels,
         &state.update_restart_reserved,
