@@ -3018,6 +3018,9 @@ pub struct CompletionEvidence {
     pub last_failure_diagnostic_sequence: Option<u64>,
     #[serde(default)]
     pub failed_verification_fingerprint: Option<String>,
+    // One live outcome only. Do not persist paths or restore a diagnostic after restart.
+    #[serde(skip)]
+    pub failed_test_log: Option<[u8; 32]>,
     pub last_service_start_sequence: Option<u64>,
     pub last_service_pid_evidence_sequence: Option<u64>,
     pub last_service_log_evidence_sequence: Option<u64>,
@@ -3227,6 +3230,9 @@ pub fn evaluate_budget_command_with_time_in_directory(
         let source_mutation = matches!(kind, ToolKind::Mutation)
             && !is_source_build_or_install_command(&command.to_ascii_lowercase());
         if source_mutation
+            || (matches!(kind, ToolKind::ReadOnly)
+                && evidence.failed_test_log
+                    .is_some_and(|log| reads_test_log(command, working_directory, log)))
             || is_bounded_source_evidence_read(
                 command,
                 &required_extensions,
@@ -3657,6 +3663,7 @@ pub struct CompletionGate {
     last_independent_verification_sequence: Option<u64>,
     last_failure_sequence: Option<u64>,
     last_failure_diagnostic_sequence: Option<u64>,
+    failed_test_log: Option<[u8; 32]>,
     last_service_start_sequence: Option<u64>,
     last_service_pid_evidence_sequence: Option<u64>,
     last_service_log_evidence_sequence: Option<u64>,
@@ -3805,6 +3812,7 @@ impl CompletionGate {
             last_independent_verification_sequence: None,
             last_failure_sequence: None,
             last_failure_diagnostic_sequence: None,
+            failed_test_log: None,
             last_service_start_sequence: None,
             last_service_pid_evidence_sequence: None,
             last_service_log_evidence_sequence: None,
@@ -3851,7 +3859,36 @@ impl CompletionGate {
     }
 
     pub fn record(&mut self, outcome: &ToolOutcome) {
+        self.record_with_process_exit(outcome, outcome.return_code);
+    }
+
+    /// Some adapters synthesize an error code even when no child ran.
+    pub fn record_with_process_exit(&mut self, outcome: &ToolOutcome, process_exit: Option<i32>) {
         self.outcome_count += 1;
+        let cwd = outcome.working_directory.as_deref();
+        // A diagnostic may contain old PR URLs, compiler output and success
+        // summaries. Never treat its contents as fresh completion evidence.
+        if matches!(outcome.kind, ToolKind::ReadOnly)
+            && self.failed_test_log.take()
+                .is_some_and(|log| reads_test_log(&outcome.command, cwd, log))
+        {
+            self.last_failure_diagnostic_sequence = Some(outcome.sequence);
+            return;
+        }
+        // A literal workspace redirect is a Mutation even for a real test.
+        // This records a diagnostic only, never a verification or successful edit.
+        self.failed_test_log = if self.source_compatibility_audit_required
+            && matches!(outcome.kind, ToolKind::Verification | ToolKind::Mutation)
+            && process_exit == outcome.return_code
+            && matches!(process_exit, Some(1..=125))
+            && outcome.stderr.is_empty()
+            && verification_reached_test_scope(outcome)
+        {
+            redirected_project_test_log(&outcome.command)
+                .and_then(|path| test_log_key(cwd, path))
+        } else {
+            None
+        };
         if matches!(outcome.kind, ToolKind::ReadOnly) && self.has_unresolved_failure() {
             self.last_failure_diagnostic_sequence = Some(outcome.sequence);
         }
@@ -4313,6 +4350,7 @@ impl CompletionGate {
             last_independent_verification_sequence: self.last_independent_verification_sequence,
             last_failure_sequence: self.last_failure_sequence,
             last_failure_diagnostic_sequence: self.last_failure_diagnostic_sequence,
+            failed_test_log: self.failed_test_log,
             failed_verification_fingerprint: self
                 .failed_verifications
                 .first()
@@ -5942,6 +5980,69 @@ fn is_repository_alias_discovery_command(
             .iter()
             .all(|extension| lower.contains(extension));
     repository_wide && alias_focused && extension_scoped
+}
+
+// A single literal project-test invocation redirecting stdout to a fresh log.
+// Do not infer a target from stdout/stderr, an append, a pipeline or a shell expression.
+fn redirected_project_test_log(command: &str) -> Option<&str> {
+    let (test, redirect) = command.split_once('>')?;
+    if !test
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" ./_-:=,".contains(&b))
+        || test.ends_with(|c: char| c.is_ascii_digit())
+        || execution_payload(test).trim() != test.trim()
+        || !invokes_project_test_command(test)
+    {
+        return None;
+    }
+    let redirect = redirect.trim_matches(' ');
+    let path = redirect.strip_suffix(" 2>&1").unwrap_or(redirect);
+    if !path.ends_with(".log")
+        || !path
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"./_-".contains(&b))
+        || path
+            .trim_start_matches('/')
+            .split('/')
+            .any(|part| matches!(part, "" | "." | ".."))
+        || path.starts_with("//")
+        || path.starts_with('-')
+        || has_ignored_source_component(path)
+    {
+        return None;
+    }
+    Some(path)
+}
+
+fn test_log_key(cwd: Option<&str>, path: &str) -> Option<[u8; 32]> {
+    if !path.starts_with('/') && cwd.is_none_or(str::is_empty) {
+        return None;
+    }
+    Some(
+        Sha256::new()
+            .chain_update(cwd.unwrap_or_default())
+            .chain_update([0])
+            .chain_update(path)
+            .finalize()
+            .into(),
+    )
+}
+
+fn reads_test_log(command: &str, cwd: Option<&str>, expected: [u8; 32]) -> bool {
+    let path = if let Some(path) = command.strip_prefix("read_file ") {
+        path
+    } else if let Some(tail) = command.strip_prefix("tail -n ") {
+        let Some((lines, path)) = tail.split_once(' ') else {
+            return false;
+        };
+        if !lines.bytes().all(|b| b.is_ascii_digit()) || !matches!(lines.parse::<u16>(), Ok(1..=200)) {
+            return false;
+        }
+        path
+    } else {
+        return false;
+    };
+    test_log_key(cwd, path) == Some(expected)
 }
 
 fn is_bounded_source_evidence_read(
@@ -9146,6 +9247,130 @@ gh pr view --json number,state,title 2>&1 | head -5";
             &ToolKind::Mutation,
         )
         .is_allowed());
+    }
+
+    #[test]
+    fn source_compatibility_rejects_ambiguous_or_nonexecuting_test_logs() {
+        for command in [
+            "echo cargo test > migration.log",
+            "cargo build > migration.log",
+            "cargo test --no-run > migration.log",
+            "cargo test --help > migration.log",
+            "cargo test >> migration.log",
+            "cargo test > ../migration.log",
+            "cargo test > /tmp/migration.log; false",
+            "cargo test > /tmp/migration.log || true",
+            "cargo test > /tmp/$file.log",
+            "cargo test | tee migration.log",
+            "cargo test > /tmp/migration.log 2> other.log",
+            "cargo test > /tmp/migration.log && cargo build",
+            "sh -c cargo test > migration.log",
+        ] {
+            assert!(redirected_project_test_log(command).is_none(), "{command}");
+        }
+    }
+
+    #[test]
+    fn source_compatibility_relative_log_is_local_to_the_failure_directory() {
+        let mut gate = CompletionGate::new_for_instruction(true, "source compatibility");
+        let mut edit = outcome(1, ToolKind::Mutation, 0);
+        edit.command = "edit_file src/input.rs".into();
+        gate.record(&edit);
+        let mut failure = outcome(2, ToolKind::Mutation, 101);
+        failure.working_directory = Some("/workspace/a".into());
+        failure.command = "cargo test migration > migration.log 2>&1".into();
+        gate.record(&failure);
+        let evidence = gate.evidence();
+        for (dir, expected) in [
+            (Some("/workspace/a"), true),
+            (Some("/workspace/b"), false),
+            (None, false),
+        ] {
+            let decision = evaluate_budget_command_in_directory(
+                20,
+                &evidence,
+                "read_file migration.log",
+                &ToolKind::ReadOnly,
+                dir,
+            );
+            assert_eq!(decision.is_allowed(), expected, "{dir:?}");
+        }
+    }
+
+    #[test]
+    fn source_compatibility_rejects_failed_log_redirect() {
+        let mut gate = CompletionGate::new_for_instruction(true, "source compatibility");
+        let mut failure = outcome(1, ToolKind::Verification, 1);
+        failure.command = "cargo test migration > /tmp/migration.log 2>&1".into();
+        failure.stderr = "bash: /tmp/migration.log: Permission denied".into();
+        gate.record(&failure);
+        assert!(gate.evidence().failed_test_log.is_none());
+    }
+
+    #[test]
+    fn source_compatibility_diagnoses_only_the_failed_project_test_log_once() {
+        let mut gate = CompletionGate::new_for_instruction(
+            true,
+            "Update this source package for compatibility with the installed runtime.",
+        );
+        let mut edit = outcome(1, ToolKind::Mutation, 0);
+        edit.command = "edit_file src/input.rs".into();
+        gate.record(&edit);
+        let mut check = outcome(2, ToolKind::Verification, 101);
+        check.command = "cargo test --locked migration > /tmp/migration.log 2>&1".into();
+        check.kind = classify_command(&check.command, 300_000);
+        assert_eq!(check.kind, ToolKind::Verification);
+        gate.record(&check);
+        let evidence = gate.evidence();
+        let allows = |e: &CompletionEvidence, cmd: &str| {
+            evaluate_budget_command(20, e, cmd, &classify_command(cmd, 300_000)).is_allowed()
+        };
+        let tail = "tail -n 80 /tmp/migration.log";
+        assert!(evidence
+            .blockers
+            .iter()
+            .any(|b| b.contains("source compatibility")));
+        assert!(evidence.failed_verification_fingerprint.is_some());
+        assert_eq!(classify_command(tail, 300_000), ToolKind::ReadOnly);
+        for other in [
+            "tail -n 80 /tmp/other.log",
+            "tail -n 80 /tmp/Migration.log",
+            "tail -n 80 /tmp/../tmp/migration.log",
+            "tail -n 80 /tmp/migration.log; cargo build",
+            "tail -n 80 /tmp/migration.log | cat",
+            "tail -n 80 /tmp/migration.log /tmp/other.log",
+            "tail -f /tmp/migration.log",
+            "tail -n 99999 /tmp/migration.log",
+            "cargo build",
+            "cargo test --locked migration",
+        ] {
+            assert!(!allows(&evidence, other), "{other}");
+        }
+        assert!(
+            allows(&evidence, tail),
+            "the actual failed test log must be readable"
+        );
+        assert!(
+            evaluate_budget_command(20, &evidence, "read_file /tmp/migration.log", &ToolKind::ReadOnly)
+                .is_allowed()
+        );
+        let mut diagnostic = outcome(3, ToolKind::ReadOnly, 0);
+        diagnostic.command = tail.into();
+        diagnostic.stdout = "test result: ok; fixture https://example.invalid/repo/pull/42".into();
+        gate.record(&diagnostic);
+        let after = gate.evidence();
+        assert!(!allows(&after, tail));
+        assert!(
+            after.delivery_artifact.is_none(),
+            "the log is not a delivery receipt"
+        );
+        assert!(!after.completed);
+        assert_eq!(
+            after.failed_verification_fingerprint,
+            evidence.failed_verification_fingerprint
+        );
+        assert!(after.last_successful_verification_sequence.is_none());
+        assert!(after.blockers.iter().any(|b| b.contains("source compatibility")));
     }
 
     #[test]
