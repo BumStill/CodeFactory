@@ -1445,20 +1445,20 @@ impl DesktopToolBackend {
             // argument preview no longer allows either command to be compared.
             // Only the latest matching request can authorize replay. Repeated actions
             // in that message are ambiguous, regardless of provider id ordering.
-            sqlx::query_as::<_, (bool, Option<String>, Option<String>, Option<String>, bool, bool)>(
-                "SELECT COUNT(*) OVER (PARTITION BY m.id)=1
-                        AND t.status='done' AND t.error IS NULL AND t.result IS NOT NULL
+            // Apply the same identity check to failure and success. Filtering
+            // ambiguous rows out in WHERE could authorize a second write.
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>, bool)>(
+                "SELECT CASE WHEN COUNT(*) OVER (PARTITION BY m.id)=1
                         AND json_extract(t.metadata,'$.write_owner.action') IS ?
                         AND json_extract(t.metadata,'$.write_owner.cwd') IS ?
                         AND CASE WHEN json_valid(r.content) THEN
-                            json_extract(r.content,'$.status')='done'
+                            json_extract(r.content,'$.status')=t.status
                             AND t.id=m.session_id||':'||json_extract(r.content,'$.tool_call_id')
-                            ELSE 0 END, r.content, t.result,
+                            ELSE 0 END
+                        AND (t.status<>'done' OR t.error IS NULL)
+                        THEN t.status END, r.content, t.result,
                         CASE WHEN json_type(t.metadata,'$.write_owner.replay_sha256') IS NOT NULL
                              THEN COALESCE(CAST(json_extract(t.metadata,'$.write_owner.replay_sha256') AS TEXT),'') END,
-                        t.status IN ('error','blocked','denied') AND CASE WHEN json_valid(r.content)
-                            THEN json_extract(r.content,'$.status')=t.status
-                             AND t.id=m.session_id||':'||json_extract(r.content,'$.tool_call_id') ELSE 0 END,
                         EXISTS (SELECT 1 FROM messages later JOIN tool_calls change ON change.message_id=later.id
                             WHERE later.session_id=m.session_id AND later.seq>=m.seq AND later.seq<request.seq
                               AND (later.seq>m.seq OR change.rowid>t.rowid)
@@ -1502,18 +1502,18 @@ impl DesktopToolBackend {
             None
         };
         tx.commit().await.map_err(dispatch_db_error)?;
-        let Some((confirmed, payload, stored, digest, failed, intervening_write)) = prior else {
+        let Some((status, payload, stored, digest, intervening_write)) = prior else {
             return Ok(dispatch);
         };
         // A known refusal is not a missing result. Never repeat that action
         // or force the whole turn into unknown-outcome recovery.
-        if failed {
+        if matches!(status.as_deref(), Some("error" | "blocked" | "denied")) {
             return Ok(MutationAdmission::Refused(mutation_refusal_result(
                 command, kind, "previous_tool_unsuccessful",
                 "上次操作失败或被拒绝，未自动重试。请核对已有错误和权限，调整方案。".into(),
             )));
         }
-        if let (true, Some(recorded)) = (confirmed, stored) {
+        if let (Some("done"), Some(recorded)) = (status.as_deref(), stored) {
             if let Some(content) = payload
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| v["content"].as_str().map(str::to_owned))
@@ -7267,6 +7267,9 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         ("denied", "effect.log"),
                         ("blocked", "effect.log"),
                         ("error", "effect.log"),
+                        ("failed-cwd", "effect.log"),
+                        ("failed-legacy", "effect.log"),
+                        ("failed-sibling", "effect.log"),
                         ("changed-cwd", "effect.log"),
                         ("stale", "effect.log"),
                         ("ambiguous", "effect.log"),
@@ -7279,19 +7282,22 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         ("obsolete", "effect.log"),
                         ("steer", "effect.log"),
                     ] {
-                        ctx.working_directory = if case == "changed-cwd" { other.path() } else { dir }.to_owned();
+                        ctx.working_directory = if matches!(case, "changed-cwd" | "failed-cwd") { other.path() } else { dir }.to_owned();
                         let failed = matches!(case, "denied" | "blocked" | "error");
-                        if failed {
+                        let ambiguous_failure = case.starts_with("failed-");
+                        if failed || ambiguous_failure {
+                            let status = if ambiguous_failure { "error" } else { case };
                             sqlx::query("UPDATE tool_calls SET status=? WHERE id='thin-replay-fixture:before'")
-                                .bind(case).execute(db).await.unwrap();
+                                .bind(status).execute(db).await.unwrap();
                             sqlx::query("UPDATE messages SET content=json_set(content,'$.status',?,'$.content','not done')
                                          WHERE id='thin-replay-fixture:before:result'")
-                                .bind(case).execute(db).await.unwrap();
-                        } else if case == "steer" {
+                                .bind(status).execute(db).await.unwrap();
+                        }
+                        if case == "steer" {
                             sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at)
                                          VALUES ('follow-up',?,'user','Append one more time.',5)")
                                 .bind(SESSION).execute(db).await.unwrap();
-                        } else if case == "ambiguous" {
+                        } else if matches!(case, "ambiguous" | "failed-sibling") {
                             // Provider ids are opaque. The interrupted sibling sorts before the success.
                             sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at,metadata)
                                          SELECT 'thin-replay-fixture:a',message_id,tool_name,arguments,'cancelled',created_at,
@@ -7314,7 +7320,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                             sqlx::query("UPDATE tool_calls SET metadata=json_remove(metadata, '$.write_owner.action')
                                          WHERE id='thin-replay-fixture:before'")
                                 .execute(db).await.unwrap();
-                        } else if case == "legacy-preview" {
+                        } else if matches!(case, "legacy-preview" | "failed-legacy") {
                             let mut earlier = append_once_args();
                             earlier["description"] = serde_json::json!("x".repeat(8100));
                             let preview = crate::trajectory::redacted_arguments(&earlier);
@@ -7356,16 +7362,18 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                             assert_eq!(std::fs::read_to_string(dir.join(command)).unwrap().lines().count(), 1);
                         } else if case == "steer" {
                             assert_eq!(result.status, ToolExecutionStatus::Done);
-                        } else if result.status != ToolExecutionStatus::Waiting {
+                        } else if result.status != ToolExecutionStatus::Waiting ||
+                            (ambiguous_failure && result.metadata.as_ref().is_none_or(|m| m["code"] != "tool_result_unknown")) {
                             mismatches.push(case);
                         }
                         // Each probe starts with an intact result and owner, including the legacy case.
-                        if failed {
+                        if failed || ambiguous_failure {
                             sqlx::query("UPDATE tool_calls SET status='done' WHERE id='thin-replay-fixture:before'")
                                 .execute(db).await.unwrap();
                             sqlx::query("UPDATE messages SET content=? WHERE id='thin-replay-fixture:before:result'")
                                 .bind(&replay).execute(db).await.unwrap();
-                        } else if case == "ambiguous" {
+                        }
+                        if matches!(case, "ambiguous" | "failed-sibling") {
                             sqlx::query("DELETE FROM tool_calls WHERE id='thin-replay-fixture:a'")
                                 .execute(db).await.unwrap();
                         } else if matches!(case, "missing" | "contradiction" | "tail-mismatch") {
@@ -7373,7 +7381,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                                          VALUES ('thin-replay-fixture:before:result',?,'tool',?,4)
                                          ON CONFLICT(id) DO UPDATE SET content=excluded.content")
                                 .bind(SESSION).bind(&replay).execute(db).await.unwrap();
-                        } else if matches!(case, "legacy" | "legacy-preview") {
+                        } else if matches!(case, "legacy" | "legacy-preview" | "failed-legacy") {
                             sqlx::query("UPDATE tool_calls SET metadata=?,arguments=? WHERE id='thin-replay-fixture:before'")
                                 .bind(&metadata).bind(&original_args).execute(db).await.unwrap();
                         }

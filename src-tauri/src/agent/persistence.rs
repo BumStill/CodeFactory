@@ -264,6 +264,25 @@ pub(crate) async fn contended_outcome(db: &SqlitePool, url: &str) {
 }
 
 impl SqlitePersistence {
+    // Without an answer or an unused root-scoped id, only an independently
+    // confirmed successful result can release this provider id for another tool.
+    async fn has_complete_receipt(&self, trace: &str) -> PersistResult<bool> {
+        use sha2::{Digest, Sha256};
+        let row = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT t.result, json_extract(r.content,'$.content'), json_extract(t.metadata,'$.write_owner.replay_sha256')
+             FROM tool_calls t JOIN messages r ON r.id=t.id||':result' AND r.session_id=? AND r.role='tool'
+             WHERE t.id=? AND t.status='done' AND t.result IS NOT NULL AND t.error IS NULL
+               AND json_valid(t.metadata) AND json_type(t.metadata,'$.write_owner.replay_sha256')='text'
+               AND json_valid(r.content) AND json_type(r.content,'$.content')='text'
+               AND json_extract(r.content,'$.status')='done'
+               AND t.id=r.session_id||':'||json_extract(r.content,'$.tool_call_id')"
+        ).bind(&self.session_id).bind(trace).fetch_optional(&self.db).await.map_err(perr)?;
+        Ok(row.is_some_and(|(preview, content, hash)| {
+            crate::trajectory::redact_text(&content, crate::trajectory::MAX_RESULT_CHARS) == preview
+                && format!("{:x}", Sha256::digest(content.as_bytes())) == hash
+        }))
+    }
+
     /// Move the session's "last activity" marker forward.
     ///
     /// The sidebar shows and orders by `sessions.updated_at`
@@ -638,9 +657,8 @@ impl Persistence for SqlitePersistence {
             let local = crate::trajectory::trace_record_id(&session, &scoped);
             let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE id=?)")
                 .bind(&local).fetch_one(&self.db).await.map_err(perr)?;
-            if !used && admission && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(
-                   SELECT 1 FROM chat_run_controls c
+            let fresh = if !used && admission { sqlx::query_scalar::<_, bool>(
+                "SELECT answer.id IS NOT NULL FROM chat_run_controls c
                    JOIN chat_turn_state fresh USING(session_id,root_turn_id,objective_id)
                    JOIN messages u ON u.id=c.root_turn_id AND u.session_id=c.session_id AND u.role='user'
                    JOIN tool_calls t ON t.id=? AND t.status IN ('done','denied','error')
@@ -648,15 +666,19 @@ impl Persistence for SqlitePersistence {
                    JOIN chat_run_controls old ON old.session_id=c.session_id AND json_valid(t.metadata)
                      AND old.run_instance_id=json_extract(t.metadata,'$.write_owner.run')
                    JOIN chat_turn_state prior ON prior.session_id=c.session_id AND prior.root_turn_id=old.root_turn_id
-                   JOIN messages answer ON answer.id=prior.visible_final_message_id AND answer.session_id=c.session_id
+                   LEFT JOIN messages answer ON answer.id=prior.visible_final_message_id AND answer.session_id=c.session_id
                    JOIN messages r ON r.id=t.id||':result' AND r.session_id=c.session_id AND r.role='tool'
                    WHERE c.session_id=? AND c.root_turn_id=? AND c.run_instance_id=? AND c.created_process_instance=?
                      AND c.status='active' AND c.settled_at IS NULL AND fresh.completed_at IS NULL
                      AND fresh.terminal_reason IS NULL AND u.completion_state IS NULL
                      AND old.root_turn_id<>c.root_turn_id AND old.status='completed' AND old.settled_at IS NOT NULL
                      AND prior.completed_at IS NOT NULL AND prior.status IN ('completed','finalizing')
-                     AND answer.role='assistant' AND length(trim(answer.content))>0
-                     AND m.seq<r.seq AND r.seq<answer.seq AND answer.seq<u.seq
+                     AND m.seq<r.seq AND r.seq<u.seq
+                     AND ((answer.role='assistant' AND length(trim(answer.content))>0
+                           AND r.seq<answer.seq AND answer.seq<u.seq)
+                       OR (prior.visible_final_message_id IS NULL AND prior.status='finalizing'
+                           AND prior.recent_activity_kind='thin_ended' AND prior.terminal_reason='tool_result_unknown'
+                           AND prior.completed_at<=u.created_at))
                      AND CASE WHEN json_valid(r.content) THEN json_extract(r.content,'$.status')=t.status
                          AND t.id=c.session_id||':'||json_extract(r.content,'$.tool_call_id') ELSE 0 END
                      AND NOT EXISTS(SELECT 1 FROM chat_run_controls other WHERE other.session_id=c.session_id
@@ -664,9 +686,15 @@ impl Persistence for SqlitePersistence {
                      AND NOT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=c.root_turn_id)
                      AND NOT EXISTS(SELECT 1 FROM queued_dispatch_messages q WHERE q.session_id=c.session_id
                          AND q.root_turn_id=c.root_turn_id AND (q.client_message_id IS NULL
-                         OR q.client_message_id GLOB 'pm-*' OR q.client_message_id GLOB 'local-store-retry:*')))",
+                         OR q.client_message_id GLOB 'pm-*' OR q.client_message_id GLOB 'local-store-retry:*'))",
             ).bind(&trace).bind(&session).bind(root).bind(&run).bind(super::objective::current_process_instance())
-                .fetch_one(&self.db).await.map_err(perr)? {
+                .fetch_optional(&self.db).await.map_err(perr)? } else { None };
+            if let Some(has_answer) = fresh {
+                // A technical handoff is not a final answer. Never reopen its
+                // unknown operation, or let it reserve a confirmed sibling's id.
+                if !has_answer && !self.has_complete_receipt(&trace).await? {
+                    return Err(perr("tool call already recorded"));
+                }
                 call.id = scoped;
                 wire.insert(call.id.clone(), id);
                 continue;
@@ -709,6 +737,22 @@ impl Persistence for SqlitePersistence {
             call.id = match binding {
                 Some(1) => format!("call_{}", Uuid::new_v4().simple()),
                 Some(2) if !used => scoped,
+                Some(2) if admission && self.has_complete_receipt(&local).await? => {
+                    // The scoped id was spent by this same user turn before
+                    // restart. Allocate exactly one more stable slot for it.
+                    let next = format!("call_{}", &digest[32..]);
+                    if sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM tool_calls WHERE id=?)
+                             OR EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)
+                             OR EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND root_turn_id=?
+                                AND (client_message_id IS NULL OR client_message_id GLOB 'pm-*'
+                                     OR client_message_id GLOB 'local-store-retry:*'))"
+                    ).bind(crate::trajectory::trace_record_id(&session,&next)).bind(root)
+                        .bind(&session).bind(root).fetch_one(&self.db).await.map_err(perr)? {
+                        return Err(perr("tool call already recorded"));
+                    }
+                    next
+                }
                 _ => return Err(perr("tool call already recorded")),
             };
             wire.insert(call.id.clone(), id);
@@ -1133,6 +1177,105 @@ mod tests {
     //! delegators depend on: a written gate row, and the anonymous no-op path.
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn recycled_id_fixture(session: &str, unknown: bool) {
+        use crate::agent::{objective, thin_state};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        crate::commands::queued_delivery::ensure_schema(&db).await.unwrap();
+        sqlx::raw_sql(&format!("
+            CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY);
+            INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                VALUES ('{session}','fixture','/synthetic','fixture',1,1,'thin');
+            INSERT INTO messages(id,session_id,role,content,created_at)
+                VALUES ('first','{session}','user','first',1),('m','{session}','assistant','',2);
+            INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at,settled_at)
+                VALUES ('prior','{session}','first','completed','old',1,3,3);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at,terminal_reason)
+                VALUES ('first','{session}','waiting','waiting',1,3,'tool_result_unknown');"))
+            .execute(&db).await.unwrap();
+        for (id, status) in [("zero","done"),("other",if unknown { "waiting" } else { "done" })] {
+            crate::trajectory::record_bound_start(&db, session, "m", id, "read_file", &serde_json::json!({}),
+                Some(serde_json::json!({"write_owner":{"run":"prior","attempt":id}}).to_string())).await.unwrap();
+            crate::trajectory::record_terminal_tool_outcome(&db, session, id, status, Some("fixture"), None, 1).await.unwrap();
+        }
+        if unknown {
+            thin_state::settle_outcome(&db, session, "first", false, false, "", "PlatformIncident", None).await.unwrap();
+        } else {
+            sqlx::raw_sql(&format!("INSERT INTO messages(id,session_id,role,content,created_at)
+                VALUES ('answer','{session}','assistant','Done',3);
+                UPDATE chat_turn_state SET terminal_reason='completed',completed_at=3,status='finalizing',
+                visible_final_message_id='answer' WHERE root_turn_id='first';")).execute(&db).await.unwrap();
+        }
+        let at = Utc::now().timestamp_millis() + 1;
+        sqlx::raw_sql(&format!("INSERT INTO messages(id,session_id,role,content,created_at)
+            VALUES ('second','{session}','user','new request',{at});
+            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+            VALUES ('second','{session}','working','working',{at},{at});")).execute(&db).await.unwrap();
+        let job = objective::ObjectiveStore::new(db.clone()).ensure_chat_objective(
+            session, "second", objective::ObjectiveKind::LocalMutation, "validated_change",
+        ).await.unwrap();
+        let journal = SqlitePersistence { db:db.clone(), session_id:session.into(), anonymous:false };
+        let bind = |name: &str| serde_json::from_value::<ToolCall>(serde_json::json!({
+            "id":"zero","type":"function","function":{"name":name,"arguments":"{}"}
+        })).unwrap();
+        for restart in [false, true] {
+            let control = crate::ChatRunControl::pending();
+            if restart {
+                sqlx::raw_sql(&format!("UPDATE chat_run_controls SET status='completed',settled_at=6,
+                        created_process_instance='previous' WHERE root_turn_id='second';
+                    CREATE TABLE thin_restart_claims(session_id TEXT,root_turn_id TEXT,claimed_at INTEGER);
+                    CREATE TABLE thin_restart_interruptions(session_id TEXT,root_turn_id TEXT,process_instance TEXT);
+                    INSERT INTO thin_restart_claims VALUES ('{session}','second',7);
+                    INSERT INTO thin_restart_interruptions VALUES ('{session}','second','previous');"))
+                    .execute(&db).await.unwrap();
+            }
+            crate::commands::chat::bind_thin_restart(&db,&control,session,"second",&job.id,job.revision)
+                .await.unwrap();
+            crate::register_session_executor(session,&control);
+            with_write_owner(Some(&control.cancel), async {
+                if unknown {
+                    assert!(journal.bind_restart_tool_ids("second", &mut [ToolCall { id:"other".into(), ..bind("list_dir") }]).await.is_err());
+                    sqlx::query("UPDATE messages SET created_at=1 WHERE id='second'").execute(&db).await.unwrap();
+                    assert!(journal.bind_restart_tool_ids("second",&mut [bind("list_dir")]).await.is_err());
+                    sqlx::query("UPDATE messages SET created_at=? WHERE id='second'").bind(at).execute(&db).await.unwrap();
+                }
+                if unknown || restart {
+                    sqlx::query("INSERT INTO thin_system_wake_roots VALUES ('second')").execute(&db).await.unwrap();
+                    assert!(journal.bind_restart_tool_ids("second", &mut [bind("list_dir")]).await.is_err());
+                    sqlx::query("DELETE FROM thin_system_wake_roots").execute(&db).await.unwrap();
+                    sqlx::query("UPDATE messages SET content=json_set(content,'$.content','changed') WHERE role='tool'").execute(&db).await.unwrap();
+                    assert!(journal.bind_restart_tool_ids("second", &mut [bind("list_dir")]).await.is_err());
+                    sqlx::query("UPDATE messages SET content=json_set(content,'$.content','fixture') WHERE role='tool'").execute(&db).await.unwrap();
+                }
+                if restart {
+                    assert!(journal.bind_restart_tool_ids("second",&mut [bind("read_file")]).await.is_err());
+                }
+                let mut calls = [bind(if restart { "list_dir" } else { "read_file" })];
+                let wire = journal.bind_restart_tool_ids("second",&mut calls).await
+                    .expect("a complete independent receipt must not reserve the provider id");
+                assert_eq!(wire.get(&calls[0].id).map(String::as_str), Some("zero"));
+                let m = journal.persist_message("assistant","",None,None,Some(&calls),None,None,None,None).await.unwrap().unwrap();
+                journal.record_tool_call_started(&m,&calls[0]).await.unwrap();
+                journal.record_tool_call_outcome(&calls[0],"done",Some("fixture"),None,1).await.unwrap();
+                assert!(journal.bind_restart_tool_ids("second",&mut [bind("list_dir")]).await.is_err());
+                if restart {
+                    assert!(journal.bind_restart_tool_ids("second",&mut [bind("new_name")]).await.is_err());
+                }
+            }).await;
+            crate::unregister_session_executor(session,&control);
+            if unknown { break; }
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_sibling_can_reuse_id_after_unknown_handoff() {
+        recycled_id_fixture("new-after-unknown",true).await;
+    }
+
+    #[tokio::test]
+    async fn restarted_second_turn_can_change_tools_after_reusing_an_id() {
+        recycled_id_fixture("restart-second",false).await;
+    }
 
 
     async fn receipt_fixture() -> (SqlitePersistence, ToolCall, Owner) {
