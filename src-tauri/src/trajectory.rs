@@ -10,7 +10,7 @@ use crate::errors::AppError;
 use crate::openrouter::types::ToolCall;
 
 const MAX_ARGUMENT_CHARS: usize = 8_000;
-const MAX_RESULT_CHARS: usize = 4_000;
+pub(crate) const MAX_RESULT_CHARS: usize = 4_000;
 const MAX_ERROR_CHARS: usize = 1_000;
 
 static SENSITIVE_TEXT_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
@@ -131,10 +131,6 @@ pub(crate) fn redact_derived_message_for_storage(message: &str) -> String {
     }
 }
 
-pub(crate) fn stored_tool_result(text: &str) -> String {
-    redact_text(text, MAX_RESULT_CHARS)
-}
-
 pub(crate) fn redacted_arguments(arguments: &Value) -> String {
     let serialized = serde_json::to_string(&redact_json(arguments)).unwrap_or_else(|_| "{}".into());
     if serialized.chars().count() <= MAX_ARGUMENT_CHARS {
@@ -243,7 +239,7 @@ pub(crate) async fn record_terminal_tool_outcome(
 
     let mut transaction = crate::storage::db::begin_write(pool).await?;
     let trace_id = trace_record_id(session_id, provider_tool_call_id);
-    let redacted_result = result.map(stored_tool_result);
+    let redacted_result = result.map(|text| redact_text(text, MAX_RESULT_CHARS));
     let redacted_error = error.map(|text| redact_text(text, MAX_ERROR_CHARS));
     let updated = sqlx::query(
         "UPDATE tool_calls SET result = ?, status = ?, error = ?, duration_ms = ?, metadata=CASE WHEN json_valid(metadata) THEN json_remove(metadata,'$.native_process_exit') ELSE metadata END WHERE id = ?",

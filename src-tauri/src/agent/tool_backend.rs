@@ -1468,7 +1468,7 @@ impl DesktopToolBackend {
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| v["content"].as_str().map(str::to_owned))
                 .filter(|text| {
-                    crate::trajectory::stored_tool_result(text) == recorded
+                    crate::trajectory::redact_text(text, crate::trajectory::MAX_RESULT_CHARS) == recorded
                         || crate::trajectory::redact_tool_result_for_storage(&recorded) == *text
                 })
             {
