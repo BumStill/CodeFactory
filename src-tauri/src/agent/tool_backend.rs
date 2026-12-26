@@ -1422,8 +1422,11 @@ impl DesktopToolBackend {
             // A steer can add real user intent without changing root_turn_id.
             // The old redacted arguments only identify an ambiguous legacy
             // action; they can never authorize a successful replay.
+            // Only the latest matching request can authorize replay. Repeated actions
+            // in that message are ambiguous, regardless of provider id ordering.
             sqlx::query_as::<_, (bool, Option<String>, Option<String>)>(
-                "SELECT t.status='done' AND t.error IS NULL AND t.result IS NOT NULL
+                "SELECT COUNT(*) OVER (PARTITION BY m.id)=1
+                        AND t.status='done' AND t.error IS NULL AND t.result IS NOT NULL
                         AND json_extract(t.metadata,'$.write_owner.action') IS ?
                         AND json_extract(t.metadata,'$.write_owner.cwd') IS ?
                         AND CASE WHEN json_valid(r.content) THEN
@@ -1451,7 +1454,7 @@ impl DesktopToolBackend {
                    AND NOT EXISTS (SELECT 1 FROM messages steer WHERE steer.session_id=m.session_id
                         AND steer.role='user' AND steer.completion_state IS NULL
                         AND steer.seq>m.seq AND steer.seq<request.seq)
-                 ORDER BY m.seq DESC,t.id DESC LIMIT 1")
+                 ORDER BY m.seq DESC LIMIT 1")
                 .bind(&action).bind(&cwd).bind(&message)
                 .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action)
                 .bind(crate::trajectory::redacted_arguments(args))
@@ -7056,10 +7059,15 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                     assert_eq!(std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count(), 1);
                     let other = tempfile::tempdir().unwrap();
                     let mut mismatches = Vec::new();
+                    let (metadata, replay): (String, String) = sqlx::query_as(
+                        "SELECT t.metadata, r.content FROM tool_calls t JOIN messages r ON r.id=t.id||':result'
+                         WHERE t.id='thin-replay-fixture:before'",
+                    ).fetch_one(db).await.unwrap();
                     for (case, command) in [
                         ("new-action", "next.log"),
                         ("changed-cwd", "effect.log"),
                         ("stale", "effect.log"),
+                        ("ambiguous", "effect.log"),
                         ("contradiction", "effect.log"),
                         ("missing", "effect.log"),
                         ("legacy", "effect.log"),
@@ -7070,6 +7078,13 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                             sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at)
                                          VALUES ('follow-up',?,'user','Append one more time.',5)")
                                 .bind(SESSION).execute(db).await.unwrap();
+                        } else if case == "ambiguous" {
+                            // Provider ids are opaque. The interrupted sibling sorts before the success.
+                            sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at,metadata)
+                                         SELECT 'thin-replay-fixture:a',message_id,tool_name,arguments,'cancelled',created_at,
+                                                json_set(metadata,'$.write_owner.attempt','sibling')
+                                         FROM tool_calls WHERE id='thin-replay-fixture:before'")
+                                .execute(db).await.unwrap();
                         } else if case == "contradiction" {
                             sqlx::query("UPDATE messages SET content=json_set(content,'$.content','wrong result')
                                          WHERE id='thin-replay-fixture:before:result'")
@@ -7102,6 +7117,19 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                             assert_eq!(result.status, ToolExecutionStatus::Done);
                         } else if result.status != ToolExecutionStatus::Waiting {
                             mismatches.push(case);
+                        }
+                        // Each probe starts with an intact result and owner, including the legacy case.
+                        if case == "ambiguous" {
+                            sqlx::query("DELETE FROM tool_calls WHERE id='thin-replay-fixture:a'")
+                                .execute(db).await.unwrap();
+                        } else if case == "missing" || case == "contradiction" {
+                            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at)
+                                         VALUES ('thin-replay-fixture:before:result',?,'tool',?,4)
+                                         ON CONFLICT(id) DO UPDATE SET content=excluded.content")
+                                .bind(SESSION).bind(&replay).execute(db).await.unwrap();
+                        } else if case == "legacy" {
+                            sqlx::query("UPDATE tool_calls SET metadata=? WHERE id='thin-replay-fixture:before'")
+                                .bind(&metadata).execute(db).await.unwrap();
                         }
                     }
                     assert!(!other.path().join("effect.log").exists());
