@@ -10,7 +10,7 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { chromium, managedShell } from "./managed-headless.mjs";
 import { inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
-import { gotoScenario } from "./headless-acceptance-support.mjs";
+import { gotoScenario, waitForAcceptanceDocument } from "./headless-acceptance-support.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const viteCli = path.join(root, "node_modules", "vite", "bin", "vite.js");
@@ -111,15 +111,6 @@ async function firstBrowser() {
   for (const candidate of candidates) { try { await access(candidate); return candidate; } catch {} }
   throw new Error(`No system Chrome/Edge found. Tried: ${candidates.join(", ")}`);
 }
-async function waitForServer(child) {
-  const deadline = Date.now() + 30_000;
-  while (Date.now() < deadline) {
-    if (child.exitCode != null || child.signalCode != null) throw new Error("Vite exited early");
-    try { if ((await fetch(baseUrl)).ok) return; } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 250));
-  }
-  throw new Error(`Timed out waiting for ${baseUrl}`);
-}
 async function stopServer(child) {
   if (!child || child.exitCode != null || child.signalCode != null) return;
   if (process.platform === "win32") spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore" });
@@ -128,25 +119,52 @@ async function stopServer(child) {
 async function main() {
   await rm(artifactDir, { recursive: true, force: true });
   await mkdir(artifactDir, { recursive: true });
-  const vite = spawn(process.execPath, [viteCli, "--host", "127.0.0.1", "--port", String(port), "--strictPort"], {
-    cwd: root,
-    detached: process.platform !== "win32",
-    stdio: ["ignore", "pipe", "pipe"],
-    env: { ...process.env, BROWSER: "none" },
-  });
+  // Build the fixture once while preserving a real HTTP origin, reloads and
+  // a fresh browser context for each case. Never serve the workspace itself.
+  const site = path.resolve(artifactDir, "site");
+  let browser, vite;
   let viteLog = "";
-  vite.stdout.on("data", (chunk) => { viteLog += chunk.toString(); });
-  vite.stderr.on("data", (chunk) => { viteLog += chunk.toString(); });
-  console.log(JSON.stringify({ service_pid: vite.pid, log: path.join(artifactDir, "vite.log"), url: baseUrl }));
-  let browser;
   try {
-    await waitForServer(vite);
+    const { build } = await import("vite");
+    await build({
+      root,
+      logLevel: "warn",
+      build: {
+        outDir: site,
+        emptyOutDir: false,
+        copyPublicDir: false,
+        rollupOptions: { input: path.join(root, "sidebar-expansion-acceptance.html") },
+      },
+    });
+    vite = spawn(process.execPath, [
+      viteCli, "preview", "--outDir", site, "--host", "127.0.0.1", "--port", String(port), "--strictPort",
+    ], {
+      cwd: root,
+      detached: process.platform !== "win32",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, BROWSER: "none" },
+    });
+    vite.stdout.on("data", (chunk) => { viteLog += chunk.toString(); });
+    vite.stderr.on("data", (chunk) => { viteLog += chunk.toString(); });
+    console.log(JSON.stringify({ service_pid: vite.pid, log: path.join(artifactDir, "vite.log"), url: baseUrl }));
+    await waitForAcceptanceDocument(vite, baseUrl, "<title>CodeFactory Sidebar Expansion Acceptance</title>");
     browser = await chromium.launch({ executablePath: await firstBrowser(), headless: true, chromiumSandbox: true, args: ["--disable-gpu"] });
     const page = await browser.newPage({ viewport: { width: 420, height: 720 } });
     await gotoScenario(page, baseUrl, {
       landmark: page.getByRole("main", { name: "Sidebar expansion acceptance" }),
       label: "sidebar expansion acceptance shell",
     });
+
+    // Require the built entry and a loaded stylesheet. A request for a
+    // missing CSS asset also appears in the performance timeline.
+    const bundled = await page.evaluate(() => {
+      const paths = performance.getEntriesByType("resource").map(entry => new URL(entry.name).pathname);
+      return paths.some(p => p.startsWith("/assets/") && p.endsWith(".js")) &&
+        Array.from(document.styleSheets).some(sheet => sheet.href &&
+          new URL(sheet.href).pathname.startsWith("/assets/") && sheet.cssRules.length > 0) &&
+        !paths.some(p => p.startsWith("/src/") || p.startsWith("/@vite/"));
+    });
+    assert(bundled, "sidebar acceptance must load a built JS and CSS bundle without the Vite dev graph");
 
     await page.getByRole("button", { name: "按项目查看会话" }).click();
     assert((await page.getByText("CodeFactory 主线", { exact: true }).count()) === 0, "project should start collapsed when quick session is active");
@@ -239,9 +257,13 @@ async function main() {
     await writeFile(path.join(artifactDir,"receipt.json"),JSON.stringify(receipt,null,2));
     console.log(JSON.stringify(receipt,null,2));
   } finally {
-    if (browser) await browser.close();
-    await stopServer(vite);
-    await import("node:fs/promises").then(({ writeFile }) => writeFile(path.join(artifactDir, "vite.log"), viteLog));
+    try {
+      if (browser) await browser.close();
+    } finally {
+      await stopServer(vite);
+      await writeFile(path.join(artifactDir, "vite.log"), viteLog);
+      await rm(site, { recursive: true, force: true });
+    }
     if (viteLog.trim()) console.error(viteLog.trim().split("\n").slice(-20).join("\n"));
   }
 }
