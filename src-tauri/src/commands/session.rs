@@ -501,7 +501,7 @@ async fn materialize_draft_with_reuse(
 ///
 /// Subagent-spawned children stay excluded — those are machinery, not sessions
 /// the user opened.
-pub(super) const LIST_SESSIONS_SQL: &str = "SELECT session.*,
+pub(crate) const LIST_SESSIONS_SQL: &str = "SELECT session.*,
                 CASE WHEN running.session_id IS NULL THEN 0 ELSE 1 END AS is_running
          FROM sessions session
          LEFT JOIN (
