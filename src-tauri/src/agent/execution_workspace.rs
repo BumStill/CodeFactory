@@ -6642,6 +6642,19 @@ mod tests {
             let mut changed = false;
             let result = poll_fn(|cx| {
                 if !changed && index.metadata().is_ok_and(|meta| meta.len() > 0) {
+                    #[cfg(unix)]
+                    if case == "new" {
+                        use std::os::unix::fs::PermissionsExt;
+                        let restored = walkdir::WalkDir::new(index.parent().unwrap())
+                            .min_depth(2)
+                            .max_depth(2)
+                            .into_iter()
+                            .map(|entry| entry.unwrap())
+                            .find(|entry| entry.file_type().is_dir() && entry.path().join("base.txt").is_file())
+                            .expect("restored worktree before final verification");
+                        let mode = restored.metadata().unwrap().permissions().mode();
+                        assert_eq!(mode & 0o077, 0, "temporary restored files exposed by mode {mode:o}");
+                    }
                     match case {
                         "same-size-and-time" => {
                             let time = file.metadata().unwrap().modified().unwrap();

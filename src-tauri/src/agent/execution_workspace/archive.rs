@@ -49,6 +49,20 @@ fn archive_dir(path: &Path) -> Result<()> {
     Ok(())
 }
 
+// Temporary tar inputs and restored worktrees must stay private even when
+// the existing archive directory inherits a permissive Unix umask.
+fn archive_tempdir(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in(parent)
+    }
+    #[cfg(not(unix))]
+    tempfile::tempdir_in(parent)
+}
+
 fn expire_archives(root: &Path, today: chrono::NaiveDate) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -222,7 +236,7 @@ fn verify_archived_files(path: &Path, has_git: bool, restored: &Path) -> Result<
         saved.insert(relative.to_owned());
     }
     // List last to catch new untracked files as well as changed ignore rules.
-    let scratch = tempfile::tempdir_in(restored.parent().context("missing archive day")?)?;
+    let scratch = archive_tempdir(restored.parent().context("missing archive day")?)?;
     let current = archive_files(path, has_git, scratch.path())?;
     Ok(current.len() == saved.len() && current.iter().all(|entry| saved.remove(entry)))
 }
@@ -333,7 +347,7 @@ fn archive_workspace(
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
         "unsafe workspace archive id"
     );
-    let scratch = tempfile::tempdir_in(day)?;
+    let scratch = archive_tempdir(day)?;
     let checkout = archive_checkout(candidate, path)?;
     let common = checkout.as_ref().map(|snapshot| &snapshot.common);
     let root = Path::new(&candidate.repo_root);
@@ -580,7 +594,7 @@ pub(super) async fn sweep(
                     };
                     let original_tip = verified_tip()?;
                     archive_dir(&day)?;
-                    let restored = tempfile::tempdir_in(&day)?;
+                    let restored = archive_tempdir(&day)?;
                     let restore_path = restored.path().to_owned();
                     let archive_candidate = candidate.clone();
                     let archive_path = path.to_owned();
