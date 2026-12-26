@@ -969,31 +969,38 @@ pub mod socket {
         Ok(())
     }
 
-    /// Create the socket with mode `0600` before anyone can connect.
+    /// Publish only a validated 0600 listener in a private directory.
     pub fn bind(path: &Path) -> Result<UnixListener, ErrorBody> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::os::unix::net::SocketAddr;
+
+        // The final name must itself fit sun_path, even though bind uses a staging name.
+        SocketAddr::from_pathname(path)
+            .map_err(|error| ErrorBody::denied(format!("dispatch bind failed: {error}")))?;
         let uid = current_uid();
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|error| ErrorBody::denied(format!("dispatch dir: {error}")))?;
-            validate_socket_dir(dir, uid)?;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-                .map_err(|error| ErrorBody::denied(format!("dispatch dir: {error}")))?;
-        }
+        let dir = path.parent().ok_or_else(|| ErrorBody::denied("missing dispatch directory"))?;
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)
+            .map_err(|error| ErrorBody::denied(format!("dispatch dir: {error}")))?;
+        validate_socket_dir(dir, uid)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| ErrorBody::denied(format!("dispatch dir: {error}")))?;
         prepare_socket(path)?;
-        let listener = bind_private(path)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+
+        // umask affects every thread, including concurrent directory creation.
+        // Stage privately under a name shorter than dispatch.sock. Publish without
+        // replacing a listener or other file that appeared after prepare_socket.
+        let pending = tempfile::Builder::new()
+            .prefix(".cf-")
+            .rand_bytes(8)
+            .make_in(dir, |temporary| UnixListener::bind(temporary))
+            .map_err(|error| ErrorBody::denied(format!("dispatch bind failed: {error}")))?;
+        std::fs::set_permissions(pending.path(), std::fs::Permissions::from_mode(0o600))
             .map_err(|error| ErrorBody::denied(format!("socket mode: {error}")))?;
+        validate_socket(pending.path(), uid, uid)?;
+        let listener = pending.persist_noclobber(path)
+            .map_err(|error| ErrorBody::denied(format!("dispatch bind failed: {}", error.error)))?;
         validate_socket(path, uid, uid)?;
         Ok(listener)
-    }
-
-    fn bind_private(path: &Path) -> Result<UnixListener, ErrorBody> {
-        // SAFETY: `umask` only changes this process's file-creation mask.
-        let previous = unsafe { libc::umask(0o177) };
-        let listener = UnixListener::bind(path);
-        // SAFETY: restore the caller's mask immediately.
-        unsafe { libc::umask(previous) };
-        listener.map_err(|error| ErrorBody::denied(format!("dispatch bind failed: {error}")))
     }
 
     /// Read one request line, refusing anything larger than the cap.
@@ -1971,6 +1978,79 @@ mod unix_tests {
         assert!(socket::validate_socket_dir(dir.path(), uid).is_err());
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(socket::validate_socket_dir(dir.path(), uid).is_ok());
+    }
+
+    #[test]
+    fn socket_bind_preserves_concurrent_directory_permissions() {
+        const CHILD: &str = "CF_SOCKET_CREATION_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // A regression may alter the entire process's creation mask. Keep
+            // even the failure case out of other tests and real app directories.
+            let root = private_dir();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "headless_dispatch::unix_tests::socket_bind_preserves_concurrent_directory_permissions",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(CHILD, root.path())
+                .env("HOME", root.path())
+                .env("TMPDIR", root.path())
+                .current_dir(root.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert!(String::from_utf8_lossy(&output.stdout).contains("concurrent directory modes checked"));
+            return;
+        }
+
+        use std::os::unix::fs::DirBuilderExt;
+        let root = std::env::temp_dir();
+        assert_eq!(root.as_os_str(), std::env::var_os(CHILD).unwrap());
+        let path = root.join("dispatch.sock");
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for _ in 0..512 {
+                    let listener = socket::bind(&path).unwrap();
+                    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+                    drop(listener);
+                    std::fs::remove_file(&path).unwrap();
+                }
+            });
+            start.wait();
+            let other = root.join("audit");
+            for _ in 0..512 {
+                std::fs::DirBuilder::new().mode(0o700).create(&other).unwrap();
+                let mode = std::fs::metadata(&other).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o700, "unrelated directory created with mode {mode:o}");
+                std::fs::remove_dir(&other).unwrap();
+            }
+        });
+        println!("concurrent directory modes checked");
+    }
+
+    #[test]
+    fn competing_socket_binds_publish_one_private_listener_without_staging_files() {
+        let dir = private_dir();
+        let path = dir.path().join("dispatch.sock");
+        let start = std::sync::Barrier::new(2);
+        let bind = || {
+            start.wait();
+            socket::bind(&path)
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(bind);
+            let second = bind();
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(a.is_ok(), b.is_ok());
+        let _owner = a.or(b).unwrap();
+        let _client = UnixStream::connect(&path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]
