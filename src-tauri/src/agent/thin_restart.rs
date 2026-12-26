@@ -115,16 +115,21 @@ pub(crate) async fn filter_restart_candidates(
             "SELECT CASE WHEN control.status='active' THEN control.created_process_instance ELSE interrupted.process_instance END FROM chat_turn_state turn
              JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
              LEFT JOIN thin_restart_interruptions interrupted ON interrupted.root_turn_id=turn.root_turn_id
+             LEFT JOIN messages root ON root.id=turn.root_turn_id AND root.session_id=turn.session_id AND root.role='user'
              WHERE turn.session_id=? AND (? IS NULL OR turn.root_turn_id=?)
                AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL
                AND ((control.status='active' AND control.created_process_instance<>?)
                  OR (control.status<>'active' AND interrupted.root_turn_id IS NOT NULL))
                    AND NOT EXISTS (SELECT 1 FROM permission_intents denied
                      WHERE denied.session_id=turn.session_id AND denied.status='denied'
-                       AND denied.created_at>=turn.started_at
-                       AND denied.created_process_instance=control.created_process_instance)
+                       AND CASE WHEN turn.objective_id IS NOT NULL AND denied.objective_id IS NOT NULL
+                           THEN denied.objective_id=turn.objective_id
+                           ELSE denied.created_at>=turn.started_at
+                                AND denied.created_process_instance=control.created_process_instance END)
                AND NOT EXISTS (SELECT 1 FROM messages answer WHERE answer.session_id=turn.session_id
-                 AND answer.role='assistant' AND answer.created_at>=turn.started_at
+                 AND answer.role='assistant'
+                 AND CASE WHEN root.seq IS NOT NULL AND answer.seq IS NOT NULL
+                          THEN answer.seq>root.seq ELSE answer.created_at>=turn.started_at END
                  AND TRIM(answer.content)<>''
                  AND (answer.tool_calls IS NULL OR answer.tool_calls='' OR answer.tool_calls='[]')
                  AND NOT EXISTS (SELECT 1 FROM tool_calls invocation WHERE invocation.message_id=answer.id)
@@ -880,9 +885,9 @@ mod tests {
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('awaiting','fixture','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         seed_interruption(&db, "awaiting", now - 66_000).await;
         // Use a minimal approval table so this test only exercises the scanner's predicate.
-        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, created_process_instance TEXT);")
+        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, created_process_instance TEXT, objective_id TEXT);")
             .execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO permission_intents VALUES ('i1','awaiting','pending',?,1,NULL)")
+        sqlx::query("INSERT INTO permission_intents VALUES ('i1','awaiting','pending',?,1,NULL,NULL)")
             .bind(now + 120_000).execute(&db).await.unwrap();
         assert!(
             running_interrupted_by_restart(&db, now, |_| false).await.unwrap().is_empty(),
@@ -932,7 +937,7 @@ mod tests {
         sqlx::raw_sql("DROP TABLE permission_intents;
             CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT,
                 expires_at INTEGER, created_at INTEGER, created_process_instance TEXT,
-                decided_at INTEGER, updated_at INTEGER, failure_code TEXT);
+                decided_at INTEGER, updated_at INTEGER, failure_code TEXT, objective_id TEXT);
             INSERT INTO permission_intents(intent_id, session_id, status, expires_at, created_at, created_process_instance)
             VALUES ('old-approval','m332','pending',9223372036854775807,1,'2147483647:unknown-process-start');")
             .execute(&db).await.unwrap();

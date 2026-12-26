@@ -4768,6 +4768,24 @@ async fn restart_still_current(
     session: &str,
     root: &str,
 ) -> sqlx::Result<bool> {
+    // System continuations cannot cut in front of a newly queued human
+    // request. Older databases may predate the optional wake marker.
+    let marked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots')",
+    ).fetch_one(&mut *conn).await?;
+    if marked
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)
+            AND EXISTS(SELECT 1 FROM queued_dispatch_messages
+                       WHERE session_id=? AND status IN ('queued','delivering'))",
+        )
+        .bind(root)
+        .bind(session)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(false);
+    }
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM chat_turn_state t
          JOIN sessions s ON s.id=t.session_id AND s.delivery_mode='thin'
@@ -4780,7 +4798,7 @@ async fn restart_still_current(
            AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=t.session_id AND n.rowid>t.rowid)
            AND NOT EXISTS (SELECT 1 FROM model_availability_waits w WHERE w.session_id=t.session_id)
            AND NOT EXISTS (SELECT 1 FROM permission_intents i WHERE i.session_id=t.session_id
-               AND (i.status='pending' OR (i.status='denied' AND i.created_at>=t.started_at)))
+               AND (i.status='pending' OR (i.status='denied' AND i.objective_id=t.objective_id)))
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id=t.session_id AND m.seq>u.seq
                AND (m.role='user' OR (m.role='assistant' AND trim(m.content)<>''
                  AND coalesce(m.tool_calls,'') IN ('','[]') AND coalesce(m.completion_state,'') IN ('','final')
@@ -4881,7 +4899,7 @@ async fn adopt_restart_preparation(
            AND NOT EXISTS (SELECT 1 FROM chat_run_controls live WHERE live.session_id=c.session_id
               AND live.status IN ('active','cancel_requested'))
            AND NOT EXISTS (SELECT 1 FROM permission_intents i WHERE i.session_id=c.session_id
-              AND (i.status='pending' OR (i.status='denied' AND i.created_at>=t.started_at)))
+              AND (i.status='pending' OR (i.status='denied' AND i.objective_id=t.objective_id)))
            AND NOT EXISTS (SELECT 1 FROM messages a WHERE a.session_id=c.session_id AND a.role='assistant'
               AND a.seq>u.seq AND trim(a.content)<>'' AND coalesce(a.tool_calls,'') IN ('','[]')
               AND coalesce(a.completion_state,'') IN ('','final')
@@ -6120,6 +6138,104 @@ mod restart_admission_tests {
     #[tokio::test]
     async fn deferred_startup_keeps_an_ended_session_closed() {
         deferred_startup("ended").await;
+    }
+
+    #[tokio::test]
+    async fn restart_clock_previous_reply_cannot_hide_an_interrupted_turn() {
+        let session = "previous-reply";
+        let (db, _, _) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at,seq)
+                     VALUES ('earlier',?,'assistant','Previous answer',100,0)",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        let pending = crate::agent::thin_restart::ResumeOrigin::Startup
+            .candidates(&db, 200, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(pending, [session]);
+    }
+
+    async fn check_denied_restart(current: bool) {
+        let session = if current {
+            "denied-current"
+        } else {
+            "denied-previous"
+        };
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        let denied_job = if current {
+            job.clone()
+        } else {
+            use crate::agent::objective::*;
+            ObjectiveStore::new(db.clone())
+                .create(CreateObjective {
+                    id: Uuid::new_v4().to_string(),
+                    kind: ObjectiveKind::LocalMutation,
+                    session_id: Some(session.to_string()),
+                    root_turn_id: Some("other".into()),
+                    domain: RecoveryDomain::Chat,
+                    requested_acceptance: "validated_change".into(),
+                    created_surface: "permission-test".into(),
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,
+                     resource_generation,identity_digest,created_at,updated_at)
+                     VALUES ('denied-binding',?,'chat','chat_root_turn','denied-fixture',1,'synthetic',1,1)")
+            .bind(&denied_job).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO permission_intents(intent_id,objective_id,objective_revision,binding_id,
+            resource_generation,session_id,provider_tool_call_id,tool_name,prompt_args_json,action_signature,
+            prompt_generation,status,failure_code,expires_at,decided_at,created_process_instance,created_at,updated_at)
+            VALUES ('denied',?,?,'denied-binding',1,?,'test-call','bash','{}',?,1,'denied',
+                    'permission_denied_by_user',300,101,?,?,101)")
+            .bind(&denied_job).bind(rev).bind(session).bind("a".repeat(64))
+            .bind(if current { "2147483647:unknown-process-start" } else { "other-process" })
+            .bind(if current { 0_i64 } else { 100_i64 }).execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let result = claim_and_register_restart(&db, session, "root", (&job, rev), &control)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.is_some(),
+            !current,
+            "permission must follow the original task"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_clock_denial_survives_rollback() {
+        check_denied_restart(true).await;
+    }
+
+    #[tokio::test]
+    async fn restart_clock_other_tasks_denial_is_unrelated() {
+        check_denied_restart(false).await;
+    }
+
+    #[tokio::test]
+    async fn restart_clock_queued_user_precedes_system_wake() {
+        let session = "queued-user";
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        crate::commands::queued_delivery::ensure_schema(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY);
+                       INSERT INTO thin_system_wake_roots VALUES ('root');
+                       INSERT INTO queued_dispatch_messages(id,session_id,content,root_turn_id,status,created_at,updated_at)
+                       VALUES ('queued','queued-user','next','next','queued',0,0);")
+            .execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        assert!(
+            claim_and_register_restart(&db, session, "root", (&job, rev), &control)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     async fn refused_then_restarted(session: &str, busy: bool) {
