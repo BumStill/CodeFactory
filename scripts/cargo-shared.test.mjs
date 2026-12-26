@@ -349,3 +349,20 @@ test("exits nonzero when the budget pass fails even though cargo succeeded", (t)
   assert.notEqual(run.status, 0, `stdout=${run.stdout} stderr=${run.stderr}`);
   assert.match(run.stderr, /budget pass failed/);
 });
+
+test("marker release errors preserve cargo failure and never report false success", (t) => {
+  for (const code of [7, 0]) {
+    const root = makeGitRepo(t);
+    const shim = fakeCargo(t, code);
+    fs.writeFileSync(shim, `
+      import fs from "node:fs";
+      const target = process.env.CARGO_TARGET_DIR;
+      fs.renameSync(target, target + "-moved");
+      fs.writeFileSync(target, "no longer a directory");
+      process.exit(${code});
+    `);
+    const run = runShared(root, shim);
+    assert.match(run.stderr, /could not clear the in-use marker/);
+    assert.equal(run.status, code || 1);
+  }
+});
