@@ -2171,7 +2171,7 @@ pub async fn run_agent_loop(
                         && crate::policy::is_delivery_command(&classified_command)))
                     && (completion_gate.has_failed_project_test()
                         || persistence.pending_project_tests(
-                            root_turn_id.as_deref(), crate::journal::ProjectTestChange::Inspect,
+                            root_turn_id.as_deref(), mutation_permit.as_ref(), crate::journal::ProjectTestChange::Inspect,
                         ).await?)
                 {
                     // A lower ceiling or a model-supplied claim never clears a failed test.
@@ -2358,7 +2358,7 @@ pub async fn run_agent_loop(
                 };
                 if let Some(key) = &project_test {
                     persistence.pending_project_tests(
-                        root_turn_id.as_deref(), crate::journal::ProjectTestChange::Start(key),
+                        root_turn_id.as_deref(), mutation_permit.as_ref(), crate::journal::ProjectTestChange::Start(key),
                     ).await?;
                 }
                 let tool_start = std::time::Instant::now();
@@ -2809,7 +2809,7 @@ pub async fn run_agent_loop(
                             let mut passed: Vec<_> = before.difference(&remaining).cloned().collect();
                             passed.push(key);
                             persistence.pending_project_tests(
-                                root_turn_id.as_deref(), crate::journal::ProjectTestChange::Passed(&passed),
+                                root_turn_id.as_deref(), mutation_permit.as_ref(), crate::journal::ProjectTestChange::Passed(&passed),
                             ).await?;
                         }
                     }
@@ -3801,7 +3801,8 @@ mod tests {
     #[async_trait::async_trait]
     impl Persistence for RecordingPersistence {
         async fn pending_project_tests(
-            &self, _: Option<&str>, change: crate::journal::ProjectTestChange<'_>,
+            &self, _: Option<&str>, _: Option<&crate::tool::MutationPermit>,
+            change: crate::journal::ProjectTestChange<'_>,
         ) -> PersistResult<bool> {
             use crate::journal::ProjectTestChange;
             let mut keys = self.pending_checks.lock().unwrap();

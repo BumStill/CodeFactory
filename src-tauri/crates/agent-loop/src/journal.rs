@@ -103,7 +103,8 @@ pub trait Persistence: Send + Sync {
     /// Return whether any checks remain unresolved after this change.
     /// Non-persistent backends still have the in-memory completion gate.
     async fn pending_project_tests(
-        &self, _root_turn_id: Option<&str>, _change: ProjectTestChange<'_>,
+        &self, _root_turn_id: Option<&str>, _permit: Option<&crate::tool::MutationPermit>,
+        _change: ProjectTestChange<'_>,
     ) -> PersistResult<bool> {
         Ok(false)
     }

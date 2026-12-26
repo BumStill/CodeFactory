@@ -313,6 +313,7 @@ impl Persistence for SqlitePersistence {
     async fn pending_project_tests(
         &self,
         root_turn_id: Option<&str>,
+        permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
         change: codefactory_agent_loop::journal::ProjectTestChange<'_>,
     ) -> PersistResult<bool> {
         use codefactory_agent_loop::journal::ProjectTestChange;
@@ -328,16 +329,14 @@ impl Persistence for SqlitePersistence {
         } else {
             crate::storage::db::begin_write(&self.db).await.map_err(perr)?
         };
-        let binding: Option<(String, i64, String, String)> = sqlx::query_as(
-            "SELECT o.id, o.revision, c.run_instance_id, c.status
-             FROM chat_turn_state t JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id
-             JOIN chat_run_controls c ON c.session_id=t.session_id AND c.root_turn_id=t.root_turn_id
-                AND c.objective_id=o.id AND c.objective_revision=o.revision
-             WHERE t.root_turn_id=? AND t.session_id=? AND c.status IN ('active','cancel_requested')
+        let binding: Option<(String, i64)> = sqlx::query_as(
+            "SELECT o.id, o.revision FROM chat_turn_state t
+             JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id
+             WHERE t.root_turn_id=? AND t.session_id=?
                AND o.status NOT IN ('completed','cancelled','failed','legacy_orphan')",
         ).bind(root).bind(&self.session_id).fetch_optional(&mut *tx).await.map_err(perr)?;
-        let Some((objective, revision, run, status)) = binding else {
-            if owner.is_none() {
+        let Some((objective, revision)) = binding else {
+            if owner.is_none() && permit.is_none() {
                 let tracked: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=?
                         AND session_id=? AND objective_id IS NOT NULL)",
@@ -346,8 +345,26 @@ impl Persistence for SqlitePersistence {
             }
             return Err(perr("stale project test binding"));
         };
-        if status != "active" || owner.as_ref() != Some(&run) {
-            return Err(perr("project test owner is no longer current"));
+        // Recovery workers can hold a remediation claim after their original
+        // chat control was settled. Validate that exact claim, never a new run.
+        if let Some(permit) = permit {
+            if permit.objective_id != objective
+                || !super::objective::ObjectiveStore::claim_is_current_in(&mut tx, permit)
+                    .await.map_err(perr)?
+            {
+                return Err(perr("stale project test recovery claim"));
+            }
+        }
+        let control: Option<(String, bool)> = sqlx::query_as(
+            "SELECT run_instance_id, status='active' AND root_turn_id IS ? AND objective_id IS ?
+                AND objective_revision IS ?
+             FROM chat_run_controls WHERE session_id=? AND status IN ('active','cancel_requested')",
+        ).bind(root).bind(&objective).bind(revision).bind(&self.session_id)
+            .fetch_optional(&mut *tx).await.map_err(perr)?;
+        match (owner, control) {
+            (Some(owner), Some((run, true))) if owner == run => {}
+            (None, None) if permit.is_some() => {}
+            _ => return Err(perr("project test owner is no longer current")),
         }
         let previous: Option<String> = sqlx::query_scalar(
             "SELECT detail_json FROM objective_events
@@ -897,7 +914,7 @@ mod tests {
         let owner = Owner {
             session: "s".into(), run: run.into(), failed: Default::default(), fresh: Default::default(),
         };
-        OWNER.scope(owner, p.pending_project_tests(Some("turn"), action)).await
+        OWNER.scope(owner, p.pending_project_tests(Some("turn"), None, action)).await
     }
 
     #[tokio::test]
@@ -957,6 +974,32 @@ mod tests {
         assert!(ticket(&db, "second", Inspect).await.is_err());
         let db = crate::storage::db::connect(&url).await.unwrap();
         assert!(!ticket(&db, "second", Inspect).await.unwrap());
+
+        // After process loss a headless worker holds a recovery lease instead
+        // of the original chat control. Superseded claims must not clear it.
+        assert!(ticket(&db, "second", Start(&key)).await.unwrap());
+        sqlx::raw_sql("
+          UPDATE chat_run_controls SET status='completed',settled_at=5;
+          INSERT INTO objective_remediations
+            (id,objective_id,domain,status,failure_code,failure_signature,strategy,
+             approach_index,attempt_index,next_observation_at,lease_owner,lease_expires_at,created_at,updated_at)
+            VALUES ('rem','a','tool','claimed','lost','fixture','observe_then_resume',
+                    0,2,1,'worker',9999999999999,1,1);
+          UPDATE objectives SET status='waiting_system',remediation_id='rem',
+            lease_owner='worker',lease_expires_at=9999999999999 WHERE id='a';
+        ").execute(&db).await.unwrap();
+        let p = SqlitePersistence { db: db.clone(), session_id: "s".into(), anonymous: false };
+        let mut permit = codefactory_agent_loop::tool::MutationPermit {
+            objective_id: "a".into(), remediation_id: "rem".into(), owner: "worker".into(),
+            claim_epoch: 1, binding_id: None, resource_generation: None,
+        };
+        let pass = || Passed(std::slice::from_ref(&key));
+        assert!(p.pending_project_tests(Some("turn"), Some(&permit), pass()).await.is_err());
+        permit.claim_epoch = 2;
+        assert!(p.pending_project_tests(Some("turn"), Some(&permit), Inspect).await.unwrap());
+        assert!(!p.pending_project_tests(Some("turn"), Some(&permit), pass()).await.unwrap());
+        sqlx::query("UPDATE objective_remediations SET lease_expires_at=1").execute(&db).await.unwrap();
+        assert!(p.pending_project_tests(Some("turn"), Some(&permit), Start(&key)).await.is_err());
     }
 
     #[tokio::test]
