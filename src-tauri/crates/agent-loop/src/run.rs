@@ -1566,6 +1566,15 @@ pub async fn run_agent_loop(
                 });
             }
 
+            // A replayed provider id must not select the old journal entry
+            // for new writes. Tools, events and durable history use local ids.
+            let mut tool_calls = tool_calls;
+            let wire_ids = match root_turn_id.as_deref() {
+                Some(root) if !tool_calls.is_empty() && !summary_only_round && task_id.is_none() =>
+                    persistence.bind_restart_tool_ids(root, &mut tool_calls).await?,
+                _ => Default::default(),
+            };
+
             // Persist assistant turn — include tool_calls AND reasoning_content
             // so history reconstructs faithfully. Reasoning replay is required
             // by DeepSeek's reasoner family.
@@ -2903,7 +2912,11 @@ pub async fn run_agent_loop(
                 }
 
                 if output.status == crate::tool::ToolExecutionStatus::Done && !output.is_error {
-                    completed_tools.remember(tc, &args);
+                    // A subsequent stream retry sees the provider id, not the local journal key.
+                    let wire_call = wire_ids.get(&tc.id).map(|id| ToolCall {
+                        id: id.clone(), ..tc.clone()
+                    });
+                    completed_tools.remember(wire_call.as_ref().unwrap_or(tc), &args);
                 }
                 result_messages.push(crate::types::ChatMessage {
                     role: "tool".into(),
@@ -2995,6 +3008,24 @@ pub async fn run_agent_loop(
                                 text.push_str("\n\n");
                                 text.push_str(&hint);
                             }
+                        }
+                    }
+                }
+            }
+            // Keep the provider's own call/result pair on the next request.
+            // Only restore this batch, never earlier messages with the same id.
+            if !wire_ids.is_empty() {
+                if let Some(calls) = messages.last_mut().and_then(|m| m.tool_calls.as_mut()) {
+                    for call in calls {
+                        if let Some(id) = wire_ids.get(&call.id) {
+                            call.id.clone_from(id);
+                        }
+                    }
+                }
+                for result in &mut result_messages {
+                    if let Some(key) = result.tool_call_id.as_mut() {
+                        if let Some(id) = wire_ids.get(key) {
+                            key.clone_from(id);
                         }
                     }
                 }
@@ -3787,6 +3818,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingPersistence {
+        restart_ids: Option<(&'static str, &'static str)>,
         pending_checks: Mutex<BTreeSet<String>>,
         messages: Mutex<Vec<(String, String, Option<String>)>>,
         notices: Mutex<Vec<(String, String)>>,
@@ -3800,6 +3832,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Persistence for RecordingPersistence {
+        async fn bind_restart_tool_ids(
+            &self, _: &str, calls: &mut [ToolCall],
+        ) -> PersistResult<std::collections::HashMap<String, String>> {
+            let mut ids = std::collections::HashMap::new();
+            if let Some((wire, local)) = self.restart_ids {
+                for call in calls.iter_mut().filter(|c| c.id == wire) {
+                    call.id = local.into();
+                    ids.insert(local.into(), wire.into());
+                }
+            }
+            Ok(ids)
+        }
+
         async fn pending_project_tests(
             &self, _: Option<&str>, _: Option<&crate::tool::MutationPermit>,
             change: crate::journal::ProjectTestChange<'_>,
@@ -4010,6 +4055,33 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains(failure), "preserve the recovery path");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn restarted_call_uses_local_events_but_provider_id_for_stream_recovery() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![call("call_0", "browser_session", serde_json::json!({"action":"open"}))], 0),
+            response("Example Domain", vec![], 1),
+        ]));
+        let journal = Arc::new(RecordingPersistence {
+            restart_ids: Some(("call_0", "local-retry")), ..Default::default()
+        });
+        let events = Arc::new(CollectingEventSink::new());
+        let mut svc = services(transport.clone(), journal, events.clone());
+        svc.tools = Arc::new(ThinBrowserTools);
+        let mut cfg = config();
+        cfg.max_iterations = 6;
+        run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        assert!(events.events().iter().any(|e| matches!(e,
+            StreamEvent::ToolResult { tool_call_id, status, .. } if tool_call_id == "local-retry" && status == "done")));
+        let requests = transport.requests();
+        let sent = &requests[1];
+        let assistant = sent.iter().find_map(|m| m.tool_calls.as_ref()).unwrap();
+        assert_eq!(assistant[0].id, "call_0");
+        assert!(sent.iter().any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_0")));
+        let completed = transport.completed.lock().unwrap();
+        let replay = call("call_0", "browser_session", serde_json::json!({"action":"open","timeout_sec":60}));
+        assert!(completed[1].contains(&replay), "stream recovery must recognize the provider id");
     }
 
     #[tokio::test]

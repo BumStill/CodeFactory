@@ -531,6 +531,66 @@ impl Persistence for SqlitePersistence {
             .map(|value| value.unwrap_or(0))
     }
 
+    async fn bind_restart_tool_ids(
+        &self,
+        root: &str,
+        calls: &mut [ToolCall],
+    ) -> PersistResult<std::collections::HashMap<String, String>> {
+        use std::collections::{HashMap, HashSet};
+        let mut wire = HashMap::new();
+        let Some((session, run)) = OWNER.try_with(|o| (o.session.clone(), o.run.clone())).ok()
+            .filter(|_| !self.anonymous && !calls.is_empty()) else { return Ok(wire) };
+        let ids: HashSet<_> = calls.iter().map(|c| c.id.as_str()).collect();
+        if session != self.session_id || ids.len() != calls.len() || ids.contains("") {
+            return Err(perr("invalid tool batch identity"));
+        }
+        // Indexed lookup for this batch only. The normal first-use path does
+        // not depend on restart tables (absent until the first recovery).
+        let collisions: Vec<String> = sqlx::query_scalar(
+            "SELECT i.value FROM json_each(?) i JOIN tool_calls t ON t.id=?||':'||i.value",
+        ).bind(serde_json::to_string(&ids).map_err(perr)?).bind(&session)
+            .fetch_all(&self.db).await.map_err(perr)?;
+        if collisions.is_empty() { return Ok(wire); }
+        if crate::session_executor_run(&session).as_deref() != Some(run.as_str())
+            || !super::thin::is_thin(&self.db, &session).await {
+            return Err(perr("tool call already recorded"));
+        }
+        // Never use a provider id as evidence that a tool succeeded. Only an
+        // exited owner of this same action may yield its *id*. Dispatch still
+        // has to compare the workspace, receipt, and original user request.
+        for id in collisions {
+            let call = calls.iter_mut().find(|c| c.id == id)
+                .ok_or_else(|| perr("missing tool call"))?;
+            let args = serde_json::from_str(&call.function.arguments).map_err(perr)?;
+            let (action, _) = super::tool_backend::thin_write_action(
+                &session, root, &call.function.name, &args,
+            );
+            let eligible: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM thin_restart_claims claim
+                   JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
+                   JOIN chat_run_controls old USING(session_id,root_turn_id)
+                   JOIN chat_run_controls current USING(session_id,root_turn_id)
+                   JOIN messages m ON m.session_id=claim.session_id AND m.role='assistant'
+                   JOIN tool_calls t ON t.message_id=m.id
+                 WHERE claim.session_id=? AND claim.root_turn_id=? AND current.run_instance_id=?
+                   AND current.created_at>=claim.claimed_at AND current.status='active'
+                   AND current.settled_at IS NULL AND current.objective_id=old.objective_id
+                   AND current.created_process_instance<>i.process_instance
+                   AND old.created_process_instance=i.process_instance
+                   AND old.status='completed' AND old.settled_at IS NOT NULL
+                   AND t.id=? AND t.tool_name=? AND json_valid(t.metadata)
+                   AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
+                   AND json_extract(t.metadata,'$.write_owner.action')=?)",
+            ).bind(&session).bind(root).bind(&run)
+                .bind(crate::trajectory::trace_record_id(&session,&id)).bind(&call.function.name)
+                .bind(action).fetch_one(&self.db).await.map_err(perr)?;
+            if !eligible { return Err(perr("tool call already recorded")); }
+            call.id = format!("call_{}", Uuid::new_v4().simple());
+            wire.insert(call.id.clone(), id);
+        }
+        Ok(wire)
+    }
+
     async fn persist_message(
         &self,
         role: &str,

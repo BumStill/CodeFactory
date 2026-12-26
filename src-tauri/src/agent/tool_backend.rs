@@ -782,6 +782,20 @@ fn bash_is_explicit_read_only(command: &str) -> bool {
         })
 }
 
+pub(super) fn thin_write_action(
+    session: &str, root: &str, name: &str, args: &serde_json::Value,
+) -> (String, serde_json::Value) {
+    // Use exactly the shell command parsed by tools::bash. A changed
+    // timeout, summary or ignored provider field is not a new operation.
+    // The effective directory, owner and user turn are checked separately.
+    let identity = match (name, args["command"].as_str()) {
+        ("bash", Some(command)) => serde_json::json!({ "command": command }),
+        _ => args.clone(),
+    };
+    let action = opaque_digest(&[session, root, name, &canonical_json(&identity)]);
+    (action, identity)
+}
+
 /// Completion evidence and durable side-effect admission answer different
 /// questions. A background service remains `BackgroundServiceStart`, a POST
 /// probe may remain `RuntimeProbe`, and both still require an Objective-bound
@@ -1381,14 +1395,7 @@ impl DesktopToolBackend {
                 dispatch
             });
         };
-        // Use exactly the shell command parsed by tools::bash. A changed
-        // timeout, summary or ignored provider field is not a new operation.
-        // The effective directory, owner and user turn are checked separately.
-        let identity = match (call.function.name.as_str(), args["command"].as_str()) {
-            ("bash", Some(command)) => serde_json::json!({ "command": command }),
-            _ => args.clone(),
-        };
-        let action = opaque_digest(&[session, root, &call.function.name, &canonical_json(&identity)]);
+        let (action, identity) = thin_write_action(session, root, &call.function.name, args);
         let cwd = bytes_digest(ctx.working_directory.as_os_str().as_encoded_bytes());
         let mut tx = crate::storage::db::begin_write(&self.db)
             .await
@@ -7068,6 +7075,42 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let call = call_with_args(id, "bash", &args);
             crate::register_session_executor(SESSION, &control);
             persistence::with_write_owner(Some(&control.cancel), async {
+                if id == "after" {
+                    let original = || sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
+                        "SELECT t.status, t.result, r.content FROM tool_calls t
+                         LEFT JOIN messages r ON r.id=t.id||':result' WHERE t.id='thin-replay-fixture:before'");
+                    let saved = original().fetch_one(db).await.unwrap();
+                    let repeated = call_with_args("before", "bash", &args);
+                    let mut batch = vec![repeated.clone()];
+                    let mut duplicate = vec![repeated.clone(), repeated.clone()];
+                    assert!(journal.bind_restart_tool_ids(root, &mut duplicate).await.is_err());
+                    let mut changed = vec![call_with_args("before", "bash",
+                        &serde_json::json!({"command":"echo different"}))];
+                    assert!(journal.bind_restart_tool_ids(root, &mut changed).await.is_err());
+                    let mut unrelated = vec![repeated.clone()];
+                    assert!(journal.bind_restart_tool_ids("other", &mut unrelated).await.is_err());
+                    let ids = journal.bind_restart_tool_ids(root, &mut batch).await.unwrap();
+                    assert_ne!(batch[0].id, "before");
+                    assert_eq!(ids.get(&batch[0].id).map(String::as_str), Some("before"));
+                    let msg = journal.persist_message("assistant", "", None, None,
+                        Some(&batch), None, None, None, None).await.unwrap().unwrap();
+                    let repeated = &batch[0];
+                    journal.record_tool_call_started(&msg, repeated).await.unwrap();
+                    journal.tool_execution_started_at_ms(repeated, 43).await.unwrap();
+                    let replay = tools.dispatch_classified(repeated, &args, &ctx).await.unwrap();
+                    let expected = if interrupt { ToolExecutionStatus::Waiting } else { ToolExecutionStatus::Done };
+                    assert_eq!(replay.status, expected, "a restarted call can have the original provider id");
+                    let metadata = replay.metadata.unwrap();
+                    if interrupt {
+                        assert_eq!(metadata["code"], "tool_result_unknown");
+                    } else {
+                        assert_eq!(metadata["receipt_replayed"], true);
+                    }
+                    journal.record_tool_call_outcome(repeated, if interrupt { "waiting" } else { "done" },
+                        Some(&replay.content), None, 1).await.unwrap();
+                    assert_eq!(saved, original().fetch_one(db).await.unwrap(), "old receipt must stay intact");
+                    assert_eq!(std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count(), 1);
+                }
                 let msg = journal.persist_message("assistant", "", None, None,
                     Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
                 journal.record_tool_call_started(&msg, &call).await.unwrap();

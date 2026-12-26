@@ -119,6 +119,16 @@ pub trait Persistence: Send + Sync {
         Ok(())
     }
 
+    /// A provider may start numbering at zero again after a restart. Rebind
+    /// only proven collisions, returning local -> provider ids for this round.
+    async fn bind_restart_tool_ids(
+        &self,
+        _root: &str,
+        _calls: &mut [ToolCall],
+    ) -> PersistResult<std::collections::HashMap<String, String>> {
+        Ok(Default::default())
+    }
+
     /// A redacted user/assistant/tool message. Returns the new id, or `None`
     /// when not written (anonymous) — the `None` is control-flow load-bearing.
     #[allow(clippy::too_many_arguments)]
