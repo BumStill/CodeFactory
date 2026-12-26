@@ -156,7 +156,10 @@ export function clearInUse(dir) {
     }
     fs.rmSync(path.join(dir, WRAPPER_BEAT), { force: true });
   } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+    // A missing pin is harmless only when its target is still a directory.
+    if (error.code !== "ENOENT" || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+      throw error;
+    }
   }
 }
 
@@ -232,13 +235,13 @@ export function recordEviction(logFile, record) {
   fs.appendFileSync(logFile, JSON.stringify(record) + "\n");
 }
 
-function removePlanned(entries, plan, trigger, logFile) {
+function removePlanned(entries, plan, trigger, logFile, now) {
   const removed = new Set();
   const busy = new Set();
   let freed = 0;
   for (const entry of plan.evict) {
     try {
-      if (isInUse(entry.path)) {
+      if (isInUse(entry.path, now)) {
         busy.add(entry.path);
         continue;
       }
@@ -252,7 +255,7 @@ function removePlanned(entries, plan, trigger, logFile) {
       fs.writeFileSync(guard, "", { flag: "wx" });
       try {
         if (hasLivePin(parent, prefix, process.pid)) continue;
-        if (isInUse(entry.path)) {
+        if (isInUse(entry.path, now)) {
           busy.add(entry.path);
           continue;
         }
@@ -301,9 +304,9 @@ export function enforceBudget({
   );
   const before = all.reduce((s, e) => s + e.bytes, 0);
   const reclaim = planStaleReclaim(all, staleDays, now);
-  const { remaining, freed: reclaimed } = removePlanned(all, reclaim, trigger, logFile);
+  const { remaining, freed: reclaimed } = removePlanned(all, reclaim, trigger, logFile, now);
   const budget = planEviction(remaining, limitBytes, "over_budget");
-  const { remaining: survivors, freed: evicted } = removePlanned(remaining, budget, trigger, logFile);
+  const { remaining: survivors, freed: evicted } = removePlanned(remaining, budget, trigger, logFile, now);
   const after = throughout(survivors);
   return {
     before_bytes: before,

@@ -11,6 +11,7 @@ import test from "node:test";
 import {
   DEFAULT_STALE_DAYS,
   IN_USE_MARKER,
+  IN_USE_STALE_MS,
   clearInUse,
   isInUse,
   enforceBudget,
@@ -320,3 +321,36 @@ test("R9: refreshing an expired heartbeat never overwrites a linked file", (t) =
   clearInUse(cache);
   assert.equal(fs.readFileSync(original, "utf8"), "1");
 });
+
+test("R9: ENOENT while clearing a replaced target must not hide the failure", (t) => {
+  const root = tempRoot("replaced");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cache = makeCache(root, "cargo-target", 4096, { inUse: true });
+  fs.renameSync(cache, cache + "-moved");
+  fs.writeFileSync(cache, "not a directory");
+  // Windows may report a missing child instead of ENOTDIR for its parent.
+  t.mock.method(fs, "unlinkSync", () => {
+    throw Object.assign(new Error("missing child"), { code: "ENOENT" });
+  });
+  assert.throws(() => clearInUse(cache));
+  assert.equal(fs.readFileSync(cache, "utf8"), "not a directory");
+  const intact = makeCache(root, "cargo-target-intact", 4096);
+  assert.doesNotThrow(() => clearInUse(intact), "an absent pin in an intact directory is harmless");
+});
+
+for (const stale of [false, true]) {
+  test(`R1/R2: use the scan clock again before ${stale ? "idle reclaim" : "budget eviction"}`, (t) => {
+    const root = tempRoot("clock");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const cache = makeCache(root, "cargo-target", 16_384);
+    const beat = Date.now();
+    fs.writeFileSync(path.join(cache, IN_USE_MARKER), String(beat));
+    const options = { roots: [root], limitBytes: stale ? Number.MAX_SAFE_INTEGER : 1 };
+    enforceBudget({ ...options, now: beat + IN_USE_STALE_MS });
+    assert.ok(fs.existsSync(cache));
+    const now = beat + (stale ? 40 * DAY : IN_USE_STALE_MS + 1);
+    const result = enforceBudget({ ...options, now });
+    assert.equal(fs.existsSync(cache), false);
+    assert.ok((stale ? result.reclaimed_bytes : result.evicted_bytes) > 0);
+  });
+}
