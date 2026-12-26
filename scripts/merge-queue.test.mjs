@@ -80,6 +80,133 @@ for (const kind of ['missing', 'queued', 'stale', 'stop', 'withdraw', 'hold', 'd
   });
 }
 
+// 036S-QH: GitHub can accept update-branch before a read observes its result.
+for (const snapshot of ['old-behind', 'old-clean', 'new-behind', 'unknown']) {
+  test(`U31: ${snapshot} does not certify the combined head`, async () => {
+    const { adapter, calls, candidate } = catchUpFixture('success');
+    adapter.updateBranch = async (number, sha) => {
+      calls.updates.push([number, sha]);
+      if (!snapshot.startsWith('old')) candidate.headSha = SHA_B;
+      candidate.checks = greenChecks(candidate.headSha);
+      candidate.mergeStateStatus = snapshot === 'old-clean' ? 'CLEAN'
+        : snapshot === 'unknown' ? 'UNKNOWN' : 'BEHIND';
+    };
+    const result = await watchQueue(adapter, {
+      maxPasses: 3,
+      sleep: async () => {
+        assert.deepEqual(calls.merges, []);
+        assert.deepEqual(calls.blocks, []);
+        assert.deepEqual(calls.updates, [[1, SHA_A]]);
+        if (calls.guards === 2) {
+          candidate.headSha = SHA_B;
+          candidate.mergeStateStatus = 'CLEAN';
+          candidate.checks = greenChecks(SHA_B);
+        }
+      },
+    });
+    assert.equal(result.passes, 3);
+    assert.equal(calls.guards, 3);
+    assert.deepEqual(calls.updates, [[1, SHA_A]]);
+    assert.deepEqual(calls.merges, [[1, SHA_B]]);
+  });
+}
+
+for (const action of ['timeout', 'green', 'failure', 'replaced', 'withdraw', 'hold', 'draft', 'stop']) {
+  test(`U31: cached old head followed by ${action}`, async () => {
+    const { adapter, calls, candidate } = catchUpFixture('success');
+    const cached = structuredClone(candidate);
+    adapter.refreshPr = async () => cached;
+    let stopped = false;
+    const result = await watchQueue(adapter, {
+      maxPasses: 3, stopRequested: () => stopped,
+      sleep: async () => {
+        assert.deepEqual(calls.merges, []);
+        assert.deepEqual(calls.updates, [[1, SHA_A]]);
+        if (action === 'timeout') {
+          Object.assign(candidate, cached);
+          return;
+        }
+        candidate.mergeStateStatus = 'CLEAN';
+        if (calls.guards === 1) {
+          candidate.checks = greenChecks(SHA_A); // even green checks from A cannot prove B
+          return;
+        }
+        if (action === 'stop') stopped = true;
+        if (action === 'hold') candidate.labels.push(HOLD_LABEL);
+        if (action === 'draft') candidate.isDraft = true;
+        if (action === 'withdraw') candidate.labels = [];
+        if (action === 'replaced') candidate.headSha = SHA_C;
+        candidate.checks = greenChecks(candidate.headSha);
+        if (action === 'failure') candidate.checks[0].conclusion = 'failure';
+      },
+    });
+    assert.equal(calls.guards, action === 'stop' ? 2 : 3);
+    assert.deepEqual(calls.updates, [[1, SHA_A]]);
+    assert.deepEqual(calls.merges, action === 'green' ? [[1, SHA_B]] : []);
+    assert.deepEqual(calls.blocks.map(b => b.details.headSha), action === 'failure' ? [SHA_B] : []);
+    assert.equal(Boolean(result.exhausted), action === 'timeout');
+  });
+}
+
+for (const outcome of ['caught-up', 'success', 'failure', 'withdraw', 'replaced']) {
+  test(`U31: another merge advances main while combined checks run (${outcome})`, async () => {
+    const { adapter, calls, candidate, open } = catchUpFixture('missing');
+    open.push(pr({ number: 2, readyAt: 2000 }));
+    const update = adapter.updateBranch;
+    const merge = adapter.merge;
+    adapter.merge = async (number, options) => {
+      const result = await merge(number, options);
+      if (number === 2) candidate.mergeStateStatus = 'BEHIND';
+      return result;
+    };
+    adapter.updateBranch = async (number, sha) => {
+      await update(number, sha);
+      if (sha === SHA_B) {
+        candidate.headSha = SHA_C;
+        candidate.checks = greenChecks(SHA_B); // B cannot certify C
+      }
+    };
+    const result = await watchQueue(adapter, {
+      maxPasses: 5,
+      sleep: async () => {
+        assert.deepEqual(calls.merges, [[2, SHA_A]]);
+        if (calls.guards === 1 || outcome === 'caught-up') {
+          candidate.checks = greenChecks(candidate.headSha);
+          if (candidate.headSha === SHA_C) candidate.mergeStateStatus = 'CLEAN';
+        } else if (calls.guards === 2) {
+          // A stale listing must not resubmit A, even after B has been updated.
+          Object.assign(candidate, pr({ mergeStateStatus: 'BEHIND' }));
+        } else {
+          const headSha = outcome === 'replaced' ? 'd'.repeat(40) : SHA_C;
+          Object.assign(candidate, pr({ headSha }));
+          if (outcome === 'withdraw') candidate.labels = [];
+          if (outcome === 'failure') candidate.checks[0].conclusion = 'failure';
+        }
+      },
+    });
+    assert.ok(!result.exhausted, 'another merge must not strand a now-behind replacement');
+    assert.deepEqual(calls.updates, [[1, SHA_A], [1, SHA_B]]);
+    assert.deepEqual(calls.merges, ['caught-up', 'success'].includes(outcome) ? [[2, SHA_A], [1, SHA_C]] : [[2, SHA_A]]);
+    assert.deepEqual(calls.blocks.map(b => b.details.headSha), outcome === 'failure' ? [SHA_C] : []);
+    assert.equal(result.passes, outcome === 'caught-up' ? 3 : 4);
+  });
+}
+
+for (const status of ['BEHIND', 'UNKNOWN']) {
+  test(`U31: a failed combined check is conclusive while merge status is ${status}`, async () => {
+    const { adapter, calls, candidate } = catchUpFixture('failure');
+    const update = adapter.updateBranch;
+    adapter.updateBranch = async (...args) => {
+      await update(...args);
+      candidate.mergeStateStatus = status;
+    };
+    await watchQueue(adapter, { maxPasses: 2, sleep: async () => {} });
+    assert.deepEqual(calls.blocks.map((b) => b.details.headSha), [SHA_B]);
+    assert.deepEqual(calls.updates, [[1, SHA_A]]);
+    assert.deepEqual(calls.merges, []);
+  });
+}
+
 test('U31 catch-up: drain records the failed check and continues', async () => {
   const { adapter, calls, candidate, open } = catchUpFixture('failure');
   open.push(pr({ number: 2 }));
@@ -246,6 +373,9 @@ function fakeAdapter(prs, opts = {}) {
     async updateBranch(number) {
       calls.update.push(number);
       const p = state.get(number);
+      // A successful catch-up creates a new commit, even for a version bump.
+      p.headSha = p.headSha === SHA_A ? SHA_B : SHA_A;
+      p.checks = greenChecks(p.headSha);
       const failing = combinedFailures[number];
       if (failing) {
         p.checks = greenChecks(p.headSha).map((c) =>
@@ -523,7 +653,7 @@ test('R5: the auto-release version-bump PR goes through the queue with no deadlo
   );
   // The merge is bound to the exact head at merge time (expected_head_sha).
   const bumpMerge = adapter.calls.merge.find((m) => m.number === 61);
-  assert.equal(bumpMerge.expectedHead, SHA_A);
+  assert.equal(bumpMerge.expectedHead, SHA_B);
 });
 
 test('R5: versionBumpHandoff identifies an auto-release bump PR without a deadlock judgement', () => {
@@ -770,6 +900,40 @@ test('Observation: the run emits one traceable outcome per PR touched', async ()
 // ---------------------------------------------------------------------------
 
 const BLOCKED = BLOCKED_LABEL_PREFIX;
+
+// Lifting an old block never certifies the replacement commit.
+for (const kind of ['recorded', 'legacy']) {
+  test(`M101: ${kind} block cannot stand in for the new head's checks`, async () => {
+    const candidate = pr({
+      headSha: SHA_B,
+      labels: [ARM_LABEL, BLOCKED],
+      ...(kind === 'recorded'
+        ? { blocked: { headSha: SHA_A } }
+        : { blockedLabelAt: 1000, headCommittedAt: 2000 }),
+    });
+    for (const state of ['missing', 'stale', 'running', 'failed', 'conflict']) {
+      const current = structuredClone(candidate);
+      const scenario = current.checks.find((c) => c.name === 'scenario-gate-pr');
+      if (state === 'missing') current.checks = current.checks.filter((c) => c !== scenario);
+      if (state === 'stale') scenario.headSha = SHA_A;
+      if (state === 'running') Object.assign(scenario, { status: 'in_progress', conclusion: null });
+      if (state === 'failed') scenario.conclusion = 'failure';
+      if (state === 'conflict') current.mergeStateStatus = 'DIRTY';
+      const adapter = fakeAdapter([current]);
+      const verdict = evaluateEligibility(current);
+      assert.equal(verdict.eligible, false, state);
+      assert.equal(verdict.terminal, ['failed', 'conflict'].includes(state), state);
+      await runQueue(adapter);
+      assert.deepEqual(adapter.calls.merge, [], state);
+      assert.deepEqual(adapter.calls.update, [], state);
+      assert.deepEqual(adapter.calls.unblocked, [], state);
+    }
+    const adapter = fakeAdapter([candidate]);
+    await runQueue(adapter);
+    assert.deepEqual(adapter.calls.unblocked, [1]);
+    assert.deepEqual(adapter.calls.merge, [{ number: 1, expectedHead: SHA_B }]);
+  });
+}
 
 test('M101-R2: a new head clears the queue block and the PR is evaluated again', async () => {
   const blocked = pr({

@@ -196,6 +196,16 @@ export function evaluateEligibility(pr, { requiredChecks = REQUIRED_CHECKS } = {
   }
   const blockedLabel = labels.find((label) => label.startsWith(BLOCKED_LABEL_PREFIX));
   if (blockedLabel) {
+    // The marker says which prior failure is obsolete, not whether this
+    // head passed. Preserve pending/failed checks and conflict diagnostics.
+    const recheck = (reason) => {
+      const current = evaluateEligibility(
+        { ...pr, labels: labels.filter((label) => !label.startsWith(BLOCKED_LABEL_PREFIX)) },
+        { requiredChecks },
+      );
+      return current.eligible ? { ...current, clearedBlock: true, reason } : current;
+    };
+
     // M101-R1/R2: the queue records the head it blocked. A different head is a
     // different subject — clear the block and evaluate normally. The same head
     // stays blocked, so a failed head is never retried in a loop.
@@ -203,12 +213,7 @@ export function evaluateEligibility(pr, { requiredChecks = REQUIRED_CHECKS } = {
     const recordedHead = typeof record?.headSha === 'string' && record.headSha ? record.headSha : null;
     if (recordedHead) {
       if (recordedHead !== pr.headSha) {
-        return {
-          eligible: true,
-          clearedBlock: true,
-          reason: `blocked head ${shortSha(recordedHead)} was superseded by ${shortSha(pr.headSha)}; re-evaluating`,
-          terminal: false,
-        };
+        return recheck(`blocked head ${shortSha(recordedHead)} was superseded by ${shortSha(pr.headSha)}; re-evaluating`);
       }
       // M127: the block names the check that dropped the PR. If that check is
       // green again on the SAME head, the block is stale — the recovery never
@@ -245,12 +250,7 @@ export function evaluateEligibility(pr, { requiredChecks = REQUIRED_CHECKS } = {
     const labelAt = toMillis(pr.blockedLabelAt) ?? toMillis(record?.at);
     const headAt = toMillis(pr.headCommittedAt);
     if (labelAt !== null && headAt !== null && headAt > labelAt) {
-      return {
-        eligible: true,
-        clearedBlock: true,
-        reason: 'the blocked label predates the current head; re-evaluating',
-        terminal: false,
-      };
+      return recheck('the blocked label predates the current head; re-evaluating');
     }
     return {
       eligible: false,
@@ -421,6 +421,34 @@ export async function releaseMergedBatch(adapter, merged) {
   }
 }
 
+// A successful update-branch request only acknowledges receipt. Keep the
+// original head fenced across watch passes and pin the first replacement.
+function queueVerdict(pr, sync) {
+  if (!sync) return evaluateEligibility(pr);
+  const labels = pr.labels ?? [];
+  if (sync.cancelled || pr.number !== sync.number || pr.headRefName !== sync.branch ||
+      pr.isDraft || !labels.includes(ARM_LABEL) || labels.includes(HOLD_LABEL) ||
+      labels.some(label => label.startsWith(BLOCKED_LABEL_PREFIX))) {
+    sync.cancelled = true;
+    return { eligible: false, terminal: false, reason: 'catch-up identity or authorization changed' };
+  }
+  const waiting = { eligible: false, terminal: false, syncPending: true,
+    reason: 'waiting for an up-to-date head after branch synchronization' };
+  if (!pr.headSha || sync.requested.has(pr.headSha)) return waiting;
+  if (sync.combined && pr.headSha !== sync.combined) {
+    sync.cancelled = true;
+    return { eligible: false, terminal: false, reason: 'combined head changed during verification' };
+  }
+  sync.combined = pr.headSha;
+  // A failure on this head remains conclusive while GitHub recomputes
+  // mergeability. A green result alone cannot prove the branch caught up.
+  const verdict = evaluateEligibility(pr);
+  if (!verdict.eligible || pr.mergeStateStatus === 'CLEAN') return verdict;
+  // Another PR merged by this watcher can put the combined head behind again.
+  if (pr.mergeStateStatus === 'BEHIND' && sync.mainMoved) return verdict;
+  return waiting;
+}
+
 /**
  * Run the queue against an adapter, one merge at a time.
  *
@@ -429,7 +457,7 @@ export async function releaseMergedBatch(adapter, merged) {
  * `stopRequested` is consulted before each merge; when it returns true the
  * queue stops and emits a terminal `stopped` outcome (R6).
  */
-export async function runQueue(adapter, { stopRequested, maxIterations = 100, initialPrs = null } = {}) {
+export async function runQueue(adapter, { stopRequested, maxIterations = 100, initialPrs = null, syncs = new Map() } = {}) {
   const outcomes = [];
   const mergedEntries = [];
   const seen = new Set();
@@ -453,7 +481,7 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
       if (seen.has(pr.number)) continue;
       try {
       if (pr.error) throw new Error(pr.error);
-      const verdict = evaluateEligibility(pr);
+      const verdict = queueVerdict(pr, syncs.get(pr.number));
       if (verdict.eligible) {
         // M101-R2: a block recorded for a head that no longer exists is stale.
         // Remove the label before merging so the next run sees a clean PR.
@@ -474,7 +502,7 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
           });
           outcomes.push({ number: pr.number, status: 'dropped', reason: verdict.reason });
         } else {
-          outcomes.push({ number: pr.number, status: 'not-eligible', reason: verdict.reason });
+          outcomes.push({ number: pr.number, status: verdict.syncPending ? 'sync-pending' : 'not-eligible', reason: verdict.reason });
         }
       }
       } catch (error) {
@@ -492,13 +520,17 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
     if (head.mergeStateStatus === 'BEHIND') {
       // The catch-up nobody should do by hand: bring the branch onto latest
       // main, then require the checks to go green on the *combined* head.
+      const requested = syncs.get(head.number)?.requested ?? new Set();
+      requested.add(head.headSha);
+      const sync = { number: head.number, branch: head.headRefName, requested };
+      syncs.set(head.number, sync);
       await adapter.updateBranch(head.number, head.headSha);
       target = await adapter.refreshPr(head.number);
       if (stopRequested?.()) {
         outcomes.push({ status: 'stopped' });
         break;
       }
-      const verdict = evaluateEligibility(target);
+      const verdict = queueVerdict(target, sync);
       if (!verdict.eligible) {
         // As on initial listing, unfinished checks belong to the bounded watcher.
         if (verdict.terminal) {
@@ -508,12 +540,17 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
             checkName: verdict.failedCheck,
           });
         }
-        outcomes.push({ number: target.number, status: verdict.terminal ? 'dropped' : 'not-eligible', reason: verdict.reason });
-        seen.add(target.number);
+        const status = verdict.terminal ? 'dropped' : verdict.syncPending ? 'sync-pending' : 'not-eligible';
+        outcomes.push({ number: head.number, status, reason: verdict.reason });
+        seen.add(head.number);
         continue;
       }
     }
 
+    if (stopRequested?.()) {
+      outcomes.push({ status: 'stopped' });
+      break;
+    }
     const result = await adapter.merge(target.number, {
       expectedHead: target.headSha,
       method: 'squash',
@@ -521,6 +558,8 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
       prBody: target.body,
     });
     if (result.merged) {
+      syncs.delete(target.number);
+      for (const sync of syncs.values()) sync.mainMoved = true;
       outcomes.push({ number: target.number, status: 'merged', sha: result.sha });
       mergedEntries.push({ number: target.number, sha: result.sha });
       seen.add(target.number);
@@ -555,7 +594,7 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
  *   (b) one PR listing, shared by the plan and the merge loop;
  *   (c) the adapter only pulls check-runs/comments/events for armed PRs.
  */
-export async function drainQueue(adapter, { stopRequested, maxIterations = 100, dryRun = false } = {}) {
+export async function drainQueue(adapter, { stopRequested, maxIterations = 100, dryRun = false, syncs = new Map() } = {}) {
   if (typeof adapter.anyArmed === 'function' && !(await adapter.anyArmed())) {
     return { skipped: 'no_armed_pr', plan: [], outcomes: [] };
   }
@@ -565,10 +604,10 @@ export async function drainQueue(adapter, { stopRequested, maxIterations = 100, 
     number: pr.number,
     title: pr.title,
     mergeStateStatus: pr.mergeStateStatus,
-    action: pr.mergeStateStatus === 'BEHIND' ? 'update_then_merge' : 'merge',
+    action: syncs.has(pr.number) ? 'verify_sync' : pr.mergeStateStatus === 'BEHIND' ? 'update_then_merge' : 'merge',
   }));
   if (dryRun) return { guard, plan, outcomes: [] };
-  const outcomes = await runQueue(adapter, { stopRequested, maxIterations, initialPrs: prs });
+  const outcomes = await runQueue(adapter, { stopRequested, maxIterations, initialPrs: prs, syncs });
   return { guard, plan, outcomes };
 }
 
@@ -582,13 +621,14 @@ export async function watchQueue(adapter, {
   onPass = () => {},
   ...options
 } = {}) {
+  const syncs = new Map();
   for (let pass = 1; pass <= maxPasses; pass++) {
     if (options.stopRequested?.()) return { passes: pass - 1, stopped: true };
-    const result = await drainQueue(adapter, options);
+    const result = await drainQueue(adapter, { ...options, syncs });
     await onPass({ pass, ...result });
     const pending = !options.dryRun && result.outcomes.some((outcome) =>
-      outcome.status === 'not-eligible' &&
-      /^required check .+ (?:has not run|is stale;|is still running)/.test(outcome.reason),
+      outcome.status === 'sync-pending' || (outcome.status === 'not-eligible' &&
+      /^required check .+ (?:has not run|is stale;|is still running)/.test(outcome.reason)),
     );
     if (!pending || options.stopRequested?.()) return { ...result, passes: pass };
     if (pass === maxPasses) return { ...result, passes: pass, exhausted: true };
