@@ -124,6 +124,57 @@ struct Owner {
 
 tokio::task_local! { static OWNER: Owner; }
 
+/// A cancellation can race the assistant's tool declarations and results.
+/// Only dispatch needs an active run. Keep the check under the same SQLite
+/// writer lock as the mutation, including the provider's replay message.
+pub(crate) enum ToolWrite<'a> {
+    Declare(&'a str),
+    Dispatch,
+    Receipt,
+}
+
+pub(crate) async fn check_tool_owner(
+    tx: &mut sqlx::SqliteConnection,
+    session: &str,
+    trace: &str,
+    kind: ToolWrite<'_>,
+) -> crate::errors::Result<()> {
+    let Ok((expected_session, run, binding)) = OWNER.try_with(|owner| {
+        let binding = owner.fresh.borrow().get(trace)
+            .map(|entry| (entry.message.clone(), entry.attempt.clone()));
+        (owner.session.clone(), owner.run.clone(), binding)
+    }) else {
+        // Independent reconciliation has no live chat executor.
+        return Ok(());
+    };
+    let stale = || crate::errors::AppError::Other("tool receipt owner changed".into());
+    if expected_session != session {
+        return Err(stale());
+    }
+    let (message, attempt) = match kind {
+        ToolWrite::Declare(message) => (message.to_owned(), None),
+        _ => {
+            let (message, attempt) = binding.ok_or_else(stale)?;
+            (message, Some(attempt))
+        }
+    };
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM chat_run_controls c JOIN messages m ON m.session_id=c.session_id
+            WHERE c.session_id=? AND c.run_instance_id=? AND m.id=? AND c.settled_at IS NULL
+              AND (c.status='active' OR (c.status='cancel_requested' AND ?))
+              AND (? IS NULL OR EXISTS (
+                  SELECT 1 FROM tool_calls t WHERE t.id=? AND t.message_id=m.id
+                    AND json_extract(t.metadata,'$.write_owner.run')=c.run_instance_id
+                    AND json_extract(t.metadata,'$.write_owner.attempt')=?
+              ))
+        )")
+        .bind(session).bind(run).bind(message).bind(!matches!(kind, ToolWrite::Dispatch))
+        .bind(&attempt).bind(trace).bind(&attempt).fetch_one(tx).await?;
+    if !current { return Err(stale()); }
+    Ok(())
+}
+
 pub(crate) async fn with_write_owner<F: std::future::Future>(
     flag: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>, future: F,
 ) -> F::Output {
@@ -179,9 +230,20 @@ pub(crate) async fn contended_outcome(db: &SqlitePool, url: &str) {
     sqlx::query("INSERT INTO messages(id,session_id,role,content,tool_calls,created_at) VALUES ('m','s','assistant','',?,?)")
         .bind(serde_json::to_string(&[&tc]).unwrap()).bind(chrono::Utc::now().timestamp_millis())
         .execute(db).await.unwrap();
-    p.record_tool_call_started("m", &tc).await.unwrap();
-    p.tool_execution_started_at_ms(&tc, chrono::Utc::now().timestamp_millis() as u64).await.unwrap();
-    crate::trajectory::record_tool_call_metadata(&p.db, "s", &tc.id, &serde_json::json!({"fixture":true})).await.unwrap();
+    let prior: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE id='s:one' AND message_id='prior')")
+        .fetch_one(db).await.unwrap();
+    let declared = p.record_tool_call_started("m", &tc).await;
+    let started = p.tool_execution_started_at_ms(&tc, chrono::Utc::now().timestamp_millis() as u64).await;
+    let annotated = crate::trajectory::record_tool_call_metadata(&p.db, "s", &tc.id, &serde_json::json!({"fixture":true})).await;
+    if prior {
+        assert!(declared.is_err() && started.is_err() && annotated.is_err());
+        assert!(sqlx::query_scalar::<_,bool>("SELECT metadata IS NULL FROM tool_calls WHERE id='s:one'")
+            .fetch_one(db).await.unwrap());
+    } else {
+        declared.unwrap();
+        started.unwrap();
+        annotated.unwrap();
+    }
     let output = uuid::Uuid::new_v4().to_string();
     let lock = db.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let failure = p.record_tool_call_outcome(&tc, "done", Some(&output), None, 1).await.unwrap_err();
@@ -548,7 +610,27 @@ impl Persistence for SqlitePersistence {
             .filter(|tcs| !tcs.is_empty())
             .map(|tcs| crate::trajectory::redact_tool_calls_for_storage(tcs).unwrap_or_default());
 
-        sqlx::query(
+        // The loop declares every tool before dispatching the first one.
+        // Reject a conflicting batch before writing any part of its transcript.
+        let owner = OWNER.try_with(|o| (o.session.clone(), o.run.clone())).ok();
+        let mut batch = None;
+        if let (Some(calls), Some((session, run))) = (tool_calls.filter(|c| !c.is_empty()), owner) {
+            let mut ids = std::collections::HashSet::new();
+            if session != self.session_id || calls.iter().any(|c| !ids.insert(c.id.as_str())) {
+                return Err(perr("invalid tool batch identity"));
+            }
+            let mut tx = crate::storage::db::begin_write(&self.db).await.map_err(perr)?;
+            let valid: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM chat_run_controls WHERE session_id=? AND run_instance_id=?
+                    AND settled_at IS NULL AND status IN ('active','cancel_requested'))
+                 AND NOT EXISTS(SELECT 1 FROM json_each(?) i
+                    JOIN tool_calls t ON t.id=?||':'||json_extract(i.value,'$.id'))")
+                .bind(&session).bind(run).bind(&tool_calls_json).bind(&session)
+                .fetch_one(&mut *tx).await.map_err(perr)?;
+            if !valid { return Err(perr("tool batch owner changed or call already recorded")); }
+            batch = Some(tx);
+        }
+        let insert = sqlx::query(
             "INSERT INTO messages (id, session_id, role, content, endpoint_id, model_id, input_tokens, output_tokens, tool_calls, reasoning_content, usage_request_id, created_at) \
              VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
         )
@@ -563,10 +645,15 @@ impl Persistence for SqlitePersistence {
         .bind(tool_calls_json)
         .bind(persisted_reasoning)
         .bind(usage_request_id)
-        .bind(now)
-        .execute(&self.db)
-        .await
-        .map_err(perr)?;
+        .bind(now);
+        if let Some(mut tx) = batch {
+            insert.execute(&mut *tx).await.map_err(perr)?;
+            tx.commit().await.map_err(perr)?;
+            // Only the current batch can still receive execution metadata.
+            OWNER.with(|owner| owner.fresh.borrow_mut().clear());
+        } else {
+            insert.execute(&self.db).await.map_err(perr)?;
+        }
         self.touch_session(now).await;
         Ok(Some(msg_id))
     }
@@ -744,7 +831,6 @@ impl Persistence for SqlitePersistence {
         let attempt = uuid::Uuid::new_v4().to_string();
         let owner = OWNER.try_with(|owner| {
             if owner.session != self.session_id { return None; }
-            owner.fresh.borrow_mut().remove(&trace);
             Some(serde_json::json!({"write_owner":{"run":owner.run,"attempt":attempt}}).to_string())
         }).ok().flatten();
         let inserted = crate::trajectory::record_bound_start(
@@ -768,6 +854,7 @@ impl Persistence for SqlitePersistence {
         }
         let id = crate::trajectory::trace_record_id(&self.session_id, &tool_call.id);
         let mut tx = crate::storage::db::begin_write(&self.db).await.map_err(perr)?;
+        check_tool_owner(&mut tx, &self.session_id, &id, ToolWrite::Dispatch).await.map_err(perr)?;
         let started: i64 = sqlx::query_scalar(
             "UPDATE tool_calls SET metadata = json_set(COALESCE(metadata, '{}'), \
              '$.execution_started_at_ms', COALESCE(json_extract(metadata, '$.execution_started_at_ms'), ?)) \
@@ -783,7 +870,9 @@ impl Persistence for SqlitePersistence {
             let mut fresh = owner.fresh.borrow_mut();
             let trace = crate::trajectory::trace_record_id(&self.session_id, &tool_call.id);
             if let Some(entry) = fresh.get_mut(&trace) {
-                if entry.started == 0 { entry.started = started; } else { fresh.remove(&trace); }
+                // Keep the identity for metadata even when an ambiguous start
+                // disqualifies this attempt from deferred lock-error settlement.
+                entry.started = if entry.started == 0 { started } else { -1 };
             }
         });
         Ok(started.max(0) as u64)
@@ -813,6 +902,8 @@ impl Persistence for SqlitePersistence {
         ).await;
         let _ = OWNER.try_with(|owner| {
             let trace = crate::trajectory::trace_record_id(&self.session_id, &tool_call.id);
+            // Metadata follows the terminal receipt and must still match this attempt.
+            if write.is_ok() { return; }
             if let Some(item) = owner.fresh.borrow_mut().remove(&trace) {
                 if item.started > 0 && matches!(status, "done" | "error" | "blocked" | "waiting")
                     && write.as_ref().is_err_and(|e| crate::storage::db::is_lock_contention_message(&e.to_string())) {
@@ -908,6 +999,154 @@ mod tests {
     //! delegators depend on: a written gate row, and the anonymous no-op path.
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
+
+
+    async fn receipt_fixture() -> (SqlitePersistence, ToolCall, Owner) {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("
+            INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','fixture','/synthetic','fixture',1,1);
+            INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m','s','assistant','',1);
+            INSERT INTO chat_run_controls(run_instance_id,session_id,status,created_process_instance,created_at,updated_at)
+              VALUES ('r','s','active','p',1,1);
+        ").execute(&db).await.unwrap();
+        let call = serde_json::from_value(serde_json::json!({
+            "id":"one", "type":"function", "function":{"name":"fixture","arguments":"{}"}
+        })).unwrap();
+        (SqlitePersistence { db, session_id: "s".into(), anonymous: false }, call,
+         Owner { session: "s".into(), run: "r".into(), failed: Default::default(), fresh: Default::default() })
+    }
+
+    #[tokio::test]
+    async fn owned_receipt_rejects_old_executor_after_takeover() {
+        let (p, mut call, owner) = receipt_fixture().await;
+        OWNER.scope(owner, async {
+            p.record_tool_call_started("m", &call).await.unwrap();
+            p.tool_execution_started_at_ms(&call, 42).await.unwrap();
+            sqlx::raw_sql("
+                UPDATE chat_run_controls SET status='completed',settled_at=2;
+                INSERT INTO chat_run_controls(run_instance_id,session_id,status,created_process_instance,created_at,updated_at)
+                  VALUES ('next','s','active','other',3,3);
+                UPDATE tool_calls SET status='error', error='unknown';
+            ").execute(&p.db).await.unwrap();
+            let late = p.record_tool_call_outcome(&call, "done", Some("late"), None, 1).await;
+            let meta = p.record_tool_call_metadata(&call, &serde_json::json!({"late": true})).await;
+            let launch = p.tool_execution_started_at_ms(&call, 43).await;
+            call.id = "two".into();
+            let new_call = p.record_tool_call_started("m", &call).await;
+            let row: (String, Option<String>, Option<String>, i64, i64, i64) = sqlx::query_as(
+                "SELECT status,result,error,json_type(metadata,'$.late') IS NULL,
+                    (SELECT count(*) FROM messages WHERE role='tool'),(SELECT count(*) FROM tool_calls)
+                 FROM tool_calls WHERE id='s:one'").fetch_one(&p.db).await.unwrap();
+            assert_eq!(row, ("error".into(), None, Some("unknown".into()), 1, 0, 1));
+            assert!(late.is_err() && meta.is_err() && launch.is_err() && new_call.is_err());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn owned_receipt_rejects_replaced_attempt_even_in_same_run() {
+        let (p, call, owner) = receipt_fixture().await;
+        OWNER.scope(owner, async {
+            p.record_tool_call_started("m", &call).await.unwrap();
+            p.tool_execution_started_at_ms(&call, 42).await.unwrap();
+            sqlx::query("UPDATE tool_calls SET metadata=json_set(metadata,'$.write_owner.attempt','replacement')")
+                .execute(&p.db).await.unwrap();
+            assert!(p.record_tool_call_outcome(&call, "done", Some("late"), None, 1).await.is_err());
+            assert!(p.record_tool_call_metadata(&call, &serde_json::json!({"late": true})).await.is_err());
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM messages WHERE role='tool'")
+                .fetch_one(&p.db).await.unwrap(), 0);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn owned_receipt_cancel_keeps_existing_attempt_and_blocks_new_execution() {
+        let (p, call, owner) = receipt_fixture().await;
+        OWNER.scope(owner, async {
+            p.record_tool_call_started("m", &call).await.unwrap();
+            sqlx::query("UPDATE chat_run_controls SET status='cancel_requested',cancel_requested_at=2")
+                .execute(&p.db).await.unwrap();
+            assert!(p.tool_execution_started_at_ms(&call, 42).await.is_err());
+            p.record_tool_call_outcome(&call, "cancelled", None, Some("stopped"), 0).await.unwrap();
+            p.record_tool_call_metadata(&call, &serde_json::json!({"write_owner":{"run":"fake"},"code":"stop"}))
+                .await.unwrap();
+            let row: (String,String,i64) = sqlx::query_as(
+                "SELECT status,json_extract(metadata,'$.write_owner.run'),(SELECT count(*) FROM messages WHERE role='tool')
+                 FROM tool_calls WHERE id='s:one'").fetch_one(&p.db).await.unwrap();
+            assert_eq!(row, ("cancelled".into(),"r".into(),1));
+        }).await;
+    }
+
+
+    #[tokio::test]
+    async fn owned_receipt_batch_cannot_leave_new_calls_pending_on_id_collision() {
+        for prior in [false, true] {
+            let (p, call, owner) = receipt_fixture().await;
+            if prior {
+                crate::trajectory::record_tool_call_started(&p.db, "s", "m", "one", "fixture", &serde_json::json!({})).await.unwrap();
+            }
+            OWNER.scope(owner, async {
+                let mut first = call.clone();
+                if prior { first.id = "new".into(); }
+                let batch = [first, call];
+                let outcome: PersistResult<()> = async {
+                    let msg = p.persist_message("assistant", "", None, None, Some(&batch), None, None, None, None)
+                        .await?.unwrap();
+                    for tc in &batch { p.record_tool_call_started(&msg, tc).await?; }
+                    Ok(())
+                }.await;
+                assert!(outcome.is_err());
+                let counts: (i64, i64) = sqlx::query_as(
+                    "SELECT (SELECT count(*) FROM messages WHERE id<>'m'),
+                            (SELECT count(*) FROM tool_calls WHERE message_id<>'m')")
+                    .fetch_one(&p.db).await.unwrap();
+                assert_eq!(counts, (0, 0), "prior={prior}");
+            }).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_receipt_preserves_confirmed_replay_when_late_metadata_arrives() {
+        let (p, call, owner) = receipt_fixture().await;
+        OWNER.scope(owner, async {
+            p.record_tool_call_started("m", &call).await.unwrap();
+            p.tool_execution_started_at_ms(&call, 42).await.unwrap();
+            p.record_tool_call_outcome(&call, "done", Some("confirmed"), None, 1).await.unwrap();
+            p.record_tool_call_metadata(&call, &serde_json::json!({"code":"ok","write_owner":"fake","execution_started_at_ms":0})).await.unwrap();
+            sqlx::query("UPDATE tool_calls SET metadata=json_set(metadata,'$.write_owner.attempt','other')")
+                .execute(&p.db).await.unwrap();
+            let snapshot = || sqlx::query_as::<_,(String,String)>(
+                "SELECT t.metadata,m.content FROM tool_calls t JOIN messages m ON m.id=t.id||':result' WHERE t.id='s:one'")
+                .fetch_one(&p.db);
+            let saved = snapshot().await.unwrap();
+            let content: serde_json::Value = serde_json::from_str(&saved.1).unwrap();
+            assert_eq!(content["content"], "confirmed");
+            assert_eq!(content["metadata"], serde_json::json!({"code":"ok"}));
+            assert!(p.record_tool_call_metadata(&call, &serde_json::json!({"code":"late"})).await.is_err());
+            assert_eq!(snapshot().await.unwrap(), saved);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn owned_receipt_records_a_batch_then_cancels_only_remaining_tools() {
+        let (p, call, owner) = receipt_fixture().await;
+        OWNER.scope(owner, async {
+            let mut second = call.clone();
+            second.id = "two".into();
+            let batch = [call, second];
+            let message = p.persist_message("assistant", "", None, None, Some(&batch), None, None, None, None)
+                .await.unwrap().unwrap();
+            for tc in &batch { p.record_tool_call_started(&message, tc).await.unwrap(); }
+            p.tool_execution_started_at_ms(&batch[0], 17).await.unwrap();
+            sqlx::query("UPDATE chat_run_controls SET status='cancel_requested',cancel_requested_at=2")
+                .execute(&p.db).await.unwrap();
+            p.record_tool_call_outcome(&batch[0], "done", Some("saved"), None, 2).await.unwrap();
+            p.persist_cancelled_tool_batch(&batch[1..]).await.unwrap();
+            let statuses: Vec<String> = sqlx::query_scalar("SELECT status FROM tool_calls ORDER BY id")
+                .fetch_all(&p.db).await.unwrap();
+            assert_eq!(statuses, ["done", "cancelled"]);
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM messages WHERE role='tool'")
+                .fetch_one(&p.db).await.unwrap(), 2);
+        }).await;
+    }
 
     async fn ticket(db: &SqlitePool, run: &str, action: codefactory_agent_loop::journal::ProjectTestChange<'_>) -> PersistResult<bool> {
         let p = SqlitePersistence { db: db.clone(), session_id: "s".into(), anonymous: false };
