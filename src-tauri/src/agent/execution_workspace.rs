@@ -5356,6 +5356,79 @@ mod tests {
         assert_eq!(text(&index), row);
     }
 
+    #[test]
+    fn m309e_readable_bundle_from_another_commit_cannot_authorize_cleanup() {
+        let (temp, root, _remote, _container) = init_repo();
+        let published = git(&root, &["rev-parse", "refs/remotes/origin/main"]);
+        git(&root, &["checkout", "--detach", &published]);
+        commit_file(&root, "first.txt", "first");
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "--detach", &published]);
+        commit_file(&root, "other.txt", "other");
+        let other = git(&root, &["rev-parse", "HEAD"]);
+        let bundle = temp.path().join("other.bundle");
+        let name = external_path_str(&bundle).unwrap();
+        git(&root, &["bundle", "create", &name, "HEAD"]);
+        git(&root, &["checkout", "--detach", &first]);
+        git(&root, &["bundle", "verify", &name]);
+        assert!(super::archive::verify_archived_head(&root, &first, Some(&bundle)).is_err());
+        assert!(super::archive::verify_archived_head(&root, &first, None).is_err());
+        super::archive::verify_archived_head(&root, &other, Some(&bundle)).unwrap();
+        super::archive::verify_archived_head(&root, &published, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn m309e_detached_commit_after_archive_is_kept_until_the_next_verified_bundle() {
+        use std::future::{poll_fn, Future};
+
+        let (temp, root, _remote, container) = init_repo();
+        let pool = pool_with_objective("objective-dirty-root").await;
+        let workspace = allocate_or_attach(&pool, request(&root, &container, "archive-test"))
+            .await
+            .unwrap();
+        let path = &workspace.worktree_path;
+        git(path, &["checkout", "--detach"]);
+        commit_file(path, "first.txt", "first snapshot\n");
+        let first = git(path, &["rev-parse", "HEAD"]);
+        age_workspace_for_archive(&pool, &workspace).await;
+
+        // The archive worker publishes the index before the async sweep
+        // reacquires its lock. Interleave a real local commit at that boundary
+        // without sleeps, extra hooks or changes to the managed branch.
+        let archive = temp.path().join("workspace-archive");
+        let index = archive.join("index.jsonl");
+        let mut sweep = std::pin::pin!(run_cleanup_pass(&pool, &container, "archive-sweep"));
+        let mut late = None;
+        let outcome = poll_fn(|cx| {
+            if late.is_none() && index.metadata().is_ok_and(|meta| meta.len() > 0) {
+                commit_file(path, "late.txt", "new unpushed work\n");
+                late = Some(git(path, &["rev-parse", "HEAD"]));
+            }
+            sweep.as_mut().poll(cx)
+        })
+        .await
+        .unwrap();
+        let late = late.expect("the archive must have been published before removal");
+        assert_ne!(first, late);
+        let heads = || {
+            let entries = text(&index);
+            let receipt: serde_json::Value = serde_json::from_str(entries.lines().last().unwrap()).unwrap();
+            let bundle = archive.join(receipt["path"].as_str().unwrap())
+                .with_extension("").with_extension("bundle");
+            git(&root, &["bundle", "list-heads", &external_path_str(&bundle).unwrap()])
+        };
+        assert!(heads().lines().any(|line| line == format!("{first} HEAD")));
+        assert_eq!((outcome.closed, outcome.preserved), (0, 1));
+        assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "active");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]), late);
+        assert_eq!(text(&path.join("late.txt")), "new unpushed work\n");
+
+        let retry = run_cleanup_pass(&pool, &container, "archive-retry").await.unwrap();
+        assert_eq!(retry.closed, 1);
+        assert!(!path.exists());
+        assert!(heads().lines().any(|line| line == format!("{late} HEAD")));
+    }
+
     #[tokio::test]
     async fn m309e_stale_workspace_cleanup_archives_and_restores() {
         let (_temp, root, remote, container) = init_repo();

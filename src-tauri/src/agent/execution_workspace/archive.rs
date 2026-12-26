@@ -266,22 +266,16 @@ fn git_directory(path: &Path) -> Result<Option<PathBuf>> {
     }
 }
 
-fn archive_workspace(
-    restored: &Path,
-    candidate: &ArchiveCandidate,
-    path: &Path,
-    archive: &Path,
-    day: &Path,
-) -> Result<String> {
-    anyhow::ensure!(
-        !candidate.id.is_empty()
-            && candidate
-                .id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-        "unsafe workspace archive id"
-    );
-    let scratch = tempfile::tempdir_in(day)?;
+#[derive(PartialEq, Eq)]
+struct ArchiveCheckout {
+    common: PathBuf,
+    head: String,
+    reference: String,
+}
+
+// A detached or independently checked out HEAD may move without changing
+// the managed branch. Compare the actual source across the archive job.
+fn archive_checkout(candidate: &ArchiveCandidate, path: &Path) -> Result<Option<ArchiveCheckout>> {
     let common = match git_directory(path) {
         Ok(common) => common,
         Err(error) => {
@@ -302,6 +296,46 @@ fn archive_workspace(
             None
         }
     };
+    let Some(common) = common else { return Ok(None) };
+    Ok(Some(ArchiveCheckout {
+        common,
+        head: git(path, &["rev-parse", "--verify", "HEAD"])?,
+        reference: git(path, &["symbolic-ref", "--quiet", "HEAD"]).unwrap_or_else(|_| "HEAD".into()),
+    }))
+}
+
+// A readable bundle can still contain the wrong revision if HEAD moved
+// during creation and then moved back. Published commits need no bundle.
+pub(super) fn verify_archived_head(path: &Path, head: &str, bundle: Option<&Path>) -> Result<()> {
+    if let Some(bundle) = bundle {
+        let refs = git(path, &["bundle", "list-heads", &external_path_str(bundle)?])?;
+        if refs.lines().any(|line| line.split_whitespace().next() == Some(head)) {
+            return Ok(());
+        }
+    }
+    git(path, &["merge-base", "--is-ancestor", head, "refs/remotes/origin/main"])
+        .context("archive does not contain the original checkout commit")?;
+    Ok(())
+}
+
+fn archive_workspace(
+    restored: &Path,
+    candidate: &ArchiveCandidate,
+    path: &Path,
+    archive: &Path,
+    day: &Path,
+) -> Result<(String, Option<ArchiveCheckout>)> {
+    anyhow::ensure!(
+        !candidate.id.is_empty()
+            && candidate
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "unsafe workspace archive id"
+    );
+    let scratch = tempfile::tempdir_in(day)?;
+    let checkout = archive_checkout(candidate, path)?;
+    let common = checkout.as_ref().map(|snapshot| &snapshot.common);
     let root = Path::new(&candidate.repo_root);
     if common
         .as_ref()
@@ -361,6 +395,10 @@ fn archive_workspace(
                 bundle = Some(file);
             }
         }
+    }
+
+    if let Some(snapshot) = &checkout {
+        verify_archived_head(path, &snapshot.head, bundle.as_deref())?;
     }
 
     // An empty scratch repository makes Git apply .gitignore rules even when
@@ -435,7 +473,7 @@ fn archive_workspace(
     sync_artifact(&index_path)?;
     #[cfg(unix)]
     fs::File::open(archive)?.sync_all()?;
-    Ok(format!("工作区归档： {}", external_path_str(&tar_path)?))
+    Ok((format!("工作区归档： {}", external_path_str(&tar_path)?), checkout))
 }
 
 pub(super) async fn sweep(
@@ -548,7 +586,7 @@ pub(super) async fn sweep(
                     let archive_path = path.to_owned();
                     let archive_root = archive.clone();
                     let archive_day = day.clone();
-                    let receipt = tokio::task::spawn_blocking(move || {
+                    let (receipt, archived_checkout) = tokio::task::spawn_blocking(move || {
                         archive_workspace(&restore_path, &archive_candidate, &archive_path, &archive_root, &archive_day)
                     }).await??;
                     // Recheck after the index is durable. Keep the slow reads
@@ -567,6 +605,11 @@ pub(super) async fn sweep(
                     if !eligible().await? || build_in_use(path)? { return Ok(false); }
                     validate_managed_path(path, &container)?;
                     anyhow::ensure!(verified_tip()? == original_tip, "managed branch moved during archiving");
+                    if archived_checkout.as_ref().map(|snapshot| snapshot.common.as_path()) != registered_repo
+                        || archive_checkout(&candidate, path)? != archived_checkout
+                    {
+                        return Ok(false);
+                    }
                     if linked && registered_repo == Some(Path::new(&candidate.git_common_dir))
                         && worktree_is_registered(root, path)? {
                         git(root, &["worktree", "remove", "--force", &external_path_str(path)?])?;
