@@ -2,6 +2,7 @@
 //
 // CF-BLD-R9: the repo's own build tooling obeys the same budget as the runtime.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,6 +10,9 @@ import test from "node:test";
 
 import {
   DEFAULT_STALE_DAYS,
+  IN_USE_MARKER,
+  clearInUse,
+  isInUse,
   enforceBudget,
   markInUse,
   planEviction,
@@ -18,6 +22,7 @@ import {
 import {
   enforceSharedBudget,
   sharedBuildEnvironment,
+  selectTargetDir,
 } from "./cargo-shared.mjs";
 
 function tempRoot(label) {
@@ -166,4 +171,152 @@ test("scanCaches only ever considers directories our own tooling created", () =>
   fs.mkdirSync(path.join(root, "node_modules"), { recursive: true });
   const scanned = scanCaches([root]).map((e) => path.basename(e.path)).sort();
   assert.deepEqual(scanned, [".codefactory-cache", "cargo-target-one"]);
+});
+
+test("R1: another builder finishing cannot release this process's cache", (t) => {
+  const root = tempRoot("holders");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cache = makeCache(root, "cargo-target", 16_384);
+  markInUse(cache);
+  const module = new URL("./build-cache-budget.mjs", import.meta.url).href;
+  execFileSync(process.execPath, ["--input-type=module", "--eval", `
+    import { markInUse, clearInUse } from ${JSON.stringify(module)};
+    markInUse(process.argv[1]);
+    clearInUse(process.argv[1]);
+  `, cache], { cwd: root });
+
+  assert.ok(isInUse(cache), "the original builder is still using the cache");
+  assert.match(fs.readFileSync(path.join(cache, IN_USE_MARKER), "utf8"), /^\d+$/);
+  assert.equal(enforceBudget({ roots: [root], limitBytes: 1 }).evicted_bytes, 0);
+  assert.ok(fs.existsSync(path.join(cache, "blob")));
+  clearInUse(cache);
+  assert.equal(isInUse(cache), false);
+  assert.ok(enforceBudget({ roots: [root], limitBytes: 1 }).evicted_bytes > 0);
+  assert.equal(fs.existsSync(cache), false);
+});
+
+for (const stale of [false, true]) {
+  test(`R1/R2: protect a new holder after scanning for ${stale ? "idle reclaim" : "budget eviction"}`, (t) => {
+    const root = tempRoot("late-holder");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const cache = makeCache(root, "cargo-target", 16_384, { ageMs: stale ? 40 * DAY : 0 });
+    const logFile = path.join(root, "audit.jsonl");
+    // The first root has been measured, but no removal has run yet.
+    function* roots() {
+      yield root;
+      markInUse(cache);
+    }
+    const result = enforceBudget({ roots: roots(), limitBytes: 1, logFile });
+    assert.ok(fs.existsSync(path.join(cache, "blob")), "a new build started after the scan");
+    assert.equal(result.reclaimed_bytes + result.evicted_bytes, 0);
+    assert.equal(fs.existsSync(logFile), false);
+    assert.ok(result.protected_bytes > 0);
+    assert.equal(result.after_bytes, result.protected_bytes);
+    assert.equal(result.overflow_bytes, result.after_bytes - 1);
+    clearInUse(cache);
+    const idle = enforceBudget({ roots: [root], limitBytes: 1, logFile });
+    assert.ok(idle.evicted_bytes > 0);
+    assert.equal(fs.existsSync(cache), false);
+    assert.equal(JSON.parse(fs.readFileSync(logFile, "utf8")).path, cache);
+  });
+}
+
+test("R9: a builder arriving during removal must use the existing task fallback", (t) => {
+  const root = tempRoot("evicting");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cache = makeCache(root, "cargo-target", 16_384);
+  const task = path.join(root, "worktree");
+  let selected;
+  const remove = fs.rmSync;
+  t.mock.method(fs, "rmSync", (file, options) => {
+    if (file === cache) {
+      selected = selectTargetDir({ sharedDir: cache, worktreeRoot: task });
+    }
+    return remove(file, options);
+  });
+  const result = enforceBudget({ roots: [root], limitBytes: 1 });
+  assert.ok(result.evicted_bytes > 0);
+  assert.ok(selected?.degraded, "never start a build inside a directory being removed");
+  assert.ok(isInUse(selected.targetDir));
+  clearInUse(selected.targetDir);
+});
+
+test("R1: simultaneous sweepers remove and audit one victim only once", (t) => {
+  const root = tempRoot("sweepers");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cache = makeCache(root, "cargo-target", 16_384);
+  const logFile = path.join(root, "audit.jsonl");
+  const options = { roots: [root], limitBytes: 1, logFile };
+  const module = new URL("./build-cache-budget.mjs", import.meta.url).href;
+  let peer;
+  const remove = fs.rmSync;
+  t.mock.method(fs, "rmSync", (file, flags) => {
+    if (file === cache) {
+      peer = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "--eval", `
+        import { enforceBudget } from ${JSON.stringify(module)};
+        console.log(JSON.stringify(enforceBudget(${JSON.stringify(options)})));
+      `], { cwd: root, encoding: "utf8" }));
+    }
+    return remove(file, flags);
+  });
+  const owner = enforceBudget(options);
+  assert.equal(peer.evicted_bytes, 0);
+  assert.equal(owner.evicted_bytes, owner.before_bytes);
+  assert.equal(fs.existsSync(cache), false);
+  assert.equal(JSON.parse(fs.readFileSync(logFile, "utf8")).path, cache);
+});
+
+for (const unit of ["seconds", "milliseconds"]) {
+  test(`R1: leave an existing ${unit} heartbeat owned by another builder intact`, (t) => {
+    const root = tempRoot("external");
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const cache = makeCache(root, "cargo-target", 16_384);
+    const marker = path.join(cache, IN_USE_MARKER);
+    const beat = String(Math.floor((Date.now() - 30_000) / (unit === "seconds" ? 1000 : 1)));
+    fs.writeFileSync(marker, beat);
+    assert.ok(isInUse(cache));
+    markInUse(cache);
+    assert.equal(fs.readFileSync(marker, "utf8"), beat);
+    clearInUse(cache);
+    assert.equal(fs.readFileSync(marker, "utf8"), beat);
+    assert.equal(enforceBudget({ roots: [root], limitBytes: 1 }).evicted_bytes, 0);
+    fs.unlinkSync(marker);
+    markInUse(cache);
+    fs.writeFileSync(marker, beat);
+    clearInUse(cache);
+    assert.equal(fs.readFileSync(marker, "utf8"), beat);
+  });
+}
+
+test("R1: a live wrapper outlasts its heartbeat, an exited wrapper does not", (t) => {
+  const root = tempRoot("expiry");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const live = makeCache(root, "cargo-target-live", 16_384);
+  const exited = makeCache(root, "cargo-target-exited", 16_384);
+  markInUse(live);
+  const module = new URL("./build-cache-budget.mjs", import.meta.url).href;
+  execFileSync(process.execPath, ["--input-type=module", "--eval", `
+    import { markInUse } from ${JSON.stringify(module)};
+    markInUse(process.argv[1]);
+  `, exited], { cwd: root });
+  for (const cache of [live, exited]) {
+    fs.writeFileSync(path.join(cache, IN_USE_MARKER), String(Date.now() - DAY));
+  }
+  const result = enforceBudget({ roots: [root], limitBytes: 1 });
+  assert.ok(result.evicted_bytes > 0);
+  assert.equal(fs.existsSync(exited), false);
+  assert.ok(fs.existsSync(path.join(live, "blob")));
+  clearInUse(live);
+});
+
+test("R9: refreshing an expired heartbeat never overwrites a linked file", (t) => {
+  const root = tempRoot("linked-marker");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cache = makeCache(root, "cargo-target", 16_384);
+  const original = path.join(root, "fixture");
+  fs.writeFileSync(original, "1");
+  fs.linkSync(original, path.join(cache, IN_USE_MARKER));
+  markInUse(cache);
+  clearInUse(cache);
+  assert.equal(fs.readFileSync(original, "utf8"), "1");
 });
