@@ -491,6 +491,31 @@ async fn ensure_schema(pool: &SqlitePool) -> crate::errors::Result<()> {
     ensure_schema_inner(pool, false).await
 }
 
+// CF-DOT-030-W. Use the same runtime schema sync as delivery_authorized.
+// A new SQLx slot would make older versions enter the M326 fallback on rollback.
+// Zero and NULL never authorize observation of historical deliveries.
+async fn ensure_delivery_epochs(pool: &SqlitePool) -> crate::errors::Result<()> {
+    ensure_column(pool, "sessions", "delivery_auth_epoch", "INTEGER NOT NULL DEFAULT 0 CHECK(typeof(delivery_auth_epoch)='integer' AND delivery_auth_epoch>=0)").await?;
+    ensure_column(pool, "delivery_runs", "observation_auth_epoch", "INTEGER CHECK(observation_auth_epoch IS NULL OR (typeof(observation_auth_epoch)='integer' AND observation_auth_epoch>0))").await?;
+    // Old binaries never write the new columns. Keep the invalidation in SQLite.
+    // A repeated explicit grant is a new generation, a policy no-op is not.
+    let mut tx = begin_write(pool).await?;
+    sqlx::Executor::execute(&mut *tx, sqlx::raw_sql("CREATE TRIGGER IF NOT EXISTS delivery_epoch_grant AFTER UPDATE OF delivery_authorized ON sessions
+        BEGIN UPDATE sessions SET delivery_auth_epoch=delivery_auth_epoch+1 WHERE id=NEW.id; END;
+        CREATE TRIGGER IF NOT EXISTS delivery_epoch_policy AFTER UPDATE OF delivery_ceiling,release_urgency,delivery_mode ON sessions
+        WHEN OLD.delivery_ceiling IS NOT NEW.delivery_ceiling OR OLD.release_urgency IS NOT NEW.release_urgency
+          OR OLD.delivery_mode IS NOT NEW.delivery_mode
+        BEGIN UPDATE sessions SET delivery_auth_epoch=delivery_auth_epoch+1 WHERE id=NEW.id; END;
+        CREATE TRIGGER IF NOT EXISTS delivery_epoch_stop AFTER INSERT ON delivery_stop_fences
+        BEGIN UPDATE sessions SET delivery_auth_epoch=delivery_auth_epoch+1 WHERE id=NEW.session_id; END;
+        CREATE TRIGGER IF NOT EXISTS delivery_epoch_restop AFTER UPDATE ON delivery_stop_fences
+        BEGIN UPDATE sessions SET delivery_auth_epoch=delivery_auth_epoch+1 WHERE id=NEW.session_id; END;
+        CREATE TRIGGER IF NOT EXISTS delivery_epoch_resume AFTER DELETE ON delivery_stop_fences
+        BEGIN UPDATE sessions SET delivery_auth_epoch=delivery_auth_epoch+1 WHERE id=OLD.session_id; END;")).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn ensure_schema_inner(pool: &SqlitePool, startup: bool) -> crate::errors::Result<()> {
     // M287b R1: migration slots in long-lived user databases are not a
     // sufficient production guarantee. Keep the canonical 0027 DDL in the
@@ -1815,6 +1840,7 @@ async fn ensure_schema_inner(pool: &SqlitePool, startup: bool) -> crate::errors:
     // setup is idempotent because historical databases may have already used
     // migration version 4 for an older, now-consolidated migration.
     crate::agent::delivery_run::ensure_schema(pool).await?;
+    ensure_delivery_epochs(pool).await?;
 
     // Existing rows all carry a frozen activity time; pull them up to their
     // newest message so the sidebar's order is right on first launch after the
@@ -2038,6 +2064,243 @@ fn sidecar_path(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
     let mut name = db.as_os_str().to_os_string();
     name.push(suffix);
     std::path::PathBuf::from(name)
+}
+
+#[cfg(test)]
+mod delivery_epoch_tests {
+    use super::*;
+    #[tokio::test]
+    async fn delivery_epoch_file_roundtrip() {
+        use sqlx::sqlite::SqlitePoolOptions;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("upgrade.sqlite");
+        let uri = format!("sqlite://{}?mode=rwc", path.display());
+        let prior = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&uri)
+            .await
+            .unwrap();
+        let mut old = sqlx::migrate!("./migrations");
+        old.migrations.to_mut().retain(|m| m.version < 31);
+        old.run(&prior).await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM pragma_table_info('sessions') WHERE name='delivery_auth_epoch'").fetch_one(&prior).await.unwrap(),0);
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('old','test','/synthetic','model',1,1)").execute(&prior).await.unwrap();
+        prior.close().await;
+        let first = connect_startup(&uri).await.unwrap();
+        let epoch = "SELECT delivery_auth_epoch FROM sessions WHERE id='old'";
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(epoch)
+                .fetch_one(&first)
+                .await
+                .unwrap(),
+            0
+        );
+        sqlx::query("UPDATE sessions SET delivery_authorized=1 WHERE id='old'")
+            .execute(&first)
+            .await
+            .unwrap();
+        let grant = sqlx::query_scalar::<_, i64>(epoch)
+            .fetch_one(&first)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO delivery_runs(id,session_id,run_kind,requested_ceiling,reached_ceiling,stage,status,last_observed_at,last_progress_at,app_version,app_build,process_instance,created_at,updated_at,observation_auth_epoch) VALUES ('prior','old','thin_pr_read_only','through_merge','pr_open','pr_open','waiting',1,1,'old','old','old',1,1,?)").bind(grant).execute(&first).await.unwrap();
+        sqlx::query("INSERT INTO wakeup_schedules(id,session_id,prompt,source,next_at,status,created_at) VALUES ('pending','old','reminder','user_requested',5,'pending',1)")
+        .execute(&first).await.unwrap();
+        first.close().await;
+        let rollback = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&uri)
+            .await
+            .unwrap();
+        // VersionMissing would send a downgraded client through the M326
+        // fallback, which retires schedules created after the original upgrade.
+        old.run(&rollback)
+            .await
+            .expect("old migrator must recognize the upgraded store");
+        sqlx::raw_sql("UPDATE sessions SET delivery_authorized=0 WHERE id='old'; UPDATE sessions SET delivery_authorized=1 WHERE id='old';").execute(&rollback).await.unwrap();
+        rollback.close().await;
+        let upgraded = connect_startup(&uri).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM wakeup_schedules WHERE id='pending'"
+            )
+            .fetch_one(&upgraded)
+            .await
+            .unwrap(),
+            "pending"
+        );
+        assert!(
+            sqlx::query_scalar::<_, i64>(epoch)
+                .fetch_one(&upgraded)
+                .await
+                .unwrap()
+                > grant
+        );
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM delivery_runs r JOIN sessions s ON s.id=r.session_id WHERE r.observation_auth_epoch=s.delivery_auth_epoch").fetch_one(&upgraded).await.unwrap(),0);
+        let read_epoch = || sqlx::query_scalar::<_, i64>(epoch).fetch_one(&upgraded);
+        let mut last = read_epoch().await.unwrap();
+        for reason in ["stop", "stop again"] {
+            crate::agent::stop_fence::record_stop(&upgraded, "old", reason, Some(42))
+                .await
+                .unwrap();
+            let next = read_epoch().await.unwrap();
+            assert!(next > last);
+            last = next;
+        }
+        assert!(crate::agent::stop_fence::resume_delivery(&upgraded, "old")
+            .await
+            .unwrap());
+        let resumed = read_epoch().await.unwrap();
+        assert!(resumed > last);
+        upgraded.close().await;
+        let reopened = connect_startup(&uri).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(epoch)
+                .fetch_one(&reopened)
+                .await
+                .unwrap(),
+            resumed
+        );
+        assert!(crate::agent::stop_fence::stop_fence(&reopened, "old")
+            .await
+            .unwrap()
+            .is_none());
+        reopened.close().await;
+    }
+
+    #[tokio::test]
+    async fn delivery_epoch_upgrade_downgrade() {
+        let db = connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('prior','synthetic','/synthetic','model',1,1)").execute(&db).await.unwrap();
+        sqlx::query("UPDATE sessions SET delivery_authorized=1 WHERE id='prior'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let epoch = "SELECT delivery_auth_epoch FROM sessions WHERE id='prior'";
+        let grant = sqlx::query_scalar::<_, i64>(epoch)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        // Older clients update the original columns only, including redundant grants.
+        sqlx::query("UPDATE sessions SET delivery_authorized=1 WHERE id='prior'")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(
+            sqlx::query_scalar::<_, i64>(epoch)
+                .fetch_one(&db)
+                .await
+                .unwrap()
+                > grant
+        );
+        ensure_schema(&db).await.unwrap();
+        let _: crate::storage::Session = sqlx::query_as("SELECT * FROM sessions WHERE id='prior'")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delivery_epoch_legacy_and_fault() {
+        let db = connect("sqlite::memory:").await.unwrap();
+        let mut c = db.acquire().await.unwrap();
+        let epoch = "SELECT delivery_auth_epoch FROM sessions WHERE id='legacy'";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('legacy','synthetic','/synthetic','model',1,1)").execute(&mut *c).await.unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(epoch)
+                .fetch_one(&mut *c)
+                .await
+                .unwrap(),
+            0
+        );
+        sqlx::query("CREATE TEMP TRIGGER deny_run BEFORE UPDATE ON delivery_runs BEGIN SELECT RAISE(ABORT,'offline'); END").execute(&mut *c).await.unwrap();
+        for action in ["UPDATE sessions SET delivery_authorized=1", "UPDATE sessions SET delivery_authorized=0", "UPDATE sessions SET delivery_authorized=1", "INSERT INTO delivery_stop_fences(session_id,reason,stopped_at_ms) VALUES ('legacy','stop',1)"] {
+        let old = sqlx::query_scalar::<_,i64>(epoch).fetch_one(&mut *c).await.unwrap();
+        sqlx::query(action).execute(&mut *c).await.unwrap();
+        assert!(sqlx::query_scalar::<_,i64>(epoch).fetch_one(&mut *c).await.unwrap()>old);
+    }
+        let old = sqlx::query_scalar::<_, i64>(epoch)
+            .fetch_one(&mut *c)
+            .await
+            .unwrap();
+        sqlx::query("CREATE TEMP TRIGGER deny_epoch BEFORE UPDATE OF delivery_auth_epoch ON sessions BEGIN SELECT RAISE(ABORT,'epoch fault'); END").execute(&mut *c).await.unwrap();
+        assert!(sqlx::query("UPDATE sessions SET delivery_authorized=0")
+            .execute(&mut *c)
+            .await
+            .is_err());
+        assert_eq!(
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT delivery_authorized,delivery_auth_epoch FROM sessions WHERE id='legacy'"
+            )
+            .fetch_one(&mut *c)
+            .await
+            .unwrap(),
+            (1, old)
+        );
+    }
+
+    #[tokio::test]
+    async fn delivery_epoch_fences_policy_roundtrips_only_for_owner() {
+        let db = connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+        VALUES ('owner','synthetic','/synthetic','model',1,1,'thin'),('peer','synthetic','/synthetic','model',1,1,'legacy');
+        UPDATE sessions SET delivery_authorized=1;").execute(&db).await.unwrap();
+        let read = "SELECT delivery_auth_epoch FROM sessions WHERE id='owner'";
+        let grant = sqlx::query_scalar::<_, i64>(read)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert!(grant > 0);
+        sqlx::raw_sql(
+            "UPDATE sessions SET title='renamed',delivery_mode='thin' WHERE id='owner';
+                   UPDATE sessions SET delivery_authorized=0 WHERE id='peer';",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(read)
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            grant
+        );
+        let mut last = grant;
+        for change in [
+            "UPDATE sessions SET delivery_mode='legacy' WHERE id='owner'",
+            "UPDATE sessions SET delivery_mode='thin' WHERE id='owner'",
+            "UPDATE sessions SET release_urgency='hold' WHERE id='owner'",
+            "UPDATE sessions SET release_urgency='default' WHERE id='owner'",
+            "UPDATE sessions SET delivery_ceiling='pr_only' WHERE id='owner'",
+            "UPDATE sessions SET delivery_ceiling=NULL WHERE id='owner'",
+        ] {
+            sqlx::query(change).execute(&db).await.unwrap();
+            let epoch = sqlx::query_scalar::<_, i64>(read)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert!(epoch > last, "stale grant survived {change}");
+            last = epoch;
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT delivery_authorized FROM sessions WHERE id='owner'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT delivery_authorized FROM sessions WHERE id='peer'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            0
+        );
+    }
 }
 
 #[cfg(test)]
