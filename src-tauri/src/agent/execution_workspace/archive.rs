@@ -139,11 +139,17 @@ fn archive_files(path: &Path, has_git: bool, scratch: &Path) -> Result<Vec<PathB
         String::from_utf8_lossy(&output.stderr)
     );
     let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for name in output
         .stdout
         .split(|b| *b == 0)
         .filter(|name| !name.is_empty())
     {
+        // An unmerged index lists one physical file at multiple stages.
+        // Preserve its exact path once in both the tar and the final inventory.
+        if !seen.insert(name) {
+            continue;
+        }
         #[cfg(unix)]
         let relative =
             Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name));
@@ -693,4 +699,25 @@ fn m309e_archive_parent_must_not_redirect_to_another_directory() {
     std::os::unix::fs::symlink(&other, root.join("parent")).unwrap();
     assert!(archive_entry_path(&root, Path::new("parent/file")).is_err());
     assert!(archive_entry_path(&root, Path::new("missing/file")).unwrap().is_none());
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn m309e_windows_readonly_restored_copy_is_removed_with_its_tempdir() {
+    let day = tempfile::tempdir().unwrap();
+    let restored = archive_tempdir(day.path()).unwrap();
+    let extracted = restored.path().join("readonly.txt");
+    fs::write(day.path().join("readonly.txt"), b"original").unwrap();
+    let tar = external_path_str(&day.path().join("sample.tar.zst")).unwrap();
+    run_tar(&["-c", "--zstd", "-f", &tar, "readonly.txt"], day.path()).unwrap();
+    run_tar(&["-x", "-f", &tar], restored.path()).unwrap();
+    // Force the edge case even on Windows tar builds which omit the attribute.
+    let mut permissions = fs::metadata(&extracted).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&extracted, permissions).unwrap();
+    assert!(fs::metadata(&extracted).unwrap().permissions().readonly());
+    let path = restored.path().to_owned();
+    drop(restored);
+    assert!(!path.try_exists().unwrap());
+    assert_eq!(fs::read(day.path().join("readonly.txt")).unwrap(), b"original");
 }

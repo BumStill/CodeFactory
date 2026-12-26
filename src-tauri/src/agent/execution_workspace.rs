@@ -6601,6 +6601,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m309e_unmerged_index_archives_the_worktree_once_and_restores_the_branch() {
+        let (temp, root, _remote, container) = init_repo();
+        let pool = pool_with_objective("objective-dirty-root").await;
+        let workspace = allocate_or_attach(&pool, request(&root, &container, "archive-conflict"))
+            .await
+            .unwrap();
+        let path = &workspace.worktree_path;
+        git(path, &["checkout", "-b", "fixture-other"]);
+        commit_file(path, "base.txt", "theirs\n");
+        git(path, &["checkout", &workspace.branch_name]);
+        commit_file(path, "base.txt", "ours\n");
+        let head = git(path, &["rev-parse", "HEAD"]);
+        let merge = Command::new("git")
+            .no_window()
+            .current_dir(path)
+            .args(["merge", "--no-edit", "fixture-other"])
+            .output()
+            .unwrap();
+        assert_eq!(merge.status.code(), Some(1));
+        assert_eq!(git(path, &["ls-files", "-u", "--", "base.txt"]).lines().count(), 3);
+        let conflict = std::fs::read(path.join("base.txt")).unwrap();
+        assert!(conflict.starts_with(b"<<<<<<<"));
+        std::fs::write(path.join("draft.txt"), b"unsaved\n").unwrap();
+        age_workspace_for_archive(&pool, &workspace).await;
+
+        let first = run_cleanup_pass(&pool, &container, "conflict-sweep").await.unwrap();
+        let next = run_cleanup_pass(&pool, &container, "conflict-retry").await.unwrap();
+        let archive = temp.path().join("workspace-archive");
+        let index = text(&archive.join("index.jsonl"));
+        assert_eq!((first.closed, next.closed, index.lines().count()), (1, 0, 1));
+        assert!(!path.exists());
+        assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "closed");
+        let receipt: serde_json::Value = serde_json::from_str(&index).unwrap();
+        let tar = archive.join(receipt["path"].as_str().unwrap());
+        let bundle = tar.with_extension("").with_extension("bundle");
+        let restored = temp.path().join("restored");
+        git(&root, &["clone", "--branch", &workspace.branch_name,
+            bundle.to_str().unwrap(), restored.to_str().unwrap()]);
+        assert_eq!(git(&restored, &["rev-parse", "HEAD"]), head);
+        let listing = Command::new("tar").no_window().arg("-tf").arg(&tar).output().unwrap();
+        assert!(listing.status.success());
+        let names = String::from_utf8(listing.stdout).unwrap();
+        assert_eq!(names.lines().filter(|name| *name == "base.txt").count(), 1);
+        assert!(Command::new("tar").no_window().arg("-xf").arg(&tar).arg("-C").arg(&restored)
+            .status().unwrap().success());
+        assert_eq!(std::fs::read(restored.join("base.txt")).unwrap(), conflict);
+        assert_eq!(std::fs::read(restored.join("draft.txt")).unwrap(), b"unsaved\n");
+    }
+
+    #[tokio::test]
     async fn m309e_late_archive_writes_survive_until_a_matching_retry() {
         use std::future::{poll_fn, Future};
         let mut missed = Vec::new();
