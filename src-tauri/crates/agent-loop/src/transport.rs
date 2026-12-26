@@ -57,10 +57,22 @@ impl CompletedTools {
     }
 
     pub fn contains(&self, call: &ToolCall) -> bool {
+        self.contains_with(call, |_, _, _| false)
+    }
+
+    /// Allow a backend to recognize equivalent operations in addition to
+    /// the provider ID and exact argument checks. Never weakens either check.
+    pub fn contains_with(
+        &self,
+        call: &ToolCall,
+        same_action: impl Fn(&str, &serde_json::Value, &serde_json::Value) -> bool,
+    ) -> bool {
         let args = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
             .unwrap_or_default();
         self.0.iter().any(|(id, name, completed)| {
-            (!id.is_empty() && id == &call.id) || (name == &call.function.name && completed == &args)
+            (!id.is_empty() && id == &call.id)
+                || (name == &call.function.name
+                    && (completed == &args || same_action(name, completed, &args)))
         })
     }
 }

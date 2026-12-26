@@ -2718,7 +2718,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
             if resume && !transport.is_cancelled() {
                 let after_tool = opts.tool_outcomes_so_far > 0;
                 let failure = match &result {
-                    Ok(reply) if recovering && reply.tool_calls.iter().any(|call| opts.completed_tools.contains(call)) =>
+                    Ok(reply) if recovering && reply.tool_calls.iter().any(|call| {
+                        opts.completed_tools.contains_with(call, super::tool_backend::same_bash_write)
+                    }) =>
                         Some("MODEL_OUTPUT_REPLAY"),
                     Ok(reply) if reply.text.trim().is_empty() && reply.tool_calls.is_empty() =>
                         Some("MODEL_OUTPUT_EMPTY"),
@@ -5226,6 +5228,36 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     #[cfg(unix)]
     #[tokio::test]
     async fn dot027h_append_once_after_stream_eof() {
+        assert_append_once_after_stream_eof(ShellRetry::Answer).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_changed_bash_description_appends_once() {
+        assert_append_once_after_stream_eof(ShellRetry::Append("finish the append", 10)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_changed_bash_timeout_appends_once() {
+        assert_append_once_after_stream_eof(ShellRetry::Append("append fixture record", 30)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_recovery_rereads_changed_file() {
+        assert_append_once_after_stream_eof(ShellRetry::ReadAgain).await;
+    }
+
+    #[cfg(unix)]
+    enum ShellRetry {
+        Answer,
+        Append(&'static str, u64),
+        ReadAgain,
+    }
+
+    #[cfg(unix)]
+    async fn assert_append_once_after_stream_eof(retry: ShellRetry) {
         use crate::agent::{events::CollectingEventSink, AgentLoop, AgentMode};
 
         let dir = tempfile::tempdir().unwrap();
@@ -5239,25 +5271,41 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         let history = crate::storage::load_agent_history(&db, &id).await.unwrap();
         let token = uuid::Uuid::new_v4().to_string();
         std::fs::write(dir.path().join("receipt"), &token).unwrap();
-        let args = json!({
-            "command": "echo hit >> effects && cat receipt",
-            "description": "append fixture record",
-            "timeout_sec": 10
-        });
-        let delta = json!({"choices": [{
-            "index": 0,
-            "delta": {"tool_calls": [{
-                "index": 0, "id": "append-1", "type": "function",
-                "function": {"name": "bash", "arguments": args.to_string()}
-            }]},
-            "finish_reason": "tool_calls"
-        }]});
-        let first = format!("data: {delta}\n\ndata: [DONE]\n\n");
-        let (base, hits, requests) = serve_captured_responses(vec![
-            ("200 OK", "text/event-stream", Box::leak(first.into_boxed_str())),
-            ("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"),
-            OPENAI_OK,
-        ]);
+        fn bash(id: &str, command: &str, description: &str, timeout: u64) -> (&'static str, &'static str, &'static str) {
+            let args = json!({"command": command, "description": description, "timeout_sec": timeout});
+            let delta = json!({"choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0, "id": id, "type": "function",
+                    "function": {"name": "bash", "arguments": args.to_string()}
+                }]},
+                "finish_reason": "tool_calls"
+            }]});
+            let frame = format!("data: {delta}\n\ndata: [DONE]\n\n");
+            ("200 OK", "text/event-stream", Box::leak(frame.into_boxed_str()))
+        }
+
+        let append = "echo hit >> effects && cat receipt";
+        let mut responses = Vec::new();
+        if matches!(retry, ShellRetry::ReadAgain) {
+            std::fs::write(&path, "").unwrap();
+            responses.push(bash("before", "cat effects", "read before append", 10));
+        }
+        responses.push(bash("append-1", append, "append fixture record", 10));
+        let after_append = responses.len();
+        responses.push(("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"));
+        match retry {
+            ShellRetry::Answer => {}
+            ShellRetry::Append(description, timeout) => {
+                responses.push(bash("append-2", append, description, timeout));
+            }
+            ShellRetry::ReadAgain => {
+                responses.push(bash("after", "cat effects", "verify after append", 10));
+            }
+        }
+        responses.push(OPENAI_OK);
+        let expected = responses.len();
+        let (base, hits, requests) = serve_captured_responses(responses);
         let sink = Arc::new(CollectingEventSink::new());
         let mut agent = AgentLoop::new_headless(
             sink.clone(),
@@ -5282,15 +5330,31 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hit\n");
         assert_eq!(outcome.final_text, "ok");
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(hits.load(Ordering::SeqCst), expected);
+        if matches!(retry, ShellRetry::Append(..)) {
+            assert!(sink.events().iter().any(|e| matches!(
+                e,
+                StreamEvent::TransportRetry { attempt: 2, .. }
+            )));
+        }
         assert!(sink.events().iter().any(|e| matches!(
             e,
             StreamEvent::TransportRetry { attempt: 1, .. }
         )));
         let requests = requests.lock().unwrap();
         assert!(!requests[0].contains(&token));
-        for request in &requests[1..] {
+        if matches!(retry, ShellRetry::ReadAgain) {
+            let body: serde_json::Value = serde_json::from_str(
+                requests.last().unwrap().split_once("\r\n\r\n").unwrap().1,
+            ).unwrap();
+            assert!(body["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "tool" && m["tool_call_id"] == "after"
+                    && m["content"].to_string().contains("hit")
+            }), "recovery must see the updated file");
+        }
+        for request in &requests[after_append..] {
             let body: serde_json::Value =
                 serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert!(body["messages"].as_array().unwrap().iter().any(|m| {
