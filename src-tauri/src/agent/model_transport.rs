@@ -3088,6 +3088,8 @@ pub(crate) mod tests {
     use std::net::TcpListener;
     use std::sync::atomic::AtomicUsize;
 
+    mod browser_followup;
+
     fn unused_provider_db() -> SqlitePool {
         sqlx::sqlite::SqlitePoolOptions::new()
             .connect_lazy("sqlite::memory:")
