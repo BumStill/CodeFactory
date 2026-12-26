@@ -145,6 +145,17 @@ pub trait Persistence: Send + Sync {
         usage_request_id: Option<&str>,
     ) -> PersistResult<Option<String>>;
 
+    /// An instruction applied inside an existing turn is not a new root.
+    async fn persist_steer(
+        &self,
+        _root_turn_id: Option<&str>,
+        _capability: crate::run::TurnCapability,
+        content: &str,
+    ) -> PersistResult<Option<String>> {
+        self.persist_message("user", content, None, None, None, None, None, None, None)
+            .await
+    }
+
     /// A RAW (un-redacted) gate/notice row, role `user`, tagged with a
     /// `completion_state` (`gate_recovery` / `gate_ready` / `gate_warning` /
     /// `gate_blocked` / `turn_notice`). DISTINCT from `persist_message` so gate
