@@ -4934,19 +4934,37 @@ async fn adopt_restart_preparation(
         return Ok(None);
     }
     let mut tx = crate::storage::db::begin_write(db).await?;
+    // A supervisor may preserve uncommitted work while an interrupted run
+    // is still bound to the preceding revision. Only an already exhausted
+    // run can cross such revisions, and only to report the stop below.
+    // One unambiguous preservation event per revision is required.
     let pending: Option<(String, i64, bool, i64)> = sqlx::query_as(
         "SELECT p.claim_key,p.transfers,p.phase='uncertain',c.claimed_at FROM thin_restart_preparations p
          JOIN thin_restart_claims c ON c.claim_key=p.claim_key
          JOIN chat_run_controls r ON r.run_instance_id=p.run_instance_id
               AND r.session_id=c.session_id AND r.root_turn_id=c.root_turn_id
          JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id AND t.session_id=r.session_id
-         JOIN objectives o ON t.objective_id=o.id AND o.id=r.objective_id AND o.revision=r.objective_revision
+         JOIN objectives o ON t.objective_id=o.id AND o.id=r.objective_id
          JOIN messages u ON u.id=c.root_turn_id AND u.session_id=c.session_id AND u.role='user'
          WHERE c.session_id=? AND c.root_turn_id=? AND p.phase IN ('interrupted','uncertain')
            AND o.status IN ('active','waiting_system') AND o.session_id=c.session_id
            AND (o.root_turn_id=t.root_turn_id OR o.resume_cursor=t.root_turn_id)
            AND t.completed_at IS NULL AND t.terminal_reason IS NULL
-           AND r.objective_id=? AND r.objective_revision=? AND r.status='completed'
+           AND r.objective_id=? AND o.revision=? AND r.status='completed'
+           AND (r.objective_revision=o.revision OR (
+               (p.phase='uncertain' OR p.transfers=1)
+               AND o.status='active' AND r.objective_revision>0 AND r.objective_revision<o.revision
+               AND COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)=t.root_turn_id
+               AND (SELECT COUNT(*)=o.revision-r.objective_revision
+                       AND COUNT(DISTINCT e.revision)=COUNT(*)
+                       AND COUNT(CASE WHEN e.event_type='continuation_preserved' AND e.status='active'
+                           AND CASE WHEN json_valid(e.detail_json) THEN
+                               json_extract(e.detail_json,'$.actor') IN ('liveness_supervisor','workspace_supervisor')
+                               AND json_extract(e.detail_json,'$.previous_status') IN ('active','waiting_system')
+                               AND json_extract(e.detail_json,'$.reason')='dirty_workspace'
+                           ELSE 0 END THEN 1 END)=COUNT(*)
+                    FROM objective_events e WHERE e.objective_id=o.id
+                      AND e.revision>r.objective_revision AND e.revision<=o.revision)))
            AND r.settled_at IS NOT NULL AND r.cancel_requested_at IS NULL
            AND t.terminal_revision IS NULL AND t.visible_final_message_id IS NULL
            AND NOT EXISTS (SELECT 1 FROM chat_run_controls newer
@@ -5822,6 +5840,232 @@ mod restart_admission_tests {
             }
             crate::storage::db::close_and_release_files(db).await;
         }
+    }
+
+    #[tokio::test]
+    async fn interrupted_dispatch_cannot_disappear_on_same_root_revision_change() -> anyhow::Result<()> {
+        for case in [
+            "preserved",
+            "twice",
+            "gap",
+            "spent",
+            "new_user",
+            "live_lease",
+            "waiting",
+            "stop",
+            "changed",
+            "missing",
+            "ambiguous",
+            "invalid",
+            "preparing",
+        ] {
+            let name = format!("interrupted-dispatch-{case}");
+            let session = name.as_str();
+            let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            crate::agent::thin_state::save(&db, session, &crate::agent::thin_state::ThinState::running()).await?;
+            let runs = crate::ChatCancelMap::default();
+            let reserved = AtomicBool::new(false);
+            let now = Utc::now().timestamp_millis();
+            let steps = if matches!(case, "twice" | "gap") { 2 } else { 1 };
+            let current = rev + steps;
+            // M306 preserves a stale objective when there is uncommitted work.
+            // It advances the revision without assigning another executor.
+            use crate::util::no_window::NoWindow;
+            let repo = tempfile::tempdir()?;
+            assert!(std::process::Command::new("git")
+                .no_window()
+                .current_dir(repo.path())
+                .args(["init", "-q"])
+                .output()
+                .unwrap()
+                .status
+                .success());
+            let path = repo.path().to_string_lossy();
+            let file = repo.path().join("artifact.txt");
+            std::fs::write(&file, "preserved")?;
+            sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('ws',?,?,'fixture',?,?,?,?,'main','main','base','head','active',1,1)")
+                    .bind(&job).bind(session).bind(path.as_ref()).bind(repo.path().join(".git").to_string_lossy().as_ref())
+                    .bind(path.as_ref()).bind(path.as_ref()).execute(&db).await?;
+            for attempt in 0..=usize::from(case == "spent") {
+                let owner = Arc::new(crate::ChatRunControl::pending());
+                let (mut guard, key) = admit_thin_resume(
+                    &db,
+                    &runs,
+                    &reserved,
+                    session,
+                    "root",
+                    Some((&job, rev)),
+                    owner.clone(),
+                )
+                .await?
+                .unwrap();
+                if !matches!(case, "preparing" | "spent") {
+                    assert!(start_restart_dispatch(&db, session, &key, &owner).await?);
+                }
+                if case != "spent" || attempt == 1 {
+                    for _ in 0..steps {
+                        sqlx::query("UPDATE objectives SET updated_at=1 WHERE id=?")
+                            .bind(&job)
+                            .execute(&db)
+                            .await?;
+                        assert!(crate::commands::liveness_store::run_supervision_cycle(&db, now)
+                            .await?
+                            .is_empty());
+                    }
+                    let seen:i64=sqlx::query_scalar("SELECT o.revision FROM objectives o JOIN objective_events e
+                            ON e.objective_id=o.id AND e.revision=o.revision WHERE o.id=? AND o.root_turn_id='root'
+                            AND e.event_type='continuation_preserved' AND json_extract(e.detail_json,'$.reason')='dirty_workspace'")
+                            .bind(&job).fetch_one(&db).await?;
+                    assert_eq!(seen, current);
+                }
+                clear_chat_running_if_current(&runs, session, &owner).await;
+                guard.disarm();
+                sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:fixture' WHERE run_instance_id=?")
+                    .bind(&owner.run_instance_id).execute(&db).await?;
+                crate::agent::thin_restart::capture_restart_interruptions(&db).await?;
+                crate::agent::objective::ObjectiveStore::new(db.clone())
+                    .reconcile_stale_chat_run_controls(&crate::agent::objective::current_process_instance())
+                    .await?;
+            }
+            let eligible = crate::agent::thin_restart::ResumeOrigin::Startup
+                .candidates(&db, now + 1000, |_| false)
+                .await?;
+            assert!(
+                eligible.iter().any(|s| s == session),
+                "startup must see the interrupted root"
+            );
+            match case {
+                "stop" => {
+                    crate::agent::objective::ObjectiveStore::new(db.clone())
+                        .request_chat_session_cancel(session)
+                        .await?;
+                }
+                "new_user" => {
+                    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('later',?,'user','new work',?)")
+                            .bind(session).bind(now+1).execute(&db).await?;
+                }
+                "waiting" => {
+                    sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',9999999999999,2)")
+                            .bind(session).execute(&db).await?;
+                }
+                "preserved" | "preparing" | "twice" | "spent" => {}
+                "gap" => {
+                    assert_eq!(sqlx::query("DELETE FROM objective_events WHERE event_type='continuation_preserved' AND revision=?")
+                            .bind(rev+1).execute(&db).await?.rows_affected(), 1);
+                }
+                _ => {
+                    let change = match case {
+                            "live_lease" => "UPDATE objectives SET lease_expires_at=9999999999999",
+                            "changed" => "UPDATE objective_events SET event_type='status_transition' WHERE event_type='continuation_preserved'",
+                            "missing" => "DELETE FROM objective_events WHERE event_type='continuation_preserved'",
+                            "ambiguous" => "INSERT INTO objective_events(id,objective_id,revision,event_type,status,domain,detail_json,created_at)
+                                SELECT 'extra',objective_id,revision,event_type,status,domain,detail_json,created_at FROM objective_events WHERE event_type='continuation_preserved'",
+                            "invalid" => "UPDATE objective_events SET detail_json='{' WHERE event_type='continuation_preserved'",
+                            _ => unreachable!(),
+                        };
+                    assert_eq!(sqlx::query(change).execute(&db).await?.rows_affected(), 1);
+                }
+            }
+            for _ in 0..2 {
+                crate::agent::thin_derive::reconcile_running_liveness(&db).await?;
+                assert!(admit_thin_resume(
+                    &db,
+                    &runs,
+                    &reserved,
+                    session,
+                    "root",
+                    Some((&job, current)),
+                    Arc::new(crate::ChatRunControl::pending()),
+                )
+                .await?
+                .is_none());
+            }
+            assert!(runs.lock().await.is_empty());
+            let db_state: (String, String, i64, i64, i64) = sqlx::query_as(
+                "SELECT s.state,p.phase,(SELECT count(*) FROM thin_restart_claims),
+                       (SELECT count(*) FROM chat_run_controls WHERE status='active'),
+                       (SELECT count(*) FROM chat_turn_state WHERE completed_at IS NOT NULL)
+                     FROM thin_session_state s CROSS JOIN thin_restart_preparations p WHERE s.session_id=?",
+            )
+            .bind(session)
+            .fetch_one(&db)
+            .await?;
+            assert_eq!(std::fs::read_to_string(&file)?, "preserved");
+            if !matches!(case, "preserved" | "twice" | "spent") {
+                assert_eq!((db_state.2, db_state.3, db_state.4), (1, 0, 0), "{case}");
+                continue;
+            }
+            use crate::agent::objective::{DecisionRouter, ObjectiveStatus, ObjectiveStore, RouteSignal};
+            let store = ObjectiveStore::new(db.clone());
+            for at in [now + 5000, now + 120_000] {
+                let recoveries = crate::commands::liveness_store::run_supervision_cycle(&db, at).await?;
+
+                for r in recoveries {
+                    let id = r.objective_id.as_deref().unwrap();
+                    assert_eq!(id, job);
+                    let o = store.get(id).await?.unwrap();
+                    if o.status == ObjectiveStatus::Active {
+                        let d = DecisionRouter::route(
+                            &o,
+                            RouteSignal::TechnicalFailure {
+                                domain: o.domain,
+                                failure_code: "session_liveness_deadline_exceeded".into(),
+                                failure_signature: format!("session_liveness_deadline_exceeded:{}", o.id),
+                                next_observation_at: at + 5000,
+                                resume_cursor: o.resume_cursor.clone().or_else(|| o.root_turn_id.clone()),
+                            },
+                        )
+                        .unwrap();
+                        store.apply_decision(o.revision, d.as_convergence()).await?;
+                        crate::commands::liveness_store::resolve_event(
+                            &db,
+                            &r.event_id,
+                            "recovered",
+                            "decision_applied",
+                            at,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            let end: (String, i64, i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT status,
+                    (SELECT COUNT(*) FROM objective_remediations WHERE status IN ('pending','claimed')),
+                    (SELECT COUNT(*) FROM chat_run_controls WHERE status='active'),
+                    (SELECT COUNT(*) FROM thin_restart_claims),
+                    (SELECT COUNT(*) FROM chat_turn_state WHERE completed_at IS NOT NULL),
+                    (SELECT COUNT(*) FROM session_liveness_leases WHERE status='active')
+                    FROM objectives WHERE id=?",
+            )
+            .bind(&job)
+            .fetch_one(&db)
+            .await?;
+
+            assert_eq!(end, ("legacy_orphan".into(), 0, 0, 1, 1, 0), "{case}");
+            assert_eq!(std::fs::read_to_string(&file)?, "preserved");
+            crate::agent::thin_derive::reconcile_running_liveness(&db).await?;
+            for origin in [
+                crate::agent::thin_restart::ResumeOrigin::Startup,
+                crate::agent::thin_restart::ResumeOrigin::Heartbeat,
+            ] {
+                assert!(!origin
+                    .candidates(&db, now + 180_000, |_| false)
+                    .await?
+                    .contains(&name));
+            }
+            let view = crate::agent::turn_view::read(&db, session).await?;
+            assert!(
+                matches!(&view,crate::agent::turn_view::TurnView::Ended {reason} if reason.contains(if case=="spent" {"已停止重试"} else {"无法确认"})),
+                "after second interruption: {view:?} {db_state:?}"
+            );
+            let phase = if case == "spent" {
+                "interrupted"
+            } else {
+                "uncertain"
+            };
+            assert_eq!(db_state, ("ended".into(), phase.into(), 1, 0, 1));
+        }
+        Ok(())
     }
 
     #[tokio::test]
