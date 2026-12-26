@@ -65,19 +65,54 @@ pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+async fn reset_still_current(
+    db: &SqlitePool,
+    session: &str,
+    at: i64,
+    active: &crate::ChatCancelMap,
+    scheduled_run: Option<&str>,
+) -> bool {
+    // A short cooldown can expire before the settling run drops its slot.
+    // Subscribe under the admission lock, then wait without holding that lock.
+    let owner = {
+        let runs = active.lock().await;
+        if let Some(run) = runs.get(session) {
+            if scheduled_run != Some(run.run_instance_id.as_str()) {
+                return false;
+            }
+            Some((run.released.subscribe(), run.cancel.clone()))
+        } else {
+            None
+        }
+    };
+    if let Some((mut released, cancel)) = owner {
+        if released.wait_for(|done| *done).await.is_err()
+            || cancel.load(std::sync::atomic::Ordering::SeqCst)
+            || active.lock().await.contains_key(session)
+        {
+            return false;
+        }
+    }
+    matches!(super::usage_windows::model_wait::load(db, session).await,
+        Ok(Some(wait)) if wait.resume_at_ms == Some(at))
+}
+
 // Keep the desktop resume runner out of the Windows unit-test executable's
 // link graph; its WebView imports require the desktop application loader.
 #[cfg(not(test))]
 pub(crate) fn schedule_model_reset(session: &str, at: i64) {
     let Some(app) = APP.get().cloned() else { return; };
     let delay = at.saturating_sub(now());
-    if delay <= 0 { return; }
+    let scheduled = crate::session_executor_run(session);
     let session = session.to_owned();
     tauri::async_runtime::spawn(async move {
         use tauri::Manager;
-        tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await;
+        if delay > 0 { tokio::time::sleep(std::time::Duration::from_millis(delay as u64)).await; }
         let db = app.state::<crate::AppState>().db.read().await.clone();
-        if !matches!(super::usage_windows::model_wait::load(&db, &session).await, Ok(Some(wait)) if wait.resume_at_ms == Some(at)) { return; }
+        let active = app.state::<crate::AppState>().chat_cancels.clone();
+        if !reset_still_current(&db, &session, at, &active, scheduled.as_deref()).await {
+            return;
+        }
         if let Err(error) = crate::commands::chat::resume_thin_running_session(app, session.clone(), super::thin_restart::ResumeOrigin::ModelAvailability).await {
             tracing::warn!(%session, %error, "model reset continuation failed");
         }
@@ -180,6 +215,87 @@ pub(crate) async fn reconcile_legacy_projections(db: &SqlitePool) -> sqlx::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dot044_due_reset_waits_for_the_settling_executor() {
+        use super::super::{thin_restart::ResumeOrigin, usage_windows::model_wait};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "dot044-deadline";
+        let at = 90_000;
+        let active = crate::ChatCancelMap::default();
+        let control = std::sync::Arc::new(crate::ChatRunControl::pending());
+        crate::register_session_executor(session, &control);
+        active.lock().await.insert(session.into(), control.clone());
+        super::super::thin_state::ensure(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_session_state(session_id,state,wake_source,updated_at)
+                     VALUES (?,'waiting_wake','model-availability',1)").bind(session).execute(&db).await.unwrap();
+        model_wait::record(&db, session, "synthetic busy route", Some(at)).await.unwrap();
+        let origin = ResumeOrigin::ModelAvailability;
+        let busy = |id: &str| crate::session_executor_alive(id) != Some(false);
+        assert!(origin.candidates(&db, at, busy).await.unwrap().is_empty());
+
+        // A single timer expires while its owner is still tearing down. Keep that
+        // same future across release, without a second scan or a process restart.
+        let scheduled = crate::session_executor_run(session);
+        let due = async {
+            if reset_still_current(&db, session, at, &active, scheduled.as_deref()).await {
+                origin.candidates(&db, at, busy).await.unwrap()
+            } else {
+                Vec::new()
+            }
+        };
+        tokio::pin!(due);
+        assert!(futures_util::poll!(&mut due).is_pending());
+        assert_eq!(control.released.receiver_count(), 1);
+        active.lock().await.remove(session);
+        crate::unregister_session_executor(session, &control);
+        crate::unregister_session_executor(session, &control);
+        let recovered = tokio::time::timeout(std::time::Duration::from_secs(2), due).await.unwrap();
+        assert_eq!(recovered, [session]);
+        assert_eq!(model_wait::load(&db, session).await.unwrap().unwrap().attempts, 1);
+    }
+
+    #[tokio::test]
+    async fn dot044_timer_rechecks_owner_deadline_and_cancel_after_release() {
+        use super::super::usage_windows::model_wait;
+        use std::sync::Arc;
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let active = crate::ChatCancelMap::default();
+        for mode in ["already_released", "successor", "cancel", "renewed"] {
+            let session = format!("dot044-{mode}");
+            let run = Arc::new(crate::ChatRunControl::pending());
+            crate::register_session_executor(&session, &run);
+            active.lock().await.insert(session.clone(), run.clone());
+            model_wait::record(&db, &session, "fixture", Some(99)).await.unwrap();
+            let scheduled = crate::session_executor_run(&session);
+            let timer = || reset_still_current(&db, &session, 99, &active, scheduled.as_deref());
+            let mut pending = Box::pin(timer());
+            if mode != "already_released" {
+                assert!(futures_util::poll!(&mut pending).is_pending());
+                assert_eq!(run.released.receiver_count(), 1);
+            }
+            if mode == "cancel" {
+                run.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else if mode == "renewed" {
+                model_wait::record(&db, &session, "new wait", Some(100)).await.unwrap();
+            }
+            active.lock().await.remove(&session);
+            crate::unregister_session_executor(&session, &run);
+            let successor = Arc::new(crate::ChatRunControl::pending());
+            if mode == "successor" {
+                crate::register_session_executor(&session, &successor);
+                active.lock().await.insert(session.clone(), successor.clone());
+                crate::unregister_session_executor(&session, &run);
+                assert!(!timer().await);
+                assert!(!*successor.released.borrow());
+            }
+            assert_eq!(pending.await, mode == "already_released", "{mode}");
+            if mode == "successor" {
+                active.lock().await.remove(&session);
+                crate::unregister_session_executor(&session, &successor);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn stale_projection_does_not_resurrect_and_reconciliation_is_idempotent() {
