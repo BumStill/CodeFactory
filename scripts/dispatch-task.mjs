@@ -22,6 +22,7 @@ const OPERATIONS = new Set([
   "send",
   "set_permission",
   "status",
+  "status_batch",
   "set_model",
   "switch_session",
   "stop",
@@ -57,6 +58,14 @@ function validate(request) {
   const operation = request.operation;
   if (typeof operation !== "string" || !OPERATIONS.has(operation)) {
     fail("invalid_request", `unsupported operation: ${String(operation)}`);
+  }
+  if (operation === "status_batch") {
+    const ids = request.session_ids;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 200 ||
+        ids.some((id) => typeof id !== "string" || !id.trim()) ||
+        Object.keys(request).some((key) => !["operation", "session_ids"].includes(key))) {
+      fail("invalid_request", "status_batch requires only 1 to 200 explicit session_ids");
+    }
   }
   if (MESSAGE_OPERATIONS.has(operation)) {
     if (typeof request.message !== "string" || !request.message.trim()) {
