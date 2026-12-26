@@ -760,6 +760,16 @@ fn bash_segment_is_strict_mode_prelude(segment: &str) -> bool {
 /// Segment the command instead and keep it read-only only when *every* segment
 /// is an explicitly read-only verb; anything unrecognized still fences it.
 fn bash_is_explicit_read_only(command: &str) -> bool {
+    // β (2026-09-28): a review-only turn must still be able to run the
+    // project's own tests and hand back the evidence. A plain
+    // test-runner invocation writes nothing to the repository.
+    // Known gap (PR follow-up): the classifier cannot yet tell a
+    // snapshot-updating variant (e.g. `... -u`) apart from a plain
+    // run.
+    bash_read_only_segments(command, codefactory_agent_core::is_project_test_command)
+}
+
+fn bash_read_only_segments(command: &str, is_check: fn(&str) -> bool) -> bool {
     if contains_command_substitution(command) {
         return false;
     }
@@ -772,13 +782,7 @@ fn bash_is_explicit_read_only(command: &str) -> bool {
         && segments.iter().enumerate().all(|(index, segment)| {
             bash_segment_is_read_only(segment)
                 || (index == 0 && bash_segment_is_strict_mode_prelude(segment))
-                // β (2026-09-28): a review-only turn must still be able to run the
-                // project's own tests and hand back the evidence. A plain
-                // test-runner invocation writes nothing to the repository.
-                // Known gap (PR follow-up): the classifier cannot yet tell a
-                // snapshot-updating variant (e.g. `... -u`) apart from a plain
-                // run.
-                || codefactory_agent_core::is_project_test_command(segment)
+                || is_check(segment)
         })
 }
 
@@ -800,10 +804,17 @@ pub(super) fn same_bash_write(
         return false;
     }
     let (_, kind) = desktop_command_and_kind(name, completed);
-    // RuntimeProbe describes completion evidence, not a read-only guarantee.
-    // A successful script can have exported data before the stream broke.
+    // Completion kinds describe evidence, not side effects. Even a verification
+    // can run an export before checking its output. Only allow a fresh command
+    // when it needs no mutation receipt and is explicitly read-only.
     native_requires_mutation_receipt(name, completed, &kind)
-        || (matches!(kind, ToolKind::RuntimeProbe) && !bash_is_explicit_read_only(command))
+        || !bash_read_only_segments(command, |segment| {
+            // A runner name in an argument (e.g. export.py pytest) is not a
+            // test invocation. Do not let a check mask a redirected write.
+            !contains_active(segment, &['>', '<', '&'])
+                && (segment.split_whitespace().next() == Some("test")
+                    || codefactory_agent_core::starts_project_test_command(segment))
+        })
 }
 
 pub(super) fn thin_write_action(
@@ -3880,6 +3891,16 @@ mod tests {
     }
 
     #[test]
+    fn dot048c3_stream_replay_guards_writes_hidden_in_a_functional_probe() {
+        let command = "redis-cli -h 127.0.0.1 RPUSH jobs export";
+        let args = serde_json::json!({"command": command});
+        let replay = serde_json::json!({"command": command, "description": "check export"});
+        let (_, kind) = desktop_command_and_kind("bash", &args);
+        assert!(matches!(kind, ToolKind::FunctionalProbe { .. }));
+        assert!(same_bash_write("bash", &args, &replay));
+    }
+
+    #[test]
     fn dot048c3_stream_replay_protects_opaque_scripts_but_allows_fresh_reads() {
         for (command, replay) in [
             ("python3 -I -B collect.py", true),
@@ -3889,6 +3910,13 @@ mod tests {
             ("git status --short", false),
             ("cargo test", false),
             ("pnpm test", false),
+            ("python3 -m pytest tests", false),
+            ("test -s effects", false),
+            ("test -s effects && cat effects", false),
+            ("cargo test >> report", true),
+            ("python3 export.py pytest && test -s effects", true),
+            ("python3 export.py && cargo test", true),
+            ("redis-cli -h 127.0.0.1 RPUSH jobs pytest", true),
         ] {
             let original = serde_json::json!({"command": command, "timeout_sec": 10});
             let retry = serde_json::json!({"command": command, "timeout_sec": 30});
