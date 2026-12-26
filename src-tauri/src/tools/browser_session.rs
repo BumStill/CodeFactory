@@ -527,7 +527,7 @@ impl BrowserMutationAuthorizer for DurableBrowserAuthorizer {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, PartialEq, Eq)]
 struct Args {
     action: String,
     #[serde(default)]
@@ -608,6 +608,18 @@ pub struct BrowserSessionView {
     pub pane_url: Option<String>,
     pub current_host: Option<String>,
     pub page_title: Option<String>,
+}
+
+/// Use the executor's schema, including its defaults. Unknown provider metadata
+/// is ignored, but an explicit empty string (e.g. clearing a field) is a value.
+pub(crate) fn same_recovery_action(previous: &Value, next: &Value, latest: bool) -> bool {
+    let (Ok(old), Ok(new)) = (Args::deserialize(previous), Args::deserialize(next)) else {
+        return false;
+    };
+    // A later browser operation may have changed the current tab or page.
+    // Do not extend matching to stale reads across that boundary.
+    let read = matches!(old.action.as_str(), "tabs" | "read" | "find" | "snapshot");
+    (latest || !read) && old == new
 }
 
 pub fn definition() -> ToolDefinition {
