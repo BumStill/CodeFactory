@@ -305,6 +305,39 @@ async fn authorize_task_mutation_rung(
         .map_err(|error| AppError::Other(format!("observe task mutation permit: {error:#}")))
 }
 
+async fn cancel_unfinished_task(
+    pool: &SqlitePool,
+    objective: &ObjectiveSnapshot,
+    task_id: &str,
+    permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
+) -> Result<(), AppError> {
+    let decision = DecisionRouter::route(
+        objective,
+        RouteSignal::Cancelled {
+            domain: RecoveryDomain::Task,
+            provenance: "explicit_cancel".into(),
+        },
+    )
+    .map_err(|error| AppError::Other(error.to_string()))?;
+    let store = ObjectiveStore::new(pool.clone());
+    let cancelled = match permit {
+        Some(permit) => {
+            store
+                .apply_claimed_decision(objective.revision, decision, permit)
+                .await
+        }
+        None => store.apply_decision(objective.revision, decision).await,
+    }
+    .map_err(|error| AppError::Other(error.to_string()))?;
+    if cancelled.status != ObjectiveStatus::Cancelled
+        || cancelled.task_id.as_deref() != Some(task_id)
+    {
+        return Err(AppError::Other("task cancellation was superseded".into()));
+    }
+    tasks::mark_task_cancelled(pool, task_id).await?;
+    Ok(())
+}
+
 async fn handoff_task_to_system_recovery(
     pool: &SqlitePool,
     objective: &ObjectiveSnapshot,
@@ -592,6 +625,9 @@ impl TaskScheduler {
             let mut dispatched_any = false;
             let mut admissible_ready = false;
             for task in ready {
+                if self.cancel_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 if self.running.lock().await.contains(&task.id) {
                     continue;
                 }
@@ -732,6 +768,7 @@ impl TaskScheduler {
                 let app = app_handle.clone();
                 let perms = pending_perms.clone();
                 let interjections_clone = interjections.clone();
+                let cancelled = self.cancel_handle();
                 let session_id_for_task = session_id.clone();
                 let running = self.running.clone();
                 let worktree_container = worktree_container.clone();
@@ -850,9 +887,15 @@ impl TaskScheduler {
                     let mut recovery_failure_code = "task_attempts_exhausted";
 
                     for attempt in 1..=MAX_ATTEMPTS {
+                        if cancelled.load(Ordering::SeqCst) {
+                            break;
+                        }
                         // Emit retry event on attempts 2+.
                         if attempt > 1 {
                             tasks::increment_attempt(&pool, &task_id).await.ok();
+                            if cancelled.load(Ordering::SeqCst) {
+                                break;
+                            }
                             emit_retry(&app, &session_id_for_task, &task_id, attempt);
                         }
 
@@ -867,36 +910,14 @@ impl TaskScheduler {
                             task_description.clone()
                         };
 
-                        // Drain pending user interjections — they redirect
-                        // execution before this task starts. Picked up as
-                        // parent_summary so the subagent sees them as
-                        // session context, not as a direct task override.
-                        let pending_interjections =
-                            crate::commands::interjections::take_steers(
-                                &pool,
-                                &interjections_clone,
-                                &session_id_for_task,
-                            )
-                            .await;
-                        let parent_summary = if pending_interjections.is_empty() {
-                            None
-                        } else {
-                            let notes: Vec<String> = pending_interjections
-                                .iter()
-                                .map(|i| format!("- {}", i.message))
-                                .collect();
-                            Some(format!(
-                                "User redirections received before this task started:\n{}",
-                                notes.join("\n")
-                            ))
-                        };
-
+                        // A snapshot is not a delivery. The subagent binds only the
+                        // instructions it can commit with its first durable message.
                         let brief = SubagentBrief {
                             task_id: task_id.clone(),
                             title: task_title.clone(),
                             description,
                             cwd: effective_cwd.clone(),
-                            parent_summary,
+                            parent_summary: None,
                             allowed_tools: SUBAGENT_ALLOWED_TOOLS
                                 .iter()
                                 .map(|s| s.to_string())
@@ -949,6 +970,8 @@ impl TaskScheduler {
                             &attempt_id,
                             &pool,
                             &session_id_for_task,
+                            &interjections_clone,
+                            &cancelled,
                             &settings,
                             &app,
                             &perms,
@@ -957,6 +980,20 @@ impl TaskScheduler {
                         .await;
 
                         match subagent_result {
+                            Err(e) if cancelled.load(Ordering::SeqCst) => {
+                                tasks::finish_task_attempt(
+                                    &pool,
+                                    &attempt_id,
+                                    "cancelled",
+                                    Some("explicit_cancel"),
+                                    Some(&e.to_string()),
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .ok();
+                                break;
+                            }
                             Err(e) => {
                                 let msg = e.to_string();
                                 tasks::finish_task_attempt(
@@ -1501,7 +1538,28 @@ impl TaskScheduler {
                         }
                     }
 
-                    if !projection_settled && !objective_completed {
+                    // Preserve an already-verified result. A stopped, unfinished
+                    // worker must never enqueue another automatic recovery.
+                    if !projection_settled
+                        && !objective_completed
+                        && cancelled.load(Ordering::SeqCst)
+                    {
+                        post_status = "cancelled";
+                        post_summary = "Cancelled by user".into();
+                        match cancel_unfinished_task(
+                            &pool,
+                            &task_objective,
+                            &task_id,
+                            task_mutation_permit.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok(()) => projection_settled = true,
+                            Err(error) => {
+                                tracing::warn!(%task_id, %error, "task cancellation lost its binding")
+                            }
+                        }
+                    } else if !projection_settled && !objective_completed {
                         let error = prev_error.clone().unwrap_or_else(|| {
                             final_outcome
                                 .as_ref()
@@ -1584,7 +1642,11 @@ impl TaskScheduler {
             // 4. If nothing is in flight and no new tasks were dispatched and
             //    no pending tasks remain, we're done.
             let in_flight = self.running.lock().await.len();
-            if !dispatched_any && in_flight == 0 && !admissible_ready {
+            if !dispatched_any
+                && in_flight == 0
+                && !admissible_ready
+                && !self.cancel_flag.load(Ordering::SeqCst)
+            {
                 tracing::info!("scheduler: session {} drained", session_id);
                 break;
             }
@@ -1860,6 +1922,32 @@ mod tests {
         test_git(&repo, &["add", "state.txt"]);
         test_git(&repo, &["commit", "-m", "initial"]);
         (sandbox, repo)
+    }
+
+    #[tokio::test]
+    async fn child_cancelled_before_retry_cannot_rearm_system_recovery() {
+        let pool = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let task = task_row("task-cancel-retry", "pending");
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at)
+             VALUES (?, 'test', '/synthetic', 'model', 1, 1)",
+        )
+        .bind(&task.session_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        tasks::insert_task(&pool, &task).await.unwrap();
+        let objective = objective_for_task(&pool, &task).await.unwrap();
+        assert!(journal::claim_task(&pool, &task.id).await.unwrap());
+        cancel_unfinished_task(&pool, &objective, &task.id, None)
+            .await
+            .unwrap();
+        let stopped = tasks::get_task(&pool, &task.id).await.unwrap().unwrap();
+        assert_eq!(stopped.status, "cancelled");
+        let settled = objective_for_task(&pool, &stopped).await.unwrap();
+        assert_eq!(settled.status, ObjectiveStatus::Cancelled);
+        assert!(settled.next_observation_at.is_none());
+        assert!(!journal::claim_task(&pool, &task.id).await.unwrap());
     }
 
     /// The task-domain twin of the chat recovery loop: a task that keeps

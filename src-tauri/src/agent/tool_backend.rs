@@ -7138,7 +7138,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 ).fetch_one(db).await.unwrap() {
                     // A follow-up reaches the new executor just before its first model call.
                     journal.persist_steer(Some(root), crate::agent::TurnCapability::Implement,
-                        "Also include a brief summary.").await.unwrap().unwrap();
+                        "Also include a brief summary.", None).await.unwrap().unwrap();
                 }
                 if id == "before" && !interrupt {
                     // A read, an external result, and a denied sibling were

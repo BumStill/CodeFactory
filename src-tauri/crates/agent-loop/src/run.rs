@@ -1148,15 +1148,25 @@ pub async fn run_agent_loop(
             // Same boundary, same discipline as cancellation above: the user's
             // correction reaches the model before its next request, and no
             // in-flight tool call is ever interrupted to deliver it.
-            for steer_text in steer.drain().await {
-                if let Some(next_capability) = steer.capability_override(&steer_text) {
-                    // β (2026-09-28): a mid-run sentence may not widen a turn
-                    // that a STRUCTURED source made review-only. Since the gate
-                    // is now reachable only from such a source, `ReviewOnly`
-                    // means "cannot be raised by wording".
-                    if turn_capability == TurnCapability::ReviewOnly {
-                        continue;
-                    }
+            for input in steer.pending().await? {
+                let steer_text = input.content;
+                // A fixed read-only ceiling suppresses escalation, not the
+                // user's correction. No state changes until the claim wins.
+                let next = steer
+                    .capability_override(&steer_text)
+                    .filter(|_| turn_capability != TurnCapability::ReviewOnly);
+                let message_id = persistence
+                    .persist_steer(
+                        root_turn_id.as_deref(),
+                        next.unwrap_or(turn_capability),
+                        &steer_text,
+                        input.queue_id.as_deref(),
+                    )
+                    .await?;
+                if input.queue_id.is_some() && message_id.is_none() {
+                    continue;
+                }
+                if let Some(next_capability) = next {
                     if next_capability != turn_capability {
                         structural_denial_seen = false;
                     }
@@ -1179,9 +1189,6 @@ pub async fn run_agent_loop(
                     )
                     .await?;
                 }
-                let message_id = persistence
-                    .persist_steer(root_turn_id.as_deref(), turn_capability, &steer_text)
-                    .await?;
                 messages.push(crate::types::ChatMessage {
                     role: "user".into(),
                     content: crate::types::MessageContent::Text(steer_text.clone()),
@@ -3911,6 +3918,21 @@ mod tests {
             Ok(1)
         }
 
+        async fn persist_steer(
+            &self,
+            _: Option<&str>,
+            _: TurnCapability,
+            content: &str,
+            queue_id: Option<&str>,
+        ) -> PersistResult<Option<String>> {
+            if let Some(id) = queue_id {
+                assert_eq!(id, "claimed-by-scheduler");
+                return Ok(None);
+            }
+            self.persist_message("user", content, None, None, None, None, None, None, None)
+                .await
+        }
+
         async fn persist_message(
             &self,
             role: &str,
@@ -6629,14 +6651,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::services::SteerInbox for ScriptedSteer {
-        async fn drain(&self) -> Vec<String> {
+        async fn pending(
+            &self,
+        ) -> crate::journal::PersistResult<Vec<crate::services::PendingSteer>> {
             let mut drains = self.drains.lock().expect("drains");
             *drains += 1;
-            if *drains == self.deliver_on_drain {
-                vec![self.message.clone()]
+            Ok(if *drains == self.deliver_on_drain {
+                vec![crate::services::PendingSteer {
+                    queue_id: None,
+                    content: self.message.clone(),
+                }]
             } else {
                 Vec::new()
-            }
+            })
         }
 
         fn capability_override(&self, content: &str) -> Option<TurnCapability> {
@@ -6651,14 +6678,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::services::SteerInbox for OrderedSteers {
-        async fn drain(&self) -> Vec<String> {
+        async fn pending(
+            &self,
+        ) -> crate::journal::PersistResult<Vec<crate::services::PendingSteer>> {
             let mut drains = self.drains.lock().expect("drains");
             *drains += 1;
-            self.schedule
+            Ok(self
+                .schedule
                 .iter()
                 .filter(|(at, _)| *at == *drains)
-                .map(|(_, message)| message.clone())
-                .collect()
+                .map(|(_, message)| crate::services::PendingSteer {
+                    queue_id: None,
+                    content: message.clone(),
+                })
+                .collect())
         }
 
         fn capability_override(&self, _content: &str) -> Option<TurnCapability> {
@@ -6798,11 +6831,34 @@ mod tests {
         let mut cfg = config();
         cfg.turn_capability = TurnCapability::ReviewOnly;
         cfg.max_iterations = 4;
-        let mut svc = services(transport, persistence, events.clone());
+        let mut svc = services(transport.clone(), persistence.clone(), events.clone());
         svc.steer = steer;
 
         run_agent_loop(inputs(), cfg, svc).await.expect("loop runs");
 
+        assert!(
+            transport.requests()[1].iter().any(|message| {
+                message.role == "user"
+                    && matches!(&message.content, MessageContent::Text(text) if text == "继续执行")
+            }),
+            "a fixed read-only ceiling must not discard the instruction"
+        );
+        assert!(persistence
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(role, text, _)| { role == "user" && text == "继续执行" }));
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| matches!(event,
+                    StreamEvent::SteerApplied { content, .. } if content == "继续执行"
+                ))
+                .count(),
+            1
+        );
         assert!(
             events.events().iter().any(|event| matches!(
                 event,
@@ -7273,6 +7329,48 @@ mod tests {
             }),
             "the correction must be in the next request, got {second_request:?}",
         );
+    }
+
+    #[tokio::test]
+    async fn losing_a_durable_steer_does_not_change_intent_or_send_a_second_copy() {
+        struct StaleSnapshot;
+        #[async_trait::async_trait]
+        impl crate::services::SteerInbox for StaleSnapshot {
+            async fn pending(&self) -> PersistResult<Vec<crate::services::PendingSteer>> {
+                Ok(vec![crate::services::PendingSteer {
+                    queue_id: Some("claimed-by-scheduler".into()),
+                    content: "仅分析".into(),
+                }])
+            }
+
+            fn capability_override(&self, _: &str) -> Option<TurnCapability> {
+                Some(TurnCapability::ReviewOnly)
+            }
+        }
+
+        let transport = Arc::new(ScriptedTransport::new(vec![response("完成", vec![], 0)]));
+        let persistence = Arc::new(RecordingPersistence::default());
+        let events = Arc::new(CollectingEventSink::new());
+        let mut svc = services(transport.clone(), persistence.clone(), events.clone());
+        svc.steer = Arc::new(StaleSnapshot);
+        let mut cfg = config();
+        cfg.turn_capability = TurnCapability::Implement;
+        run_agent_loop(inputs(), cfg, svc).await.expect("loop runs");
+
+        assert_eq!(transport.requests().len(), 1);
+        assert!(!transport.requests()[0]
+            .iter()
+            .any(|msg| matches!(&msg.content, MessageContent::Text(text) if text == "仅分析")));
+        assert!(!events
+            .events()
+            .iter()
+            .any(|e| matches!(e, StreamEvent::SteerApplied { .. })));
+        assert!(!persistence
+            .activities
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|activity| activity.recent_activity_kind == "intent_changed"));
     }
 
     #[tokio::test]
