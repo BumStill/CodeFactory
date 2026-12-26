@@ -1326,11 +1326,7 @@ impl AgentLoop {
 
     pub(crate) async fn run_for_chat(&mut self, history: Vec<Message>) -> ChatRunResult {
         let context_started = std::time::Instant::now();
-        let root_turn_id = history
-            .iter()
-            .rev()
-            .find(|message| message.role == "user" && message.completion_state.is_none())
-            .map(|message| message.id.clone());
+        let root_turn_id = user_turn_root(&history);
         self.events.bind_root_turn(root_turn_id.as_deref());
         let mut tool_defs = tools::definitions_for_session(&self.db, &self.session_id, false)
             .await
@@ -1547,11 +1543,7 @@ impl AgentLoop {
         let effective_instruction = effective_fact_check_instruction(&history);
         let completion_instruction = effective_instruction.clone();
         let fact_check_instruction = effective_instruction;
-        let root_turn_id = history
-            .iter()
-            .rev()
-            .find(|message| message.role == "user" && message.completion_state.is_none())
-            .map(|message| message.id.clone());
+        let root_turn_id = user_turn_root(&history);
         let messages = memory_manifest::assemble_for_request(
             &self.db,
             &self.session_id,
@@ -2015,6 +2007,14 @@ fn replayable_history(history: Vec<Message>) -> Vec<Message> {
 /// releases persisted internal `turn_notice` controls with role=user; ignore
 /// every completion-state row so those legacy notices cannot become the next
 /// turn's completion instruction even before a database migration or reload.
+fn user_turn_root(history: &[Message]) -> Option<String> {
+    history
+        .iter()
+        .rev()
+        .find(|message| message.role == "user" && message.completion_state.is_none())
+        .map(|message| message.id.clone())
+}
+
 fn latest_user_instruction(history: &[Message]) -> String {
     history
         .iter()

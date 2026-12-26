@@ -792,6 +792,12 @@ mod tests {
             ("src/a.test.ts.bak", "test(ui): verify", "fix(ui): verify"),
             ("lib/a.spec.ts", "test(ui): verify", "fix(ui): verify"),
             ("tools/release/check.py tools/release/test_check.py", "ci(release): verify", "fix(release): verify"),
+            ("tools/release/daily_release_decision.py tools/release/test_daily_release_decision.py", "ci(release): verify", "ci(release): verify"),
+            ("tools/release/plan_release.py docs/plan.md", "fix(release): plan", "ci(release): plan"),
+            ("tools/release/plan_release.py src/main.ts", "ci(release): mixed", "fix(release): mixed"),
+            ("tools/release/plan_release.py tools/release/other.py", "ci(release): mixed", "fix(release): mixed"),
+            ("tools/release/plan_release.py.bak", "ci(release): verify", "fix(release): verify"),
+            ("tools/release/plan_release.py", "ci(release)!: breaking", "fix(release)!: breaking"),
         ] {
             let d = tempfile::tempdir().unwrap();
             let git = |args: &[&str]| delivery::git(d.path(), args).unwrap();
@@ -809,6 +815,16 @@ mod tests {
             run_guarded(&mut probe, &json!({}), Some(input), DeliveryCeiling::PrOnly, &[], &mut Log::default()).unwrap();
             assert_eq!(git(&["log", "-1", "--pretty=%s"]), expected, "{files}");
             assert_eq!(probe.1.created_title.as_deref(), Some(expected), "{files}");
+            if files.starts_with("tools/release/daily_release_decision.py") || files.ends_with("src/main.ts") {
+                use crate::util::no_window::NoWindow;
+                let plan = std::process::Command::new("python3").no_window()
+                    .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/release/plan_release.py"))
+                    .arg("--repo").arg(d.path()).args(["--range", "origin/main..HEAD"])
+                    .output().unwrap();
+                assert!(plan.status.success(), "{files}: {}", String::from_utf8_lossy(&plan.stderr));
+                let plan: Value = serde_json::from_slice(&plan.stdout).unwrap();
+                assert_eq!(plan["skip"], expected.starts_with("ci("), "{files}: {plan}");
+            }
         }
     }
 

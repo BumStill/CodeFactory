@@ -4730,6 +4730,19 @@ pub(crate) async fn resume_context_objective(
     resume_chat_objective_inner(app, objective, mutation_permit, Some(authorization)).await
 }
 
+pub(crate) async fn bind_thin_restart(
+    db: &sqlx::SqlitePool,
+    control: &crate::ChatRunControl,
+    session: &str,
+    root: &str,
+    objective_id: &str,
+    revision: i64,
+) -> Result<Option<crate::agent::objective::ObjectiveSnapshot>, AppError> {
+    register_chat_run_control(db, control, session).await?;
+    bind_chat_run_root(db, &control.run_instance_id, session, root).await?;
+    bind_chat_run_objective(db, &control.run_instance_id, session, root, objective_id, revision).await
+}
+
 /// 阶段 2 P0/R2：应用启动或心跳发现 thin 会话停在 `running` 且没有活着的回合
 /// 执行者时，从这里真正续跑。
 ///
@@ -4817,14 +4830,31 @@ pub(crate) async fn resume_thin_running_session(
     running_guard.attach_durable_db(db.clone());
     #[cfg(not(test))]
     running_guard.attach_event_app(app.clone());
-    register_chat_run_control(&db, &run_control, &session_id).await?;
-    bind_chat_run_root(
-        &db,
-        &run_control.run_instance_id,
-        &session_id,
-        &root_turn_id,
-    )
-    .await?;
+    if let Some(cancelled) = bind_thin_restart(
+        &db, &run_control, &session_id, &root_turn_id, &objective_id, objective_revision,
+    ).await?
+    {
+        run_control.cancel.store(true, Ordering::SeqCst);
+        project_chat_objective(
+            &db,
+            &app,
+            &format!("stream:{session_id}"),
+            &root_turn_id,
+            &cancelled,
+        )
+        .await?;
+        clear_chat_running_if_current(&state.chat_cancels, &session_id, &run_control).await;
+        emit_chat_turn_settled(
+            &app,
+            &format!("stream:{session_id}"),
+            &run_control,
+            Some(&root_turn_id),
+            Some(&cancelled.id),
+            chat_settlement_status(&cancelled),
+        );
+        running_guard.disarm();
+        return Ok(());
+    }
 
     let settings_snapshot = state.settings.read().await.clone();
     let settings_state = state.settings.clone();
@@ -5076,7 +5106,7 @@ pub(crate) async fn resume_thin_running_session(
 
 /// 阶段 1 R3 的中断提示，追加为一条 system 历史（不是用户消息、不落第二个根回合）。
 /// 旧恢复路径与重启续跑共用这一份实现。
-async fn push_thin_resume_prompt(
+pub(crate) async fn push_thin_resume_prompt(
     db: &sqlx::SqlitePool,
     session_id: &str,
     key: &str,
@@ -5184,7 +5214,9 @@ pub(crate) fn thin_resume_message(
         output_tokens: None,
         tool_calls: None,
         reasoning_content: None,
-        completion_state: None,
+        // Keep the user-role wire prompt, but never grant it the root or
+        // acceptance criteria of the original user-authored turn.
+        completion_state: Some("thin_resume".into()),
         created_at: Utc::now().timestamp_millis(),
     }
 }
@@ -9507,6 +9539,21 @@ mod tests {
             ObjectiveStatus::Cancelled,
             "an Objective must remain stoppable before turn projection exists"
         );
+    }
+
+    #[tokio::test]
+    async fn observation_restart_binds_the_original_objective() {
+        let (db, waiting) = durable_cancel_test_objective("resume-observation").await;
+        let control = crate::ChatRunControl::pending();
+        let session = waiting.session_id.as_deref().unwrap();
+        let root = waiting.root_turn_id.as_deref().unwrap();
+        assert!(bind_thin_restart(&db, &control, session, root, &waiting.id, waiting.revision).await.unwrap().is_none());
+        let bound: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_run_controls WHERE run_instance_id=?
+             AND root_turn_id=? AND session_id=? AND objective_id=? AND objective_revision=? AND status='active')"
+        ).bind(&control.run_instance_id).bind(root).bind(session).bind(&waiting.id)
+            .bind(waiting.revision).fetch_one(&db).await.unwrap();
+        assert!(bound, "restarted tool must have the same objective as the chat turn");
     }
 
     #[tokio::test]
