@@ -380,6 +380,10 @@ pub(crate) fn register_session_executor(session: &str, control: &ChatRunControl)
     agent::turn_view::changed(session);
 }
 
+pub(crate) fn session_executor_run(session: &str) -> Option<String> {
+    session_executors().lock().ok()?.get(session).map(|entry| entry.0.clone())
+}
+
 pub(crate) fn session_executor_view(session: &str) -> Option<Arc<std::sync::Mutex<agent::turn_view::TurnView>>> {
     session_executors().lock().ok()?.get(session)?.2.upgrade()
 }
@@ -389,6 +393,7 @@ pub(crate) fn unregister_session_executor(session: &str, control: &ChatRunContro
     if live.get(session).is_some_and(|(id, _, _, _)| id == &control.run_instance_id) {
         live.remove(session);
         drop(live);
+        control.released.send_replace(true);
         agent::turn_view::changed(session);
     }
 }
@@ -462,6 +467,8 @@ pub struct ChatRunControl {
     pub durable: bool,
     pub(crate) failed_writes: Arc<std::sync::Mutex<Vec<agent::persistence::FailedWrite>>>,
     pub(crate) view: Arc<std::sync::Mutex<agent::turn_view::TurnView>>,
+    // One sticky release per run. Late subscribers cannot miss the handoff.
+    released: tokio::sync::watch::Sender<bool>,
 }
 
 impl ChatRunControl {
@@ -485,6 +492,7 @@ impl ChatRunControl {
             cancel,
             durable,
             failed_writes: Default::default(),
+            released: tokio::sync::watch::channel(false).0,
             view: Arc::new(std::sync::Mutex::new(agent::turn_view::TurnView::running("正在准备模型请求"))),
         }
     }
