@@ -2013,7 +2013,8 @@ pub async fn run_agent_loop(
                 .await?;
 
                 let remaining = max_iterations.saturating_sub(segment_iteration + 1) as u32;
-                let completion_evidence = completion_gate.evidence();
+                let completion_evidence =
+                    crate::policy::evidence_for_call(&completion_gate, &tc.function.name, &args);
                 // Classify ONCE, via the backend (slice 4.8c b5): the default
                 // rule is bash-only, so a surface whose shell tool has another
                 // name must override it or every call reads as ReadOnly.
@@ -4864,6 +4865,90 @@ mod tests {
         cfg.max_iterations = 6;
         run_agent_loop(inputs(), cfg, svc).await.unwrap();
         tools.executed()
+    }
+
+    #[tokio::test]
+    async fn source_compatibility_diagnoses_redirected_exit_in_live_loop() {
+        use crate::tool::ToolExecutionStatus;
+        use serde_json::json;
+
+        // A workspace redirect is classified as a mutation before dispatch.
+        // Keep the native classifier and the loop's real admission order.
+        const CHECK: &str = "cargo test migration > migration.log 2>&1";
+        struct Migration(CountingTools);
+        #[async_trait::async_trait]
+        impl ToolBackend for Migration {
+            async fn list_schemas(&self) -> Vec<ToolDefinition> {
+                self.0.list_schemas().await
+            }
+
+            async fn execute(
+                &self,
+                tc: &ToolCall,
+                args: &serde_json::Value,
+                ctx: &ToolCtx,
+            ) -> Result<ToolInvocationResult, ToolError> {
+                let mut result = self.0.execute(tc, args, ctx).await?;
+                if result.command == CHECK {
+                    assert_eq!(result.kind, ToolKind::Mutation);
+                    result.status = ToolExecutionStatus::Error;
+                    result.is_error = true;
+                    result.return_code = Some(101);
+                    result.metadata = Some(json!({"native_process_exit":{"code":101}}));
+                }
+                Ok(result)
+            }
+        }
+
+        let tools = Arc::new(Migration(CountingTools::default()));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response(
+                "",
+                vec![call("edit", "edit_file", json!({"path":"src/input.rs"}))],
+                0,
+            ),
+            response("", vec![call("test", "bash", json!({"command":CHECK}))], 1),
+            response(
+                "",
+                vec![
+                    call("wrong", "read_file", json!({"path":"other.log"})),
+                    call(
+                        "diagnose",
+                        "read_file",
+                        json!({"path":"migration.log","limit":80}),
+                    ),
+                    call("repeat", "bash", json!({"command":"tail -n 80 migration.log"})),
+                    call("build", "bash", json!({"command":"cargo build"})),
+                ],
+                2,
+            ),
+            response("done", vec![], 3),
+        ]));
+        let mut svc = services(
+            transport,
+            Arc::new(RecordingPersistence::default()),
+            Arc::new(CollectingEventSink::new()),
+        );
+        svc.tools = tools.clone();
+        let mut input = inputs();
+        input.completion_instruction = "source compatibility".into();
+        let mut cfg = config();
+        cfg.max_iterations = 6;
+        let result = run_agent_loop(input, cfg, svc).await.unwrap();
+        assert_eq!(
+            tools.0.executed(),
+            ["edit_file src/input.rs", CHECK, "read_file migration.log"]
+        );
+        assert!(!result.completion_evidence.completed);
+        assert!(result
+            .completion_evidence
+            .last_successful_verification_sequence
+            .is_none());
+        assert!(result
+            .completion_evidence
+            .blockers
+            .iter()
+            .any(|b| b.contains("source compatibility")));
     }
 
     #[tokio::test]
