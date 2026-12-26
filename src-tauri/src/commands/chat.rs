@@ -7638,6 +7638,89 @@ mod tests {
 
 
     #[tokio::test]
+    async fn dot048b_pm_sixth_result_survives_claim_and_ack_interruptions_once() {
+        use super::super::{pm_runtime as pm, queued_delivery as queue};
+        use crate::agent::objective::TurnOrigin;
+        use crate::storage::db::connect_startup;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let url = format!("sqlite:{path}/pm.db");
+        let db = connect_startup(&url).await.unwrap();
+        let session = pm::ensure_project_pm(&db, path, "model", "safe", 2).await.unwrap().session_id;
+        let item = pm::create_work_item(&db, &session, path, "job", "job", Some("fixture"), None, 1).await.unwrap();
+        let worker = pm::start_worker(&db, &session, &item.id, "start", None).await.unwrap().worker_session_id;
+        let start = queue::claim_next_background(&db, &worker).await.unwrap().unwrap();
+        Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
+            &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User)).await.unwrap();
+        for i in 0..5 {
+            queue::enqueue(&db, &session, "ordinary", &format!("ordinary:{i}"), None).await.unwrap();
+        }
+        pm::worker_transition(&db, &worker, "done", Some("accepted")).await.unwrap();
+        db.close().await;
+
+        let db = connect_startup(&url).await.unwrap();
+        pm::reconcile_runtime(&db).await.unwrap();
+        let result = pm::worker_status(&db, &session, &item.id).await.unwrap().work_item;
+        assert_eq!(result.status, "done");
+        assert_eq!(result.acceptance_evidence.as_deref(), Some("accepted"));
+        // Retire only the five fixture messages. Never acknowledge the PM result by hand.
+        let old = queue::fail_pending(&db, &session, "fixture retired").await.unwrap();
+        assert_eq!(old.len(), 5);
+        assert!(old.iter().all(|row| row.content == "ordinary"));
+        let (a, b) = tokio::join!(pm::retry_worker_wakeups(&db), pm::retry_worker_wakeups(&db));
+        a.unwrap();
+        b.unwrap();
+        let claim = queue::claim_next_background(&db, &session).await.unwrap().unwrap();
+        assert_eq!(claim.client_message_id, format!("pm-transition:{}:done", item.id));
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&claim.content).unwrap()["detail"], "accepted");
+        db.close().await;
+
+        let db = connect_startup(&url).await.unwrap();
+        queue::restore_interrupted_claims(&db).await.unwrap();
+        // An interrupted acknowledgement must roll back the incoming message and turn together.
+        sqlx::query("CREATE TRIGGER interrupt_ack BEFORE UPDATE OF status ON queued_dispatch_messages
+                     WHEN NEW.status='delivered' BEGIN SELECT RAISE(ABORT, 'synthetic ack fault'); END")
+            .execute(&db).await.unwrap();
+        let consume = || consume_queued_head(&db, &session, false, |row| {
+            let db = &db;
+            let session = &session;
+            async move {
+                Box::pin(admit_persisted_chat_turn_with_origin(db, &crate::ChatRunControl::pending(),
+                    session, Some(&row.root_turn_id), &row.content, TurnOrigin::User)).await?;
+                Err(AppError::Other("synthetic lost reply after commit".into()))
+            }
+        });
+        let counts = "SELECT (SELECT COUNT(*) FROM messages WHERE session_id=?1 AND role='user'),
+                             (SELECT COUNT(*) FROM chat_turn_state WHERE session_id=?1)";
+        assert!(consume().await.unwrap_err().to_string().contains("synthetic ack fault"));
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>(counts).bind(&session).fetch_one(&db).await.unwrap(), (0, 0));
+        sqlx::query("DROP TRIGGER interrupt_ack").execute(&db).await.unwrap();
+        let (a, b) = tokio::join!(consume(), consume());
+        let failures: Vec<_> = [a, b].into_iter().filter_map(Result::err).collect();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].to_string().contains("synthetic lost reply after commit"));
+        db.close().await;
+
+        let db = connect_startup(&url).await.unwrap();
+        pm::reconcile_runtime(&db).await.unwrap();
+        queue::restore_interrupted_claims(&db).await.unwrap();
+        let replay = Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
+            &session, Some(&claim.root_turn_id), &claim.content, TurnOrigin::User)).await;
+        assert!(matches!(replay, Err(error) if error.to_string().contains("already delivered")));
+        let receipt = queue::status_of(&db, &session, &claim.id).await.unwrap().unwrap();
+        assert_eq!(receipt.status, "delivered");
+        assert_eq!(receipt.attempts, 3);
+        assert!(queue::pending(&db, &session).await.unwrap().is_empty());
+        assert!(queue::pending(&db, &worker).await.unwrap().is_empty());
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>(counts).bind(&session).fetch_one(&db).await.unwrap(), (1, 1));
+        assert_eq!(sqlx::query_as::<_, (i64, i64)>(counts).bind(&worker).fetch_one(&db).await.unwrap(), (1, 1));
+        let body: String = sqlx::query_scalar("SELECT m.content FROM messages m JOIN chat_turn_state t
+            ON t.session_id=m.session_id AND t.root_turn_id=m.id WHERE m.session_id=? AND m.id=?")
+            .bind(&session).bind(&claim.root_turn_id).fetch_one(&db).await.unwrap();
+        assert_eq!(body, claim.content);
+    }
+
+    #[tokio::test]
     async fn m312_startup_queue_precedes_wake_and_survives_interrupted_claim() {
         use super::super::queued_delivery as queue;
         use crate::agent::objective::TurnOrigin;
