@@ -2097,6 +2097,7 @@ async fn project_chat_objective(
            objective_revision=?
          WHERE root_turn_id=? AND objective_id=?
            AND terminal_revision IS NULL
+           AND (completed_at IS NULL OR terminal_reason IS NOT 'tool_result_unknown')
            AND EXISTS (
              SELECT 1 FROM objectives current
              WHERE current.id=? AND current.revision=? AND current.status=?

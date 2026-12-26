@@ -611,19 +611,46 @@ pub async fn settle_outcome(
     // not a real technical failure. Use the persisted typed turn fact, never
     // model prose or the broad PlatformIncident label alone.
     if !finished && stop_label == "PlatformIncident" {
-        let permission_wait: Option<String> = sqlx::query_scalar(
+        let wait_code: Option<String> = sqlx::query_scalar(
             "SELECT terminal_reason FROM chat_turn_state WHERE root_turn_id=?
              AND session_id=? AND status='waiting'
-             AND terminal_reason IN ('permission_channel_closed','permission_timed_out')",
+             AND terminal_reason IN ('permission_channel_closed','permission_timed_out','tool_result_unknown')",
         ).bind(root_turn_id).bind(session_id).fetch_optional(db).await?;
-        if permission_wait.as_deref() == Some("permission_timed_out") {
+        if wait_code.as_deref() == Some("tool_result_unknown") {
+            // An interrupted native mutation has no external observer. Keep its
+            // evidence, close this turn and never schedule the write as a retry.
+            ensure(db).await?;
+            let reason = super::failure_summary::plain_failure_reason(Some("provider_reconciliation_unsafe"));
+            let mut tx = crate::storage::db::begin_write(db).await?;
+            let changed = sqlx::query(
+                "UPDATE chat_turn_state SET revision=revision+1, phase='finalizing',status='finalizing',
+                   recent_activity_kind='thin_ended',recent_activity_label=?,waiting_reason=NULL,
+                   updated_at=?,completed_at=?
+                 WHERE root_turn_id=? AND session_id=? AND status='waiting'
+                   AND terminal_reason='tool_result_unknown' AND completed_at IS NULL
+                   AND terminal_revision IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM chat_turn_state newer
+                       WHERE newer.session_id=chat_turn_state.session_id AND newer.rowid>chat_turn_state.rowid)
+                   AND NOT EXISTS (SELECT 1 FROM thin_session_state s
+                       WHERE s.session_id=chat_turn_state.session_id AND s.state='ended' AND s.reason LIKE 'cancelled%')",
+            ).bind(&reason).bind(now()).bind(now()).bind(root_turn_id).bind(session_id)
+                .execute(&mut *tx).await?.rows_affected();
+            if changed != 1 { return Err(sqlx::Error::RowNotFound); }
+            persist_technical_handoff(&mut tx, session_id, "round_stopped", 0, &reason).await?;
+            tx.commit().await?;
+            super::turn_view::changed(session_id);
+            crate::commands::pm_runtime::worker_transition(db, session_id, "failed", Some(&reason))
+                .await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+            return Ok(ThinState::stopped(&reason, "本会话记录"));
+        }
+        if wait_code.as_deref() == Some("permission_timed_out") {
             // Live expiry is normally resolved inside the gateway. A returned timeout
             // means it could not establish a new approval for the original operation.
             let state = end_with_reason(db, session_id, "需要授权的操作未执行：无法重新发起审批。请在本会话重新请求该操作。").await?;
             project_turn(db, root_turn_id, &state).await?;
             return Ok(state);
         }
-        if permission_wait.is_some() {
+        if wait_code.is_some() {
             // M332: a dead approval transport is not a denial. Preserve the
             // typed wait on the original root so startup can recover it once
             // the owning process has exited; do not complete the objective.

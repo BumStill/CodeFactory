@@ -1036,6 +1036,7 @@ fn waiting_result(command: &str, kind: ToolKind, code: &str) -> ToolInvocationRe
 可行方向是改用带持久回执的专用工具（如 deliver_changes），或改成先写入工作区文件再核对的形式。",
             "replan_observable_tool",
         ),
+        "tool_result_unknown" => ("", "inspect_preserved_work"),
         "mutation_permit_lost" => (
             "旧执行权已失效，操作未发出；系统将使用当前目标租约继续。",
             "resume_current_objective",
@@ -1046,7 +1047,11 @@ fn waiting_result(command: &str, kind: ToolKind, code: &str) -> ToolInvocationRe
         ),
     };
     ToolInvocationResult {
-        content: content.into(),
+        content: if code == "tool_result_unknown" {
+            super::failure_summary::plain_failure_reason(Some("provider_reconciliation_unsafe"))
+        } else {
+            content.into()
+        },
         is_error: false,
         status: ToolExecutionStatus::Waiting,
         command: command.to_string(),
@@ -1057,7 +1062,7 @@ fn waiting_result(command: &str, kind: ToolKind, code: &str) -> ToolInvocationRe
         error: None,
         metadata: Some(serde_json::json!({
             "code": code,
-            "recoverable": true,
+            "recoverable": code != "tool_result_unknown",
             "next_action": next_action,
             "system_owned": true,
         })),
@@ -1376,7 +1381,16 @@ impl DesktopToolBackend {
                 dispatch
             });
         };
-        let action = opaque_digest(&[session, root, &call.function.name, &canonical_json(args)]);
+        // The native shell executes the command verbatim. Providers can revise
+        // its summary and timeout when reissuing the same operation on restart.
+        let mut identity = args.clone();
+        if call.function.name == "bash" && args["command"].is_string() {
+            if let Some(fields) = identity.as_object_mut() {
+                fields.remove("description");
+                fields.remove("timeout_sec");
+            }
+        }
+        let action = opaque_digest(&[session, root, &call.function.name, &canonical_json(&identity)]);
         let cwd = bytes_digest(ctx.working_directory.as_os_str().as_encoded_bytes());
         let mut tx = crate::storage::db::begin_write(&self.db)
             .await
@@ -1450,7 +1464,10 @@ impl DesktopToolBackend {
                    AND t.tool_name=? AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
                    AND (json_extract(t.metadata,'$.write_owner.action')=?
-                        OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND t.arguments=?))
+                        OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND (
+                            t.arguments=? OR (t.tool_name='bash' AND
+                                CASE WHEN json_valid(t.arguments) THEN json_extract(t.arguments,'$.command') END
+                                =json_extract(?, '$.command')))))
                    AND NOT EXISTS (SELECT 1 FROM messages steer WHERE steer.session_id=m.session_id
                         AND steer.role='user' AND steer.completion_state IS NULL
                         AND steer.seq>m.seq AND steer.seq<request.seq)
@@ -1458,6 +1475,7 @@ impl DesktopToolBackend {
                 .bind(&action).bind(&cwd).bind(&message)
                 .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action)
                 .bind(crate::trajectory::redacted_arguments(args))
+                .bind(crate::trajectory::redacted_arguments(&identity))
                 .fetch_optional(&mut *tx).await.map_err(dispatch_db_error)?
         } else {
             None
@@ -7014,7 +7032,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         const CHILD: &str = "CODEFACTORY_TEST_048C4_FIRST_WRITER";
         const SESSION: &str = "thin-replay-fixture";
 
-        async fn append(db: &sqlx::SqlitePool, dir: &Path, root: &str, id: &str) {
+        async fn append(db: &sqlx::SqlitePool, dir: &Path, root: &str, id: &str, interrupt: bool) {
             let control = crate::ChatRunControl::pending();
             let (target, revision) = if id == "after" {
                 sqlx::query_as::<_, (String, i64)>(
@@ -7041,7 +7059,10 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let journal = persistence::SqlitePersistence {
                 db: db.clone(), session_id: SESSION.into(), anonymous: false,
             };
-            let args = append_once_args();
+            let mut args = append_once_args();
+            if id == "after" {
+                args["timeout_sec"] = serde_json::json!(60);
+            }
             let call = call_with_args(id, "bash", &args);
             crate::register_session_executor(SESSION, &control);
             persistence::with_write_owner(Some(&control.cancel), async {
@@ -7050,7 +7071,29 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 journal.record_tool_call_started(&msg, &call).await.unwrap();
                 journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
                 let out = tools.dispatch_classified(&call, &args, &ctx).await.unwrap();
+                if id == "after" {
+                    let lines = std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count();
+                    assert_eq!(lines, 1, "a timeout change must not repeat the append");
+                    if interrupt {
+                        assert_eq!(out.status, ToolExecutionStatus::Waiting);
+                        assert_eq!(out.metadata.as_ref().unwrap()["code"], "tool_result_unknown");
+                        assert!(!out.content.is_empty());
+                        // The agent loop persists this typed reason before returning PlatformIncident.
+                        journal.update_turn_activity(&codefactory_agent_loop::journal::TurnActivityUpdate {
+                            root_turn_id: root.into(), phase: "recovering".into(), status: "waiting".into(),
+                            recent_activity_kind: "tool_recovery_waiting".into(),
+                            recent_activity_label: "synthetic".into(), waiting_reason: None,
+                            terminal_reason: out.metadata.as_ref().unwrap()["code"].as_str().map(str::to_owned),
+                        }).await.unwrap();
+                        return;
+                    }
+                }
                 assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
+                if id == "before" && interrupt {
+                    assert!(std::env::var_os(CHILD).is_some());
+                    // Exit without running cleanup or writing the outcome.
+                    std::process::exit(73);
+                }
                 assert!(!out.is_error);
                 journal.record_tool_call_outcome(&call, "done", Some(&out.content), None, 1)
                     .await.unwrap();
@@ -7064,6 +7107,8 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                          WHERE t.id='thin-replay-fixture:before'",
                     ).fetch_one(db).await.unwrap();
                     for (case, command) in [
+                        ("same-action", "effect.log"),
+                        ("description", "effect.log"),
                         ("new-action", "next.log"),
                         ("changed-cwd", "effect.log"),
                         ("stale", "effect.log"),
@@ -7100,6 +7145,9 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         let mut args = append_once_args();
                         args["command"] = serde_json::Value::String(
                             args["command"].as_str().unwrap().replace("effect.log", command));
+                        if matches!(case, "description" | "legacy") {
+                            args["description"] = serde_json::json!("new summary");
+                        }
                         let probe = call_with_args(case, "bash", &args);
                         let msg = journal.persist_message("assistant", "", None, None,
                             Some(std::slice::from_ref(&probe)), None, None, None, None).await.unwrap().unwrap();
@@ -7110,7 +7158,10 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                                          WHERE id='thin-replay-fixture:stale'").execute(db).await.unwrap();
                         }
                         let result = tools.dispatch_classified(&probe, &args, &ctx).await.unwrap();
-                        if case == "new-action" {
+                        if matches!(case, "same-action" | "description") {
+                            assert_eq!(result.status, ToolExecutionStatus::Done);
+                            assert_eq!(result.metadata.as_ref().unwrap()["receipt_replayed"], true);
+                        } else if case == "new-action" {
                             assert_eq!(result.status, ToolExecutionStatus::Done);
                             assert_eq!(std::fs::read_to_string(dir.join(command)).unwrap().lines().count(), 1);
                         } else if case == "steer" {
@@ -7140,14 +7191,10 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             crate::unregister_session_executor(SESSION, &control);
         }
 
-        // The child exits after a successful tool but before settling its turn.
-        let temp = tempfile::tempdir().unwrap();
-        let child = std::env::var_os(CHILD);
-        let dir = child.as_ref().map(std::path::PathBuf::from)
-            .unwrap_or_else(|| temp.path().join("isolated"));
-        let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
-        let count = || std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count();
-        if child.is_some() {
+        const INTERRUPT: &str = "CODEFACTORY_TEST_048C4_UNRECEIPTED";
+        if let Some(path) = std::env::var_os(CHILD) {
+            let dir = std::path::PathBuf::from(path);
+            let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
             std::fs::create_dir(&dir).unwrap();
             let db = crate::storage::db::connect(&url).await.unwrap();
             sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
@@ -7158,47 +7205,75 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
                   VALUES ('first','thin-replay-fixture','running','running',1,1);")
                 .execute(&db).await.unwrap();
-            append(&db, &dir, "first", "before").await;
-            assert_eq!(count(), 1);
+            append(&db, &dir, "first", "before", std::env::var_os(INTERRUPT).is_some()).await;
             db.close().await;
             return;
         }
 
-        let writer = std::process::Command::new(std::env::current_exe().unwrap()).no_window()
-            .args(["--exact", "agent::tool_backend::tests::thin_restart_new_call_id_reuses_success_but_a_new_user_turn_can_repeat"])
-            .env(CHILD, &dir).output().unwrap();
-        assert!(writer.status.success(), "{writer:?}");
-        assert_eq!(count(), 1);
-        let db = crate::storage::db::connect(&url).await.unwrap();
-        thin_restart::capture_restart_interruptions(&db).await.unwrap();
-        assert_eq!(thin_restart::reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 0);
-        assert_eq!(objective::ObjectiveStore::new(db.clone())
-            .reconcile_stale_chat_run_controls(&objective::current_process_instance()).await.unwrap(), 1);
-        let eligible = thin_restart::ResumeOrigin::Startup.candidates(
-            &db, chrono::Utc::now().timestamp_millis(), |id| crate::session_executor_alive(id) != Some(false),
-        ).await.unwrap();
-        assert_eq!(eligible, vec![SESSION]);
-        let key = thin_restart::claim_restart(&db, SESSION, "first").await.unwrap().unwrap();
-        let mut history = crate::storage::load_agent_history(&db, SESSION).await.unwrap();
-        assert!(history.iter().any(|m| m.role == "tool" && m.id == "thin-replay-fixture:before:result"));
-        crate::commands::chat::push_thin_resume_prompt(&db, SESSION, &key, 2, &mut history).await.unwrap();
-        assert_eq!(sqlx::query_scalar::<_, String>("SELECT status FROM tool_calls WHERE id='thin-replay-fixture:before'")
-            .fetch_one(&db).await.unwrap(), "done");
-        // Simulate the provider repeating the successful request under a different ID.
-        append(&db, &dir, "first", "after").await;
-        let resumed = count();
-        sqlx::raw_sql("UPDATE chat_run_controls SET status='completed',settled_at=3 WHERE status='active';
-            UPDATE chat_turn_state SET status='completed',terminal_reason='completed',completed_at=3 WHERE root_turn_id='first';
-            INSERT INTO messages(id,session_id,role,content,created_at)
-              VALUES ('second','thin-replay-fixture','user','Append one more time.',4);
-            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
-              VALUES ('second','thin-replay-fixture','running','running',4,4);")
-            .execute(&db).await.unwrap();
-        append(&db, &dir, "second", "explicit").await;
-        let requested = count();
-        db.close().await;
-        assert_eq!(requested, resumed + 1, "a fresh explicit request must still run");
-        assert_eq!((resumed, requested), (2, 3), "only the original and the two explicit requests may append");
+        for interrupt in [true, false] {
+            let temp = tempfile::tempdir().unwrap();
+            let dir = temp.path().join("isolated");
+            let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
+            let count = || std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count();
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap()).no_window();
+            child
+                .args(["--exact", "agent::tool_backend::tests::thin_restart_new_call_id_reuses_success_but_a_new_user_turn_can_repeat"])
+                .env(CHILD, &dir);
+            if interrupt { child.env(INTERRUPT, "1"); } else { child.env_remove(INTERRUPT); }
+            let writer = child.output().unwrap();
+            assert_eq!(writer.status.code(), Some(if interrupt { 73 } else { 0 }), "{writer:?}");
+            assert_eq!(count(), 1);
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            thin_restart::capture_restart_interruptions(&db).await.unwrap();
+            assert_eq!(thin_restart::reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), usize::from(interrupt));
+            assert_eq!(objective::ObjectiveStore::new(db.clone())
+                .reconcile_stale_chat_run_controls(&objective::current_process_instance()).await.unwrap(), 1);
+            let eligible = thin_restart::ResumeOrigin::Startup.candidates(
+                &db, chrono::Utc::now().timestamp_millis(), |id| crate::session_executor_alive(id) != Some(false),
+            ).await.unwrap();
+            assert_eq!(eligible, vec![SESSION]);
+            let key = thin_restart::claim_restart(&db, SESSION, "first").await.unwrap().unwrap();
+            let mut history = crate::storage::load_agent_history(&db, SESSION).await.unwrap();
+            assert_eq!(history.iter().any(|m| m.role == "tool" && m.id == "thin-replay-fixture:before:result"), !interrupt);
+            crate::commands::chat::push_thin_resume_prompt(&db, SESSION, &key, 2, &mut history).await.unwrap();
+            assert_eq!(sqlx::query_scalar::<_, String>("SELECT status FROM tool_calls WHERE id='thin-replay-fixture:before'")
+                .fetch_one(&db).await.unwrap(), if interrupt { "error" } else { "done" });
+            // Simulate the provider repeating the same command with a new ID and timeout.
+            append(&db, &dir, "first", "after", interrupt).await;
+            if interrupt {
+                assert_eq!(count(), 1);
+                use crate::agent::{thin_state, turn_view};
+                let state = thin_state::settle_outcome(
+                    &db, SESSION, "first", false, false, "", "PlatformIncident", None,
+                ).await.unwrap();
+                assert_eq!(state.state, thin_state::SessionState::Ended, "no observer owns this wait");
+                assert_eq!(state.failure_signature.as_deref(), Some("round_stopped"));
+                db.close().await;
+                let db = crate::storage::db::connect(&url).await.unwrap();
+                let stopped: bool = sqlx::query_scalar("SELECT completed_at IS NOT NULL AND
+                    terminal_reason='tool_result_unknown' AND status='finalizing' FROM chat_turn_state
+                    WHERE root_turn_id='first'").fetch_one(&db).await.unwrap();
+                assert!(stopped);
+                assert!(matches!(turn_view::read(&db, SESSION).await.unwrap(),
+                    turn_view::TurnView::Ended { reason } if reason.contains("无法确认")));
+                assert!(thin_restart::claim_restart(&db, SESSION, "first").await.unwrap().is_none());
+                db.close().await;
+                continue;
+            }
+            let resumed = count();
+            sqlx::raw_sql("UPDATE chat_run_controls SET status='completed',settled_at=3 WHERE status='active';
+                UPDATE chat_turn_state SET status='completed',terminal_reason='completed',completed_at=3 WHERE root_turn_id='first';
+                INSERT INTO messages(id,session_id,role,content,created_at)
+                  VALUES ('second','thin-replay-fixture','user','Append one more time.',4);
+                INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                  VALUES ('second','thin-replay-fixture','running','running',4,4);")
+                .execute(&db).await.unwrap();
+            append(&db, &dir, "second", "explicit", false).await;
+            let requested = count();
+            db.close().await;
+            assert_eq!(requested, resumed + 1, "a fresh explicit request must still run");
+            assert_eq!((resumed, requested), (2, 3), "only the original and the two explicit requests may append");
+        }
     }
 
     #[tokio::test]
