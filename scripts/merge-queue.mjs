@@ -224,17 +224,9 @@ export function evaluateEligibility(pr, { requiredChecks = REQUIRED_CHECKS } = {
       if (recordedCheck) {
         const now = latestCheckOnHead(pr.checks, recordedCheck, pr.headSha);
         if (now && now.status === 'completed' && now.conclusion === 'success') {
-          return evaluateEligibility(
-            { ...pr, labels: labels.filter((label) => !label.startsWith(BLOCKED_LABEL_PREFIX)) },
-            { requiredChecks },
-          ).eligible
-            ? {
-                eligible: true,
-                clearedBlock: true,
-                reason: `blocked check ${recordedCheck} is green again on the same head (${shortSha(pr.headSha)}); all required checks re-evaluated`,
-                terminal: false,
-              }
-            : { eligible: false, terminal: false, reason: 'recovered check does not certify all required checks; keeping block' };
+          return recheck(
+            `blocked check ${recordedCheck} is green again on the same head (${shortSha(pr.headSha)}); all required checks re-evaluated`,
+          );
         }
       }
       return {
@@ -264,23 +256,19 @@ export function evaluateEligibility(pr, { requiredChecks = REQUIRED_CHECKS } = {
   // it is the difference between "it passed against an old base" and "it passed
   // against the exact content we are about to merge".
   const checks = pr.checks ?? [];
+  // Keep the first reason to wait, but surface any known failure now.
+  let pending;
   for (const name of requiredChecks) {
-    const onHead = checks.filter((check) => check.name === name);
-    if (onHead.length === 0) {
-      return { eligible: false, reason: `required check ${name} has not run`, terminal: false };
-    }
-    if (!onHead.some((check) => check.headSha === pr.headSha)) {
-      return {
-        eligible: false,
-        reason: `required check ${name} is stale; it ran on an older base, not the current head`,
-        terminal: false,
-      };
-    }
-    // M127: the NEWEST run for this head decides, not whichever run the API
-    // happened to list first.
     const current = latestCheckOnHead(checks, name, pr.headSha);
+    if (!current) {
+      pending ??= checks.some((check) => check.name === name)
+        ? `required check ${name} is stale; it ran on an older base, not the current head`
+        : `required check ${name} has not run`;
+      continue;
+    }
     if (current.status !== 'completed') {
-      return { eligible: false, reason: `required check ${name} is still running`, terminal: false };
+      pending ??= `required check ${name} is still running`;
+      continue;
     }
     if (current.conclusion !== 'success') {
       // A failed check on the exact head is a definite failure: drop it (R4).
@@ -293,6 +281,7 @@ export function evaluateEligibility(pr, { requiredChecks = REQUIRED_CHECKS } = {
     }
   }
 
+  if (pending) return { eligible: false, reason: pending, terminal: false };
   if (pr.mergeStateStatus === 'DIRTY') {
     return {
       eligible: false,

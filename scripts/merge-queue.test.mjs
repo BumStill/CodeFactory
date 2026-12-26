@@ -1263,6 +1263,46 @@ test('M127 — a later failure still wins over an earlier success (no wishful re
   assert.equal(verdict.failedCheck, 'check-frontend');
 });
 
+test('M127: same-head recovery keeps watching the remaining checks', async () => {
+  const current = pr({
+    labels: [ARM_LABEL, BLOCKED],
+    blocked: { headSha: SHA_A, check: 'scenario-gate-pr' },
+    checks: greenChecks(SHA_A).filter((check) => check.name !== 'check-rust'),
+  });
+  const adapter = { ...fakeAdapter([current]), rulesetGuard: async () => {} };
+  const result = await watchQueue(adapter, {
+    maxPasses: 2,
+    sleep: async () => {
+      assert.deepEqual(adapter.calls.merge, []);
+      assert.deepEqual(adapter.calls.unblocked, []);
+      adapter._state.get(1).checks = greenChecks(SHA_A);
+    },
+  });
+  assert.equal(result.passes, 2);
+  assert.deepEqual(adapter.calls.unblocked, [1]);
+  assert.deepEqual(adapter.calls.merge, [{ number: 1, expectedHead: SHA_A }]);
+});
+
+for (const state of ['missing', 'stale', 'running']) {
+  test(`U31: ${state} evidence cannot mask a failed check on the combined head`, async () => {
+    const { adapter, calls, candidate } = catchUpFixture('success');
+    const update = adapter.updateBranch;
+    adapter.updateBranch = async (...args) => {
+      await update(...args);
+      candidate.checks.find((c) => c.name === 'scenario-gate-pr').conclusion = 'failure';
+      if (state === 'missing') candidate.checks.shift();
+      if (state === 'stale') candidate.checks[0].headSha = SHA_A;
+      if (state === 'running') candidate.checks[0].status = 'in_progress';
+      candidate.mergeStateStatus = 'UNKNOWN';
+    };
+    await watchQueue(adapter, { maxPasses: 2, sleep: async () => assert.fail('definitive failure') });
+    assert.deepEqual(calls.merges, []);
+    assert.deepEqual(calls.blocks.map(({ details }) => details), [
+      { headSha: SHA_B, checkName: 'scenario-gate-pr' },
+    ]);
+  });
+}
+
 test('M127 — a block on the same head clears once its recorded check is green again', () => {
   const checks = [
     ...greenChecks(SHA_A).filter((c) => c.name !== 'check-frontend'),
