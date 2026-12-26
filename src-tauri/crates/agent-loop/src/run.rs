@@ -2327,7 +2327,12 @@ pub async fn run_agent_loop(
                     });
                     continue;
                 }
-                if matches!(classified_kind, codefactory_agent_core::ToolKind::Mutation) {
+                // Invalidate before dispatch as usual, including all early exits.
+                // Only an actual native plan receipt may restore previous checks.
+                let mutation = matches!(classified_kind, codefactory_agent_core::ToolKind::Mutation);
+                let plan_checks = (mutation && tc.function.name == "update_plan" && classified_command == "update_plan")
+                    .then(|| std::mem::take(&mut successful_local_verifications));
+                if mutation {
                     successful_local_verifications.clear();
                 }
 
@@ -2784,7 +2789,8 @@ pub async fn run_agent_loop(
                     cwd = std::path::PathBuf::from(next);
                 }
                 let previous_failures = project_test.as_ref().map(|_| completion_gate.failed_project_test_keys());
-                let completion_record = crate::policy::record_completion_outcome(
+                let completion_record = crate::policy::record_tool_completion(
+                    &tc.function.name,
                     &mut completion_gate,
                     &mut progress_tracker,
                     &mut completion_sequence,
@@ -2792,7 +2798,9 @@ pub async fn run_agent_loop(
                     &tc.id,
                     &output,
                 );
-                if matches!(output.kind, codefactory_agent_core::ToolKind::Mutation) {
+                if completion_record.plan_annotation {
+                    successful_local_verifications = plan_checks.unwrap_or_default();
+                } else if matches!(output.kind, codefactory_agent_core::ToolKind::Mutation) {
                     successful_local_verifications.clear();
                 }
                 if let Some(prompt) = completion_record.progress_prompt {
@@ -4497,6 +4505,14 @@ mod tests {
 
     #[async_trait::async_trait]
     impl ToolBackend for CountingTools {
+        fn classify(&self, call: &ToolCall, args: &serde_json::Value) -> (String, ToolKind) {
+            // Match desktop's native classification even for a plan annotation.
+            if call.function.name == "update_plan" {
+                return ("update_plan".into(), ToolKind::Mutation);
+            }
+            crate::policy::completion_command_and_kind(&call.function.name, args)
+        }
+
         async fn list_schemas(&self) -> Vec<ToolDefinition> {
             vec![tool_definition()]
         }
@@ -4544,7 +4560,8 @@ mod tests {
                     String::new()
                 },
                 error: failed.then(|| "test result: FAILED".into()),
-                metadata: None,
+                metadata: (call.function.name == "update_plan")
+                    .then(|| serde_json::json!({"plan_change": "explanation_only"})),
                 next_working_directory: None,
                 duration_ms: 1,
             })
@@ -7223,6 +7240,109 @@ mod tests {
             assert!(advice.contains(expected), "{goal}: {advice}");
             assert_eq!(advice.contains("final answer"), expected == "final answer");
         }
+    }
+
+    #[tokio::test]
+    async fn plan_notes_neither_consume_nor_reset_the_last_failure_diagnostic() {
+        use serde_json::json;
+        let check = "cargo test -p codefactory-agent-loop";
+        let verify = |id| call(id, "bash", json!({"command":check}));
+        let note = |id, text: &str| call(id, "update_plan", json!({
+            "steps":[
+                {"id":"a","title":"a","kind":"implementation","status":"completed"},
+                {"id":"b","title":"b","kind":"implementation","status":"in_progress"}
+            ],
+            "explanation":text
+        }));
+        let read = |id, path: &str| call(id, "read_file", json!({"path":path,"limit":10}));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![verify("failed")], 0),
+            response("", vec![note("note-1", "checking")], 1),
+            response("", vec![read("diagnose", "src/lib.rs")], 2),
+            response("", vec![note("note-2", "reviewing")], 3),
+            response("", vec![read("extra", "src/other.rs")], 4),
+            response("", vec![verify("retry")], 5),
+            response("已重跑验证。", vec![], 6),
+        ]));
+        let tools = Arc::new(CountingTools::failing_first_verification());
+        let mut cfg = config();
+        cfg.wall_budget_applies = true;
+        cfg.max_iterations = 11; // Eight remaining at the first read, six at the second.
+        let mut svc = services(
+            transport.clone(),
+            Arc::new(RecordingPersistence::default()),
+            Arc::new(CollectingEventSink::new()),
+        );
+        svc.tools = tools.clone();
+        let outcome = run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        assert_eq!(
+            tools.executed(),
+            [check, "update_plan", "read_file src/lib.rs", "update_plan", check]
+        );
+        let requests = transport.requests();
+        assert!(requests.last().unwrap().iter().any(|m| {
+            m.tool_call_id.as_deref() == Some("extra")
+                && matches!(&m.content, MessageContent::Text(text)
+                    if text.contains("diagnostic read has already been used"))
+        }));
+        assert_eq!(
+            outcome.completion_evidence.last_failure_diagnostic_sequence,
+            Some(3)
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_notes_reuse_only_successful_checks_until_a_file_changes() {
+        use serde_json::json;
+        let check = "cargo test -p codefactory-agent-loop";
+        let write = |id, content: &str| call(id, "write_file", json!({"path":"src/lib.rs","content":content}));
+        let verify = |id| call(id, "bash", json!({"command":check}));
+        let note = |id, text: &str| call(id, "update_plan", json!({
+            "steps":[
+                {"id":"a","title":"a","kind":"implementation","status":"completed"},
+                {"id":"b","title":"b","kind":"implementation","status":"in_progress"}
+            ],
+            "explanation":text
+        }));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![write("write-1", "one")], 0),
+            response("", vec![verify("failed")], 1),
+            response("", vec![note("note-1", "checking")], 2),
+            response("", vec![verify("retry")], 3),
+            response("", vec![note("note-2", "reviewing")], 4),
+            response("", vec![verify("duplicate")], 5),
+            response("", vec![write("write-2", "two")], 6),
+            response("", vec![verify("retest")], 7),
+            response("修复完成，相关测试已通过。", vec![], 8),
+        ]));
+        let tools = Arc::new(CountingTools::failing_first_verification());
+        let mut cfg = config();
+        cfg.max_iterations = 10;
+        let mut svc = services(
+            transport,
+            Arc::new(RecordingPersistence::default()),
+            Arc::new(CollectingEventSink::new()),
+        );
+        svc.tools = tools.clone();
+        let outcome = run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        assert_eq!(
+            tools.executed(),
+            vec![
+                "write_file src/lib.rs",
+                check,
+                "update_plan",
+                check,
+                "update_plan",
+                "write_file src/lib.rs",
+                check
+            ]
+        );
+        assert_eq!(
+            outcome
+                .completion_evidence
+                .last_successful_verification_sequence,
+            Some(7)
+        );
     }
 
     #[tokio::test]
