@@ -35,7 +35,7 @@ class TestAutoReleaseObservation(unittest.TestCase):
     def observe(self, snapshot, offset=0):
         p = subprocess.run([sys.executable, "-I", str(SCRIPT),
                             REPO, HEAD, str(51 + offset), "1", str(71 + offset)],
-                           input=json.dumps(snapshot), text=True, capture_output=True,
+                           input=json.dumps(snapshot), text=True, encoding="utf-8", capture_output=True,
                            timeout=10, check=True)
         return json.loads(p.stdout)
 
