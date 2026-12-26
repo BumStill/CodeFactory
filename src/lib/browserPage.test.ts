@@ -85,6 +85,38 @@ describe("page script — reading", () => {
     expect(result.markdown.length).toBeLessThanOrEqual(40000);
   });
 
+  it("keeps a plain receipt without requiring a paragraph wrapper", () => {
+    for (const html of [
+      "Fixture receipt 42",
+      "<article>Fixture receipt 42</article>",
+      "<main><span>Fixture receipt 42</span></main>",
+      "<div>Fixture receipt 42</div>",
+    ]) {
+      setBody(html);
+      expect(inject().readable().markdown).toBe("Fixture receipt 42");
+    }
+  });
+
+  it("keeps inline text in order around blocks, even if two paragraphs match", () => {
+    setBody(
+      '<article>甲<span>乙</span><p>丙</p><p>丙</p>丁<a href="/info">详情</a></article><div>广告</div>',
+    );
+    expect(inject().readable().markdown).toBe("甲乙\n\n丙\n\n丙\n\n丁[详情](/info)");
+  });
+
+  it("excludes hidden subtrees and page chrome from reading and search", () => {
+    setBody(
+      '<div hidden><article><p>' + "secret ".repeat(32) + "</p></article></div>" +
+        '<article>public<nav><span>secret navigation</span></nav>' +
+        '<a href="/details">link<span aria-hidden="true">secret link</span></a>' +
+        '<div style="display:none"><span>secret draft</span></div>' +
+        "<pre>code<span hidden>secret code</span></pre></article>",
+    );
+    const page = inject();
+    expect(page.find("secret")).toHaveLength(0);
+    expect(page.readable().markdown).toBe("public[link](/details)\n\n" + "```\ncode\n```");
+  });
+
   it("does not treat a hidden section as page content", () => {
     setBody(`
       <article><p>Visible body text that is long enough to be the content root.</p></article>

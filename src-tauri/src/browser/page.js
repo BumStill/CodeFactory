@@ -45,19 +45,35 @@
     return style.display !== "none" && style.visibility !== "hidden";
   }
 
+  // A search hit or a candidate root can sit inside a hidden ancestor
+  // even when the node itself has a visible computed style.
+  function readableBranch(el) {
+    for (let node = el; node; node = node.parentElement) {
+      if (node.matches(STRIP) || !visible(node)) return false;
+    }
+    return true;
+  }
+
   /** The subtree that holds the page's actual content. */
   function contentRoot() {
-    const candidates = ["article", "main", "[role='main']"];
-    for (const selector of candidates) {
-      const found = document.querySelector(selector);
-      if (found && found.textContent && found.textContent.trim().length > 200) return found;
+    let shortRoot;
+    for (const selector of ["article", "main", "[role='main']"]) {
+      for (const el of document.querySelectorAll(selector)) {
+        if (!readableBranch(el)) continue;
+        const length = inlineText(el, true).trim().length;
+        if (length > 200) return el;
+        // Keep a short receipt ahead of unrelated template blocks. If several
+        // short articles share a page, keep them all in document order.
+        if (length) shortRoot = shortRoot ? document.body : el;
+      }
     }
+    if (shortRoot) return shortRoot;
     // No semantic container: pick the block with the most text, which beats
     // dumping <body> on template-heavy pages.
     let best = document.body;
     let bestScore = 0;
     for (const el of document.querySelectorAll("div,section")) {
-      if (!visible(el)) continue;
+      if (!readableBranch(el)) continue;
       const text = (el.textContent || "").trim();
       // Prefer dense blocks over wrappers that merely contain everything.
       const score = text.length / (1 + el.querySelectorAll("div,section").length);
@@ -69,33 +85,27 @@
     return best || document.body;
   }
 
-  function inlineText(el) {
+  function inlineNode(node, plain) {
+    if (node.nodeType === 3) return node.nodeValue;
+    if (node.nodeType !== 1 || !visible(node) || node.matches(STRIP)) return "";
+    const tag = node.tagName.toLowerCase();
+    if (tag === "br") return "\n";
+    const link = tag === "a" && node.getAttribute("href");
+    const text = inlineText(node, plain || link || tag === "code");
+    if (plain) return text;
+    if (link) return text.trim() ? "[" + text.trim() + "](" + link + ")" : "";
+    if (tag === "code") return text.trim() ? "`" + text.trim() + "`" : "";
+    return text;
+  }
+
+  function inlineText(el, plain = false) {
     let out = "";
-    for (const node of el.childNodes) {
-      if (node.nodeType === 3) {
-        out += node.nodeValue;
-      } else if (node.nodeType === 1) {
-        if (!visible(node)) continue;
-        const tag = node.tagName.toLowerCase();
-        if (tag === "a" && node.getAttribute("href")) {
-          const label = (node.textContent || "").trim();
-          if (label) out += "[" + label + "](" + node.getAttribute("href") + ")";
-        } else if (tag === "code") {
-          const label = (node.textContent || "").trim();
-          if (label) out += "`" + label + "`";
-        } else if (tag === "br") {
-          out += "\n";
-        } else {
-          out += inlineText(node);
-        }
-      }
-    }
-    return out.replace(/[ \t ]+/g, " ");
+    for (const node of el.childNodes) out += inlineNode(node, plain);
+    return plain ? out : out.replace(/[ \t ]+/g, " ");
   }
 
   function toMarkdown(root) {
     const blocks = [];
-    const seen = new Set();
 
     function walk(el) {
       if (!visible(el)) return;
@@ -105,36 +115,49 @@
       if (/^h[1-6]$/.test(tag)) {
         const text = inlineText(el).trim();
         if (text) blocks.push("#".repeat(Number(tag[1])) + " " + text);
-        seen.add(el);
         return;
       }
       if (tag === "pre") {
-        const code = (el.textContent || "").replace(/\s+$/, "");
+        const code = inlineText(el, true).replace(/\s+$/, "");
         if (code.trim()) blocks.push("```\n" + code + "\n```");
-        seen.add(el);
         return;
       }
       if (tag === "li") {
         const text = inlineText(el).trim();
         if (text) blocks.push("- " + text);
-        seen.add(el);
         return;
       }
       if (tag === "blockquote") {
         const text = inlineText(el).trim();
         if (text) blocks.push("> " + text.replace(/\n/g, "\n> "));
-        seen.add(el);
         return;
       }
       if (tag === "p") {
         const text = inlineText(el).trim();
         if (text) blocks.push(text);
-        seen.add(el);
         return;
       }
-      for (const child of el.children) {
-        if (!seen.has(child)) walk(child);
+      // Direct text nodes and standalone links have no paragraph wrapper.
+      // Flush each run once at a block boundary, preserving the surrounding text.
+      let pending = "";
+      function flush() {
+        const text = pending.replace(/[ \t ]+/g, " ").trim();
+        if (text) blocks.push(text);
+        pending = "";
       }
+      for (const child of el.childNodes) {
+        if (child.nodeType === 3) {
+          pending += child.nodeValue;
+        } else if (child.nodeType === 1 && visible(child) && !child.matches(STRIP)) {
+          if (child.matches("a,abbr,b,br,code,em,i,mark,s,small,span,strong,sub,sup,time,u")) {
+            pending += inlineNode(child, false);
+          } else {
+            flush();
+            walk(child);
+          }
+        }
+      }
+      flush();
     }
 
     walk(root);
@@ -172,7 +195,7 @@
       const at = text.toLowerCase().indexOf(needle);
       if (at === -1) continue;
       const holder = node.parentElement;
-      if (!holder || !visible(holder)) continue;
+      if (!holder || !readableBranch(holder)) continue;
       const from = Math.max(0, at - 80);
       const to = Math.min(text.length, at + needle.length + 80);
       hits.push({
