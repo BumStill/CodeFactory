@@ -4730,13 +4730,62 @@ pub(crate) async fn resume_context_objective(
     resume_chat_objective_inner(app, objective, mutation_permit, Some(authorization)).await
 }
 
+// Do not expose a one-shot claim without the run that owns it. A crash or
+// failed INSERT before commit must leave the original interruption eligible.
+async fn claim_and_register_restart(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    (objective, revision): (&str, i64),
+    control: &crate::ChatRunControl,
+) -> sqlx::Result<Option<String>> {
+    let Some((key, now, mut tx)) =
+        crate::agent::thin_restart::begin_restart_claim(db, session, root).await?
+    else {
+        return Ok(None);
+    };
+    let cancelled = control.cancel.load(Ordering::SeqCst);
+    let bound = sqlx::query(
+        "INSERT INTO chat_run_controls
+         (run_instance_id, session_id, root_turn_id, objective_id, objective_revision, status,
+          created_process_instance, cancel_requested_at, created_at, updated_at)
+         SELECT ?, t.session_id, t.root_turn_id, o.id, o.revision, ?, ?, ?, ?, ?
+         FROM chat_turn_state t JOIN objectives o ON o.id=t.objective_id
+         JOIN thin_restart_interruptions i ON i.root_turn_id=t.root_turn_id AND i.session_id=t.session_id
+         WHERE t.session_id=? AND t.root_turn_id=? AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+           AND o.id=? AND o.revision=? AND o.status IN ('active','waiting_system')
+           AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop WHERE stop.session_id=t.session_id
+                           AND (stop.status='requested' OR stop.requested_at>=t.started_at))
+           AND NOT EXISTS (SELECT 1 FROM chat_run_controls live WHERE live.session_id=t.session_id
+                           AND live.status IN ('active','cancel_requested') AND live.settled_at IS NULL)",
+    )
+    .bind(&control.run_instance_id)
+    .bind(if cancelled { "cancel_requested" } else { "active" })
+    .bind(crate::agent::objective::current_process_instance())
+    .bind(cancelled.then_some(now))
+    .bind(now)
+    .bind(now)
+    .bind(session)
+    .bind(root)
+    .bind(objective)
+    .bind(revision)
+    .execute(&mut *tx)
+    .await?;
+    if bound.rows_affected() != 1 {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    tx.commit().await?;
+    Ok(Some(key))
+}
+
 async fn admit_thin_resume(
     db: &sqlx::SqlitePool,
     runs: &crate::ChatCancelMap,
     reserved: &std::sync::atomic::AtomicBool,
     session_id: &str,
     root_turn_id: &str,
-    model_resume: bool,
+    restart: Option<(&str, i64)>,
     run_control: Arc<crate::ChatRunControl>,
 ) -> Result<Option<(ChatRunningSetupGuard, String)>, AppError> {
     // A busy session or a pending app restart can reject a healthy retry.
@@ -4747,10 +4796,11 @@ async fn admit_thin_resume(
     }
     let mut guard =
         ChatRunningSetupGuard::new(runs.clone(), session_id.to_owned(), run_control.clone());
-    if model_resume {
+    let Some(target) = restart else {
         return Ok(Some((guard, format!("model:{root_turn_id}"))));
-    }
-    let claim = crate::agent::thin_restart::claim_restart(db, session_id, root_turn_id).await;
+    };
+    let claim =
+        claim_and_register_restart(db, session_id, root_turn_id, target, &run_control).await;
     match claim {
         Ok(Some(key)) => Ok(Some((guard, key))),
         skipped => {
@@ -4769,13 +4819,8 @@ mod restart_admission_tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
-    async fn refused_then_restarted(session: &str, busy: bool) {
-        let temp = tempfile::tempdir().unwrap();
-        let url = format!(
-            "sqlite:{}?mode=rwc",
-            temp.path().join("restart.db").display()
-        );
-        let db = crate::storage::db::connect(&url).await.unwrap();
+    async fn interrupted_session(url: &str, session: &str) -> (sqlx::SqlitePool, String, i64) {
+        let db = crate::storage::db::connect(url).await.unwrap();
         sqlx::query(
             "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
                      VALUES (?,'fixture','/synthetic','model',1,1,'thin')",
@@ -4790,9 +4835,252 @@ mod restart_admission_tests {
         sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at)
                      VALUES ('old',?,'root','active','2147483647:unknown-process-start',1,1)")
             .bind(session).execute(&db).await.unwrap();
+        let job = crate::agent::objective::ObjectiveStore::new(db.clone())
+            .ensure_chat_objective(
+                session,
+                "root",
+                crate::agent::objective::ObjectiveKind::LocalMutation,
+                "validated_change",
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_turn_state SET objective_id=? WHERE root_turn_id='root'")
+            .bind(&job.id)
+            .execute(&db)
+            .await
+            .unwrap();
         crate::agent::thin_restart::capture_restart_interruptions(&db)
             .await
             .unwrap();
+        crate::agent::objective::ObjectiveStore::new(db.clone())
+            .reconcile_stale_chat_run_controls(&crate::agent::objective::current_process_instance())
+            .await
+            .unwrap();
+        (db, job.id, job.revision)
+    }
+
+    #[tokio::test]
+    async fn restart_owner_failure_leaves_no_claim_after_reopen() {
+        let session = "restart-failed-owner";
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            temp.path().join("restart.db").display()
+        );
+        let (db, job, revision) = interrupted_session(&url, session).await;
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(false);
+        let first = Arc::new(crate::ChatRunControl::pending());
+        sqlx::query(
+            "CREATE TRIGGER reject_owner BEFORE INSERT ON chat_run_controls
+                     BEGIN SELECT RAISE(ABORT,'fixture rejected owner'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let error = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            first,
+        )
+        .await
+        .err()
+        .expect("expected the owner registration to fail");
+        assert!(
+            error.to_string().contains("fixture rejected owner"),
+            "{error}"
+        );
+        assert!(runs.lock().await.is_empty());
+        crate::storage::db::close_and_release_files(db).await;
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_restart_claims")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(claims, 0, "restart claim escaped without its owner");
+        sqlx::query("DROP TRIGGER reject_owner")
+            .execute(&db)
+            .await
+            .unwrap();
+        let stale = Arc::new(crate::ChatRunControl::pending());
+        assert!(admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision + 1)),
+            stale
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(runs.lock().await.is_empty());
+        let retry = Arc::new(crate::ChatRunControl::pending());
+        let (mut guard, key) = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            retry.clone(),
+        )
+        .await
+        .unwrap()
+        .expect("the next owner must be able to resume");
+        let count:i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thin_restart_claims c JOIN chat_run_controls r USING(session_id,root_turn_id)
+             WHERE c.claim_key=? AND r.run_instance_id=? AND r.status='active'
+               AND r.objective_id=? AND r.objective_revision=? AND r.created_at>=c.claimed_at")
+            .bind(&key).bind(&retry.run_instance_id).bind(&job).bind(revision).fetch_one(&db).await.unwrap();
+        assert_eq!(count, 1);
+        clear_chat_running_if_current(&runs, session, &retry).await;
+        guard.disarm();
+        crate::storage::db::close_and_release_files(db).await;
+    }
+
+    #[tokio::test]
+    async fn restart_crash_on_either_side_of_commit() {
+        use crate::util::no_window::NoWindow;
+        const STAGE: &str = "CODEFACTORY_RESTART_COMMIT_FIXTURE";
+        const SESSION: &str = "restart-crash";
+        if let Ok(stage) = std::env::var(STAGE) {
+            let db = crate::storage::db::connect("sqlite:recovery-fixture.db?mode=rw")
+                .await
+                .unwrap();
+            if stage == "before" {
+                let (key, _, _tx) =
+                    crate::agent::thin_restart::begin_restart_claim(&db, SESSION, "root")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(key, "turn:root");
+                // No Drop, rollback or graceful pool shutdown.
+                std::process::exit(73);
+            }
+            assert_eq!(stage, "after");
+            let (id, rev): (String, i64) =
+                sqlx::query_as("SELECT id,revision FROM objectives WHERE root_turn_id='root'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            let owner = crate::ChatRunControl::pending();
+            assert_eq!(
+                claim_and_register_restart(&db, SESSION, "root", (&id, rev), &owner)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("turn:root")
+            );
+            std::process::exit(74);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            dir.path().join("recovery-fixture.db").display()
+        );
+        let (db, job, revision) = interrupted_session(&url, SESSION).await;
+        crate::storage::db::close_and_release_files(db).await;
+        for (stage, code, expected) in [("before", 73, 0_i64), ("after", 74, 1)] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .no_window()
+                .args(["--exact", "commands::chat::restart_admission_tests::restart_crash_on_either_side_of_commit", "--nocapture"])
+                .env(STAGE, stage).current_dir(dir.path()).output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            let rows:(i64,i64) = sqlx::query_as("SELECT
+                 (SELECT COUNT(*) FROM thin_restart_claims),
+                 (SELECT COUNT(*) FROM chat_run_controls WHERE run_instance_id<>'old' AND objective_id=? AND objective_revision=?)")
+                 .bind(&job).bind(revision).fetch_one(&db).await.unwrap();
+            assert_eq!(rows, (expected, expected));
+            if stage == "after" {
+                crate::agent::thin_restart::capture_restart_interruptions(&db)
+                    .await
+                    .unwrap();
+                crate::agent::objective::ObjectiveStore::new(db.clone())
+                    .reconcile_stale_chat_run_controls(
+                        &crate::agent::objective::current_process_instance(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(claim_and_register_restart(
+                    &db,
+                    SESSION,
+                    "root",
+                    (&job, revision),
+                    &crate::ChatRunControl::pending()
+                )
+                .await
+                .unwrap()
+                .is_none());
+            }
+            crate::storage::db::close_and_release_files(db).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stopped_after_scan_cannot_claim_the_interrupted_turn() {
+        let session = "restart-stop-after-scan";
+        let (db, job, revision) = interrupted_session("sqlite::memory:", session).await;
+        let eligible = crate::agent::thin_restart::running_interrupted_by_restart(
+            &db,
+            Utc::now().timestamp_millis(),
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(eligible, [session]);
+
+        // The stop fence has committed, but settlement has not reached the objective yet.
+        crate::agent::objective::ObjectiveStore::new(db.clone())
+            .request_chat_session_cancel(session)
+            .await
+            .unwrap();
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(false);
+        let admitted = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            Arc::new(crate::ChatRunControl::pending()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            admitted.is_none(),
+            "the durable stop was bypassed after scanning"
+        );
+        assert!(runs.lock().await.is_empty());
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM thin_restart_claims),
+                    (SELECT COUNT(*) FROM chat_run_controls WHERE run_instance_id<>'old')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0));
+    }
+
+    async fn refused_then_restarted(session: &str, busy: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            temp.path().join("restart.db").display()
+        );
+        let (db, job, revision) = interrupted_session(&url, session).await;
         let runs = crate::ChatCancelMap::default();
         let reserved = AtomicBool::new(!busy);
         let control = || Arc::new(crate::ChatRunControl::pending());
@@ -4802,9 +5090,17 @@ mod restart_admission_tests {
                 .await
                 .unwrap();
         }
-        let first = admit_thin_resume(&db, &runs, &reserved, session, "root", false, control())
-            .await
-            .unwrap();
+        let first = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            control(),
+        )
+        .await
+        .unwrap();
         assert!(first.is_none());
         if busy {
             assert!(Arc::ptr_eq(&runs.lock().await[session], &other));
@@ -4815,20 +5111,33 @@ mod restart_admission_tests {
         let db = crate::storage::db::connect(&url).await.unwrap();
         let reserved = AtomicBool::new(false);
         let next = control();
-        let (mut guard, key) =
-            admit_thin_resume(&db, &runs, &reserved, session, "root", false, next.clone())
-                .await
-                .unwrap()
-                .expect("refused admission consumed the restart claim");
+        let (mut guard, key) = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            next.clone(),
+        )
+        .await
+        .unwrap()
+        .expect("refused admission consumed the restart claim");
         assert_eq!(key, "turn:root");
         clear_chat_running_if_current(&runs, session, &next).await;
         guard.disarm();
-        assert!(
-            admit_thin_resume(&db, &runs, &reserved, session, "root", false, control())
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            control()
+        )
+        .await
+        .unwrap()
+        .is_none());
         assert!(runs.lock().await.is_empty());
         assert_eq!(crate::session_executor_alive(session), Some(false));
         crate::storage::db::close_and_release_files(db).await;
@@ -4854,11 +5163,17 @@ mod restart_admission_tests {
         let runs = crate::ChatCancelMap::default();
         let reserved = AtomicBool::new(false);
         let control = || Arc::new(crate::ChatRunControl::pending());
-        assert!(
-            admit_thin_resume(&db, &runs, &reserved, session, "root", false, control())
-                .await
-                .is_err()
-        );
+        assert!(admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some(("missing", 1)),
+            control()
+        )
+        .await
+        .is_err());
         assert!(runs.lock().await.is_empty());
         assert_eq!(crate::session_executor_alive(session), Some(false));
 
@@ -4869,7 +5184,7 @@ mod restart_admission_tests {
             &reserved,
             session,
             "root",
-            true,
+            None,
             current.clone(),
         )
         .await
@@ -4959,7 +5274,7 @@ pub(crate) async fn resume_thin_running_session(
         &state.update_restart_reserved,
         &session_id,
         &root_turn_id,
-        model_resume,
+        (!model_resume).then_some((objective_id.as_str(), objective_revision)),
         run_control.clone(),
     )
     .await?
@@ -4969,10 +5284,14 @@ pub(crate) async fn resume_thin_running_session(
     running_guard.attach_durable_db(db.clone());
     #[cfg(not(test))]
     running_guard.attach_event_app(app.clone());
-    if let Some(cancelled) = bind_thin_restart(
-        &db, &run_control, &session_id, &root_turn_id, &objective_id, objective_revision,
-    ).await?
-    {
+    let cancellation = if model_resume {
+        bind_thin_restart(
+            &db, &run_control, &session_id, &root_turn_id, &objective_id, objective_revision,
+        ).await?
+    } else {
+        consume_requested_chat_cancel(&db, &run_control.run_instance_id).await?
+    };
+    if let Some(cancelled) = cancellation {
         run_control.cancel.store(true, Ordering::SeqCst);
         project_chat_objective(
             &db,

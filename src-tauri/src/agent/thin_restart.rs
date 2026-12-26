@@ -125,31 +125,51 @@ async fn filter_restart_candidates(
 
 /// M189：按工具调用身份（无工具时按根回合）原子认领，跨进程也最多一次。
 /// 先落 claim 再调用模型；崩溃后的不确定结果不能靠换时间戳无限重放。
-pub(crate) async fn claim_restart(
+pub(crate) async fn begin_restart_claim(
     db: &SqlitePool,
     session: &str,
     root: &str,
-) -> sqlx::Result<Option<String>> {
+) -> sqlx::Result<Option<(String, i64, sqlx::Transaction<'static, sqlx::Sqlite>)>> {
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_claims (claim_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, root_turn_id TEXT NOT NULL, claimed_at INTEGER NOT NULL)")
         .execute(db).await?;
     if filter_restart_candidates(db, chrono::Utc::now().timestamp_millis(), vec![session.to_string()], Some(root)).await?.is_empty() {
         return Ok(None);
     }
     sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS thin_restart_claim_root ON thin_restart_claims(root_turn_id)").execute(db).await?;
+    let mut tx = crate::storage::db::begin_write(db).await?;
     let tool: Option<String> = sqlx::query_scalar(
         "SELECT tool.id FROM tool_calls tool JOIN messages message ON message.id=tool.message_id
          JOIN chat_turn_state turn ON turn.root_turn_id=? AND turn.session_id=message.session_id
          WHERE message.session_id=? AND tool.created_at>=turn.started_at
            AND tool.status IN ('pending','approved') AND (tool.result IS NULL OR TRIM(tool.result)='')
          ORDER BY tool.created_at DESC,tool.id DESC LIMIT 1")
-        .bind(root).bind(session).fetch_optional(db).await?;
+        .bind(root).bind(session).fetch_optional(&mut *tx).await?;
     let key = tool.map_or_else(|| format!("turn:{root}"), |id| format!("tool:{id}"));
+    let now = chrono::Utc::now().timestamp_millis();
     let written = sqlx::query("INSERT OR IGNORE INTO thin_restart_claims(claim_key,session_id,root_turn_id,claimed_at) VALUES (?,?,?,?)")
-        .bind(&key).bind(session).bind(root).bind(chrono::Utc::now().timestamp_millis())
-        .execute(db).await?.rows_affected();
-    // Keep interruption evidence so startup reconciliation cannot settle the
-    // original root between this claim and durable owner registration.
-    Ok((written == 1).then_some(key))
+        .bind(&key).bind(session).bind(root).bind(now)
+        .execute(&mut *tx).await?.rows_affected();
+    if written != 1 {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    // The caller must bind its owner before committing. Keep interruption
+    // evidence intact for the subsequent reconciliation of the old attempt.
+    Ok(Some((key, now, tx)))
+}
+
+// Direct restart fixtures exercise the unique claim without starting a model.
+#[cfg(test)]
+pub(crate) async fn claim_restart(
+    db: &SqlitePool,
+    session: &str,
+    root: &str,
+) -> sqlx::Result<Option<String>> {
+    let Some((key, _, tx)) = begin_restart_claim(db, session, root).await? else {
+        return Ok(None);
+    };
+    tx.commit().await?;
+    Ok(Some(key))
 }
 
 /// 纯查询 + 可注入的「活执行者」判定，合成 fixture 可直接驱动。
