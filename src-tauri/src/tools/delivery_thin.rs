@@ -816,7 +816,8 @@ mod tests {
             assert_eq!(git(&["log", "-1", "--pretty=%s"]), expected, "{files}");
             assert_eq!(probe.1.created_title.as_deref(), Some(expected), "{files}");
             if files.starts_with("tools/release/daily_release_decision.py") || files.ends_with("src/main.ts") {
-                let plan = std::process::Command::new("python3")
+                use crate::util::no_window::NoWindow;
+                let plan = std::process::Command::new("python3").no_window()
                     .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../tools/release/plan_release.py"))
                     .arg("--repo").arg(d.path()).args(["--range", "origin/main..HEAD"])
                     .output().unwrap();
