@@ -310,6 +310,78 @@ impl Persistence for SqlitePersistence {
         Ok(())
     }
 
+    async fn pending_project_tests(
+        &self,
+        root_turn_id: Option<&str>,
+        change: codefactory_agent_loop::journal::ProjectTestChange<'_>,
+    ) -> PersistResult<bool> {
+        use codefactory_agent_loop::journal::ProjectTestChange;
+        use std::collections::BTreeSet;
+        let Some(root) = root_turn_id.filter(|_| !self.anonymous) else { return Ok(false) };
+        let owner = OWNER.try_with(|owner| {
+            (owner.session == self.session_id).then(|| owner.run.clone())
+        }).ok().flatten();
+        // Standalone/non-chat loops have no persisted chat control. Never
+        // borrow a newer run's authority when an old caller has lost its lease.
+        let mut tx = if matches!(change, ProjectTestChange::Inspect) {
+            self.db.begin().await.map_err(perr)?
+        } else {
+            crate::storage::db::begin_write(&self.db).await.map_err(perr)?
+        };
+        let binding: Option<(String, i64, String, String)> = sqlx::query_as(
+            "SELECT o.id, o.revision, c.run_instance_id, c.status
+             FROM chat_turn_state t JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id
+             JOIN chat_run_controls c ON c.session_id=t.session_id AND c.root_turn_id=t.root_turn_id
+                AND c.objective_id=o.id AND c.objective_revision=o.revision
+             WHERE t.root_turn_id=? AND t.session_id=? AND c.status IN ('active','cancel_requested')
+               AND o.status NOT IN ('completed','cancelled','failed','legacy_orphan')",
+        ).bind(root).bind(&self.session_id).fetch_optional(&mut *tx).await.map_err(perr)?;
+        let Some((objective, revision, run, status)) = binding else {
+            if owner.is_none() {
+                let tracked: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=?
+                        AND session_id=? AND objective_id IS NOT NULL)",
+                ).bind(root).bind(&self.session_id).fetch_one(&mut *tx).await.map_err(perr)?;
+                if !tracked { return Ok(false); }
+            }
+            return Err(perr("stale project test binding"));
+        };
+        if status != "active" || owner.as_ref() != Some(&run) {
+            return Err(perr("project test owner is no longer current"));
+        }
+        let previous: Option<String> = sqlx::query_scalar(
+            "SELECT detail_json FROM objective_events
+             WHERE objective_id=? AND revision=? AND event_type='project_tests_v1'
+             ORDER BY rowid DESC LIMIT 1",
+        ).bind(&objective).bind(revision).fetch_optional(&mut *tx).await.map_err(perr)?;
+        let mut keys: BTreeSet<String> = serde_json::from_str(previous.as_deref().unwrap_or("[]")).map_err(perr)?;
+        let changed = match change {
+            ProjectTestChange::Inspect => false,
+            ProjectTestChange::Start(key) => keys.insert(key.into()),
+            ProjectTestChange::Passed(passed) => {
+                let count = keys.len();
+                keys.retain(|key| !passed.contains(key));
+                keys.len() != count
+            }
+        };
+        if keys.iter().any(|key| key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(perr("invalid project test identity"));
+        }
+        if changed {
+            let written = sqlx::query(
+                "INSERT INTO objective_events
+                 (id,objective_id,revision,event_type,status,decision_type,domain,detail_json,created_at)
+                 SELECT ?,id,revision,'project_tests_v1',status,decision_type,'chat',?,?
+                 FROM objectives WHERE id=? AND revision=?",
+            ).bind(Uuid::new_v4().to_string()).bind(serde_json::to_string(&keys).map_err(perr)?)
+                .bind(Utc::now().timestamp_millis()).bind(&objective).bind(revision)
+                .execute(&mut *tx).await.map_err(perr)?;
+            if written.rows_affected() != 1 { return Err(perr("project test write lost its binding")); }
+        }
+        tx.commit().await.map_err(perr)?;
+        Ok(!keys.is_empty())
+    }
+
     /// R1: persist one completion-gate rejection with its structured blockers
     /// into `objective_events.detail_json`.
     ///
@@ -819,6 +891,73 @@ mod tests {
     //! delegators depend on: a written gate row, and the anonymous no-op path.
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
+
+    async fn ticket(db: &SqlitePool, run: &str, action: codefactory_agent_loop::journal::ProjectTestChange<'_>) -> PersistResult<bool> {
+        let p = SqlitePersistence { db: db.clone(), session_id: "s".into(), anonymous: false };
+        let owner = Owner {
+            session: "s".into(), run: run.into(), failed: Default::default(), fresh: Default::default(),
+        };
+        OWNER.scope(owner, p.pending_project_tests(Some("turn"), action)).await
+    }
+
+    #[tokio::test]
+    async fn dot030_2r_project_checks_survive_reopen_and_fence_late_proofs() {
+        use codefactory_agent_loop::journal::ProjectTestChange::*;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("checks.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::raw_sql("
+          INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','test','/fixture','fixture',1,1);
+          INSERT INTO objectives(id,kind,session_id,status,decision_type,domain,requested_acceptance,created_at,updated_at)
+            VALUES ('a','local_mutation','s','active','continue','chat','done',1,1),
+                   ('b','local_mutation','s','active','continue','chat','done',1,1);
+          INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,phase,status,started_at,updated_at)
+            VALUES ('turn','s','a','working','active',1,1);
+          INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,objective_id,objective_revision,status,created_process_instance,created_at,updated_at)
+            VALUES ('first','s','turn','a',1,'active','fixture',1,1);
+        ").execute(&db).await.unwrap();
+        let key = codefactory_agent_core::CompletionGate::project_test_key(
+            "cargo test --manifest-path private/Cargo.toml", std::path::Path::new("/fixture"),
+        ).unwrap();
+        assert!(!ticket(&db, "first", Inspect).await.unwrap());
+        assert!(ticket(&db, "first", Start(&key)).await.unwrap());
+        db.close().await;
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::raw_sql("
+            UPDATE chat_run_controls SET status='completed', settled_at=2;
+            INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,objective_id,objective_revision,status,created_process_instance,created_at,updated_at)
+            VALUES ('second','s','turn','a',1,'active','fixture-2',2,2);
+        ").execute(&db).await.unwrap();
+        let passed = Passed(std::slice::from_ref(&key));
+        assert!(ticket(&db, "first", passed).await.is_err());
+        assert!(ticket(&db, "second", Inspect).await.unwrap());
+        sqlx::query("UPDATE chat_run_controls SET status='cancel_requested',cancel_requested_at=4 WHERE run_instance_id='second'")
+            .execute(&db).await.unwrap();
+        assert!(ticket(&db, "second", Passed(std::slice::from_ref(&key))).await.is_err());
+        sqlx::query("UPDATE chat_run_controls SET status='active',cancel_requested_at=NULL WHERE run_instance_id='second'")
+            .execute(&db).await.unwrap();
+        assert!(ticket(&db, "second", Passed(&["b".repeat(64)])).await.unwrap());
+        for (id, rev, blocked) in [("b",1,false), ("a",2,false), ("a",1,true)] {
+            sqlx::query("UPDATE objectives SET revision=? WHERE id=?").bind(rev).bind(id).execute(&db).await.unwrap();
+            sqlx::query("UPDATE chat_turn_state SET objective_id=?").bind(id).execute(&db).await.unwrap();
+            sqlx::query("UPDATE chat_run_controls SET objective_id=?,objective_revision=? WHERE run_instance_id='second'")
+                .bind(id).bind(rev).execute(&db).await.unwrap();
+            assert_eq!(ticket(&db, "second", Inspect).await.unwrap(), blocked);
+        }
+        let payload: String = sqlx::query_scalar("SELECT detail_json FROM objective_events WHERE event_type='project_tests_v1' LIMIT 1")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(payload, serde_json::json!([&key]).to_string());
+        sqlx::raw_sql("CREATE TRIGGER fail_write BEFORE INSERT ON objective_events BEGIN SELECT RAISE(ABORT,'fixture'); END;")
+            .execute(&db).await.unwrap();
+        assert!(ticket(&db, "second", Passed(std::slice::from_ref(&key))).await.is_err());
+        assert!(ticket(&db, "second", Inspect).await.unwrap());
+        sqlx::query("DROP TRIGGER fail_write").execute(&db).await.unwrap();
+        assert!(!ticket(&db, "second", Passed(std::slice::from_ref(&key))).await.unwrap());
+        db.close().await;
+        assert!(ticket(&db, "second", Inspect).await.is_err());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        assert!(!ticket(&db, "second", Inspect).await.unwrap());
+    }
 
     #[tokio::test]
     async fn dot024d_external_failure_origin() {

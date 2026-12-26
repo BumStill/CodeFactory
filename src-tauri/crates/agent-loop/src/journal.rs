@@ -88,10 +88,26 @@ pub struct RecoveryAttemptRow {
     pub terminal_decision: String,
 }
 
+/// Durable verification state for one objective revision. Only scope
+/// digests from the trusted loop cross this boundary.
+pub enum ProjectTestChange<'a> {
+    Inspect,
+    Start(&'a str),
+    Passed(&'a [String]),
+}
+
 /// Persistence boundary. Mutating methods no-op (returning the "not written"
 /// value) when the run is anonymous; the root-turn count read also returns 0.
 #[async_trait::async_trait]
 pub trait Persistence: Send + Sync {
+    /// Return whether any checks remain unresolved after this change.
+    /// Non-persistent backends still have the in-memory completion gate.
+    async fn pending_project_tests(
+        &self, _root_turn_id: Option<&str>, _change: ProjectTestChange<'_>,
+    ) -> PersistResult<bool> {
+        Ok(false)
+    }
+
     async fn update_turn_activity(&self, _update: &TurnActivityUpdate) -> PersistResult<i64> {
         Ok(0)
     }

@@ -2166,10 +2166,13 @@ pub async fn run_agent_loop(
                     Some(content)
                 } else if let Some(content) = admission_denial {
                     Some(content)
-                } else if completion_gate.has_failed_project_test()
-                    && (tc.function.name == "deliver_changes"
-                        || (tc.function.name == "bash"
-                            && crate::policy::is_delivery_command(&classified_command)))
+                } else if (tc.function.name == "deliver_changes"
+                    || (tc.function.name == "bash"
+                        && crate::policy::is_delivery_command(&classified_command)))
+                    && (completion_gate.has_failed_project_test()
+                        || persistence.pending_project_tests(
+                            root_turn_id.as_deref(), crate::journal::ProjectTestChange::Inspect,
+                        ).await?)
                 {
                     // A lower ceiling or a model-supplied claim never clears a failed test.
                     // Keep the turn alive for repair and a matching or broader successful rerun.
@@ -2344,6 +2347,20 @@ pub async fn run_agent_loop(
                     timeout_sec: None,
                 };
 
+                // Write before dispatch, not at finalization. A lost process or
+                // a failed result write must leave the check unresolved.
+                let project_test = if tc.function.name == "bash"
+                    && matches!(classified_kind, codefactory_agent_core::ToolKind::Verification)
+                {
+                    codefactory_agent_core::CompletionGate::project_test_key(&classified_command, &cwd)
+                } else {
+                    None
+                };
+                if let Some(key) = &project_test {
+                    persistence.pending_project_tests(
+                        root_turn_id.as_deref(), crate::journal::ProjectTestChange::Start(key),
+                    ).await?;
+                }
                 let tool_start = std::time::Instant::now();
                 let execution_started_at_ms = persistence
                     .tool_execution_started_at_ms(tc, crate::command_activity::now_ms())
@@ -2766,6 +2783,7 @@ pub async fn run_agent_loop(
                 {
                     cwd = std::path::PathBuf::from(next);
                 }
+                let previous_failures = project_test.as_ref().map(|_| completion_gate.failed_project_test_keys());
                 let completion_record = crate::policy::record_completion_outcome(
                     &mut completion_gate,
                     &mut progress_tracker,
@@ -2783,6 +2801,18 @@ pub async fn run_agent_loop(
                 if completion_record.succeeded
                     && matches!(output.kind, codefactory_agent_core::ToolKind::Verification)
                 {
+                    if let (Some(key), Some(before)) = (project_test, previous_failures) {
+                        let remaining = completion_gate.failed_project_test_keys();
+                        if !is_cancelled(cancel.as_ref()) && !remaining.contains(&key) {
+                            // Match the exact persisted check across restarts. Within
+                            // this loop also honor wider reruns accepted by the gate.
+                            let mut passed: Vec<_> = before.difference(&remaining).cloned().collect();
+                            passed.push(key);
+                            persistence.pending_project_tests(
+                                root_turn_id.as_deref(), crate::journal::ProjectTestChange::Passed(&passed),
+                            ).await?;
+                        }
+                    }
                     if let Some(key) = reusable_verification_key {
                         successful_local_verifications.insert(key);
                     }
@@ -3757,6 +3787,7 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingPersistence {
+        pending_checks: Mutex<BTreeSet<String>>,
         messages: Mutex<Vec<(String, String, Option<String>)>>,
         notices: Mutex<Vec<(String, String)>>,
         notice_markers: Mutex<BTreeSet<String>>,
@@ -3769,6 +3800,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Persistence for RecordingPersistence {
+        async fn pending_project_tests(
+            &self, _: Option<&str>, change: crate::journal::ProjectTestChange<'_>,
+        ) -> PersistResult<bool> {
+            use crate::journal::ProjectTestChange;
+            let mut keys = self.pending_checks.lock().unwrap();
+            match change {
+                ProjectTestChange::Inspect => {}
+                ProjectTestChange::Start(key) => { keys.insert(key.to_owned()); }
+                ProjectTestChange::Passed(passed) => keys.retain(|key| !passed.contains(key)),
+            }
+            Ok(!keys.is_empty())
+        }
+
         async fn record_recovery_attempt(&self, attempt: &RecoveryAttemptRow) -> PersistResult<()> {
             self.recovery_attempts
                 .lock()
@@ -4819,6 +4863,36 @@ mod tests {
         cfg.max_iterations = 6;
         run_agent_loop(inputs(), cfg, svc).await.unwrap();
         tools.executed()
+    }
+
+    #[tokio::test]
+    async fn dot030_2r_failed_check_survives_new_loop_until_matching_rerun() {
+        let journal = Arc::new(RecordingPersistence::default());
+        let check = "pnpm cargo:shared test -p crate_a focused";
+        let other = "cargo test -p crate_b unrelated";
+        let bash = |id, command| call(id, "bash", serde_json::json!({"command":command}));
+        let pr = |id| call(id, "deliver_changes", serde_json::json!({"ceiling":"pr_only"}));
+        for (calls, expected) in [
+            (vec![bash("failed", check)], vec![check]),
+            (vec![bash("unrelated", other), pr("early")], vec![other]),
+            (vec![bash("masked", "pnpm cargo:shared test -p crate_a focused || true"), pr("masked-pass")],
+                vec!["pnpm cargo:shared test -p crate_a focused || true"]),
+            (vec![pr("still-blocked"), bash("retry", check)], vec![check]),
+            (vec![pr("ready")], vec!["deliver_changes"]),
+        ] {
+            let transport = Arc::new(ScriptedTransport::new(vec![
+                response("", calls, 0), response("done", vec![], 1),
+            ]));
+            let tools = Arc::new(if journal.tool_call_count.load(Ordering::SeqCst) == 0 {
+                CountingTools::failing_first_verification()
+            } else {
+                CountingTools::default()
+            });
+            let mut svc = services(transport, journal.clone(), Arc::new(CollectingEventSink::new()));
+            svc.tools = tools.clone();
+            run_agent_loop(inputs(), config(), svc).await.unwrap();
+            assert_eq!(tools.executed(), expected);
+        }
     }
 
     #[tokio::test]

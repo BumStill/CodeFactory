@@ -4047,6 +4047,26 @@ impl CompletionGate {
         }
     }
 
+    /// Only persist an opaque identity. Session text and tool arguments are
+    /// neither a stable scope nor proof that a check succeeded.
+    pub fn project_test_key(command: &str, cwd: &Path) -> Option<String> {
+        // Normalization strips shell reporting steps. A wrapper that hides
+        // the runner's exit code must not attest to a previous failure.
+        if !has_machine_checked_assertion(command) || command.contains("||") {
+            return None;
+        }
+        invokes_project_test_command(&normalize_verification_command(command)).then(|| {
+            verification_scope(command, Some(cwd.to_string_lossy().as_ref())).fingerprint()
+        })
+    }
+
+    pub fn failed_project_test_keys(&self) -> BTreeSet<String> {
+        self.failed_verifications.iter()
+            .filter(|failed| invokes_project_test_command(&normalize_verification_command(&failed.command)))
+            .map(|failed| failed.scope.fingerprint())
+            .collect()
+    }
+
     /// Failed local tests are repair work before remote delivery. A failed
     /// forge observation must not prevent pushing the fix to that same PR.
     pub fn has_failed_project_test(&self) -> bool {
