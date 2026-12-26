@@ -786,8 +786,8 @@ fn bash_action_command<'a>(name: &str, args: &'a serde_json::Value) -> Option<&'
     if name == "bash" { args.get("command")?.as_str() } else { None }
 }
 
-/// A fresh read may observe intervening changes. Only extend stream replay
-/// detection to shell operations that would require a mutation receipt.
+/// A fresh read may observe intervening changes. Guard writes and opaque
+/// scripts only when the stream retries the same command.
 pub(super) fn same_bash_write(
     name: &str,
     completed: &serde_json::Value,
@@ -800,7 +800,10 @@ pub(super) fn same_bash_write(
         return false;
     }
     let (_, kind) = desktop_command_and_kind(name, completed);
+    // RuntimeProbe describes completion evidence, not a read-only guarantee.
+    // A successful script can have exported data before the stream broke.
     native_requires_mutation_receipt(name, completed, &kind)
+        || (matches!(kind, ToolKind::RuntimeProbe) && !bash_is_explicit_read_only(command))
 }
 
 pub(super) fn thin_write_action(
@@ -3874,6 +3877,23 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "started");
+    }
+
+    #[test]
+    fn dot048c3_stream_replay_protects_opaque_scripts_but_allows_fresh_reads() {
+        for (command, replay) in [
+            ("python3 -I -B collect.py", true),
+            ("node export.js", true),
+            ("./submit", true),
+            ("cat receipt", false),
+            ("git status --short", false),
+            ("cargo test", false),
+            ("pnpm test", false),
+        ] {
+            let original = serde_json::json!({"command": command, "timeout_sec": 10});
+            let retry = serde_json::json!({"command": command, "timeout_sec": 30});
+            assert_eq!(same_bash_write("bash", &original, &retry), replay, "{command}");
+        }
     }
 
     #[test]
