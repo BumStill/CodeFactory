@@ -15,6 +15,7 @@
 //   R10 record every removal (what, how big, why, who).
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { rescueBeforeRemoval } from "./worktree-rescue.mjs";
 
@@ -63,29 +64,102 @@ function dirStats(dir) {
   return { bytes: Number.isFinite(bytes) ? bytes : 0, touched };
 }
 
+// The public heartbeat remains a single decimal timestamp. A private pin per
+// cargo:shared process keeps one builder's finally from releasing its peers.
+const PIN = `${IN_USE_MARKER}.`;
+const WRAPPER_BEAT = `${PIN}wrapper`;
+const removalPrefix = (dir) => `.${path.basename(dir)}.removing.`;
+
+function hasLivePin(dir, prefix = PIN, exceptPid = 0) {
+  return fs.readdirSync(dir).some((name) => {
+    if (!name.startsWith(prefix)) return false;
+    const pid = Number(name.slice(prefix.length));
+    if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff || pid === exceptPid) return false;
+    try {
+      // Signal zero only checks existence. The wrapper waits in spawnSync, so
+      // long builds cannot refresh the timestamp while cargo is running.
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error.code !== "ESRCH";
+    }
+  });
+}
+
+function readBeat(dir, name) {
+  try {
+    return fs.readFileSync(path.join(dir, name), "utf8").trim();
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    return null;
+  }
+}
+
+function freshBeat(dir, now, staleMs) {
+  const raw = readBeat(dir, IN_USE_MARKER);
+  // The Rust runtime writes Unix seconds. Existing JS callers write milliseconds.
+  const beat = Number(raw) * (/^\d{10}$/.test(raw) ? 1000 : 1);
+  return raw !== null && Number.isFinite(beat) && beat + staleMs >= now;
+}
+
 export function isInUse(dir, now = Date.now(), staleMs = IN_USE_STALE_MS) {
   try {
-    const beat = Number.parseInt(
-      fs.readFileSync(path.join(dir, IN_USE_MARKER), "utf8").trim(),
-      10,
-    );
-    if (!Number.isFinite(beat)) return false;
-    return beat + staleMs >= now;
-  } catch {
-    return false;
+    return freshBeat(dir, now, staleMs) || hasLivePin(dir);
+  } catch (error) {
+    return error.code !== "ENOENT";
+  }
+}
+
+// Never truncate a pre-existing file through a link in a cache directory.
+function publishBeat(dir, name, value) {
+  const temp = path.join(dir, `${PIN}new-${randomUUID()}`);
+  fs.writeFileSync(temp, value, { flag: "wx" });
+  try {
+    fs.renameSync(temp, path.join(dir, name));
+  } finally {
+    fs.rmSync(temp, { force: true });
   }
 }
 
 export function markInUse(dir) {
   fs.mkdirSync(dir, { recursive: true });
-  fs.writeFileSync(path.join(dir, IN_USE_MARKER), String(Date.now()));
+  const pin = path.join(dir, PIN + process.pid);
+  if (!fs.existsSync(pin)) fs.writeFileSync(pin, "", { flag: "wx" });
+  try {
+    // Publish before checking the sweep's pin. Either it sees this builder
+    // and skips removal, or selectTargetDir falls back before starting cargo.
+    if (hasLivePin(path.dirname(dir), removalPrefix(dir))) {
+      throw new Error("cache removal is in progress");
+    }
+    fs.accessSync(pin);
+    const now = Date.now();
+    if (!freshBeat(dir, now, IN_USE_STALE_MS)) {
+      const beat = String(now);
+      publishBeat(dir, IN_USE_MARKER, beat);
+      publishBeat(dir, WRAPPER_BEAT, beat);
+    }
+  } catch (error) {
+    fs.rmSync(pin, { force: true });
+    throw error;
+  }
 }
 
 export function clearInUse(dir) {
   try {
-    fs.unlinkSync(path.join(dir, IN_USE_MARKER));
-  } catch {
-    /* already gone */
+    fs.unlinkSync(path.join(dir, PIN + process.pid));
+    if (hasLivePin(dir)) return;
+    // Only remove the heartbeat we published. A legacy builder may already
+    // have held the cache or replaced our heartbeat during this build.
+    const ours = readBeat(dir, WRAPPER_BEAT);
+    if (ours !== null && ours === readBeat(dir, IN_USE_MARKER)) {
+      fs.rmSync(path.join(dir, IN_USE_MARKER), { force: true });
+    }
+    fs.rmSync(path.join(dir, WRAPPER_BEAT), { force: true });
+  } catch (error) {
+    // A missing pin is harmless only when its target is still a directory.
+    if (error.code !== "ENOENT" || !fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()) {
+      throw error;
+    }
   }
 }
 
@@ -161,29 +235,53 @@ export function recordEviction(logFile, record) {
   fs.appendFileSync(logFile, JSON.stringify(record) + "\n");
 }
 
-function removePlanned(plan, trigger, logFile) {
+function removePlanned(entries, plan, trigger, logFile, now) {
+  const removed = new Set();
+  const busy = new Set();
   let freed = 0;
   for (const entry of plan.evict) {
     try {
+      if (isInUse(entry.path, now)) {
+        busy.add(entry.path);
+        continue;
+      }
       const stat = dirStats(entry.path);
       rescueBeforeRemoval(entry.path);
-      fs.rmSync(entry.path, { recursive: true, force: true });
-      freed += stat.bytes;
-      if (logFile) {
-        recordEviction(logFile, {
-          at_unix: Math.floor(Date.now() / 1000),
-          path: entry.path,
-          bytes: stat.bytes,
-          reason: plan.reason,
-          trigger,
-          owner: path.basename(path.dirname(entry.path)),
-        });
+      // Rescue may take time. Publish the sweep outside the directory being
+      // removed, then check for any builders that arrived since the scan.
+      const parent = path.dirname(entry.path);
+      const prefix = removalPrefix(entry.path);
+      const guard = path.join(parent, prefix + process.pid);
+      fs.writeFileSync(guard, "", { flag: "wx" });
+      try {
+        if (hasLivePin(parent, prefix, process.pid)) continue;
+        if (isInUse(entry.path, now)) {
+          busy.add(entry.path);
+          continue;
+        }
+        fs.rmSync(entry.path, { recursive: true });
+        removed.add(entry.path);
+        freed += stat.bytes;
+        if (logFile) {
+          recordEviction(logFile, {
+            at_unix: Math.floor(Date.now() / 1000),
+            path: entry.path,
+            bytes: stat.bytes,
+            reason: plan.reason,
+            trigger,
+            owner: path.basename(path.dirname(entry.path)),
+          });
+        }
+      } finally {
+        fs.rmSync(guard, { force: true });
       }
     } catch {
       /* never let one stubborn directory stop the sweep */
     }
   }
-  return freed;
+  const remaining = entries.filter((e) => !removed.has(e.path))
+    .map((e) => busy.has(e.path) ? { ...e, in_use: true } : e);
+  return { remaining, freed };
 }
 
 /**
@@ -206,12 +304,10 @@ export function enforceBudget({
   );
   const before = all.reduce((s, e) => s + e.bytes, 0);
   const reclaim = planStaleReclaim(all, staleDays, now);
-  const reclaimed = removePlanned(reclaim, trigger, logFile);
-  const gone = new Set(reclaim.evict.map((e) => path.resolve(e.path)));
-  const survivors = all.filter((e) => !gone.has(path.resolve(e.path)));
-  const budget = planEviction(survivors, limitBytes, "over_budget");
-  const evicted = removePlanned(budget, trigger, logFile);
-  const after = throughout(survivors) - evicted;
+  const { remaining, freed: reclaimed } = removePlanned(all, reclaim, trigger, logFile, now);
+  const budget = planEviction(remaining, limitBytes, "over_budget");
+  const { remaining: survivors, freed: evicted } = removePlanned(remaining, budget, trigger, logFile, now);
+  const after = throughout(survivors);
   return {
     before_bytes: before,
     after_bytes: Math.max(0, after),
