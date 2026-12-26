@@ -42,6 +42,10 @@ pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Resu
         let mut tx = crate::storage::db::begin_write(db).await?;
         sqlx::query("INSERT OR IGNORE INTO thin_restart_interruptions(root_turn_id,session_id,process_instance) VALUES (?,?,?)")
             .bind(&root).bind(&session).bind(&owner).execute(&mut *tx).await?;
+        // Registration commits before the executor reports its wait. Do not
+        // let a crash in that interval dispatch the same delivery again.
+        crate::tools::delivery::restore_interrupted_pr_wait(&mut tx, &session, &root, &owner, now)
+            .await?;
         // A pending approval is a live waiter only while its response channel
         // exists. Close the dead channel before restart admission, even when
         // its wall-clock TTL has not elapsed. Never carry approval forward.

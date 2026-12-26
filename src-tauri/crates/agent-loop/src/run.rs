@@ -2707,7 +2707,11 @@ pub async fn run_agent_loop(
                     crate::tool::ToolExecutionStatus::Waiting
                         | crate::tool::ToolExecutionStatus::Blocked
                 ) {
-                    if let Some(action) = output.metadata.as_ref().and_then(|metadata| {
+                    if tc.function.name == "deliver_changes" && output.metadata.as_ref().is_some_and(|m| {
+                        m["code"] == "thin_pr_observation" && m["system_owned"] == true
+                    }) {
+                        system_owned_tool_wait_reason = Some("thin_pr_observation".into());
+                    } else if let Some(action) = output.metadata.as_ref().and_then(|metadata| {
                         crate::policy::recoverable_delivery_prompt(
                             &tc.function.name,
                             metadata,
@@ -4377,7 +4381,11 @@ mod tests {
                 stderr: String::new(),
                 error: None,
                 metadata: Some(serde_json::json!({
-                    "code": "external_state_uncertain",
+                    "code": if call.function.name == "deliver_changes" {
+                        "thin_pr_observation"
+                    } else {
+                        "external_state_uncertain"
+                    },
                     "recoverable": true,
                     "system_owned": true,
                     "next_action": "observe_only_reconcile",
@@ -6982,6 +6990,38 @@ mod tests {
                 "the transport turn may settle, but the objective remains owned by recovery"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn registered_pr_wait_stops_the_batch_without_replaying_delivery() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![
+                call("first", "deliver_changes", serde_json::json!({})),
+                call("again", "deliver_changes", serde_json::json!({})),
+            ], 0),
+            response("should not be requested", vec![], 1),
+        ]));
+        let journal = Arc::new(RecordingPersistence::default());
+        let events = Arc::new(CollectingEventSink::new());
+        let tools = Arc::new(SystemOwnedWaitingTools::default());
+        let mut svc = services(transport.clone(), journal, events.clone());
+        svc.tools = tools.clone();
+
+        let outcome = run_agent_loop(inputs(), config(), svc).await.unwrap();
+        assert_eq!(outcome.stop_reason, StopReason::PlatformIncident);
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transport.requests().len(), 1);
+        let emitted = events.events();
+        assert!(emitted.iter().any(|e| matches!(e,
+            StreamEvent::ToolResult { tool_call_id, status, .. }
+                if tool_call_id == "again" && status == "cancelled"
+        )));
+        assert!(emitted.iter().any(|e| matches!(e,
+            StreamEvent::TurnActivityUpdated {
+                status, recent_activity_kind, terminal_reason: Some(reason), ..
+            } if status == "waiting" && recent_activity_kind == "tool_recovery_waiting"
+                && reason == "thin_pr_observation"
+        )));
     }
 
     #[tokio::test]

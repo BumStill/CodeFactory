@@ -10,7 +10,7 @@ async fn has_table(db: &SqlitePool, name: &str) -> sqlx::Result<bool> {
 }
 
 /// 外部事实是有时效的观测，不在 derive_state 中访问网络。
-async fn ensure_external(db: &SqlitePool) -> sqlx::Result<()> {
+pub(crate) async fn ensure_external(db: &SqlitePool) -> sqlx::Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_external_observations(session_id TEXT PRIMARY KEY,pr_number INTEGER NOT NULL,ceiling TEXT NOT NULL,observed_at INTEGER NOT NULL DEFAULT 0,completed_reason TEXT,closeout_queued INTEGER NOT NULL DEFAULT 0,merged_at INTEGER)")
         .execute(db).await?;
     // M146：历史库没有 merged_at；用它判定「合并之后是否已经收尾过」。
@@ -1366,6 +1366,12 @@ pub(crate) async fn reconcile_running_liveness(db: &SqlitePool) -> sqlx::Result<
 }
 
 pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> {
+    if let Some(state) = super::thin_state::load(db, session).await?
+        .filter(|state| state.state == SessionState::WaitingWake) {
+        if crate::tools::delivery::pr_observation_pending(db,session).await? {
+            return Ok(state);
+        }
+    }
     // Reconciliation is not admission. Only a live executor or genuinely new
     // human input can supersede a persisted terminal projection.
     if let Some(previous) = super::thin_state::load(db, session).await?

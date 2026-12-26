@@ -2053,6 +2053,19 @@ fn chat_turn_projection(
     }
 }
 
+// The thin authority has already committed the projection. Read the
+// original revision for the desktop event without rewriting a newer turn.
+pub(crate) async fn persisted_pr_wait(
+    db: &sqlx::SqlitePool, root: &str, objective: &str, revision: i64,
+) -> sqlx::Result<Option<(i64,String,String,i64)>> {
+    sqlx::query_as(
+        "SELECT revision,recent_activity_label,waiting_reason,updated_at FROM chat_turn_state
+         WHERE root_turn_id=? AND objective_id=? AND objective_revision=?
+           AND terminal_revision IS NULL AND status='waiting'
+           AND recent_activity_kind='thin_waiting_wake' AND terminal_reason='thin_pr_observation'"
+    ).bind(root).bind(objective).bind(revision).fetch_optional(db).await
+}
+
 async fn project_chat_objective(
     db: &sqlx::SqlitePool,
     app: &AppHandle,
@@ -2070,6 +2083,21 @@ async fn project_chat_objective(
     if let Some(session) = objective.session_id.as_deref() {
         if crate::agent::thin::is_thin(db, session).await {
             use crate::agent::objective::ObjectiveStatus;
+            if objective.status == ObjectiveStatus::WaitingSystem {
+                if let Some((revision, label, reason, updated_at)) =
+                    persisted_pr_wait(db, root_turn_id, &objective.id, objective.revision).await?
+                {
+                    app.emit(event_name, StreamEvent::TurnActivityUpdated {
+                        root_turn_id: root_turn_id.into(), revision, phase: "waiting".into(),
+                        status: "waiting".into(), recent_activity_kind: "thin_waiting_wake".into(),
+                        recent_activity_label: label, waiting_reason: Some(reason), updated_at,
+                        terminal_reason: Some("thin_pr_observation".into()),
+                        objective_id: Some(objective.id.clone()), objective_status: Some(objective.status.as_str().into()),
+                        recovery_owner: None, next_observation_at: None, last_progress_at: objective.last_progress_at,
+                    }).ok();
+                    return Ok(());
+                }
+            }
             let projected = match objective.status {
                 ObjectiveStatus::Active => ("working", "thin_running", "运行中"),
                 ObjectiveStatus::WaitingSystem => ("waiting", "thin_waiting_wake", "等唤醒"),
@@ -2200,7 +2228,7 @@ async fn settle_chat_objective_from_outcome(
     Ok(revised)
 }
 
-async fn apply_chat_objective_outcome(
+pub(crate) async fn apply_chat_objective_outcome(
     db: &sqlx::SqlitePool,
     objective_id: &str,
     expected_revision: i64,
@@ -2216,6 +2244,18 @@ async fn apply_chat_objective_outcome(
         .ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")))?;
     if current.status.is_terminal() {
         return Ok(current);
+    }
+    // A persisted, owner-bound PR observation is a wait, not a technical
+    // interruption. Never infer this from text, a PR link or the model.
+    if outcome.stop_reason == codefactory_agent_loop::run::StopReason::PlatformIncident
+        && current.revision == expected_revision && mutation_permit.is_none()
+        && current.root_turn_id.as_deref() == Some(root_turn_id)
+        && crate::tools::delivery::park_pr_observation(db, &current).await
+            .map_err(|e| AppError::Other(e.to_string()))?
+    {
+        let mut view = current;
+        view.status = crate::agent::objective::ObjectiveStatus::WaitingSystem;
+        return Ok(view);
     }
     // R1/R2/R7: a thin final answer settles the four-state authority directly.
     // No legacy decision, remediation or recovery row is written, and the
