@@ -2723,10 +2723,9 @@ mod tests {
             }).await;
         }
 
-        // Watchdog only: elapsed time never establishes lock contention.
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        async fn check(hold: std::time::Duration) {
             let (_dir, store, key) = wal_allow().await;
-            let writer = store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+            let mut writer = store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
             let first = store.consume_exact_allow(&key, 1101);
             let second = store.consume_exact_allow(&key, 1102);
             tokio::pin!(first, second);
@@ -2735,15 +2734,46 @@ mod tests {
                 wait_for_contention(second.as_mut()),
             );
             assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Allowed);
-            writer.commit().await.unwrap();
-            let (a, b) = tokio::join!(first, second);
+            // The fixture's 30 ms timeout forces the first conflict. Both
+            // consumers are now paused in backoff. Restore the production
+            // timeout on every connection before either consumer retries.
+            {
+                let mut one = store.pool.acquire().await.unwrap();
+                let mut two = store.pool.acquire().await.unwrap();
+                let timeout = crate::storage::write_lock::BUSY_TIMEOUT.as_millis() as i64;
+                for conn in [&mut *writer, &mut *one, &mut *two] {
+                    sqlx::query(&format!("PRAGMA busy_timeout={timeout}"))
+                        .execute(&mut *conn).await.unwrap();
+                    let actual: i64 = sqlx::query_scalar("PRAGMA busy_timeout")
+                        .fetch_one(&mut *conn).await.unwrap();
+                    assert_eq!(actual, timeout);
+                }
+            }
+            let (a, b) = if hold.is_zero() {
+                writer.commit().await.unwrap();
+                tokio::join!(first, second)
+            } else {
+                let release = async {
+                    tokio::time::sleep(hold).await;
+                    writer.commit().await.unwrap();
+                };
+                let (a, b, ()) = tokio::join!(first, second, release);
+                (a, b)
+            };
             assert_ne!(a.unwrap(), b.unwrap());
             assert!(!store.consume_exact_allow(&key, 1103).await.unwrap());
             assert_eq!(store.get(&key.intent_id).await.unwrap().unwrap().status, PermissionIntentStatus::Consumed);
             store.pool.close().await;
-        })
-        .await
-        .expect("WAL contention or exact consumption did not complete");
+        }
+
+        // Exercise both immediate release and a writer that outlasts the
+        // short fixture retry window. Only observed contention counts.
+        use std::time::Duration;
+        for hold in [Duration::ZERO, Duration::from_millis(350)] {
+            tokio::time::timeout(Duration::from_secs(10), check(hold))
+                .await
+                .expect("WAL contention or exact consumption did not complete");
+        }
     }
 
     #[tokio::test]
