@@ -6528,6 +6528,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m309e_late_archive_writes_survive_until_a_matching_retry() {
+        use std::future::{poll_fn, Future};
+        let mut missed = Vec::new();
+        for (case, name) in [
+            ("new", "new work.txt"),
+            ("tracked", "base.txt"),
+            ("same-size-and-time", "base.txt"),
+            ("untracked", "draft.txt"),
+            ("tracked-but-ignored", "base.txt"),
+            #[cfg(unix)]
+            ("symlink", "link"),
+            #[cfg(unix)]
+            ("mode", "base.txt"),
+            ("moved-directory", "nested/kept.txt"),
+            ("ignored", "output.cache"),
+        ] {
+            let (temp, root, _remote, container) = init_repo();
+            let pool = pool_with_objective("objective-dirty-root").await;
+            let workspace = allocate_or_attach(&pool, request(&root, &container, "archive-content"))
+                .await
+                .unwrap();
+            let path = &workspace.worktree_path;
+            let ignore = if case == "tracked-but-ignored" { "*.cache\nbase.txt\n" } else { "*.cache\n" };
+            std::fs::write(path.join(".gitignore"), ignore).unwrap();
+            std::fs::write(path.join("draft.txt"), b"prev").unwrap();
+            std::fs::write(path.join("base.txt"), b"prev").unwrap();
+            if case == "moved-directory" {
+                std::fs::create_dir(path.join("nested")).unwrap();
+                std::fs::write(path.join(name), b"prev").unwrap();
+            }
+            #[cfg(unix)]
+            if case == "symlink" {
+                std::os::unix::fs::symlink("base.txt", path.join(name)).unwrap();
+            }
+            age_workspace_for_archive(&pool, &workspace).await;
+            let file = path.join(name);
+            let index = temp.path().join("workspace-archive/index.jsonl");
+            let mut sweep = std::pin::pin!(run_cleanup_pass(&pool, &container, "content-sweep"));
+            let mut changed = false;
+            let result = poll_fn(|cx| {
+                if !changed && index.metadata().is_ok_and(|meta| meta.len() > 0) {
+                    match case {
+                        "same-size-and-time" => {
+                            let time = file.metadata().unwrap().modified().unwrap();
+                            std::fs::write(&file, b"late").unwrap();
+                            std::fs::OpenOptions::new().write(true).open(&file).unwrap()
+                                .set_modified(time).unwrap();
+                        }
+                        #[cfg(unix)]
+                        "symlink" => {
+                            let next = path.join("replacement");
+                            std::os::unix::fs::symlink("draft.txt", &next).unwrap();
+                            std::fs::rename(next, &file).unwrap();
+                        }
+                        #[cfg(unix)]
+                        "mode" => {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = file.metadata().unwrap().permissions().mode();
+                            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+                        }
+                        "moved-directory" => std::fs::rename(path.join("nested"), temp.path().join("moved")).unwrap(),
+                        _ => std::fs::write(&file, b"late").unwrap(),
+                    }
+                    changed = true;
+                }
+                sweep.as_mut().poll(cx)
+            }).await.unwrap();
+            assert!(changed, "{case}");
+            if case == "ignored" {
+                assert_eq!(result.closed, 1);
+                continue;
+            }
+            if (result.closed, result.preserved) != (0, 1) || !path.exists() {
+                missed.push(case);
+                continue;
+            }
+            assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "active");
+            let retry = run_cleanup_pass(&pool, &container, "content-retry").await.unwrap();
+            assert_eq!(retry.closed, 1, "{case}");
+            let (_, _, detail) = workspace_cleanup_cell(&pool, &workspace.objective_id).await;
+            let detail = detail.unwrap();
+            let tar = detail.strip_prefix("工作区归档： ").unwrap();
+            if matches!(case, "symlink" | "mode" | "moved-directory") {
+                let restored = temp.path().join("restore");
+                std::fs::create_dir(&restored).unwrap();
+                assert!(Command::new("tar").no_window().args(["-xf", tar])
+                    .current_dir(&restored).status().unwrap().success());
+                match case {
+                    "moved-directory" => assert!(!restored.join(name).exists()),
+                    #[cfg(unix)]
+                    "mode" => {
+                        use std::os::unix::fs::PermissionsExt;
+                        assert_ne!(restored.join(name).metadata().unwrap().permissions().mode() & 0o100, 0);
+                    }
+                    _ => assert_eq!(std::fs::read_link(restored.join(name)).unwrap(), Path::new("draft.txt")),
+                }
+            } else {
+                assert_eq!(read_archived_file(tar, name), "late", "{case}");
+            }
+        }
+        assert!(missed.is_empty(), "unarchived writes discarded: {missed:?}");
+    }
+
+    #[tokio::test]
     async fn dirty_merged_terminal_workspace_is_preserved() {
         let (_temp, root, _remote, container) = init_repo();
         let pool = pool_with_objective("objective-dirty-root").await;

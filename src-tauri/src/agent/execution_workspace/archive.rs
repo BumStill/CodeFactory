@@ -79,6 +79,154 @@ fn expire_archives(root: &Path, today: chrono::NaiveDate) -> Result<()> {
     Ok(())
 }
 
+// Only inspect intermediate directories within the already validated root.
+// A directory replaced by a link must not redirect a comparison elsewhere.
+fn archive_entry_path(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
+    let mut parent = root.to_owned();
+    for part in relative.parent().context("missing archive parent")?.components() {
+        anyhow::ensure!(matches!(part, Component::Normal(_)), "invalid archive parent");
+        parent.push(part);
+        match fs::symlink_metadata(&parent) {
+            Ok(meta) => anyhow::ensure!(meta.is_dir(), "non-directory archive parent"),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(Some(root.join(relative)))
+}
+
+fn archive_files(path: &Path, has_git: bool, scratch: &Path) -> Result<Vec<PathBuf>> {
+    anyhow::ensure!(fs::symlink_metadata(path)?.is_dir(), "workspace root changed");
+    let mut list = Command::new("git").no_window();
+    list.arg("-C").arg(external_path(path));
+    if !has_git {
+        let git_dir = scratch.join("git");
+        git(
+            scratch,
+            &["init", "--bare", &external_path_str(&git_dir)?],
+        )?;
+        list.arg("--git-dir")
+            .arg(external_path(&git_dir))
+            .arg("--work-tree")
+            .arg(external_path(path));
+    }
+    let output = list
+        .args([
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()?;
+    anyhow::ensure!(
+        output.status.success(),
+        "git file listing failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let mut entries = Vec::new();
+    for name in output
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|name| !name.is_empty())
+    {
+        #[cfg(unix)]
+        let relative =
+            Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name));
+        #[cfg(not(unix))]
+        let relative = Path::new(std::str::from_utf8(name)?);
+        anyhow::ensure!(
+            relative
+                .components()
+                .all(|p| matches!(p, Component::Normal(_))),
+            "non-relative archive entry"
+        );
+        if relative == Path::new(".git") {
+            continue;
+        }
+        let Some(full) = archive_entry_path(path, relative)? else { continue };
+        match fs::symlink_metadata(&full) {
+            Ok(meta) => {
+                // A Git directory entry can be a submodule or a nested worktree;
+                // platform tar must not traverse it without a separate inventory.
+                anyhow::ensure!(
+                    meta.is_file() || meta.file_type().is_symlink(),
+                    "unsupported archive entry: {}",
+                    full.display()
+                );
+                entries.push(relative.to_owned());
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(entries)
+}
+
+// Compare the bytes we can actually restore. Status, size and timestamp
+// alone cannot distinguish a second edit to an already-dirty file.
+fn same_entry(source: &Path, restored: &Path) -> Result<bool> {
+    use std::io::Read;
+    let current = fs::symlink_metadata(source)?;
+    let saved = fs::symlink_metadata(restored)?;
+    if current.file_type().is_symlink() || saved.file_type().is_symlink() {
+        return Ok(current.file_type().is_symlink()
+            && saved.file_type().is_symlink()
+            && fs::read_link(source)?.as_os_str() == fs::read_link(restored)?.as_os_str());
+    }
+    if !current.is_file() || !saved.is_file() || current.len() != saved.len() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Git tracks only owner execute. The extracting process can mask other bits.
+        if (current.permissions().mode() ^ saved.permissions().mode()) & 0o100 != 0 {
+            return Ok(false);
+        }
+    }
+    let mut source_file = fs::File::open(source)?;
+    let mut saved_file = fs::File::open(restored)?;
+    let (mut left, mut right) = ([0u8; 16384], [0u8; 16384]);
+    loop {
+        let n = saved_file.read(&mut left)?;
+        if n == 0 {
+            let after = fs::symlink_metadata(source)?;
+            return Ok(source_file.read(&mut right[..1])? == 0 && after.is_file()
+                && after.len() == current.len() && after.modified()? == current.modified()?);
+        }
+        source_file.read_exact(&mut right[..n])?;
+        if left[..n] != right[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+fn verify_archived_files(path: &Path, has_git: bool, restored: &Path) -> Result<bool> {
+    if !fs::symlink_metadata(path)?.is_dir() || !fs::symlink_metadata(restored)?.is_dir() {
+        return Ok(false);
+    }
+    let mut saved = std::collections::HashSet::new();
+    for entry in walkdir::WalkDir::new(restored).follow_links(false).min_depth(1) {
+        let entry = entry?;
+        if entry.file_type().is_dir() {
+            continue;
+        }
+        let relative = entry.path().strip_prefix(restored)?;
+        let Some(source) = archive_entry_path(path, relative)? else {
+            return Ok(false);
+        };
+        if !same_entry(&source, entry.path())? {
+            return Ok(false);
+        }
+        saved.insert(relative.to_owned());
+    }
+    // List last to catch new untracked files as well as changed ignore rules.
+    let scratch = tempfile::tempdir_in(restored.parent().context("missing archive day")?)?;
+    let current = archive_files(path, has_git, scratch.path())?;
+    Ok(current.len() == saved.len() && current.iter().all(|entry| saved.remove(entry)))
+}
+
 /// Windows FlushFileBuffers requires a handle opened for writing, even
 /// when all the bytes were written by a child process.
 fn sync_artifact(path: &Path) -> Result<()> {
@@ -119,6 +267,7 @@ fn git_directory(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 fn archive_workspace(
+    restored: &Path,
     candidate: &ArchiveCandidate,
     path: &Path,
     archive: &Path,
@@ -216,74 +365,11 @@ fn archive_workspace(
 
     // An empty scratch repository makes Git apply .gitignore rules even when
     // this directory has no Git metadata, without modifying the workspace.
-    let mut list = Command::new("git").no_window();
-    list.arg("-C").arg(external_path(path));
-    if common.is_none() {
-        let git_dir = scratch.path().join("git");
-        git(
-            scratch.path(),
-            &["init", "--bare", &external_path_str(&git_dir)?],
-        )?;
-        list.arg("--git-dir")
-            .arg(external_path(&git_dir))
-            .arg("--work-tree")
-            .arg(external_path(path));
-    }
-    let output = list
-        .args([
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ])
-        .output()?;
-    anyhow::ensure!(
-        output.status.success(),
-        "git file listing failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     let list_path = scratch.path().join("files");
     let mut list_file = fs::File::create(&list_path)?;
-    for name in output
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|name| !name.is_empty())
-    {
-        #[cfg(unix)]
-        let relative =
-            Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name));
-        #[cfg(not(unix))]
-        let relative = Path::new(std::str::from_utf8(name)?);
-        anyhow::ensure!(
-            relative
-                .components()
-                .all(|p| matches!(p, Component::Normal(_))),
-            "non-relative archive entry"
-        );
-        if relative == Path::new(".git") {
-            continue;
-        }
-        let full = path.join(relative);
-        match fs::symlink_metadata(&full) {
-            Ok(meta) => {
-                // A Git directory entry can be a submodule or a nested worktree;
-                // platform tar must not traverse it without a separate inventory.
-                anyhow::ensure!(
-                    !meta.is_dir(),
-                    "nested Git directory requires a separate archive: {}",
-                    full.display()
-                );
-                anyhow::ensure!(
-                    full.parent().unwrap().canonicalize()?.starts_with(path),
-                    "archive entry escapes through a linked parent"
-                );
-                list_file.write_all(name)?;
-                list_file.write_all(&[0])?;
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        }
+    for relative in archive_files(path, common.is_some(), scratch.path())? {
+        list_file.write_all(relative.as_os_str().as_encoded_bytes())?;
+        list_file.write_all(&[0])?;
     }
     drop(list_file);
     let tar = scratch.path().join("workspace.tar.zst");
@@ -302,6 +388,9 @@ fn archive_workspace(
         path,
     )?;
     run_tar(&["-t", "-f", &tar_name], path)?;
+    // Only extract the private tar just created here, never a pre-existing
+    // artifact or a path supplied by the archive index.
+    run_tar(&["-x", "-f", &tar_name], restored)?;
     sync_artifact(&tar)?;
 
     let index_path = archive.join("index.jsonl");
@@ -453,13 +542,25 @@ pub(super) async fn sweep(
                     };
                     let original_tip = verified_tip()?;
                     archive_dir(&day)?;
+                    let restored = tempfile::tempdir_in(&day)?;
+                    let restore_path = restored.path().to_owned();
                     let archive_candidate = candidate.clone();
                     let archive_path = path.to_owned();
                     let archive_root = archive.clone();
                     let archive_day = day.clone();
                     let receipt = tokio::task::spawn_blocking(move || {
-                        archive_workspace(&archive_candidate, &archive_path, &archive_root, &archive_day)
+                        archive_workspace(&restore_path, &archive_candidate, &archive_path, &archive_root, &archive_day)
                     }).await??;
+                    // Recheck after the index is durable. Keep the slow reads
+                    // off the async executor and before final lease admission.
+                    let compare_path = path.to_owned();
+                    let restore_path = restored.path().to_owned();
+                    let has_git = registered_repo.is_some();
+                    if !tokio::task::spawn_blocking(move || {
+                        verify_archived_files(&compare_path, has_git, &restore_path)
+                    }).await?? {
+                        return Ok(false);
+                    }
                     // A large bundle can outlive the repository lease. Reacquire
                     // it before considering any destructive operation.
                     acquire_repo_allocation_lock(pool, &candidate.repo_identity, &owner).await?;
@@ -505,4 +606,34 @@ pub(super) async fn sweep(
         }
     }
     Ok(outcome)
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn m309e_archive_git_mode_ignores_group_umask_but_compares_the_owner_bit() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("file");
+    let restored = temp.path().join("restored");
+    for path in [&file, &restored] {
+        fs::write(path, b"same bytes").unwrap();
+    }
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o750)).unwrap();
+    fs::set_permissions(&restored, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(same_entry(&file, &restored).unwrap());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(!same_entry(&file, &restored).unwrap());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn m309e_archive_parent_must_not_redirect_to_another_directory() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("checkout");
+    let other = temp.path().join("other");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(&other, root.join("parent")).unwrap();
+    assert!(archive_entry_path(&root, Path::new("parent/file")).is_err());
+    assert!(archive_entry_path(&root, Path::new("missing/file")).unwrap().is_none());
 }
