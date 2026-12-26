@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //! CF-DOT-027C-WIN: real thin loop, routed HTTP transport and SQLite.
 //! Only the provider responses and the browser action are synthetic.
-use super::super::ApiStyle;
-use super::{cm, serve_captured_responses, OPENAI_OK};
-use crate::agent::{AgentLoop, AgentMode};
+use super::super::RoutedDesktopModelTransport;
+use super::{cm, openai_candidate, serve_captured_responses, test_client, OPENAI_OK};
+use crate::agent::{
+    context_policy::DesktopContextPolicy,
+    failover::{ActiveRouteState, EndpointHealthRegistry, RouteCandidatePlan},
+    permission_gateway::DesktopPermissionGateway,
+    persistence::SqlitePersistence,
+};
 use crate::openrouter::types::{ToolCall, ToolDefinition};
 use codefactory_agent_loop::{
     events::{CollectingEventSink, EventSink},
@@ -204,23 +209,16 @@ async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason)
         stop_on_retry: expected == StopReason::Cancelled,
         cancel: Arc::new(AtomicBool::new(false)),
     });
-    let mut agent = AgentLoop::new_headless(
-        sink.clone(),
-        db.clone(),
-        id.clone(),
-        "synthetic-endpoint".into(),
-        "synthetic-model".into(),
-        url.clone(),
-        "fixture".into(),
-        ApiStyle::Openai,
-        dir.path().to_owned(),
-        Default::default(),
-        Default::default(),
-        Arc::new(crate::mcp::McpManager::new()),
-        None,
-        AgentMode::Interactive,
+    // Use the app-independent desktop services directly. The Windows test
+    // executable must not pull in Tauri's AppHandle through AgentLoop (#166).
+    let route = openai_candidate("synthetic-endpoint", "synthetic-model", url.clone());
+    let route_state = ActiveRouteState::from_plan_with_health(
+        RouteCandidatePlan::new(route),
+        EndpointHealthRegistry::new(Duration::from_secs(120)),
     );
-    agent.cancel = Some(sink.cancel.clone());
+    let settings = Arc::new(tokio::sync::RwLock::new(Default::default()));
+    route_state.attach_usage_settings(settings.clone());
+    let cancel = Some(sink.cancel.clone());
     let inputs = LoopInputs {
         messages: vec![cm("user", instruction)],
         system_prompt: "Synthetic fixture".into(),
@@ -231,7 +229,7 @@ async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason)
         root_turn_id: Some(root.clone()),
         mutation_permit: None,
         knowledge_library_ids: None,
-        cancel: agent.cancel.clone(),
+        cancel: cancel.clone(),
     };
     let config = RunConfig {
         finalization: FinalizationPolicy::ReleaseWithWarning,
@@ -250,10 +248,10 @@ async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason)
         long_tool_wait_threshold: Duration::from_secs(60),
         tool_amplification_threshold: None,
         session_id: id.clone(),
-        endpoint_name: agent.endpoint_name.clone(),
-        model_id: agent.model_id.clone(),
+        endpoint_name: "synthetic-endpoint".into(),
+        model_id: "synthetic-model".into(),
         base_url: url,
-        usage_run_id: agent.usage_run_id.clone(),
+        usage_run_id: uuid::Uuid::new_v4().to_string(),
         surface: "interactive".into(),
         task_id: None,
         anonymous: false,
@@ -261,16 +259,53 @@ async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason)
         cwd: dir.path().to_owned(),
     };
     let svc = LoopServices {
-        transport: Arc::new(agent.model_transport(Some(root.clone()), None)),
+        transport: Arc::new(RoutedDesktopModelTransport {
+            http: test_client(),
+            events: sink.clone(),
+            session_id: id.clone(),
+            route_state: route_state.clone(),
+            cancel: cancel.clone(),
+            turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
+            db: db.clone(),
+            root_turn_id: Some(root.clone()),
+            mutation_permit: None,
+            context_authorization: None,
+            anonymous: false,
+            durable_provider_required: true,
+        }),
         tools: tools.clone(),
-        persistence: Arc::new(agent.persistence()),
+        persistence: Arc::new(SqlitePersistence {
+            db: db.clone(),
+            session_id: id.clone(),
+            anonymous: false,
+        }),
         events: sink.clone(),
         budget: Arc::new(codefactory_agent_loop::journal::NullBudget),
         compactor: Arc::new(NoOpCompactor),
         context_compaction_gate: Arc::new(AllowAllContextCompaction),
-        permission: Arc::new(agent.permission_gateway(Some(root.clone()))),
+        permission: Arc::new(DesktopPermissionGateway {
+            settings: settings.clone(),
+            db: db.clone(),
+            session_id: id.clone(),
+            root_turn_id: Some(root.clone()),
+            task_id: None,
+            mutation_permit: None,
+            anonymous: false,
+            events: sink.clone(),
+            pending_permissions: Default::default(),
+            cancel,
+            browser_read_granted: false,
+            browser_act_granted: AtomicBool::new(false),
+        }),
         hooks: Arc::new(NoOpHooks),
-        context_policy: Arc::new(agent.context_policy(false)),
+        context_policy: Arc::new(DesktopContextPolicy {
+            settings,
+            db: db.clone(),
+            session_id: id.clone(),
+            route_state,
+            expand_context_window: false,
+        }),
         fact_checker: Arc::new(NoOpFactChecker),
         steer: Arc::new(NoSteering),
     };
