@@ -782,14 +782,35 @@ fn bash_is_explicit_read_only(command: &str) -> bool {
         })
 }
 
+fn bash_action_command<'a>(name: &str, args: &'a serde_json::Value) -> Option<&'a str> {
+    if name == "bash" { args.get("command")?.as_str() } else { None }
+}
+
+/// A fresh read may observe intervening changes. Only extend stream replay
+/// detection to shell operations that would require a mutation receipt.
+pub(super) fn same_bash_write(
+    name: &str,
+    completed: &serde_json::Value,
+    retry: &serde_json::Value,
+) -> bool {
+    let Some(command) = bash_action_command(name, completed) else {
+        return false;
+    };
+    if bash_action_command(name, retry) != Some(command) {
+        return false;
+    }
+    let (_, kind) = desktop_command_and_kind(name, completed);
+    native_requires_mutation_receipt(name, completed, &kind)
+}
+
 pub(super) fn thin_write_action(
     session: &str, root: &str, name: &str, args: &serde_json::Value,
 ) -> (String, serde_json::Value) {
     // Use exactly the shell command parsed by tools::bash. A changed
     // timeout, summary or ignored provider field is not a new operation.
     // The effective directory, owner and user turn are checked separately.
-    let identity = match (name, args["command"].as_str()) {
-        ("bash", Some(command)) => serde_json::json!({ "command": command }),
+    let identity = match bash_action_command(name, args) {
+        Some(command) => serde_json::json!({ "command": command }),
         _ => args.clone(),
     };
     let action = opaque_digest(&[session, root, name, &canonical_json(&identity)]);
@@ -3853,6 +3874,32 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(status, "started");
+    }
+
+    #[test]
+    fn dot048c3_stream_replay_preserves_command_bytes_tool_and_run_boundaries() {
+        use codefactory_agent_loop::transport::CompletedTools;
+        use serde_json::json;
+
+        let command = "printf 'one  two' >> log";
+        let args = json!({"command": command, "description": "append", "timeout_sec": 10});
+        let mut completed = CompletedTools::default();
+        let before = completed.clone();
+        completed.remember(&call_with_args("first", "bash", &args), &args);
+        let replay = call_with_args("retry", "bash", &json!({"command": command}));
+        assert!(!before.contains_with(&replay, same_bash_write));
+        assert!(completed.contains_with(&replay, same_bash_write));
+        assert!(completed.contains_with(&call_with_args("first", "bash", &json!({})), same_bash_write));
+        assert!(!completed.contains_with(&call_with_args("retry", "bash", &json!({})), same_bash_write));
+        let other = json!({"command": "printf 'one two' >> log"});
+        assert!(!completed.contains_with(&call_with_args("retry", "bash", &other), same_bash_write));
+        assert!(!completed.contains_with(&call_with_args("retry", "other", &args), same_bash_write));
+
+        completed.remember(&call_with_args("second", "other", &args), &args);
+        assert!(completed.contains_with(&call_with_args("retry", "other", &args), same_bash_write));
+        let changed = call_with_args("retry", "other", &json!({"command": command}));
+        assert!(!completed.contains_with(&changed, same_bash_write));
+        assert!(!CompletedTools::default().contains_with(&replay, same_bash_write));
     }
 
     fn call(name: &str) -> ToolCall {
