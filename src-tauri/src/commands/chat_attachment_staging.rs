@@ -51,6 +51,58 @@ fn native_upload_path(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+// The composer path is only a selector. Open the selected file relative to
+// the project's upload directory and validate the handle we actually read.
+fn open_document(source: &Path, name: &str) -> io::Result<cap_std::fs::File> {
+    use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
+    use cap_primitives::fs::open_dir_nofollow;
+    use cap_std::fs::{Dir, OpenOptions};
+
+    let root = Dir::open_ambient_dir(source, cap_std::ambient_authority())?.into_std_file();
+    let data = open_dir_nofollow(&root, Path::new(".codefactory"))?;
+    let uploads = Dir::from_std_file(open_dir_nofollow(&data, Path::new("attachments"))?);
+    let mut options = OpenOptions::new();
+    options.read(true).follow(FollowSymlinks::No);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    uploads.open_with(name, &options)
+}
+
+fn copy_document(mut input: cap_std::fs::File, dest: &Path) -> io::Result<()> {
+    use cap_fs_ext::MetadataExt;
+    use io::Read;
+
+    let before = input.metadata()?;
+    if !before.is_file() || before.nlink() != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "expected a single-link attachment"));
+    }
+    if before.len() > crate::clipboard_attachments::MAX_ATTACHMENT_BYTES as u64 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "attachment exceeds upload limit"));
+    }
+    // The surrounding TempDir is kept only after the entire message succeeds.
+    // Never truncate an existing object or copy beyond the checked length.
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Do not expose partial bytes before restoring the original mode.
+        options.mode(0o000);
+    }
+    let mut output = options.open(dest)?;
+    let written = io::copy(&mut (&mut input).take(before.len()), &mut output)?;
+    let after = input.metadata()?;
+    if written != before.len() || after.len() != before.len() || after.nlink() != 1
+        || after.modified().ok() != before.modified().ok()
+    {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "attachment changed while copying"));
+    }
+    output.set_permissions(before.permissions().into_std(&output)?)
+}
+
 pub(super) fn prepare_document_attachments(
     content: &mut String,
     source_cwd: &Path,
@@ -118,8 +170,9 @@ pub(super) fn prepare_document_attachments(
                 staging.insert(dir)
             }
         };
+        let input = open_document(&source, name)?;
         let name = format!("{}-{name}", uuid::Uuid::new_v4().simple());
-        fs::copy(&path, dir.path().join(&name))?;
+        copy_document(input, &dir.path().join(&name))?;
         let dir_name = dir.path().file_name().and_then(|name| name.to_str()).expect("generated directory name");
         let relative = format!(".codefactory-cache/{dir_name}/{name}");
         let link = relative.replace('<', "%3C").replace('>', "%3E").replace('(', "%28").replace(')', "%29");
@@ -152,6 +205,108 @@ mod tests {
 
     fn document_line(path: &str) -> String {
         format!("- [附件 文件](<file://{path}>) (0.1 KB) — 本地路径: {path}")
+    }
+
+    #[test]
+    fn dot010r_integrity_rejects_aliased_upload_and_rolls_back_the_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let uploads = source.join(".codefactory/attachments");
+        let work = temp.path().join("isolated");
+        fs::create_dir_all(&uploads).unwrap();
+        fs::create_dir(&work).unwrap();
+        let first = uploads.join("first document.txt");
+        let second = uploads.join("second document.txt");
+        let unrelated = source.join("unrelated.txt");
+        fs::write(&first, "first").unwrap();
+        fs::write(&unrelated, "unrelated").unwrap();
+        fs::hard_link(&unrelated, &second).unwrap();
+        let original = [first, second]
+            .iter()
+            .map(|path| document_line(path.to_str().unwrap()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut message = original.clone();
+        let result = prepare_document_attachments(&mut message, &source, &work);
+        let cache = work.join(".codefactory-cache");
+        let staged = fs::read_dir(&cache).unwrap().count();
+        assert!(
+            result.is_err() && staged == 0 && message == original,
+            "unexpected staging: result={result:?}, staged_dirs={staged}, rewritten={}",
+            message != original,
+        );
+        assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn dot010r_integrity_keeps_existing_destination_untouched() {
+        let temp = tempfile::tempdir().unwrap();
+        let uploads = temp.path().join(".codefactory/attachments");
+        fs::create_dir_all(&uploads).unwrap();
+        fs::write(uploads.join("note.txt"), "content").unwrap();
+        let dest = temp.path().join("existing");
+        fs::write(&dest, "keep").unwrap();
+        let opened = open_document(temp.path(), "note.txt").unwrap();
+        let err = copy_document(opened, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dest).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn dot010r_integrity_checks_the_open_file_limit_before_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let uploads = temp.path().join(".codefactory/attachments");
+        fs::create_dir_all(&uploads).unwrap();
+        let path = uploads.join("note.txt");
+        fs::File::create(&path).unwrap()
+            .set_len(crate::clipboard_attachments::MAX_ATTACHMENT_BYTES as u64 + 1).unwrap();
+        let dest = temp.path().join("copy");
+        let opened = open_document(temp.path(), "note.txt").unwrap();
+        let err = copy_document(opened, &dest).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dot010r_integrity_preserves_restricted_attachment_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().unwrap();
+        let uploads = temp.path().join(".codefactory/attachments");
+        fs::create_dir_all(&uploads).unwrap();
+        let path = uploads.join("note.txt");
+        fs::write(&path, "restricted").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        let dest = temp.path().join("copy");
+        copy_document(open_document(temp.path(), "note.txt").unwrap(), &dest).unwrap();
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::read(dest).unwrap(), b"restricted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dot010r_integrity_rejects_link_substitution_at_open() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let uploads = temp.path().join(".codefactory/attachments");
+        fs::create_dir_all(&uploads).unwrap();
+        let path = uploads.join("note.txt");
+        fs::write(&path, "original").unwrap();
+        let other = temp.path().join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("note.txt"), "other").unwrap();
+
+        // Simulate a directory entry changing between path validation and open.
+        assert!(fs::symlink_metadata(&path).unwrap().is_file());
+        fs::remove_file(&path).unwrap();
+        symlink(other.join("note.txt"), &path).unwrap();
+        assert!(open_document(temp.path(), "note.txt").is_err());
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&uploads).unwrap();
+        symlink(&other, &uploads).unwrap();
+        assert!(open_document(temp.path(), "note.txt").is_err());
     }
 
     #[tokio::test]
