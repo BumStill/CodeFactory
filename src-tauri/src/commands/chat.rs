@@ -5397,6 +5397,31 @@ mod restart_admission_tests {
     }
 
     #[tokio::test]
+    async fn waiting_resume_keeps_user_root_and_current_grant_without_steers() {
+        use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+        let session = "waiting-plain";
+        let (db, _, _) = interrupted_session("sqlite::memory:", session).await;
+        let mut history = crate::storage::load_agent_history(&db, session).await.unwrap();
+        let text = "先系统分析，不要修改代码";
+        sqlx::query("UPDATE sessions SET delivery_authorized=1 WHERE id=?")
+            .bind(session).execute(&db).await.unwrap();
+        for (ceiling, expected) in [(Deliver, Deliver), (Implement, Implement), (ReviewOnly, ReviewOnly)] {
+            let cap = thin_resume_contract(&db, session, "root", text, &mut history, ceiling)
+                .await.unwrap().unwrap().capability;
+            assert_eq!(cap, expected);
+        }
+        sqlx::query("UPDATE sessions SET delivery_authorized=0 WHERE id=?")
+            .bind(session).execute(&db).await.unwrap();
+        let revoked = thin_resume_contract(&db, session, "root", "implement", &mut history, Deliver)
+            .await.unwrap().unwrap();
+        assert_eq!(revoked.capability, Implement);
+        history.push(thin_resume_message("wake", session, 1, "resume"));
+        let root = history.iter().rev()
+            .find(|m| m.role == "user" && m.completion_state.is_none()).unwrap();
+        assert_eq!(root.id, "root");
+    }
+
+    #[tokio::test]
     async fn restart_only_recovers_steers_of_the_interrupted_owner() {
         let session = "applied-steer";
         let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
@@ -5442,6 +5467,20 @@ mod restart_admission_tests {
         let mut history = crate::storage::load_agent_history(&db, session)
             .await
             .unwrap();
+        let restored = thin_resume_contract(
+            &db, session, "root", "implement", &mut history, Deliver,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored.capability, ReviewOnly);
+        assert!(restored.grants.explicit_read_only);
+        let root = history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && m.completion_state.is_none())
+            .unwrap();
+        assert_eq!(root.id, "root");
         assert_eq!(
             restore_steer_limits(&db, session, "root", &mut history, Deliver)
                 .await
@@ -5468,6 +5507,12 @@ mod restart_admission_tests {
         let mut history = crate::storage::load_agent_history(&db, session)
             .await
             .unwrap();
+        assert!(thin_resume_contract(
+            &db, session, "root", "implement", &mut history, Deliver,
+        )
+        .await
+        .unwrap()
+        .is_none());
         assert!(
             restore_steer_limits(&db, session, "root", &mut history, Deliver)
                 .await
@@ -6700,30 +6745,15 @@ pub(crate) async fn resume_thin_running_session(
         .first()
         .ok_or_else(|| AppError::Other("thin restart has no model route".into()))?
         .clone();
-    let structured_read_only = crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
-    let system_wake: bool = if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots')")
-        .fetch_one(&db).await? {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)")
-            .bind(&root_turn_id).fetch_one(&db).await?
-    } else { false };
-    let (mut contract, _) = crate::agent::resolve_turn_delivery_authorization(
-        None,
-        if system_wake { "" } else { &original_content },
-        crate::agent::TurnIntent {
-            structured_read_only,
-        },
-        crate::agent::fetch_session_delivery_authorized(&db, &session_id).await,
-    );
-    let Some(limit) = restore_steer_limits(
-        &db, &session_id, &root_turn_id, &mut history, contract.capability,
-    ).await? else {
+    let Some(contract) = thin_resume_contract(
+        &db, &session_id, &root_turn_id, &original_content, &mut history,
+        crate::agent::TurnCapability::Deliver,
+    )
+    .await?
+    else {
         release_rejected_restart(&db, &mut running_guard).await?;
         return Ok(());
     };
-    contract.capability = limit;
-    if limit == crate::agent::TurnCapability::ReviewOnly {
-        contract.grants.explicit_read_only = true;
-    }
     // Workspace setup can already write files. Consume the durable authorization
     // before doing that work, not after the first model or tool response.
     if !model_resume && !prepare_restart_dispatch(&db, &mut running_guard, &resume_key).await? {
@@ -7042,6 +7072,54 @@ pub(crate) fn thin_resume_message(
     }
 }
 
+// Both restart and WaitingSystem must authenticate persisted instructions
+// before adding the synthetic user-role prompt. The objective can only
+// narrow today's session grant, never restore one that was revoked.
+async fn thin_resume_contract(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    original: &str,
+    history: &mut [crate::storage::Message],
+    ceiling: crate::agent::TurnCapability,
+) -> Result<Option<crate::agent::dispatch::ChatContract>, AppError> {
+    use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+    let structured_read_only = crate::storage::tasks::sub_session_read_only(db, session).await?;
+    let system_wake: bool = if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots')",
+    )
+    .fetch_one(db)
+    .await?
+    {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)")
+            .bind(root)
+            .fetch_one(db)
+            .await?
+    } else {
+        false
+    };
+    let (mut contract, _) = crate::agent::resolve_turn_delivery_authorization(
+        None,
+        if system_wake { "" } else { original },
+        crate::agent::TurnIntent { structured_read_only },
+        crate::agent::fetch_session_delivery_authorized(db, session).await,
+    );
+    let limit = match (ceiling, contract.capability) {
+        (ReviewOnly, _) | (_, ReviewOnly) => ReviewOnly,
+        (Implement, _) | (_, Implement) => Implement,
+        (Deliver, Deliver) => Deliver,
+    };
+    let Some(limit) = restore_steer_limits(db, session, root, history, limit).await? else {
+        return Ok(None);
+    };
+    contract.capability = limit;
+    if limit == ReviewOnly {
+        contract.mode = crate::agent::AgentMode::Interactive;
+        contract.grants.explicit_read_only = true;
+    }
+    Ok(Some(contract))
+}
+
 async fn resume_chat_objective_inner(
     app: AppHandle,
     objective: crate::agent::objective::ObjectiveSnapshot,
@@ -7160,8 +7238,64 @@ async fn resume_chat_objective_inner(
     .bind(&session_id)
     .fetch_one(&db)
     .await?;
-    let thin_mode = crate::agent::thin::is_thin(&db, &session_id).await;
+    // Do not fall back to the legacy path when the mode lookup fails.
+    let thin_mode = sqlx::query_scalar::<_, String>("SELECT delivery_mode FROM sessions WHERE id=?")
+        .bind(&session_id)
+        .fetch_one(&db)
+        .await?
+        != "legacy";
     let mut history = crate::storage::load_agent_history(&db, &session_id).await?;
+    let (mode, capability) = match objective.kind {
+        ObjectiveKind::Informational => (
+            crate::agent::AgentMode::Interactive,
+            crate::agent::TurnCapability::ReviewOnly,
+        ),
+        ObjectiveKind::LocalMutation => (
+            crate::agent::AgentMode::Execute,
+            crate::agent::TurnCapability::Implement,
+        ),
+        ObjectiveKind::Delivery | ObjectiveKind::Live => (
+            crate::agent::AgentMode::Execute,
+            crate::agent::TurnCapability::Deliver,
+        ),
+        ObjectiveKind::LegacyOrphan => {
+            return Err(AppError::Other(
+                "legacy objective requires identity reconciliation before resume".into(),
+            ));
+        }
+    };
+    let (mode, capability, grants) = if thin_mode {
+        let restored = thin_resume_contract(
+            &db, &session_id, &root_turn_id, &original_content, &mut history, capability,
+        )
+        .await
+        .and_then(|contract| {
+            contract.ok_or_else(|| AppError::Other("chat recovery turn identity changed".into()))
+        });
+        let contract = match restored {
+            Ok(contract) => contract,
+            Err(error) => {
+                let reason = setup_failure_reason(&error);
+                running_guard.settle_now(Some(&reason)).await?;
+                return Err(error);
+            }
+        };
+        let mode = if contract.capability == crate::agent::TurnCapability::ReviewOnly {
+            crate::agent::AgentMode::Interactive
+        } else {
+            mode
+        };
+        (mode, contract.capability, contract.grants)
+    } else {
+        let structured_read_only =
+            crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
+        let inferred = crate::agent::decide_chat_contract_with_intent(
+            None,
+            &original_content,
+            crate::agent::TurnIntent { structured_read_only },
+        );
+        (mode, capability, inferred.grants)
+    };
     if thin_mode {
         push_thin_resume_prompt(
             &db,
@@ -7226,37 +7360,6 @@ async fn resume_chat_objective_inner(
         .ok_or_else(|| AppError::Other("objective resume has no model route".into()))?
         .clone();
     let endpoint_for_error = primary_route.endpoint_name.clone();
-    // β (2026-09-28): resume admission mirrors the main admission — the ONLY
-    // structured source of a hard read-only turn is the delegated task's flag,
-    // read from durable storage so a resumed objective cannot come back writable.
-    let structured_read_only =
-        crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
-    let inferred = crate::agent::decide_chat_contract_with_intent(
-        None,
-        &original_content,
-        crate::agent::TurnIntent {
-            structured_read_only,
-        },
-    );
-    let (mode, capability) = match objective.kind {
-        ObjectiveKind::Informational => (
-            crate::agent::AgentMode::Interactive,
-            crate::agent::TurnCapability::ReviewOnly,
-        ),
-        ObjectiveKind::LocalMutation => (
-            crate::agent::AgentMode::Execute,
-            crate::agent::TurnCapability::Implement,
-        ),
-        ObjectiveKind::Delivery | ObjectiveKind::Live => (
-            crate::agent::AgentMode::Execute,
-            crate::agent::TurnCapability::Deliver,
-        ),
-        ObjectiveKind::LegacyOrphan => {
-            return Err(AppError::Other(
-                "legacy objective requires identity reconciliation before resume".into(),
-            ));
-        }
-    };
     let effective_cwd = match resolve_chat_execution_cwd(
         || &app,
         &db,
@@ -7323,7 +7426,7 @@ async fn resume_chat_objective_inner(
             mode,
         )
         .with_turn_capability(capability)
-        .with_turn_grants(inferred.grants)
+        .with_turn_grants(grants)
         .with_failover_plan(route_plan)
         .with_cancel(cancel_flag)
         .with_steer(interjections);
@@ -11951,6 +12054,12 @@ mod tests {
             "async fn resume_chat_objective_inner(",
         ] {
             let body = source_body(source, entry);
+            let limit = body.find("thin_resume_contract(")
+                .expect("restore applied instructions before workspace setup");
+            if let Some(prompt) = body.find("push_thin_resume_prompt(") {
+                assert!(limit < prompt, "validate stored history before appending the resume prompt");
+            }
+            assert!(limit < body.find("resolve_chat_execution_cwd(").unwrap(), "{entry}");
             assert!(
                 body.contains("resolve_turn_route(") || body.contains("resolve_turn_route_with_history("),
                 "{entry} 必须走唯一路由入口"
