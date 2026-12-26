@@ -112,8 +112,10 @@ pub fn record_tool_completion(
     if plan_annotation {
         // Evidence only: keep the native mutation classification for authorization.
         outcome.kind = ToolKind::ReadOnly;
+        gate.record_plan_annotation(&outcome);
+    } else {
+        gate.record(&outcome);
     }
-    gate.record(&outcome);
     if result.command.starts_with("deliver_changes") {
         if let Some(metadata) = result.metadata.as_ref() {
             if let (Some(requested), Some(reached)) = (

@@ -7243,6 +7243,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn plan_notes_neither_consume_nor_reset_the_last_failure_diagnostic() {
+        use serde_json::json;
+        let check = "cargo test -p codefactory-agent-loop";
+        let verify = |id| call(id, "bash", json!({"command":check}));
+        let note = |id, text: &str| call(id, "update_plan", json!({
+            "steps":[
+                {"id":"a","title":"a","kind":"implementation","status":"completed"},
+                {"id":"b","title":"b","kind":"implementation","status":"in_progress"}
+            ],
+            "explanation":text
+        }));
+        let read = |id, path: &str| call(id, "read_file", json!({"path":path,"limit":10}));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![verify("failed")], 0),
+            response("", vec![note("note-1", "checking")], 1),
+            response("", vec![read("diagnose", "src/lib.rs")], 2),
+            response("", vec![note("note-2", "reviewing")], 3),
+            response("", vec![read("extra", "src/other.rs")], 4),
+            response("", vec![verify("retry")], 5),
+            response("已重跑验证。", vec![], 6),
+        ]));
+        let tools = Arc::new(CountingTools::failing_first_verification());
+        let mut cfg = config();
+        cfg.wall_budget_applies = true;
+        cfg.max_iterations = 11; // Eight remaining at the first read, six at the second.
+        let mut svc = services(
+            transport.clone(),
+            Arc::new(RecordingPersistence::default()),
+            Arc::new(CollectingEventSink::new()),
+        );
+        svc.tools = tools.clone();
+        let outcome = run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        assert_eq!(
+            tools.executed(),
+            [check, "update_plan", "read_file src/lib.rs", "update_plan", check]
+        );
+        let requests = transport.requests();
+        assert!(requests.last().unwrap().iter().any(|m| {
+            m.tool_call_id.as_deref() == Some("extra")
+                && matches!(&m.content, MessageContent::Text(text)
+                    if text.contains("diagnostic read has already been used"))
+        }));
+        assert_eq!(
+            outcome.completion_evidence.last_failure_diagnostic_sequence,
+            Some(3)
+        );
+    }
+
+    #[tokio::test]
     async fn plan_notes_reuse_only_successful_checks_until_a_file_changes() {
         use serde_json::json;
         let check = "cargo test -p codefactory-agent-loop";

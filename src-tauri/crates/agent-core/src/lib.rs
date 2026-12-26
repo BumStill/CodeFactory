@@ -3851,8 +3851,21 @@ impl CompletionGate {
     }
 
     pub fn record(&mut self, outcome: &ToolOutcome) {
+        self.record_outcome(outcome, false);
+    }
+
+    /// For authenticated native plan annotations only. They still count as
+    /// outcomes, but cannot spend or replenish a failed check's diagnostic read.
+    pub fn record_plan_annotation(&mut self, outcome: &ToolOutcome) {
+        self.record_outcome(outcome, outcome.succeeded());
+    }
+
+    fn record_outcome(&mut self, outcome: &ToolOutcome, plan_annotation: bool) {
         self.outcome_count += 1;
-        if matches!(outcome.kind, ToolKind::ReadOnly) && self.has_unresolved_failure() {
+        if !plan_annotation
+            && matches!(outcome.kind, ToolKind::ReadOnly)
+            && self.has_unresolved_failure()
+        {
             self.last_failure_diagnostic_sequence = Some(outcome.sequence);
         }
         let machine_checked_behavior = has_machine_checked_assertion(&outcome.command);
@@ -8725,6 +8738,26 @@ gh pr view --json number,state,title 2>&1 | head -5";
             &ToolKind::Verification,
         )
         .is_allowed());
+    }
+
+    #[test]
+    fn only_a_confirmed_note_preserves_the_diagnostic_slot() {
+        let mut gate = CompletionGate::default();
+        gate.record(&outcome(1, ToolKind::Verification, 1));
+        let mut note = outcome(2, ToolKind::ReadOnly, 0);
+        note.command = "update_plan".into();
+        let mut expected = gate.evidence();
+        expected.outcome_count += 1;
+        gate.record_plan_annotation(&note);
+        assert_eq!(gate.evidence(), expected);
+
+        // A normal read with identical text is still a diagnostic.
+        note.sequence = 3;
+        gate.record(&note);
+        assert_eq!(gate.evidence().last_failure_diagnostic_sequence, Some(3));
+        note.sequence = 4;
+        gate.record_plan_annotation(&note);
+        assert_eq!(gate.evidence().last_failure_diagnostic_sequence, Some(3));
     }
 
     #[test]
