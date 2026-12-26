@@ -32,7 +32,17 @@ pub(crate) struct InternalTextOutput {
     pub(crate) is_chatgpt: bool,
 }
 
-async fn credential_for_route(route: &RouteCandidate) -> Result<String, String> {
+#[derive(Clone, Copy)]
+enum KeyUse {
+    Title,
+    Auxiliary,
+}
+
+async fn credential_for_route(
+    route: &RouteCandidate,
+    usage: KeyUse,
+    interactive: impl std::future::Future<Output = Result<Option<String>, crate::credential_broker::CredentialError>>,
+) -> Result<String, String> {
     if matches!(route.api_style, ApiStyle::Chatgpt) {
         return Ok(String::new());
     }
@@ -45,10 +55,18 @@ async fn credential_for_route(route: &RouteCandidate) -> Result<String, String> 
             route.endpoint_name
         ));
     };
-    match crate::credential_broker::CredentialBroker::global()
-        .for_endpoint(&route.endpoint_name, &route.base_url, key_ref)
-        .await
-    {
+    // A title is automatic, including its retry. A denied passive probe must
+    // neither launch a broker read nor poison the foreground sender's slot.
+    let result = if cfg!(target_os = "macos") && matches!(usage, KeyUse::Title) {
+        if let Some(key) = crate::secrets::cached_openai(&route.endpoint_name, &route.base_url, key_ref) {
+            Ok(Some(key))
+        } else {
+            crate::commands::models::catalog_key(key_ref.to_owned()).await
+        }
+    } else {
+        interactive.await
+    };
+    match result {
         Ok(Some(secret)) if !secret.trim().is_empty() => Ok(secret),
         Ok(_) => Err(format!(
             "AUTH_MISSING: {} has no configured credential",
@@ -61,12 +79,47 @@ async fn credential_for_route(route: &RouteCandidate) -> Result<String, String> 
     }
 }
 
+// Keep credential resolution and the single transport under the same deadline.
+async fn bounded_request<T, F>(
+    deadline: Duration,
+    credential: impl std::future::Future<Output = Result<String, String>>,
+    request: impl FnOnce(String) -> F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    tokio::time::timeout(deadline, async move { request(credential.await?).await })
+        .await
+        .map_err(|_| "SESSION_TITLE_TIMEOUT".to_string())?
+}
+
 pub(crate) async fn generate_bounded_text(
     route: RouteCandidate,
     session_id: &str,
     messages: Vec<ChatMessage>,
     max_output_tokens: u32,
     deadline: Duration,
+) -> Result<InternalTextOutput, String> {
+    generate_with_key_use(route, session_id, messages, max_output_tokens, deadline, KeyUse::Auxiliary).await
+}
+
+pub(crate) async fn generate_bounded_title(
+    route: RouteCandidate,
+    session_id: &str,
+    messages: Vec<ChatMessage>,
+    max_output_tokens: u32,
+    deadline: Duration,
+) -> Result<InternalTextOutput, String> {
+    generate_with_key_use(route, session_id, messages, max_output_tokens, deadline, KeyUse::Title).await
+}
+
+async fn generate_with_key_use(
+    route: RouteCandidate,
+    session_id: &str,
+    messages: Vec<ChatMessage>,
+    max_output_tokens: u32,
+    deadline: Duration,
+    usage: KeyUse,
 ) -> Result<InternalTextOutput, String> {
     if !route.has_usable_credential() {
         return Err("模型尚未配置凭据，系统自动重试/自愈，暂不发送辅助模型请求".into());
@@ -77,8 +130,12 @@ pub(crate) async fn generate_bounded_text(
     }
     let route_for_request = route.clone();
     let session_id = session_id.to_string();
-    let response = tokio::time::timeout(deadline, async move {
-        let api_key = credential_for_route(&route_for_request).await?;
+    let credential = credential_for_route(&route, usage, async {
+        crate::credential_broker::CredentialBroker::global().for_endpoint(
+            &route.endpoint_name, &route.base_url, route.credential_ref.as_deref().unwrap_or_default(),
+        ).await
+    });
+    let response = bounded_request(deadline, credential, |api_key| async move {
         let transport = DesktopModelTransport {
             http: Client::new(),
             events: Arc::new(CollectingEventSink::new()),
@@ -112,9 +169,7 @@ pub(crate) async fn generate_bounded_text(
             .complete(&messages, &[], &options)
             .await
             .map_err(|error| error.to_string())
-    })
-    .await
-    .map_err(|_| "SESSION_TITLE_TIMEOUT".to_string())??;
+    }).await?;
     Ok(InternalTextOutput {
         text: response.text,
         reasoning: response.reasoning,
@@ -200,7 +255,92 @@ mod tests {
             supports_vision: false,
             api_style: ApiStyle::Chatgpt,
         };
-        assert_eq!(credential_for_route(&route).await.unwrap(), "");
+        assert_eq!(credential_for_route(&route, KeyUse::Auxiliary, async { unreachable!() }).await.unwrap(), "");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn dot026ct_cold_title_never_enters_the_interactive_broker() {
+        let mut route = route("https://api.openai.com/v1".into());
+        route.endpoint_name = "openai".into();
+        route.credential_ref = Some("codefactory.endpoint.openai".into());
+        route.legacy_inline_api_key = None;
+        let probe = || credential_for_route(&route, KeyUse::Title, async {
+            panic!("automatic title reached the interactive broker")
+        });
+        {
+            let fixture = crate::secrets::quiet_fixture::Guard::new(None);
+            let error = probe().await.unwrap_err();
+            assert!(error.starts_with("CREDENTIAL_ACCESS_REQUIRED:"));
+            assert_eq!(fixture.reads(), 1);
+        }
+        {
+            let fixture = crate::secrets::quiet_fixture::Guard::new(Some("synthetic-passive".into()));
+            assert_eq!(probe().await.unwrap(), "synthetic-passive");
+            assert_eq!(fixture.reads(), 1);
+        }
+        {
+            let fixture = crate::secrets::quiet_fixture::Guard::device_hit("synthetic-bound".into());
+            assert_eq!(probe().await.unwrap(), "synthetic-bound");
+            assert_eq!(fixture.reads(), 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn dot026ct_title_denial_never_waits_for_or_cancels_an_interactive_lookup() {
+        let mut route = route("https://example.invalid/v1".into());
+        route.credential_ref = Some("synthetic-ref".into());
+        route.legacy_inline_api_key = None;
+        let fixture = crate::secrets::quiet_fixture::Guard::new(None);
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let sender = credential_for_route(&route, KeyUse::Auxiliary, async {
+            Ok(Some(recv.await.unwrap()))
+        });
+        tokio::pin!(sender);
+        assert!(futures_util::poll!(&mut sender).is_pending());
+        let probe = || credential_for_route(&route, KeyUse::Title, async { unreachable!() });
+        let (one, two) = tokio::join!(probe(), probe());
+        assert!(one.is_err() && two.is_err());
+        assert_eq!(fixture.reads(), 2);
+        send.send("foreground".to_owned()).unwrap();
+        assert_eq!(sender.await.unwrap(), "foreground");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn dot026ct_denial_timeout_and_cancellation_leave_title_requests_retryable() {
+        use crate::secrets::quiet_fixture::Guard;
+        let mut route = route("https://example.invalid/v1".into());
+        route.credential_ref = Some("synthetic-ref".into());
+        route.legacy_inline_api_key = None;
+        let probe = || credential_for_route(&route, KeyUse::Title, async { unreachable!() });
+        let deadline = Duration::from_secs(1);
+        {
+            let _fixture = Guard::new(None);
+            let denied = bounded_request::<(), _>(deadline, probe(), |_| async {
+                panic!("denied credential must not start a model request")
+            }).await;
+            assert!(denied.unwrap_err().starts_with("CREDENTIAL_ACCESS_REQUIRED:"));
+        }
+
+        let fixture = Guard::new(Some("synthetic-recovered".into()));
+        let never = |_| std::future::pending::<Result<(), String>>();
+        let timeout = bounded_request(Duration::ZERO, probe(), never).await.unwrap_err();
+        assert_eq!(timeout, "SESSION_TITLE_TIMEOUT");
+        let (send, recv) = tokio::sync::oneshot::channel::<()>();
+        let mut request = Box::pin(bounded_request(deadline, probe(), |_| async move {
+            recv.await.map_err(|_| "closed".to_owned())
+        }));
+        assert!(futures_util::poll!(&mut request).is_pending());
+        drop(request);
+        assert!(send.is_closed(), "cancellation dropped the pending transport");
+        let title = bounded_request(deadline, probe(), |key| async move {
+            assert_eq!(key, "synthetic-recovered");
+            Ok("fixture title")
+        }).await.unwrap();
+        assert_eq!(title, "fixture title");
+        assert_eq!(fixture.reads(), 3);
     }
 
     #[tokio::test]
