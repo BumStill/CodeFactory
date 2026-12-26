@@ -137,6 +137,17 @@ pub(crate) async fn with_write_owner<F: std::future::Future>(
     match owner { Some(owner) => OWNER.scope(owner, future).await, None => future.await }
 }
 
+/// Pin dispatch to the attempt held by this future. A replacement executor
+/// can have the same session, provider id and even the same run id.
+pub(super) fn dispatch_owner(session: &str, trace: &str) -> Option<(String, String, String)> {
+    OWNER.try_with(|owner| {
+        if owner.session != session { return None; }
+        let fresh = owner.fresh.borrow();
+        let binding = fresh.get(trace)?;
+        Some((owner.run.clone(), binding.message.clone(), binding.attempt.clone()))
+    }).ok().flatten()
+}
+
 pub(crate) async fn close_failed_writes(session: &str, control: &crate::ChatRunControl) {
     if crate::session_executor_alive(session) != Some(false) { return; }
     let pending = match control.failed_writes.lock() {
