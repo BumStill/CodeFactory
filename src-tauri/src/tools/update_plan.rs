@@ -211,6 +211,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     .bind(root_turn_id)
     .fetch_optional(&mut *tx)
     .await?;
+    let mut explanation_only = false;
     if let Some(last) = &previous {
         let previous_steps: Vec<PlanStep> =
             serde_json::from_str(&last.plan_json).unwrap_or_default();
@@ -219,20 +220,30 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
                 "change_reason is required when plan steps or order change",
             ));
         }
-        if previous_steps == args.steps
-            && last.explanation == args.explanation
+        // Keep edits to both explanatory fields in history. Neither changes
+        // the actual steps, waiting boundary or owner.
+        explanation_only = previous_steps == args.steps
             && last.waiting_reason == args.waiting_reason
-            && last.next_action_owner == args.next_action_owner.as_str()
+            && last.next_action_owner == args.next_action_owner.as_str();
+        if explanation_only
+            && last.explanation == args.explanation
             && last.change_reason == args.change_reason
         {
             tx.commit().await?;
             return Ok(ToolOutput::ok(format!(
                 "Plan revision {} unchanged; do not repeat update_plan until the plan changes. Continue with the current step or wait as required.",
                 last.revision
-            )));
+            )).with_metadata(json!({"plan_change": "unchanged"})));
         }
     }
 
+    let next = if non_empty(&args.waiting_reason) || args.next_action_owner.as_str() != "system" {
+        "Wait for the indicated action before resuming."
+    } else if args.steps.iter().all(|step| step.status == "completed") {
+        "Report the verified result."
+    } else {
+        "Continue the current step or start the next pending step."
+    };
     let revision = previous.map_or(1, |last| last.revision + 1);
     let created_at = chrono::Utc::now().timestamp_millis();
     sqlx::query(
@@ -287,6 +298,11 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     #[cfg(test)]
     let _ = steps;
 
+    if explanation_only {
+        return Ok(ToolOutput::ok(format!(
+            "Plan revision {revision}: explanation recorded; no work progress. {next} Please do not repeat update_plan just to rephrase the explanation."
+        )).with_metadata(json!({"plan_change":"explanation_only"})));
+    }
     Ok(ToolOutput::ok(format!("Plan revision {revision} saved.")))
 }
 
@@ -316,6 +332,245 @@ mod tests {
         sqlx::query_scalar("SELECT revision FROM chat_plan_events WHERE session_id=? AND root_turn_id=? ORDER BY revision")
             .bind(ctx.session_id.as_deref()).bind(ctx.root_turn_id.as_deref())
             .fetch_all(ctx.db.as_ref().unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn explanation_edits_preserve_history_without_reporting_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir, "notes").await;
+        let mut p = plan();
+        let mut replies = Vec::new();
+        for note in ["start", "checking", "reviewing", "new finding"] {
+            p["explanation"] = json!(note);
+            let out = execute(p.clone(), &ctx).await.unwrap();
+            assert!(!out.is_error);
+            assert!(!out.content.contains(note) || note == "start");
+            use codefactory_agent_core::{CompletionGate, ProgressTracker};
+            use codefactory_agent_loop::{
+                policy,
+                tool::{ToolExecutionStatus, ToolInvocationResult},
+            };
+            let (command, _) = policy::completion_command_and_kind("update_plan", &p);
+            // Desktop classifies native tools outside the read-only list as mutations.
+            let kind = codefactory_agent_core::ToolKind::Mutation;
+            let result = ToolInvocationResult {
+                content: out.content.clone(),
+                is_error: false,
+                status: ToolExecutionStatus::Done,
+                command,
+                kind,
+                return_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: None,
+                metadata: out.metadata.clone(),
+                next_working_directory: None,
+                duration_ms: 1,
+            };
+            let mut gate = CompletionGate::default();
+            let before = gate.evidence();
+            if !replies.is_empty() {
+                let mut shell_gate = CompletionGate::default();
+                let mut shell_tracker = ProgressTracker::new(1);
+                let mut shell_seq = 0;
+                policy::record_completion_outcome(
+                    &mut shell_gate,
+                    &mut shell_tracker,
+                    &mut shell_seq,
+                    dir.path(),
+                    "ordinary",
+                    &result,
+                );
+                assert!(
+                    shell_tracker.mutation_seen(),
+                    "same-name command bypassed gate"
+                );
+            }
+            let mut tracker = ProgressTracker::new(1);
+            let mut seq = 0;
+            let record = policy::record_tool_completion(
+                "update_plan",
+                &mut gate,
+                &mut tracker,
+                &mut seq,
+                dir.path(),
+                "plan",
+                &result,
+            );
+            assert!(record.succeeded);
+            assert_eq!(tracker.mutation_seen(), replies.is_empty());
+            if !replies.is_empty() {
+                assert!(tracker.read_only_exhausted());
+                for (name, marker, failed, external) in [
+                    ("bash", true, false, false),
+                    ("update_plan", false, false, false),
+                    ("update_plan", true, true, false),
+                    ("update_plan", true, false, true),
+                ] {
+                    let mut fake = result.clone();
+                    if external {
+                        fake.command = "mcp:update_plan".into();
+                    }
+                    if !marker {
+                        fake.metadata = None;
+                    }
+                    if failed {
+                        fake.is_error = true;
+                        fake.status = ToolExecutionStatus::Error;
+                    }
+                    let mut control = CompletionGate::default();
+                    let mut probe = ProgressTracker::new(1);
+                    let observed = policy::record_tool_completion(
+                        name,
+                        &mut control,
+                        &mut probe,
+                        &mut seq,
+                        dir.path(),
+                        "counterexample",
+                        &fake,
+                    );
+                    assert_eq!(observed.succeeded, !failed);
+                    if !failed {
+                        assert!(probe.mutation_seen());
+                    } else {
+                        assert_eq!(control.evidence().last_failure_sequence, Some(seq));
+                    }
+                }
+            }
+            if !replies.is_empty() {
+                let mut expected = before;
+                expected.outcome_count += 1;
+                assert_eq!(gate.evidence(), expected);
+            }
+            replies.push(out.content);
+        }
+        let notes: Vec<String> =
+            sqlx::query_scalar("SELECT explanation FROM chat_plan_events ORDER BY revision")
+                .fetch_all(ctx.db.as_ref().unwrap())
+                .await
+                .unwrap();
+        assert_eq!(notes, ["start", "checking", "reviewing", "new finding"]);
+        assert_eq!(revisions(&ctx).await, [1, 2, 3, 4]);
+        assert_eq!(replies[0], "Plan revision 1 saved.");
+        assert!(
+            replies[1..].iter().all(|r| r.contains("no work progress")
+                && r.contains("do not repeat")
+                && r.contains("current step")),
+            "{replies:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_plan_annotations_trigger_the_stuck_hint_until_a_real_write() {
+        use codefactory_agent_core::{
+            completion_evidence_made_progress, CompletionGate, ProgressTracker, ToolKind,
+        };
+        use codefactory_agent_loop::{
+            policy,
+            tool::{ToolExecutionStatus, ToolInvocationResult},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = context(&dir, "stuck").await;
+        ctx.cwd = dir.path().to_owned();
+        let mut gate = CompletionGate::default();
+        let mut tracker = ProgressTracker::new(3);
+        let mut seq = 0;
+        let mut args = plan();
+        for i in 0..5 {
+            if i == 2 {
+                args["explanation"] = json!("checking");
+            }
+            if i == 3 {
+                args["change_reason"] = json!("reviewing");
+            }
+            let (tool, input) = if i == 4 {
+                (
+                    "write_file",
+                    json!({"path":"lib.rs","content":"fn main() {}"}),
+                )
+            } else {
+                ("update_plan", args.clone())
+            };
+            let (command, _) = policy::completion_command_and_kind(tool, &input);
+            let out = crate::tools::dispatch(tool, input, &ctx).await.unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            let result = ToolInvocationResult {
+                command,
+                kind: ToolKind::Mutation,
+                status: ToolExecutionStatus::Done,
+                metadata: out.metadata,
+                content: out.content,
+                is_error: false,
+                return_code: out.return_code,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: None,
+                next_working_directory: None,
+                duration_ms: 1,
+            };
+            let before = gate.evidence();
+            let record = policy::record_tool_completion(
+                tool,
+                &mut gate,
+                &mut tracker,
+                &mut seq,
+                dir.path(),
+                &format!("tool-{i}"),
+                &result,
+            );
+            assert!(record.succeeded);
+            assert_eq!(
+                completion_evidence_made_progress(&before, &gate.evidence()),
+                matches!(i, 0 | 4),
+                "tool {i}"
+            );
+            assert_eq!(tracker.read_only_exhausted(), i == 3);
+            assert_eq!(record.progress_prompt.is_some(), i == 3);
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+            "fn main() {}"
+        );
+        assert_eq!(revisions(&ctx).await, [1, 2, 3]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_wait_notes_and_resume_after_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir, "wait").await;
+        let mut p = plan();
+        p["next_action_owner"] = json!("user");
+        p["waiting_reason"] = json!("choose");
+        assert!(!execute(p.clone(), &ctx).await.unwrap().is_error);
+        p["explanation"] = json!("choose directory");
+        let (a, b) = tokio::join!(execute(p.clone(), &ctx), execute(p.clone(), &ctx));
+        let replies = [a.unwrap().content, b.unwrap().content];
+        assert!(replies
+            .iter()
+            .any(|r| r.contains("Wait for") && r.contains("no work progress")));
+        assert!(replies.iter().any(|r| r.contains("revision 2 unchanged")));
+        ctx.db.unwrap().close().await;
+        let ctx = context(&dir, "wait").await;
+        p["explanation"] = Value::Null;
+        let cleared = execute(p, &ctx).await.unwrap();
+        assert!(cleared.content.contains("revision 3: explanation recorded"));
+        assert_eq!(
+            execute(plan(), &ctx).await.unwrap().content,
+            "Plan revision 4 saved."
+        );
+        let mut edited = plan();
+        edited["steps"][1]["title"] = json!("verify choice");
+        edited["change_reason"] = json!("user edit");
+        assert_eq!(
+            execute(edited.clone(), &ctx).await.unwrap().content,
+            "Plan revision 5 saved."
+        );
+        edited["steps"][1]["status"] = json!("completed");
+        assert_eq!(
+            execute(edited, &ctx).await.unwrap().content,
+            "Plan revision 6 saved."
+        );
+        assert_eq!(revisions(&ctx).await, [1, 2, 3, 4, 5, 6]);
     }
 
     #[tokio::test]

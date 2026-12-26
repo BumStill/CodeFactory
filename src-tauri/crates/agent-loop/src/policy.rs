@@ -38,10 +38,25 @@ pub fn record_completion_outcome(
     request_id: &str,
     result: &crate::tool::ToolInvocationResult,
 ) -> CompletionRecord {
+    record_tool_completion("", gate, progress, sequence, working_directory, request_id, result)
+}
+
+/// Only the dispatch identity and native receipt can identify a plan annotation.
+#[allow(clippy::too_many_arguments)]
+pub fn record_tool_completion(
+    tool_name: &str,
+    gate: &mut CompletionGate,
+    progress: &mut ProgressTracker,
+    sequence: &mut u64,
+    working_directory: &Path,
+    request_id: &str,
+    result: &crate::tool::ToolInvocationResult,
+) -> CompletionRecord {
     if matches!(result.status, crate::tool::ToolExecutionStatus::Waiting) {
         return CompletionRecord {
             progress_prompt: None,
             succeeded: false,
+            plan_annotation: false,
         };
     }
     *sequence += 1;
@@ -52,7 +67,7 @@ pub fn record_completion_outcome(
     // applies exactly that rule), but it silently classified EVERY eval-sidecar
     // call as `ReadOnly` (its tool is named `run_shell`), so the gate would
     // never have seen a `Mutation`.
-    let outcome = ToolOutcome {
+    let mut outcome = ToolOutcome {
         request_id: request_id.to_string(),
         command: result.command.clone(),
         working_directory: Some(working_directory.to_string_lossy().into_owned()),
@@ -83,6 +98,21 @@ pub fn record_completion_outcome(
     }
     .with_detected_semantic_failure();
     let succeeded = outcome.succeeded();
+    let plan_annotation = tool_name == "update_plan"
+        && result.command == "update_plan"
+        && matches!(result.status, crate::tool::ToolExecutionStatus::Done)
+        && !result.is_error
+        && succeeded
+        && result.next_working_directory.is_none()
+        && matches!(result.kind, ToolKind::Mutation)
+        && matches!(
+            result.metadata.as_ref().and_then(|m| m.get("plan_change")).and_then(|v| v.as_str()),
+            Some("explanation_only" | "unchanged")
+        );
+    if plan_annotation {
+        // Evidence only: keep the native mutation classification for authorization.
+        outcome.kind = ToolKind::ReadOnly;
+    }
     gate.record(&outcome);
     if result.command.starts_with("deliver_changes") {
         if let Some(metadata) = result.metadata.as_ref() {
@@ -105,6 +135,7 @@ pub fn record_completion_outcome(
     CompletionRecord {
         progress_prompt: progress.record(&outcome),
         succeeded,
+        plan_annotation,
     }
 }
 
@@ -164,6 +195,7 @@ fn delivery_completion_satisfied(metadata: &serde_json::Value) -> bool {
 pub struct CompletionRecord {
     pub progress_prompt: Option<String>,
     pub succeeded: bool,
+    pub(crate) plan_annotation: bool,
 }
 
 /// Cache only deterministic local test/build commands. Remote observations,
