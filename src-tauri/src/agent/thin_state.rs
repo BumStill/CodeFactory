@@ -252,17 +252,17 @@ async fn state_changed(db: &SqlitePool, session_id: &str, state: &ThinState) -> 
 /// A PR receipt, its message and both projections must survive a restart together.
 pub(crate) async fn apply_pr_observation(
     db: &SqlitePool,
-    change: &crate::tools::delivery::PrObservationChange,
-) -> anyhow::Result<()> {
+    mut change: crate::tools::delivery::PrObservationChange,
+) -> anyhow::Result<crate::tools::delivery::PrObservationPhase> {
     ensure(db).await?;
     let mut tx = crate::storage::db::begin_write(db).await?;
     change.record_in_tx(&mut tx, change.revision).await?;
-    let state = project_pr_observation_in_tx(&mut tx, change).await?;
+    let state = project_pr_observation_in_tx(&mut tx, &change).await?;
     tx.commit().await?;
     if let Err(error) = state_changed(db, &change.session_id, &state).await {
         tracing::warn!("failed to report PR observation to project manager: {error}");
     }
-    Ok(())
+    Ok(change.phase)
 }
 
 async fn project_pr_observation_in_tx(

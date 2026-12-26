@@ -24,13 +24,13 @@ const OWNER: &str = "SELECT json_array(b.id,b.resource_generation,o.id,s.deliver
       AND NOT EXISTS(SELECT 1 FROM chat_run_controls other WHERE other.session_id=s.id
             AND other.run_instance_id<>c.run_instance_id AND other.status IN ('active','cancel_requested'))
       AND NOT EXISTS(SELECT 1 FROM chat_session_cancel_intents WHERE session_id=s.id AND status='requested')
-      AND NOT EXISTS(SELECT 1 FROM delivery_stop_fences WHERE session_id=s.id)
       AND NOT EXISTS(SELECT 1 FROM chat_turn_state other WHERE other.session_id=s.id AND other.root_turn_id<>o.root_turn_id
                      AND other.status NOT IN ('cancelled','completed','failed'))
       AND o.root_turn_id=(SELECT id FROM messages WHERE session_id=s.id AND role='user' ORDER BY rowid DESC LIMIT 1)";
 
 // Null means the session inherits the effective ceiling checked by the tool.
 const AUTHORIZED: &str = " AND s.delivery_authorized=1 AND s.delivery_auth_epoch>0
+      AND NOT EXISTS(SELECT 1 FROM delivery_stop_fences WHERE session_id=s.id)
     AND s.release_urgency!='hold' AND (s.delivery_ceiling IS NULL
       OR lower(trim(s.delivery_ceiling)) IN ('through_merge','through_release','merged'))";
 
@@ -125,7 +125,8 @@ fn observation_valid() -> String {
     observation_owner(true)
 }
 
-// Only local failure of an expired wait may outlive the original authorization.
+// A stop fence revokes the grant but must not erase who owns a local failure.
+// Cancellation and superseding turns still invalidate ownership altogether.
 // It still needs the exact session, objective, revision, binding, run and PR.
 fn observation_owner(require_grant: bool) -> String {
     let authorization = if require_grant { AUTHORIZED } else { "" };
@@ -144,10 +145,12 @@ fn observation_owner(require_grant: bool) -> String {
     let parked = if require_grant {
         String::new()
     } else {
-        format!(" OR (r.stage<>'pr_open' AND EXISTS(
+        format!(
+            " OR (r.stage<>'pr_open' AND EXISTS(
             SELECT 1 FROM delivery_run_events p WHERE p.run_id=r.id
               AND p.id='park:'||r.id AND p.event_kind='thin_pr_parked'
-              AND p.detail_json=json_remove({owner},'$[5]')))")
+              AND p.detail_json=json_remove({owner},'$[5]')))"
+        )
     };
     format!("r.run_kind='thin_pr_read_only' AND r.status='waiting' AND r.next_action_authorized=0
         AND r.canonical_pr_number IS NULL AND r.observation_auth_epoch>0 AND r.requested_ceiling='through_merge'
@@ -511,25 +514,27 @@ async fn recover_registered_waits(db: &sqlx::SqlitePool) -> sqlx::Result<()> {
 pub(crate) async fn park_pr_observation(
     db: &sqlx::SqlitePool,
     current: &crate::agent::objective::ObjectiveSnapshot,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<PrObservationPhase>> {
     let (Some(session), Some(root)) = (&current.session_id, &current.root_turn_id) else {
-        return Ok(false);
+        return Ok(None);
     };
     if !has_observations(db, Some(session)).await? {
-        return Ok(false);
+        return Ok(None);
     }
     let row:Option<(String,i64)>=sqlx::query_as(&format!(
         "SELECT r.id,f.pr_number FROM delivery_runs r JOIN thin_delivery_refs f ON f.session_id=r.session_id
          JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id
          WHERE r.session_id=? AND r.objective_id=? AND r.root_turn_id=? AND r.stage='pr_open'
-         AND t.terminal_reason='thin_pr_observation' AND {} ORDER BY r.created_at DESC LIMIT 1",observation_valid()))
+         AND t.terminal_reason='thin_pr_observation' AND t.status='waiting'
+         AND t.recent_activity_kind='tool_recovery_waiting' AND {}
+         ORDER BY ({}) DESC, r.created_at DESC LIMIT 1",observation_owner(false),observation_valid()))
         .bind(session).bind(&current.id).bind(root).fetch_optional(db).await?;
     let Some((run_id, number)) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     crate::agent::thin_state::apply_pr_observation(
         db,
-        &PrObservationChange {
+        PrObservationChange {
             run_id,
             session_id: session.clone(),
             root_turn_id: root.clone(),
@@ -543,23 +548,33 @@ pub(crate) async fn park_pr_observation(
             digest: String::new(),
         },
     )
-    .await?;
-    Ok(true)
+    .await
+    .map(Some)
 }
 
 impl PrObservationChange {
     pub(crate) async fn record_in_tx(
-        &self,
+        &mut self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         revision: i64,
     ) -> anyhow::Result<()> {
         if self.phase == PrObservationPhase::Waiting {
-            let (pr,due):(i64,i64)=sqlx::query_as(&format!(
-                "SELECT f.pr_number,r.lease_expires_at FROM delivery_runs r JOIN thin_delivery_refs f ON f.session_id=r.session_id
+            let (pr,due,authorized):(i64,i64,bool)=sqlx::query_as(&format!(
+                "SELECT f.pr_number,r.lease_expires_at,({}) FROM delivery_runs r JOIN thin_delivery_refs f ON f.session_id=r.session_id
                  JOIN objectives o ON o.id=r.objective_id WHERE r.id=? AND r.session_id=? AND r.objective_id=? AND r.root_turn_id=?
-                 AND o.revision=? AND r.stage='pr_open' AND {}", observation_valid()))
+                 AND o.revision=? AND r.stage='pr_open' AND {}", observation_valid(), observation_owner(false)))
                 .bind(&self.run_id).bind(&self.session_id).bind(&self.objective_id).bind(&self.root_turn_id)
                 .bind(revision).fetch_one(&mut **tx).await?;
+            // The runner is still active here. Resolve a revoked handoff under
+            // the same write lock as the exact marker and state projection.
+            // Never send it through technical recovery or install a monitor.
+            if !authorized {
+                self.phase = PrObservationPhase::RevokedBeforePark;
+                self.event_id = uuid::Uuid::new_v4().to_string();
+                self.message_id = format!("pr-observed:{}", self.event_id);
+                self.reason = expired_reason(pr);
+                return self.finish_in_tx(tx, "observation_expired").await;
+            }
             // Record the owner without the authorization epoch in the same
             // transaction. A corrupt/missing grant must leave only local expiry.
             let parked = sqlx::query(
@@ -608,7 +623,6 @@ impl PrObservationChange {
         );
         let pr = row.pr_number;
         let merged = self.phase == PrObservationPhase::Merged;
-        let status = if merged { "completed" } else { "failed" };
         let stage = match row.verified_stage() {
             Some("merged") if merged => "merged",
             Some("merged") => "workspace_changed",
@@ -632,6 +646,16 @@ impl PrObservationChange {
             .execute(&mut **tx).await?;
             anyhow::ensure!(saved.rows_affected() == 1, "PR monitor changed");
         }
+        self.finish_in_tx(tx, stage).await
+    }
+
+    async fn finish_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        stage: &str,
+    ) -> anyhow::Result<()> {
+        let merged = self.phase == PrObservationPhase::Merged;
+        let status = if merged { "completed" } else { "failed" };
         sqlx::query("UPDATE delivery_runs SET status=?,stage=?,lease_owner=NULL,lease_expires_at=NULL,updated_at=?,
                      reached_ceiling=CASE WHEN ? THEN 'merged' ELSE reached_ceiling END WHERE id=?")
             .bind(status).bind(stage).bind(self.at).bind(merged).bind(&self.run_id).execute(&mut **tx).await?;
@@ -750,6 +774,10 @@ fn pending_observation_sql() -> String {
                        AND c.status IN ('active','cancel_requested'))")
 }
 
+fn expired_reason(number: i64) -> String {
+    format!("PR #{number} 的复查凭据已失效，无法确认合并结果。")
+}
+
 // Local receipts must drain during GitHub backoff. No remote call is needed.
 async fn settle_pending_observations(db: &sqlx::SqlitePool, now: i64) -> sqlx::Result<()> {
     let rows = sqlx::query_as::<_, PendingObservation>(&format!(
@@ -779,12 +807,9 @@ async fn settle_pending_observations(db: &sqlx::SqlitePool, now: i64) -> sqlx::R
             ),
             None if row.revoked_before_park() => (
                 PrObservationPhase::RevokedBeforePark,
-                format!("PR #{number} 的复查凭据已失效，无法确认合并结果。"),
+                expired_reason(number),
             ),
-            None if row.expired(now) => (
-                PrObservationPhase::Failed,
-                format!("PR #{number} 的复查凭据已失效，无法确认合并结果。"),
-            ),
+            None if row.expired(now) => (PrObservationPhase::Failed, expired_reason(number)),
             _ => continue,
         };
         let digest = row.digest();
@@ -804,7 +829,7 @@ async fn settle_pending_observations(db: &sqlx::SqlitePool, now: i64) -> sqlx::R
             reason,
             digest,
         };
-        if let Err(error) = crate::agent::thin_state::apply_pr_observation(db, &change).await {
+        if let Err(error) = crate::agent::thin_state::apply_pr_observation(db, change).await {
             tracing::warn!(%error,"deferred PR receipt settlement");
         }
     }
@@ -922,6 +947,8 @@ async fn verify_interrupted_host(case: &str) {
     let temp = tempfile::tempdir().unwrap();
     let test = if case == "before_marker" {
         "observation_restart_after_registration_before_wait_marker"
+    } else if case == "fenced_before_marker" {
+        "observation_restart_fenced_before_marker"
     } else {
         "observation_restart_revoked_before_marker"
     };
@@ -977,6 +1004,30 @@ async fn observation_restart_after_registration_before_wait_marker() {
 #[tokio::test]
 async fn observation_restart_revoked_before_marker() {
     verify_interrupted_host("revoked_before_marker").await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observation_restart_fenced_before_marker() {
+    verify_interrupted_host("fenced_before_marker").await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observation_restart_fenced_after_park() {
+    run_restart_case("thin", "fenced_after_park").await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observation_restart_live_revoked_before_park() {
+    run_restart_case("thin", "live_revoked").await;
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observation_restart_live_fenced_before_park() {
+    run_restart_case("thin", "live_fenced").await;
 }
 
 #[cfg(test)]
@@ -1062,15 +1113,60 @@ async fn observation_ci_only_needs_check_evidence_even_after_merge() {
     let sha = "a".repeat(40);
     let ctx = ExecCtx::new(".".into(), None);
     for (state, check, goal, expected) in [
-        ("MERGED", "FAILURE", DeliveryCeiling::ThroughCiGreen, "blocked"),
-        ("MERGED", "CANCELLED", DeliveryCeiling::ThroughCiGreen, "blocked"),
-        ("MERGED", "PENDING", DeliveryCeiling::ThroughCiGreen, "blocked"),
-        ("MERGED", "SUCCESS", DeliveryCeiling::ThroughCiGreen, "delivered"),
-        ("OPEN", "MIXED", DeliveryCeiling::ThroughCiGreen, "delivered"),
-        ("MERGED", "SKIPPED", DeliveryCeiling::ThroughCiGreen, "blocked"),
-        ("MERGED", "NEUTRAL", DeliveryCeiling::ThroughCiGreen, "blocked"),
-        ("CLOSED", "SUCCESS", DeliveryCeiling::ThroughCiGreen, "blocked"),
-        ("MERGED", "CANCELLED", DeliveryCeiling::ThroughMerge, "delivered"),
+        (
+            "MERGED",
+            "FAILURE",
+            DeliveryCeiling::ThroughCiGreen,
+            "blocked",
+        ),
+        (
+            "MERGED",
+            "CANCELLED",
+            DeliveryCeiling::ThroughCiGreen,
+            "blocked",
+        ),
+        (
+            "MERGED",
+            "PENDING",
+            DeliveryCeiling::ThroughCiGreen,
+            "blocked",
+        ),
+        (
+            "MERGED",
+            "SUCCESS",
+            DeliveryCeiling::ThroughCiGreen,
+            "delivered",
+        ),
+        (
+            "OPEN",
+            "MIXED",
+            DeliveryCeiling::ThroughCiGreen,
+            "delivered",
+        ),
+        (
+            "MERGED",
+            "SKIPPED",
+            DeliveryCeiling::ThroughCiGreen,
+            "blocked",
+        ),
+        (
+            "MERGED",
+            "NEUTRAL",
+            DeliveryCeiling::ThroughCiGreen,
+            "blocked",
+        ),
+        (
+            "CLOSED",
+            "SUCCESS",
+            DeliveryCeiling::ThroughCiGreen,
+            "blocked",
+        ),
+        (
+            "MERGED",
+            "CANCELLED",
+            DeliveryCeiling::ThroughMerge,
+            "delivered",
+        ),
     ] {
         let mut ci = observation_facts(&sha);
         ci["state"] = json!(state);
@@ -1081,8 +1177,16 @@ async fn observation_ci_only_needs_check_evidence_even_after_merge() {
         };
         let input = json!({"state":"waiting","pr_number":42,"pr_url":ci["url"],
             "commit_sha":sha,"branch":"topic","base_branch":"main","ci":ci});
-        let result = wait_for_delivery_result_with(Ok(input), &ctx, goal, None,
-            |_, _| std::future::ready(Ok(ci.to_string())), std::time::Duration::ZERO).await.unwrap();
+        let result = wait_for_delivery_result_with(
+            Ok(input),
+            &ctx,
+            goal,
+            None,
+            |_, _| std::future::ready(Ok(ci.to_string())),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
         assert_eq!(result["state"], expected, "{state} {check} {goal:?}");
     }
 }
@@ -1124,7 +1228,10 @@ async fn observation_rejects_foreign_first_merge() {
 async fn run_restart_case(mode: &str, case: &str) {
     use crate::agent::objective::{ObjectiveKind, ObjectiveStore};
     use crate::util::no_window::NoWindow;
-    let before_marker = matches!(case, "before_marker" | "revoked_before_marker");
+    let before_marker = matches!(
+        case,
+        "before_marker" | "revoked_before_marker" | "fenced_before_marker"
+    );
     let temp = if before_marker {
         tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap()
     } else {
@@ -1412,7 +1519,37 @@ async fn run_restart_case(mode: &str, case: &str) {
         output_tokens: 0,
         stop_reason: StopReason::PlatformIncident,
     };
-    if !lost_host {
+    if matches!(
+        case,
+        "live_revoked" | "live_fenced" | "fenced_before_marker"
+    ) {
+        if case == "live_revoked" {
+            sqlx::raw_sql("UPDATE sessions SET delivery_authorized=0; UPDATE sessions SET delivery_authorized=1")
+                .execute(&db).await.unwrap();
+        } else {
+            crate::agent::stop_fence::record_stop(&db, "s", "revoked", None)
+                .await
+                .unwrap();
+        }
+        assert!(grant.is_some());
+        assert!(!poll_grant_matches(&ctx, grant.as_deref()).await);
+        assert_eq!(
+            capture_observation_grant(&ctx).await.is_some(),
+            case == "live_revoked"
+        );
+    }
+    if !lost_host && matches!(case, "live_revoked" | "live_fenced") {
+        crate::commands::chat::apply_chat_objective_outcome(
+            &db,
+            &created.id,
+            created.revision,
+            "turn",
+            &outcome,
+            None,
+        )
+        .await
+        .unwrap();
+    } else if !lost_host {
         let parked = crate::commands::chat::apply_chat_objective_outcome(
             &db,
             &created.id,
@@ -1487,7 +1624,10 @@ async fn check_restarted_case(
     let uri = format!("sqlite://{}?mode=rw", dir.join("case.db").display());
     let sha = delivery::git(root, &["rev-parse", "HEAD"]).unwrap();
     let mut facts = observation_facts(&sha);
-    let before_marker = matches!(case, "before_marker" | "revoked_before_marker");
+    let before_marker = matches!(
+        case,
+        "before_marker" | "revoked_before_marker" | "fenced_before_marker"
+    );
     let lost_host = before_marker || matches!(case, "lost_host" | "revoked_before_park");
     let revoke_before_park = matches!(case, "revoked_before_marker" | "revoked_before_park");
     let calls = std::cell::Cell::new(0);
@@ -1559,7 +1699,12 @@ async fn check_restarted_case(
             .unwrap()
             .is_none());
     }
-    if revoke_before_park {
+    if revoke_before_park
+        || matches!(
+            case,
+            "fenced_before_marker" | "live_revoked" | "live_fenced"
+        )
+    {
         for allowed in [true, false] {
             observe_due_with(
                 &db,
@@ -1635,19 +1780,56 @@ async fn check_restarted_case(
         delivery::git(root, &["checkout", "--detach", "HEAD"]).unwrap();
     }
     if matches!(case, "broken_grant" | "lost_grant" | "broken_grant_rebound") {
-        let op = if case=="lost_grant" {
+        let op = if case == "lost_grant" {
             "DELETE FROM delivery_run_events WHERE event_kind='thin_pr_registered'"
         } else {
             "UPDATE delivery_run_events SET detail_json='{' WHERE event_kind='thin_pr_registered'"
         };
-        assert_eq!(sqlx::query(op).execute(&db).await.unwrap().rows_affected(), 1);
-        if case=="broken_grant_rebound" {
+        assert_eq!(
+            sqlx::query(op).execute(&db).await.unwrap().rows_affected(),
+            1
+        );
+        if case == "broken_grant_rebound" {
             sqlx::query("UPDATE objective_bindings SET resource_generation=resource_generation+1 WHERE resource_id='turn'")
                 .execute(&db).await.unwrap();
         }
-        observe_due_with(&db, true, || due, |_, _| async { panic!("invalid registration queried GitHub") }).await.unwrap();
-        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM messages WHERE role='assistant'").fetch_one(&db).await.unwrap(),0);
-        assert_expiry(&db, due, case!="broken_grant_rebound").await;
+        observe_due_with(
+            &db,
+            true,
+            || due,
+            |_, _| async { panic!("invalid registration queried GitHub") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM messages WHERE role='assistant'")
+                .fetch_one(&db)
+                .await
+                .unwrap(),
+            0
+        );
+        assert_expiry(&db, due, case != "broken_grant_rebound").await;
+        db.close().await;
+        return;
+    }
+    if case == "fenced_after_park" {
+        crate::agent::stop_fence::record_stop(&db, "s", "revoked", None)
+            .await
+            .unwrap();
+        assert!(!pr_observation_pending(&db, "s").await.unwrap());
+        observe_due_with(
+            &db,
+            true,
+            || due,
+            |_, _| async { panic!("fenced PR queried") },
+        )
+        .await
+        .unwrap();
+        assert_expiry(&db, due, true).await;
+        assert!(crate::agent::stop_fence::stop_fence(&db, "s")
+            .await
+            .unwrap()
+            .is_some());
         db.close().await;
         return;
     }
@@ -1684,7 +1866,8 @@ async fn check_restarted_case(
                         "Post https://api.github.com/graphql: unexpected EOF"
                     } else {
                         "HTTP 503 Service Unavailable"
-                    }.into()))
+                    }
+                    .into()))
                 },
             )
             .await

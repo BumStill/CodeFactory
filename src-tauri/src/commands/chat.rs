@@ -2250,12 +2250,20 @@ pub(crate) async fn apply_chat_objective_outcome(
     if outcome.stop_reason == codefactory_agent_loop::run::StopReason::PlatformIncident
         && current.revision == expected_revision && mutation_permit.is_none()
         && current.root_turn_id.as_deref() == Some(root_turn_id)
-        && crate::tools::delivery::park_pr_observation(db, &current).await
-            .map_err(|e| AppError::Other(e.to_string()))?
     {
-        let mut view = current;
-        view.status = crate::agent::objective::ObjectiveStatus::WaitingSystem;
-        return Ok(view);
+        if let Some(phase) = crate::tools::delivery::park_pr_observation(db, &current)
+            .await.map_err(|e| AppError::Other(e.to_string()))?
+        {
+            if phase == crate::tools::delivery::PrObservationPhase::Waiting {
+                let mut view = current;
+                view.status = crate::agent::objective::ObjectiveStatus::WaitingSystem;
+                return Ok(view);
+            }
+            // A revoked registration was already closed in the same transaction.
+            return store.get(objective_id).await
+                .map_err(|e| AppError::Other(e.to_string()))?
+                .ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")));
+        }
     }
     // R1/R2/R7: a thin final answer settles the four-state authority directly.
     // No legacy decision, remediation or recovery row is written, and the
