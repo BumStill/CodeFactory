@@ -416,6 +416,7 @@ function queueVerdict(pr, sync) {
   if (!sync) return evaluateEligibility(pr);
   const labels = pr.labels ?? [];
   if (sync.cancelled || pr.number !== sync.number || pr.headRefName !== sync.branch ||
+      pr.baseRefName !== sync.baseRefName ||
       pr.isDraft || !labels.includes(ARM_LABEL) || labels.includes(HOLD_LABEL) ||
       labels.some(label => label.startsWith(BLOCKED_LABEL_PREFIX))) {
     sync.cancelled = true;
@@ -432,9 +433,12 @@ function queueVerdict(pr, sync) {
   // A failure on this head remains conclusive while GitHub recomputes
   // mergeability. A green result alone cannot prove the branch caught up.
   const verdict = evaluateEligibility(pr);
-  if (!verdict.eligible || pr.mergeStateStatus === 'CLEAN') return verdict;
-  // Another PR merged by this watcher can put the combined head behind again.
-  if (pr.mergeStateStatus === 'BEHIND' && sync.mainMoved) return verdict;
+  if (!verdict.eligible) return verdict;
+  // Do not wait for optional checks after all required checks on this head pass.
+  // GitHub still enforces its merge policy and the adapter pins the exact SHA.
+  if (['CLEAN', 'UNSTABLE', 'HAS_HOOKS'].includes(pr.mergeStateStatus)) return verdict;
+  const baseMoved = sync.baseRefOid && pr.baseRefOid && sync.baseRefOid !== pr.baseRefOid;
+  if (pr.mergeStateStatus === 'BEHIND' && (sync.mainMoved || baseMoved)) return verdict;
   return waiting;
 }
 
@@ -509,11 +513,18 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
     if (head.mergeStateStatus === 'BEHIND') {
       // The catch-up nobody should do by hand: bring the branch onto latest
       // main, then require the checks to go green on the *combined* head.
+      // A rejected update must not leave a phantom synchronization in the watcher.
+      await adapter.updateBranch(head.number, head.headSha);
       const requested = syncs.get(head.number)?.requested ?? new Set();
       requested.add(head.headSha);
-      const sync = { number: head.number, branch: head.headRefName, requested };
+      const sync = {
+        number: head.number,
+        branch: head.headRefName,
+        baseRefName: head.baseRefName,
+        baseRefOid: head.baseRefOid,
+        requested,
+      };
       syncs.set(head.number, sync);
-      await adapter.updateBranch(head.number, head.headSha);
       target = await adapter.refreshPr(head.number);
       if (stopRequested?.()) {
         outcomes.push({ status: 'stopped' });
@@ -633,7 +644,7 @@ export function createGhAdapter({ repo, run = defaultRun } = {}) {
   async function prView(number) {
     const raw = run([
       'gh', 'pr', 'view', String(number), '--repo', repo, '--json',
-      'number,title,body,headRefName,headRefOid,isDraft,labels,mergeStateStatus',
+      'number,title,body,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,labels,mergeStateStatus',
     ]);
     const pr = JSON.parse(raw);
     const checks = await headChecks(pr.headRefOid);
@@ -703,6 +714,8 @@ export function createGhAdapter({ repo, run = defaultRun } = {}) {
       title: pr.title,
       body: pr.body,
       headRefName: pr.headRefName,
+      baseRefName: pr.baseRefName,
+      baseRefOid: pr.baseRefOid,
       headSha: pr.headRefOid,
       isDraft: pr.isDraft,
       labels: (pr.labels ?? []).map((label) => label.name),
@@ -730,7 +743,7 @@ export function createGhAdapter({ repo, run = defaultRun } = {}) {
     async listOpenPrs() {
       const raw = run([
         'gh', 'pr', 'list', '--repo', repo, '--state', 'open', '--limit', '100', '--json',
-        'number,title,body,headRefName,headRefOid,isDraft,labels,mergeStateStatus',
+        'number,title,body,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,labels,mergeStateStatus',
       ]);
       const list = JSON.parse(raw);
       const out = [];

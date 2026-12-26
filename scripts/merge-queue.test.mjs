@@ -207,6 +207,88 @@ for (const status of ['BEHIND', 'UNKNOWN']) {
   });
 }
 
+for (const status of [422, 503]) {
+  test(`U31: a rejected update (${status}) is not an accepted sync`, async () => {
+    const { adapter, calls, candidate, open } = catchUpFixture('success');
+    // Another pending PR keeps the existing, bounded watcher alive.
+    open.push(pr({ number: 2, checks: [] }));
+    adapter.updateBranch = async (number, head) => {
+      calls.updates.push([number, head]);
+      if (calls.updates.length === 1) throw new Error(`update-branch HTTP ${status}`);
+      Object.assign(candidate, pr({ headSha: SHA_C }));
+    };
+    const result = await watchQueue(adapter, {
+      maxPasses: 3,
+      sleep: async () => {
+        open.splice(1);
+        if (status === 422) {
+          candidate.headSha = SHA_B;
+          candidate.checks = greenChecks(SHA_B);
+        }
+      },
+    });
+    assert.deepEqual(calls.updates, [[1, SHA_A], [1, status === 422 ? SHA_B : SHA_A]]);
+    assert.deepEqual(calls.merges, [[1, SHA_C]]);
+    assert.equal(result.passes, 2);
+  });
+}
+
+test('U31: a confirmed external base advance can require a second catch-up', async () => {
+  const { adapter, calls, candidate } = catchUpFixture('success');
+  candidate.baseRefName = 'main';
+  candidate.baseRefOid = 'e'.repeat(40);
+  adapter.updateBranch = async (number, head) => {
+    calls.updates.push([number, head]);
+    if (head === SHA_B) Object.assign(candidate, pr({ headSha: SHA_C }));
+    else Object.assign(candidate, pr({ headSha: SHA_B, mergeStateStatus: 'BEHIND' }));
+  };
+  await watchQueue(adapter, {
+    maxPasses: 3,
+    sleep: async () => {
+      assert.deepEqual(calls.merges, []);
+      candidate.baseRefOid = 'f'.repeat(40);
+    },
+  });
+  assert.deepEqual(calls.updates, [[1, SHA_A], [1, SHA_B]]);
+  assert.deepEqual(calls.merges, [[1, SHA_C]]);
+});
+
+for (const status of ['UNSTABLE', 'HAS_HOOKS']) {
+  test(`U31: ${status} on the combined head still requires every mandatory check`, async () => {
+    const { adapter, calls, candidate } = catchUpFixture('missing');
+    const update = adapter.updateBranch;
+    adapter.updateBranch = async (...args) => {
+      await update(...args);
+      candidate.mergeStateStatus = status;
+    };
+    const result = await watchQueue(adapter, {
+      maxPasses: 2,
+      sleep: async () => {
+        assert.deepEqual(calls.merges, []);
+        candidate.checks = greenChecks(SHA_B);
+        if (status === 'UNSTABLE') {
+          candidate.checks.push({ name: 'optional', status: 'completed', conclusion: 'failure', headSha: SHA_B });
+        }
+      },
+    });
+    assert.deepEqual(calls.merges, [[1, SHA_B]]);
+    assert.equal(result.passes, 2);
+  });
+}
+
+test('U31: retargeting a PR cancels an in-flight catch-up', async () => {
+  const { adapter, calls, candidate } = catchUpFixture('success');
+  candidate.baseRefName = 'main';
+  const update = adapter.updateBranch;
+  adapter.updateBranch = async (...args) => {
+    await update(...args);
+    candidate.baseRefName = 'other';
+    candidate.mergeStateStatus = 'CLEAN';
+  };
+  await runQueue(adapter);
+  assert.deepEqual(calls.merges, []);
+});
+
 test('U31 catch-up: drain records the failed check and continues', async () => {
   const { adapter, calls, candidate, open } = catchUpFixture('failure');
   open.push(pr({ number: 2 }));
