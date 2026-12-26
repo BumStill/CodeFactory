@@ -918,6 +918,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observation_restart_prompt_preserves_original_check_owner() {
+        use codefactory_agent_loop::journal::ProjectTestChange::*;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}?mode=rwc", dir.path().join("resume.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::raw_sql("
+          INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','test','/fixture','fixture',1,1);
+          INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('turn','s','user','run tests then merge',1);
+          INSERT INTO objectives(id,kind,session_id,status,decision_type,domain,requested_acceptance,created_at,updated_at)
+            VALUES ('a','local_mutation','s','active','continue','chat','done',1,1);
+          INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,phase,status,started_at,updated_at)
+            VALUES ('turn','s','a','working','active',1,1);
+        ").execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        assert!(crate::commands::chat::bind_thin_restart(&db, &control, "s", "turn", "a", 1)
+            .await.unwrap().is_none());
+        let mut history = crate::storage::load_agent_history(&db, "s").await.unwrap();
+        crate::commands::chat::push_thin_resume_prompt(&db, "s", "tool:42", 2, &mut history)
+            .await.unwrap();
+        let prompt = history.last().unwrap().content.clone();
+        let root = super::super::user_turn_root(&history);
+        assert_eq!(super::super::latest_user_instruction(&history), "run tests then merge");
+        let actual = super::super::effective_fact_check_instruction(&history);
+        let wire = super::super::memory_manifest::assemble_for_request(&db, "s", history, "system").await;
+        assert_eq!(wire.last().unwrap().role, "user");
+        assert!(matches!(&wire.last().unwrap().content, codefactory_agent_loop::types::MessageContent::Text(s) if s == &prompt));
+        let key = "a".repeat(64);
+        let p = SqlitePersistence { db: db.clone(), session_id: "s".into(), anonymous: false };
+        let owner = Owner {
+            session: "s".into(), run: control.run_instance_id.clone(), failed: Default::default(), fresh: Default::default(),
+        };
+        OWNER.scope(owner, async {
+            for (action, pending) in [(Inspect, false), (Start(&key), true), (Inspect, true),
+                                      (Passed(std::slice::from_ref(&key)), false)] {
+                assert_eq!(p.pending_project_tests(root.as_deref(), None, action).await.unwrap(), pending);
+            }
+        }).await;
+        assert_eq!(root.as_deref(), Some("turn"));
+        assert_eq!(actual, "run tests then merge");
+    }
+
+    #[tokio::test]
     async fn dot030_2r_project_checks_survive_reopen_and_fence_late_proofs() {
         use codefactory_agent_loop::journal::ProjectTestChange::*;
         let dir = tempfile::tempdir().unwrap();
