@@ -190,7 +190,17 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     let stopped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_session_state WHERE session_id=? AND state='ended' AND reason LIKE 'cancelled%'")
         .bind(session_id).fetch_one(&mut *tx).await?;
     if stopped > 0 { return Ok(()); }
-    sqlx::query(
+    write_state_in_tx(&mut tx, session_id, state).await?;
+    tx.commit().await?;
+    state_changed(db, session_id, state).await
+}
+
+async fn write_state_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    state: &ThinState,
+) -> sqlx::Result<u64> {
+    let result = sqlx::query(
         "INSERT INTO thin_session_state
          (session_id, state, waiting_for, wake_source, question, reason,
           outcome_location, failure_signature, consecutive_failures, updated_at)
@@ -215,9 +225,12 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     .bind(&state.failure_signature)
     .bind(state.consecutive_failures)
     .bind(state.updated_at)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
+    Ok(result.rows_affected())
+}
+
+async fn state_changed(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx::Result<()> {
     super::turn_view::changed(session_id);
     if state.state == SessionState::Ended {
         crate::commands::pm_runtime::worker_transition(
@@ -235,6 +248,99 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     }
     Ok(())
 }
+
+/// A PR receipt, its message and both projections must survive a restart together.
+pub(crate) async fn apply_pr_observation(
+    db: &SqlitePool,
+    mut change: crate::tools::delivery::PrObservationChange,
+) -> anyhow::Result<crate::tools::delivery::PrObservationPhase> {
+    ensure(db).await?;
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    change.record_in_tx(&mut tx, change.revision).await?;
+    let state = project_pr_observation_in_tx(&mut tx, &change).await?;
+    tx.commit().await?;
+    if let Err(error) = state_changed(db, &change.session_id, &state).await {
+        tracing::warn!("failed to report PR observation to project manager: {error}");
+    }
+    Ok(change.phase)
+}
+
+async fn project_pr_observation_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    change: &crate::tools::delivery::PrObservationChange,
+) -> anyhow::Result<ThinState> {
+    use crate::tools::delivery::PrObservationPhase;
+    let waiting = change.phase == PrObservationPhase::Waiting;
+    // Delivery owns the run and authorization fences. The thin projection must
+    // still belong to this PR, not a later wait (e.g. permission or model).
+    let current: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM chat_turn_state t
+         JOIN sessions s ON s.id=t.session_id AND s.delivery_mode='thin'
+         JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id AND o.root_turn_id=t.root_turn_id
+         LEFT JOIN thin_session_state h ON h.session_id=t.session_id
+         WHERE t.session_id=?1 AND t.root_turn_id=?2 AND t.objective_id=?3 AND o.revision=?4
+           AND o.status IN ('active','running','waiting_system')
+           AND t.status='waiting' AND t.terminal_reason='thin_pr_observation'
+           AND t.completed_at IS NULL AND t.terminal_revision IS NULL AND t.visible_final_message_id IS NULL
+           AND ((?5 AND t.recent_activity_kind='tool_recovery_waiting' AND (h.state IS NULL OR h.state='running'))
+             OR (NOT ?5 AND t.recent_activity_kind='thin_waiting_wake' AND t.objective_revision=o.revision
+                 AND h.state='waiting_wake' AND h.waiting_for=t.waiting_reason AND h.wake_source=?6)))",
+    )
+    .bind(&change.session_id).bind(&change.root_turn_id).bind(&change.objective_id)
+    .bind(change.revision)
+    .bind(waiting || change.phase == PrObservationPhase::RevokedBeforePark)
+    .bind(PR_WAKE_SOURCE)
+    .fetch_one(&mut **tx).await?;
+    anyhow::ensure!(current, "PR observation no longer owns the thin turn");
+    let mut state = match change.phase {
+        PrObservationPhase::Waiting => pr_wait_state(change.reason.clone(), change.at),
+        PrObservationPhase::Merged => ThinState::ended(&change.reason, &change.event_id),
+        PrObservationPhase::Failed | PrObservationPhase::RevokedBeforePark => ThinState {
+            failure_signature: Some("pr_observation_failed".into()),
+            ..ThinState::ended(&change.reason, &change.event_id)
+        },
+    };
+    state.updated_at = change.at;
+    anyhow::ensure!(write_state_in_tx(tx, &change.session_id, &state).await? == 1, "thin state was stopped");
+    write_turn(&mut **tx, &change.root_turn_id, &state).await?;
+    let projected = if waiting {
+        sqlx::query(
+            "UPDATE chat_turn_state SET objective_revision=?, next_action='await_system_recovery'
+             WHERE root_turn_id=? AND session_id=? AND objective_id=?",
+        )
+        .bind(change.revision).bind(&change.root_turn_id).bind(&change.session_id).bind(&change.objective_id)
+        .execute(&mut **tx).await?
+    } else {
+        close_in_tx(tx, &change.objective_id, &state).await?;
+        sqlx::query(
+            "UPDATE chat_turn_state SET status=?1, next_action=NULL, visible_final_message_id=?2,
+               visible_final_kind='assistant_final', objective_revision=?3, terminal_revision=?3,
+               turn_settled_at=coalesce(turn_settled_at,completed_at), stream_closed_at=coalesce(stream_closed_at,completed_at)
+             WHERE root_turn_id=?4 AND session_id=?5 AND objective_id=?6
+               AND EXISTS(SELECT 1 FROM messages WHERE id=?2 AND session_id=?5 AND role='assistant')
+               AND EXISTS(SELECT 1 FROM objectives WHERE id=?6 AND status='legacy_orphan' AND revision=?3)",
+        )
+        .bind(if change.phase == PrObservationPhase::Merged { "completed" } else { "failed" })
+        .bind(&change.message_id).bind(change.revision + 1)
+        .bind(&change.root_turn_id).bind(&change.session_id).bind(&change.objective_id)
+        .execute(&mut **tx).await?
+    };
+    anyhow::ensure!(projected.rows_affected() == 1, "missing thin PR turn or receipt");
+    Ok(state)
+}
+
+pub(crate) fn pr_wait_state(reason: String, at: i64) -> ThinState {
+    ThinState {
+        state: SessionState::WaitingWake,
+        waiting_for: Some(reason.clone()),
+        wake_source: Some(PR_WAKE_SOURCE.into()),
+        reason: Some(reason),
+        updated_at: at,
+        ..ThinState::running()
+    }
+}
+
+const PR_WAKE_SOURCE: &str = "系统将在下次自动检查时更新结果";
 
 pub async fn load(db: &SqlitePool, session_id: &str) -> sqlx::Result<Option<ThinState>> {
     let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_session_state')")
@@ -294,10 +400,13 @@ pub async fn clear_failure(db: &SqlitePool, session_id: &str) -> sqlx::Result<()
 pub async fn sweep(db: &SqlitePool, now_ms: i64) -> sqlx::Result<usize> {
     ensure(db).await?;
     let rows: Vec<(String, Option<String>, String, Option<String>, Option<String>, i64)> =
+        // Only the PR observer can expire its wait. It checks the original
+        // turn and records a failure, even when the grant was revoked.
         sqlx::query_as(
             "SELECT session_id, waiting_for, state, question, reason, updated_at
-             FROM thin_session_state WHERE state='waiting_wake'",
+             FROM thin_session_state WHERE state='waiting_wake' AND wake_source IS NOT ?",
         )
+        .bind(PR_WAKE_SOURCE)
         .fetch_all(db)
         .await?;
     let mut surfaced = 0;
@@ -912,6 +1021,81 @@ async fn close_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, objective_id:
 #[cfg(test)]
 mod settle_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn dot030w_unowned_pr_observation_cannot_hold_an_expired_wait() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        ensure(&db).await.unwrap();
+        super::super::thin_derive::ensure_external(&db).await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE thin_delivery_refs(session_id TEXT PRIMARY KEY, pr_number INTEGER, ceiling TEXT);
+             INSERT INTO thin_delivery_refs VALUES ('watch',43,'ThroughMerge');
+             INSERT INTO thin_external_observations(session_id,pr_number,ceiling,observed_at)
+               VALUES ('watch',42,'ThroughMerge',1);
+             INSERT INTO thin_session_state(session_id,state,waiting_for,wake_source,updated_at)
+               VALUES ('watch','waiting_wake','PR #42','下次自动检查',1);"
+        ).execute(&db).await.unwrap();
+        for initialized in [false, true] {
+            if initialized {
+                sqlx::query("CREATE TABLE background_tasks(session_id TEXT,status TEXT)")
+                    .execute(&db).await.unwrap();
+            }
+            let cover = super::super::background_tasks::wake_source_cover(&db, "watch").await;
+            assert_eq!(cover.external_observations, 0);
+        }
+        assert_eq!(sweep(&db, WAKE_EXPIRY_MS + 2).await.unwrap(), 1);
+        assert_eq!(load(&db, "watch").await.unwrap().unwrap().state, SessionState::Ended);
+    }
+
+    #[tokio::test]
+    async fn dot030w_pr_failure_projects_once_and_cannot_take_over_another_wait() {
+        use crate::tools::delivery::{PrObservationChange, PrObservationPhase};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        ensure(&db).await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+               VALUES ('s','synthetic','/synthetic','model',1,1,'thin');
+             INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('root','s','user','merge',1);
+             INSERT INTO objectives(id,kind,session_id,root_turn_id,revision,status,decision_type,domain,requested_acceptance,created_at,updated_at)
+               VALUES ('o','delivery','s','root',3,'active','continue','delivery','merged',1,1);
+             INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,phase,status,recent_activity_kind,terminal_reason,started_at,updated_at)
+               VALUES ('root','s','o','recovering','waiting','tool_recovery_waiting','thin_pr_observation',1,1);
+             INSERT INTO thin_session_state(session_id,state,consecutive_failures,failure_signature,updated_at)
+               VALUES ('s','running',2,'old',1);"
+        ).execute(&db).await.unwrap();
+        let mut change = PrObservationChange {
+            phase: PrObservationPhase::Waiting, session_id: "s".into(), root_turn_id: "root".into(),
+            objective_id: "o".into(), revision: 3, at: 2, run_id: "run".into(), event_id: "event".into(),
+            message_id: "answer".into(), digest: "digest".into(), reason: "PR #42".into(),
+        };
+        let mut tx = crate::storage::db::begin_write(&db).await.unwrap();
+        project_pr_observation_in_tx(&mut tx, &change).await.unwrap();
+        tx.commit().await.unwrap();
+        let waiting = load(&db, "s").await.unwrap().unwrap();
+        assert_eq!(waiting.state, SessionState::WaitingWake);
+        assert_eq!((waiting.consecutive_failures, waiting.failure_signature), (0, None));
+        assert!(waiting.wake_source.is_some() && waiting.question.is_none());
+        change.phase = PrObservationPhase::Failed;
+        change.reason = "PR #42 检查失败".into();
+        change.at = 3;
+        let mut tx = crate::storage::db::begin_write(&db).await.unwrap();
+        sqlx::query("UPDATE chat_turn_state SET recent_activity_kind='permission_wait'")
+            .execute(&mut *tx).await.unwrap();
+        assert!(project_pr_observation_in_tx(&mut tx, &change).await.is_err());
+        tx.rollback().await.unwrap();
+        let mut tx = crate::storage::db::begin_write(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('answer','s','assistant','failed',3)")
+            .execute(&mut *tx).await.unwrap();
+        let ended = project_pr_observation_in_tx(&mut tx, &change).await.unwrap();
+        assert_eq!(worker_outcome_status(ended.reason.as_deref(), ended.failure_signature.as_deref(), ended.consecutive_failures), "failed");
+        assert!(project_pr_observation_in_tx(&mut tx, &change).await.is_err());
+        tx.commit().await.unwrap();
+        let receipt: (String, String, i64, Option<String>) = sqlx::query_as(
+            "SELECT status,visible_final_message_id,terminal_revision,next_action FROM chat_turn_state WHERE root_turn_id='root'"
+        ).fetch_one(&db).await.unwrap();
+        assert_eq!(receipt, ("failed".into(), "answer".into(), 4, None));
+        assert_eq!(load(&db, "s").await.unwrap().unwrap(), ended);
+    }
 
     #[tokio::test]
     async fn m306b_thin_terminal_event_records_previous_status_and_is_atomic() {

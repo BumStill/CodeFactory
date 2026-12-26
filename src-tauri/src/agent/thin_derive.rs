@@ -10,7 +10,7 @@ async fn has_table(db: &SqlitePool, name: &str) -> sqlx::Result<bool> {
 }
 
 /// 外部事实是有时效的观测，不在 derive_state 中访问网络。
-async fn ensure_external(db: &SqlitePool) -> sqlx::Result<()> {
+pub(crate) async fn ensure_external(db: &SqlitePool) -> sqlx::Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_external_observations(session_id TEXT PRIMARY KEY,pr_number INTEGER NOT NULL,ceiling TEXT NOT NULL,observed_at INTEGER NOT NULL DEFAULT 0,completed_reason TEXT,closeout_queued INTEGER NOT NULL DEFAULT 0,merged_at INTEGER)")
         .execute(db).await?;
     // M146：历史库没有 merged_at；用它判定「合并之后是否已经收尾过」。
@@ -1366,10 +1366,15 @@ pub(crate) async fn reconcile_running_liveness(db: &SqlitePool) -> sqlx::Result<
 }
 
 pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> {
+    let previous = super::thin_state::load(db, session).await?;
+    if !matches!(previous.as_ref().map(|s| s.state), Some(SessionState::Ended | SessionState::WaitingUser)) {
+        if let Some((number, at)) = crate::tools::delivery::pr_wait_for_display(db, session).await? {
+            return Ok(super::thin_state::pr_wait_state(format!("等待 PR #{number} 的检查和合并"), at));
+        }
+    }
     // Reconciliation is not admission. Only a live executor or genuinely new
     // human input can supersede a persisted terminal projection.
-    if let Some(previous) = super::thin_state::load(db, session).await?
-        .filter(|state| state.state == SessionState::Ended) {
+    if let Some(previous) = previous.filter(|state| state.state == SessionState::Ended) {
         if crate::session_executor_alive(session) != Some(true) {
             let human_input = if has_table(db, "messages").await? {
                 let query = if has_table(db, "thin_system_wake_roots").await? {
@@ -1480,7 +1485,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         // 不代表 thin 会话结束——v1.91.7 就是这样把还在跑 `sleep 60` 的会话判成
         // “已结束（目标已终态）”。已写坏的投影在这里被忽略。
         let end: Option<(i64, String)> = sqlx::query_as(
-            "SELECT COALESCE(completed_at,updated_at),terminal_reason FROM chat_turn_state WHERE session_id=? AND terminal_reason IS NOT NULL AND terminal_reason NOT IN ('objective_already_terminal','superseded_at_startup') ORDER BY COALESCE(completed_at,updated_at) DESC LIMIT 1",
+            "SELECT COALESCE(completed_at,updated_at),terminal_reason FROM chat_turn_state WHERE session_id=? AND terminal_reason IS NOT NULL AND terminal_reason NOT IN ('objective_already_terminal','superseded_at_startup','thin_pr_observation') ORDER BY COALESCE(completed_at,updated_at) DESC LIMIT 1",
         ).bind(session).fetch_optional(db).await?;
         if let Some(end) = end { if terminal.as_ref().is_none_or(|old| end.0 > old.0) { terminal = Some(end); } }
     }

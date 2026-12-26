@@ -3571,6 +3571,11 @@ async fn record_or_park_local_takeover_identity_conflict(
     Ok(())
 }
 
+pub(crate) use super::delivery_thin::{
+    park_pr_observation, pr_observation_pending, pr_wait_for_display, restore_interrupted_pr_wait,
+    PrObservationChange, PrObservationPhase,
+};
+
 pub(crate) fn recovery_supervisor_poll_interval() -> std::time::Duration {
     std::time::Duration::from_millis(RECOVERY_SUPERVISOR_POLL_MS)
 }
@@ -3590,6 +3595,9 @@ pub(crate) fn spawn_delivery_recovery_supervisor(
             "recovery supervisor: started"
         );
         loop {
+            if let Err(error) = super::delivery_thin::observe_due(&pool).await {
+                tracing::warn!(%error, "thin PR read-only observation deferred");
+            }
             // Observe and settle expired canonical PRs before claiming replay
             // authority. Keep the cleanup supervisor independent as a fallback.
             if let Err(error) = crate::agent::execution_workspace::reconcile_parked_delivery_progress(
