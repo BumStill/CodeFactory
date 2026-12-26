@@ -145,13 +145,21 @@ pub trait Persistence: Send + Sync {
         usage_request_id: Option<&str>,
     ) -> PersistResult<Option<String>>;
 
-    /// An instruction applied inside an existing turn is not a new root.
+    /// A durable queue item must be claimed in the same transaction as the
+    /// user message. For such an item None means another consumer won.
+    /// Memory-only input can be applied without a stored message id.
     async fn persist_steer(
         &self,
         _root_turn_id: Option<&str>,
         _capability: crate::run::TurnCapability,
         content: &str,
+        queue_id: Option<&str>,
     ) -> PersistResult<Option<String>> {
+        if queue_id.is_some() {
+            return Err(PersistError {
+                message: "the journal cannot acknowledge durable steering".into(),
+            });
+        }
         self.persist_message("user", content, None, None, None, None, None, None, None)
             .await
     }
