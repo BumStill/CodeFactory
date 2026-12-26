@@ -4730,6 +4730,157 @@ pub(crate) async fn resume_context_objective(
     resume_chat_objective_inner(app, objective, mutation_permit, Some(authorization)).await
 }
 
+async fn admit_thin_resume(
+    db: &sqlx::SqlitePool,
+    runs: &crate::ChatCancelMap,
+    reserved: &std::sync::atomic::AtomicBool,
+    session_id: &str,
+    root_turn_id: &str,
+    model_resume: bool,
+    run_control: Arc<crate::ChatRunControl>,
+) -> Result<Option<(ChatRunningSetupGuard, String)>, AppError> {
+    // A busy session or a pending app restart can reject a healthy retry.
+    // Reserve the local slot first. A durable claim is never safe to undo.
+    if let Err(error) = admit_chat_run(runs, reserved, session_id, run_control.clone()).await {
+        tracing::info!(session = %session_id, %error, "thin restart: admission deferred");
+        return Ok(None);
+    }
+    let mut guard =
+        ChatRunningSetupGuard::new(runs.clone(), session_id.to_owned(), run_control.clone());
+    if model_resume {
+        return Ok(Some((guard, format!("model:{root_turn_id}"))));
+    }
+    let claim = crate::agent::thin_restart::claim_restart(db, session_id, root_turn_id).await;
+    match claim {
+        Ok(Some(key)) => Ok(Some((guard, key))),
+        skipped => {
+            // No durable owner was registered. Release only our own slot,
+            // including on a database error, before returning to the caller.
+            clear_chat_running_if_current(runs, session_id, &run_control).await;
+            guard.disarm();
+            skipped?;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod restart_admission_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    async fn refused_then_restarted(session: &str, busy: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            temp.path().join("restart.db").display()
+        );
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?,'fixture','/synthetic','model',1,1,'thin')",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                     VALUES ('root',?,'running','running',1,1)")
+            .bind(session).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at)
+                     VALUES ('old',?,'root','active','2147483647:unknown-process-start',1,1)")
+            .bind(session).execute(&db).await.unwrap();
+        crate::agent::thin_restart::capture_restart_interruptions(&db)
+            .await
+            .unwrap();
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(!busy);
+        let control = || Arc::new(crate::ChatRunControl::pending());
+        let other = control();
+        if busy {
+            admit_chat_run(&runs, &reserved, session, other.clone())
+                .await
+                .unwrap();
+        }
+        let first = admit_thin_resume(&db, &runs, &reserved, session, "root", false, control())
+            .await
+            .unwrap();
+        assert!(first.is_none());
+        if busy {
+            assert!(Arc::ptr_eq(&runs.lock().await[session], &other));
+            clear_chat_running_if_current(&runs, session, &other).await;
+        }
+        assert!(runs.lock().await.is_empty());
+        crate::storage::db::close_and_release_files(db).await;
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        let reserved = AtomicBool::new(false);
+        let next = control();
+        let (mut guard, key) =
+            admit_thin_resume(&db, &runs, &reserved, session, "root", false, next.clone())
+                .await
+                .unwrap()
+                .expect("refused admission consumed the restart claim");
+        assert_eq!(key, "turn:root");
+        clear_chat_running_if_current(&runs, session, &next).await;
+        guard.disarm();
+        assert!(
+            admit_thin_resume(&db, &runs, &reserved, session, "root", false, control())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(runs.lock().await.is_empty());
+        assert_eq!(crate::session_executor_alive(session), Some(false));
+        crate::storage::db::close_and_release_files(db).await;
+    }
+
+    #[tokio::test]
+    async fn update_reservation_does_not_consume_restart_claim() {
+        refused_then_restarted("restart-update-reserved", false).await;
+    }
+
+    #[tokio::test]
+    async fn racing_owner_does_not_consume_restart_claim() {
+        refused_then_restarted("restart-owner-race", true).await;
+    }
+
+    #[tokio::test]
+    async fn failed_claim_releases_local_slot_without_stealing_model_resume() {
+        let db = crate::storage::db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db.close().await;
+        let session = "restart-failed-claim";
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(false);
+        let control = || Arc::new(crate::ChatRunControl::pending());
+        assert!(
+            admit_thin_resume(&db, &runs, &reserved, session, "root", false, control())
+                .await
+                .is_err()
+        );
+        assert!(runs.lock().await.is_empty());
+        assert_eq!(crate::session_executor_alive(session), Some(false));
+
+        let current = control();
+        let (mut guard, key) = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            true,
+            current.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(key, "model:root");
+        clear_chat_running_if_current(&runs, session, &current).await;
+        guard.disarm();
+    }
+}
+
 pub(crate) async fn bind_thin_restart(
     db: &sqlx::SqlitePool,
     control: &crate::ChatRunControl,
@@ -4790,14 +4941,6 @@ pub(crate) async fn resume_thin_running_session(
         return Ok(());
     };
     let model_resume = origin == crate::agent::thin_restart::ResumeOrigin::ModelAvailability;
-    let resume_key = if model_resume {
-        format!("model:{root_turn_id}")
-    } else {
-        let Some(key) = crate::agent::thin_restart::claim_restart(&db, &session_id, &root_turn_id).await? else {
-            return Ok(());
-        };
-        key
-    };
     let original_content: Option<String> = sqlx::query_scalar(
         "SELECT content FROM messages WHERE id=? AND session_id=? AND role='user'",
     )
@@ -4810,23 +4953,19 @@ pub(crate) async fn resume_thin_running_session(
     let state = app.state::<AppState>();
     let run_control = Arc::new(crate::ChatRunControl::pending());
     let cancel_flag = run_control.cancel.clone();
-    if let Err(error) = admit_chat_run(
+    let Some((mut running_guard, resume_key)) = admit_thin_resume(
+        &db,
         &state.chat_cancels,
         &state.update_restart_reserved,
         &session_id,
+        &root_turn_id,
+        model_resume,
         run_control.clone(),
     )
-    .await
-    {
-        // Another live turn owns this session: nothing to resume.
-        tracing::info!(session = %session_id, %error, "thin restart: session already has a live executor");
+    .await?
+    else {
         return Ok(());
-    }
-    let mut running_guard = ChatRunningSetupGuard::new(
-        state.chat_cancels.clone(),
-        session_id.clone(),
-        run_control.clone(),
-    );
+    };
     running_guard.attach_durable_db(db.clone());
     #[cfg(not(test))]
     running_guard.attach_event_app(app.clone());
