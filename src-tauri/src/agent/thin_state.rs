@@ -190,6 +190,32 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     let stopped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_session_state WHERE session_id=? AND state='ended' AND reason LIKE 'cancelled%'")
         .bind(session_id).fetch_one(&mut *tx).await?;
     if stopped > 0 { return Ok(()); }
+    write_state(&mut tx, session_id, state).await?;
+    tx.commit().await?;
+    notify_state(db, session_id, state).await
+}
+
+// Called under the same write lock that verified the abandoned execution,
+// the original root and all wake/stop fences. Never close only half the turn.
+pub(crate) async fn stop_interrupted_restart(
+    db: &SqlitePool,
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    root: &str,
+    reason: &str,
+) -> sqlx::Result<()> {
+    let state = ThinState::stopped(reason, "本会话记录");
+    write_state(&mut tx, session_id, &state).await?;
+    write_turn(&mut *tx, root, &state).await?;
+    tx.commit().await?;
+    notify_state(db, session_id, &state).await
+}
+
+async fn write_state(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    state: &ThinState,
+) -> sqlx::Result<()> {
     sqlx::query(
         "INSERT INTO thin_session_state
          (session_id, state, waiting_for, wake_source, question, reason,
@@ -215,9 +241,12 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     .bind(&state.failure_signature)
     .bind(state.consecutive_failures)
     .bind(state.updated_at)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
+    Ok(())
+}
+
+async fn notify_state(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx::Result<()> {
     super::turn_view::changed(session_id);
     if state.state == SessionState::Ended {
         crate::commands::pm_runtime::worker_transition(

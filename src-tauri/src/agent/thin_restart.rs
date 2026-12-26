@@ -22,6 +22,13 @@ pub(crate) const RUNNING_WITHOUT_EXECUTOR_GRACE_MS: i64 = 10 * 60 * 1_000;
 pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, process_instance TEXT NOT NULL)")
         .execute(db).await?;
+    // No inference from an old claim or the absence of model logs. Only a
+    // committed, unconsumed preparation belonging to a dead active run can move.
+    sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_preparations (
+        claim_key TEXT PRIMARY KEY, run_instance_id TEXT NOT NULL UNIQUE,
+        phase TEXT NOT NULL CHECK (phase IN ('preparing','interrupted','started','uncertain')),
+        transfers INTEGER NOT NULL DEFAULT 0 CHECK (transfers IN (0,1)))")
+        .execute(db).await?;
     let previous = sqlx::query_as::<_, (String, String, String)>(
         "SELECT turn.root_turn_id,turn.session_id,control.created_process_instance
          FROM chat_turn_state turn JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
@@ -42,6 +49,13 @@ pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Resu
         let mut tx = crate::storage::db::begin_write(db).await?;
         sqlx::query("INSERT OR IGNORE INTO thin_restart_interruptions(root_turn_id,session_id,process_instance) VALUES (?,?,?)")
             .bind(&root).bind(&session).bind(&owner).execute(&mut *tx).await?;
+        sqlx::query("UPDATE thin_restart_preparations
+            SET phase=CASE WHEN phase='preparing' THEN 'interrupted' ELSE 'uncertain' END
+            WHERE phase IN ('preparing','started') AND run_instance_id IN (
+                SELECT run_instance_id FROM chat_run_controls WHERE session_id=? AND root_turn_id=?
+                  AND created_process_instance=? AND status='active' AND cancel_requested_at IS NULL
+                  AND settled_at IS NULL)")
+            .bind(&session).bind(&root).bind(&owner).execute(&mut *tx).await?;
         // A pending approval is a live waiter only while its response channel
         // exists. Close the dead channel before restart admission, even when
         // its wall-clock TTL has not elapsed. Never carry approval forward.
@@ -67,7 +81,7 @@ pub(crate) fn process_instance_exited(owner: &str) -> bool {
 }
 
 /// M189：恢复资格必须来自未结束的旧进程回合，而非过期的 running 投影。
-async fn filter_restart_candidates(
+pub(crate) async fn filter_restart_candidates(
     db: &SqlitePool,
     now_ms: i64,
     rows: Vec<String>,
