@@ -1445,7 +1445,7 @@ impl DesktopToolBackend {
             // argument preview no longer allows either command to be compared.
             // Only the latest matching request can authorize replay. Repeated actions
             // in that message are ambiguous, regardless of provider id ordering.
-            sqlx::query_as::<_, (bool, Option<String>, Option<String>, Option<String>)>(
+            sqlx::query_as::<_, (bool, Option<String>, Option<String>, Option<String>, bool, bool)>(
                 "SELECT COUNT(*) OVER (PARTITION BY m.id)=1
                         AND t.status='done' AND t.error IS NULL AND t.result IS NOT NULL
                         AND json_extract(t.metadata,'$.write_owner.action') IS ?
@@ -1455,7 +1455,19 @@ impl DesktopToolBackend {
                             AND t.id=m.session_id||':'||json_extract(r.content,'$.tool_call_id')
                             ELSE 0 END, r.content, t.result,
                         CASE WHEN json_type(t.metadata,'$.write_owner.replay_sha256') IS NOT NULL
-                             THEN COALESCE(CAST(json_extract(t.metadata,'$.write_owner.replay_sha256') AS TEXT),'') END
+                             THEN COALESCE(CAST(json_extract(t.metadata,'$.write_owner.replay_sha256') AS TEXT),'') END,
+                        t.status IN ('error','blocked','denied') AND CASE WHEN json_valid(r.content)
+                            THEN json_extract(r.content,'$.status')=t.status
+                             AND t.id=m.session_id||':'||json_extract(r.content,'$.tool_call_id') ELSE 0 END,
+                        EXISTS (SELECT 1 FROM messages later JOIN tool_calls change ON change.message_id=later.id
+                            WHERE later.session_id=m.session_id AND later.seq>=m.seq AND later.seq<request.seq
+                              AND (later.seq>m.seq OR change.rowid>t.rowid)
+                              AND json_valid(change.metadata)
+                              AND json_type(change.metadata,'$.write_owner.action')='text'
+                              AND json_extract(change.metadata,'$.write_owner.action') IS NOT
+                                  json_extract(t.metadata,'$.write_owner.action')
+                              AND COALESCE(json_extract(change.metadata,'$.receipt_replayed'),0)=0
+                              AND change.status NOT IN ('denied','blocked'))
                  FROM thin_restart_claims claim
                  JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
                  JOIN chat_run_controls old USING(session_id,root_turn_id)
@@ -1490,9 +1502,17 @@ impl DesktopToolBackend {
             None
         };
         tx.commit().await.map_err(dispatch_db_error)?;
-        let Some((confirmed, payload, stored, digest)) = prior else {
+        let Some((confirmed, payload, stored, digest, failed, intervening_write)) = prior else {
             return Ok(dispatch);
         };
+        // A known refusal is not a missing result. Never repeat that action
+        // or force the whole turn into unknown-outcome recovery.
+        if failed {
+            return Ok(MutationAdmission::Refused(mutation_refusal_result(
+                command, kind, "previous_tool_unsuccessful",
+                "上次操作失败或被拒绝，未自动重试。请核对已有错误和权限，调整方案。".into(),
+            )));
+        }
         if let (true, Some(recorded)) = (confirmed, stored) {
             if let Some(content) = payload
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
@@ -1505,6 +1525,14 @@ impl DesktopToolBackend {
                     }
                 })
             {
+                // A successful operation is not proof for a later workspace.
+                // Avoid both a stale success and a second external side effect.
+                if intervening_write {
+                    return Ok(MutationAdmission::Refused(mutation_refusal_result(
+                        command, kind, "tool_receipt_stale",
+                        "操作完成后还有新的变更，旧结果无法证明当前状态。请重新检查工作区，勿重复提交或发布。".into(),
+                    )));
+                }
                 let mut result = replay_result(command, kind, None);
                 result.content = content;
                 return Ok(MutationAdmission::Replay(result));
@@ -7236,7 +7264,9 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                     for (case, command) in [
                         ("same-action", "effect.log"),
                         ("description", "effect.log"),
-                        ("new-action", "next.log"),
+                        ("denied", "effect.log"),
+                        ("blocked", "effect.log"),
+                        ("error", "effect.log"),
                         ("changed-cwd", "effect.log"),
                         ("stale", "effect.log"),
                         ("ambiguous", "effect.log"),
@@ -7245,10 +7275,19 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         ("missing", "effect.log"),
                         ("legacy", "effect.log"),
                         ("legacy-preview", "effect.log"),
+                        ("new-action", "next.log"),
+                        ("obsolete", "effect.log"),
                         ("steer", "effect.log"),
                     ] {
                         ctx.working_directory = if case == "changed-cwd" { other.path() } else { dir }.to_owned();
-                        if case == "steer" {
+                        let failed = matches!(case, "denied" | "blocked" | "error");
+                        if failed {
+                            sqlx::query("UPDATE tool_calls SET status=? WHERE id='thin-replay-fixture:before'")
+                                .bind(case).execute(db).await.unwrap();
+                            sqlx::query("UPDATE messages SET content=json_set(content,'$.status',?,'$.content','not done')
+                                         WHERE id='thin-replay-fixture:before:result'")
+                                .bind(case).execute(db).await.unwrap();
+                        } else if case == "steer" {
                             sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at)
                                          VALUES ('follow-up',?,'user','Append one more time.',5)")
                                 .bind(SESSION).execute(db).await.unwrap();
@@ -7303,8 +7342,17 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         if matches!(case, "same-action" | "description") {
                             assert_eq!(result.status, ToolExecutionStatus::Done);
                             assert_eq!(result.metadata.as_ref().unwrap()["receipt_replayed"], true);
+                        } else if failed || case == "obsolete" {
+                            let code = if failed { "previous_tool_unsuccessful" } else { "tool_receipt_stale" };
+                            if result.status != ToolExecutionStatus::Error || !result.is_error ||
+                                result.metadata.as_ref().is_none_or(|m| m["code"] != code || m["not_executed"] != true) {
+                                mismatches.push(case);
+                            }
+                            assert_eq!(std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count(), 1);
                         } else if case == "new-action" {
                             assert_eq!(result.status, ToolExecutionStatus::Done);
+                            journal.record_tool_call_outcome(&probe, "done", Some(&result.content), None, 1)
+                                .await.unwrap();
                             assert_eq!(std::fs::read_to_string(dir.join(command)).unwrap().lines().count(), 1);
                         } else if case == "steer" {
                             assert_eq!(result.status, ToolExecutionStatus::Done);
@@ -7312,7 +7360,12 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                             mismatches.push(case);
                         }
                         // Each probe starts with an intact result and owner, including the legacy case.
-                        if case == "ambiguous" {
+                        if failed {
+                            sqlx::query("UPDATE tool_calls SET status='done' WHERE id='thin-replay-fixture:before'")
+                                .execute(db).await.unwrap();
+                            sqlx::query("UPDATE messages SET content=? WHERE id='thin-replay-fixture:before:result'")
+                                .bind(&replay).execute(db).await.unwrap();
+                        } else if case == "ambiguous" {
                             sqlx::query("DELETE FROM tool_calls WHERE id='thin-replay-fixture:a'")
                                 .execute(db).await.unwrap();
                         } else if matches!(case, "missing" | "contradiction" | "tail-mismatch") {

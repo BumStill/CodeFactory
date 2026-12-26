@@ -1570,6 +1570,29 @@ pub async fn run_agent_loop(
             // for new writes. Tools, events and durable history use local ids.
             let mut tool_calls = tool_calls;
             let wire_ids = match root_turn_id.as_deref() {
+                // These calls will only be denied. Keep the denial distinct
+                // from any previous execution, even if the provider reuses an id.
+                _ if summary_only_round && !tool_calls.is_empty() => {
+                    let mut seen = std::collections::HashSet::new();
+                    if tool_calls
+                        .iter()
+                        .any(|tc| tc.id.trim().is_empty() || !seen.insert(tc.id.as_str()))
+                    {
+                        return Err(PersistError {
+                            message: "invalid tool batch identity".into(),
+                        }
+                        .into());
+                    }
+                    tool_calls
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(index, tc)| {
+                            let local = format!("call_summary_{usage_run_id}_{iteration}_{index}");
+                            let wire = std::mem::replace(&mut tc.id, local.clone());
+                            (local, wire)
+                        })
+                        .collect()
+                }
                 Some(root) if !tool_calls.is_empty() && !summary_only_round && task_id.is_none() =>
                     persistence.bind_restart_tool_ids(root, &mut tool_calls).await?,
                 _ => Default::default(),
@@ -1613,7 +1636,7 @@ pub async fn run_agent_loop(
             if summary_only_round && !tool_calls.is_empty() {
                 let content = "最终总结阶段不会执行新的工具调用；请直接使用已有验证结果完成总结。";
                 let mut cancelled_results = Vec::with_capacity(tool_calls.len());
-                for tc in &tool_calls {
+                for tc in &mut tool_calls {
                     persistence
                         .record_tool_call_outcome(tc, "denied", None, Some(content), 0)
                         .await?;
@@ -1624,6 +1647,10 @@ pub async fn run_agent_loop(
                         status: "denied".into(),
                         metadata: None,
                     });
+                    // Restore both halves of the pair only for the summary retry.
+                    if let Some(id) = wire_ids.get(&tc.id) {
+                        tc.id.clone_from(id);
+                    }
                     cancelled_results.push(crate::types::ChatMessage {
                         role: "tool".into(),
                         content: crate::types::MessageContent::Text(content.into()),
@@ -3819,6 +3846,8 @@ mod tests {
     #[derive(Default)]
     struct RecordingPersistence {
         restart_ids: Option<(&'static str, &'static str)>,
+        unique_declarations: Option<Mutex<BTreeSet<String>>>,
+        denied_ids: Mutex<Vec<String>>,
         pending_checks: Mutex<BTreeSet<String>>,
         messages: Mutex<Vec<(String, String, Option<String>)>>,
         notices: Mutex<Vec<(String, String)>>,
@@ -3898,12 +3927,21 @@ mod tests {
             content: &str,
             _input_tokens: Option<i64>,
             _output_tokens: Option<i64>,
-            _tool_calls: Option<&[ToolCall]>,
+            tool_calls: Option<&[ToolCall]>,
             _reasoning_content: Option<&str>,
             _endpoint_id: Option<&str>,
             _model_id: Option<&str>,
             usage_request_id: Option<&str>,
         ) -> PersistResult<Option<String>> {
+            if let (Some(seen), Some(calls)) = (&self.unique_declarations, tool_calls) {
+                let mut seen = seen.lock().unwrap();
+                if calls.iter().any(|tc| seen.contains(&tc.id)) {
+                    return Err(PersistError {
+                        message: "tool call already recorded".into(),
+                    });
+                }
+                seen.extend(calls.iter().map(|tc| tc.id.clone()));
+            }
             let id = format!("m{}", self.messages.lock().expect("messages").len());
             self.messages.lock().expect("messages").push((
                 role.into(),
@@ -3959,12 +3997,15 @@ mod tests {
 
         async fn record_tool_call_outcome(
             &self,
-            _tool_call: &ToolCall,
-            _status: &str,
+            tool_call: &ToolCall,
+            status: &str,
             _result: Option<&str>,
             _error: Option<&str>,
             _duration_ms: u64,
         ) -> PersistResult<()> {
+            if status == "denied" {
+                self.denied_ids.lock().unwrap().push(tool_call.id.clone());
+            }
             Ok(())
         }
 
@@ -7490,9 +7531,8 @@ mod tests {
             text.contains("completion gate rejected") || text.contains("completion_evidence_incomplete")));
     }
 
-    #[tokio::test]
-    async fn autonomous_final_summary_never_executes_returned_tool_calls() {
-        let transport = Arc::new(ScriptedTransport::new(vec![
+    fn summary_transport(ids: &[&str]) -> Arc<ScriptedTransport> {
+        Arc::new(ScriptedTransport::new(vec![
             response(
                 "",
                 vec![call(
@@ -7513,16 +7553,49 @@ mod tests {
             ),
             response(
                 "",
-                vec![call(
-                    "verify-from-summary",
-                    "bash",
-                    serde_json::json!({"command": "cargo test -p codefactory-agent-loop"}),
-                )],
+                ids.iter()
+                    .map(|id| {
+                        call(
+                            id,
+                            "bash",
+                            serde_json::json!({"command": "cargo test -p codefactory-agent-loop"}),
+                        )
+                    })
+                    .collect(),
                 2,
             ),
             response("修复完成，相关测试已通过。", vec![], 3),
-        ]));
-        let persistence = Arc::new(RecordingPersistence::default());
+        ]))
+    }
+
+    #[tokio::test]
+    async fn final_summary_rejects_invalid_ids_before_recording_a_denial() {
+        for ids in [&["same", "same"][..], &[""], &["  "]] {
+            let journal = Arc::new(RecordingPersistence::default());
+            let mut svc = services(
+                summary_transport(ids),
+                journal.clone(),
+                Arc::new(CollectingEventSink::new()),
+            );
+            svc.tools = Arc::new(CountingTools::default());
+            let mut cfg = config();
+            cfg.finalization = FinalizationPolicy::BlockOnIncomplete;
+            cfg.max_iterations = 8;
+            let outcome = run_agent_loop(inputs(), cfg, svc).await;
+            assert!(matches!(outcome, Err(LoopError::Persist(_))), "{ids:?}");
+            assert_eq!(journal.tool_call_count.load(Ordering::SeqCst), 2);
+            assert!(journal.denied_ids.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn autonomous_final_summary_never_executes_returned_tool_calls() {
+        let ids = ["verify-1", "verify-from-summary"];
+        let transport = summary_transport(&ids);
+        let persistence = Arc::new(RecordingPersistence {
+            unique_declarations: Some(Mutex::default()),
+            ..Default::default()
+        });
         let events = Arc::new(CollectingEventSink::new());
         let tools = Arc::new(CountingTools::default());
         let mut cfg = config();
@@ -7559,6 +7632,29 @@ mod tests {
             vec![1, 1, 0, 0],
             "a protocol-violating summary gets at most one tools-disabled summary retry",
         );
+        let denied = persistence.denied_ids.lock().unwrap();
+        let declared = persistence
+            .unique_declarations
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        assert_eq!(declared.len(), 4);
+        assert_eq!(denied.len(), 2);
+        assert_ne!(denied[0], denied[1]);
+        assert!(denied
+            .iter()
+            .all(|id| declared.contains(id) && !ids.contains(&id.as_str())));
+        let requests = transport.requests();
+        let retry = &requests[3];
+        let pair = retry
+            .windows(3)
+            .find(|m| m[0].tool_calls.as_ref().is_some_and(|c| c.len() == 2))
+            .unwrap();
+        for (i, tc) in pair[0].tool_calls.as_ref().unwrap().iter().enumerate() {
+            assert_eq!(tc.id, ids[i]);
+            assert_eq!(pair[i + 1].tool_call_id.as_deref(), Some(ids[i]));
+        }
     }
 
     #[tokio::test]
