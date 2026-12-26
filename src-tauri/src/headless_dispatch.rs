@@ -107,6 +107,8 @@ pub enum Request {
     },
     /// CF-HDE-R1: query objective state / latest reply summary / PR number.
     Status { session_id: String },
+    /// Current turn state only. No transcript, event cursor or delivery claim.
+    StatusBatch { session_ids: Vec<String> },
     /// Explicit acceptance; does not authorize execution or remote mutations.
     /// `objective_id` disambiguates a session that holds several merged
     /// objectives awaiting acceptance.
@@ -363,6 +365,14 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
             }
         }
         Request::Status { session_id } => require_non_empty("session_id", session_id)?,
+        Request::StatusBatch { session_ids } => {
+            if !(1..=200).contains(&session_ids.len()) {
+                return Err(ErrorBody::invalid("status_batch requires 1 to 200 session_ids"));
+            }
+            for id in session_ids {
+                require_non_empty("session_id", id)?;
+            }
+        }
         Request::SetModel { session_id, model } => {
             require_non_empty("model", model)?;
             if let Some(session_id) = session_id {
@@ -540,6 +550,9 @@ impl AuditEntry {
                 entry.session_id = Some(session_id.clone());
                 entry.message = Some(format!("ignore_usage_windows={ignore}"));
             }
+            Request::StatusBatch { session_ids } => {
+                entry.message = Some(format!("session_count={}", session_ids.len()));
+            }
             Request::GetUsageWindows {} => {}
             Request::SetUsageWindow { endpoint, model, rule } => {
                 entry.message = Some(format!("endpoint={endpoint}; model={}; rule={}", model.as_deref().unwrap_or("<endpoint>"), serde_json::to_string(rule).unwrap_or_default()));
@@ -573,6 +586,7 @@ pub fn operation_of(request: &Request) -> &'static str {
         Request::SetPermission { .. } => "set_permission",
         Request::CloseObjective { .. } => "close_objective",
         Request::Status { .. } => "status",
+        Request::StatusBatch { .. } => "status_batch",
         Request::SetModel { .. } => "set_model",
         Request::SwitchSession { .. } => "switch_session",
         Request::Stop { .. } => "stop",
@@ -680,7 +694,7 @@ pub fn is_privileged_request(request: &Request) -> bool {
             *delivery_authorized || permission_mode.as_deref() == Some("trusted")
         }
         Request::Send { delivery_authorized, .. } => *delivery_authorized,
-        Request::Status { .. } | Request::ListApprovals {} | Request::ListQueuedMessages { .. }
+        Request::Status { .. } | Request::StatusBatch { .. } | Request::ListApprovals {} | Request::ListQueuedMessages { .. }
         | Request::GetUsageWindows {} | Request::GetQuota {} | Request::UsageStatus {}
         | Request::ListModels { .. } | Request::SwitchSession { .. }
         | Request::CloseObjective { .. } | Request::FocusMainDisplay {} | Request::CleanBuildCache {}
@@ -694,6 +708,7 @@ pub fn request_tier(request: &Request) -> &'static str {
     } else if matches!(
         request,
         Request::Status { .. }
+            | Request::StatusBatch { .. }
             | Request::ListApprovals {}
             | Request::GetQuota {}
             | Request::UsageStatus {}
@@ -1572,6 +1587,13 @@ pub mod bridge {
                 Request::RefreshModels {} => tauri::async_runtime::block_on(crate::codex_auth::refresh_catalog(&self.app))
                     .map_err(|_| ErrorBody::internal("ChatGPT catalog refresh unsuccessful")),
                 Request::FocusMainDisplay {} => super::focus_main_display(&self.app),
+                Request::StatusBatch { session_ids } => tauri::async_runtime::block_on(async {
+                    let state = self.app.try_state::<crate::AppState>()
+                        .ok_or_else(|| ErrorBody::internal("session store is not ready"))?;
+                    let pool = state.db.read().await.clone();
+                    crate::agent::turn_view::status_batch(&pool, session_ids).await
+                        .map_err(|_| ErrorBody::internal("could not read the session snapshot"))
+                }),
                 _ => self.ask_interface(request),
             }
         }
@@ -1700,6 +1722,120 @@ pub mod bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dot028_batch_status_is_an_explicit_read_only_snapshot() {
+        let request = parse_request(r#"{"operation":"status_batch","session_ids":["b","a","b"]}"#).unwrap();
+        let envelope = serde_json::json!({"auth":"fixture","request":request}).to_string();
+        assert_eq!(authenticate_line(&envelope, "invalid").unwrap_err().code, "unauthenticated");
+        assert_eq!(authenticate_line(&envelope, "fixture").unwrap(), request);
+        assert_eq!(operation_of(&request), "status_batch");
+        assert_eq!(request_tier(&request), "A");
+        assert!(!is_privileged_request(&request));
+        let audit = AuditEntry::for_request(&request, chrono::Utc::now());
+        assert_eq!(audit.message.as_deref(), Some("session_count=3"));
+        assert!(audit.session_id.is_none() && audit.delivery_authorized.is_none());
+        for count in [200, 201] {
+            let raw = serde_json::json!({"operation":"status_batch","session_ids":vec!["a";count]});
+            assert_eq!(parse_request(&raw.to_string()).is_ok(), count == 200);
+        }
+        for bad in [
+            r#"{"operation":"status_batch","session_ids":[]}"#,
+            r#"{"operation":"status_batch","session_ids":["a"," "]}"#,
+            r#"{"operation":"status_batch","session_ids":["a"],"cursor":1}"#,
+            r#"{"operation":"status_batch","session_ids":["a"],"delivery_authorized":true}"#,
+            r#"{"operation":"status","session_ids":["a"]}"#,
+        ] {
+            assert!(parse_request(bad).is_err(), "{bad}");
+        }
+        assert!(matches!(parse_request(r#"{"operation":"status","session_id":"a"}"#).unwrap(),
+            Request::Status { session_id } if session_id == "a"));
+    }
+
+    #[tokio::test]
+    async fn dot028_batch_not_found_is_a_visibility_miss_not_a_deletion() {
+        use crate::agent::turn_view::status_batch;
+        use serde_json::json;
+
+        let db = crate::storage::db::connect_startup("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<200)
+             INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+               SELECT 'window-'||i,'fixture','/synthetic','model',1,i+1,'thin' FROM n;
+             INSERT INTO thin_session_state(session_id,state,updated_at) VALUES ('window-0','ended',1);"
+        ).execute(&db).await.unwrap();
+        let ids = ["window-0".to_string()];
+        let hidden = status_batch(&db, &ids).await.unwrap();
+        assert_eq!(hidden, json!({"mode":"snapshot","items":[{"session_id":"window-0","status":"not_found"}]}));
+
+        // No delete/recreate or state transition. Only the list position changed.
+        sqlx::query("UPDATE sessions SET updated_at=202 WHERE id='window-0'")
+            .execute(&db).await.unwrap();
+        let visible = status_batch(&db, &ids).await.unwrap();
+        assert_eq!(visible, json!({"mode":"snapshot","items":[{"session_id":"window-0","status":"ended"}]}));
+    }
+
+    #[tokio::test]
+    async fn dot028_batch_snapshot_tracks_live_owners_reopen_and_deleted_sessions() {
+        use crate::agent::{turn_view, usage_windows::model_wait};
+        use crate::storage::db::connect_startup;
+        use serde_json::json;
+
+        // Concurrent Unix socket fixtures can temporarily limit directory creation.
+        // Use a private file directly, without changing the process mask.
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let db = connect_startup(path.to_str().unwrap()).await.unwrap();
+        for id in ["dot028-live", "dot028-wait", "dot028-deleted", "dot028-hidden", "dot028-other",
+                   "dot028-lost", "dot028-stale"] {
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                         VALUES (?,'private title','/synthetic','fixture',1,1,'thin')")
+                .bind(id).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO thin_session_state(session_id,state,reason,updated_at) VALUES (?,'ended','private reply',7)")
+                .bind(id).execute(&db).await.unwrap();
+        }
+        sqlx::raw_sql(
+            "UPDATE sessions SET parent_session_id='dot028-live' WHERE id='dot028-hidden';
+             DELETE FROM sessions WHERE id='dot028-lost';
+             UPDATE thin_session_state SET state='running' WHERE session_id='dot028-stale';
+             UPDATE thin_session_state SET state='waiting_wake' WHERE session_id='dot028-wait';"
+        ).execute(&db).await.unwrap();
+        model_wait::record(&db, "dot028-wait", "private model reason", Some(123456)).await.unwrap();
+        let ids = ["dot028-wait", "dot028-live", "dot028-wait", "dot028-hidden", "dot028-lost", "dot028-deleted", "dot028-stale"]
+            .map(str::to_owned);
+        let live = crate::ChatRunControl::pending();
+        crate::register_session_executor("dot028-live", &live);
+        let first = turn_view::status_batch(&db, &ids).await.unwrap();
+        crate::unregister_session_executor("dot028-live", &live);
+        assert_eq!(first["mode"], "snapshot");
+        assert_eq!(first["items"].as_array().unwrap().len(), 6);
+        assert_eq!(first["items"][0], json!({"session_id":"dot028-wait","status":"waiting",
+            "actor":"system","until":123456,"kind":"model","started_at":7}));
+        assert_eq!(first["items"][1]["session_id"], "dot028-live");
+        assert_eq!(first["items"][1]["status"], "running");
+        assert_eq!(first["items"][2], json!({"session_id":"dot028-hidden","status":"not_found"}));
+        assert_eq!(first["items"][3], json!({"session_id":"dot028-lost","status":"not_found"}));
+        assert_eq!(first["items"][5], json!({"session_id":"dot028-stale","status":"unknown"}));
+        assert_eq!(first["items"][4]["status"], "ended");
+        assert!(!first.to_string().contains("private"));
+        assert!(!first.to_string().contains("dot028-other"));
+
+        // Same timestamp, different state. A deleted session may leave an orphaned thin projection.
+        sqlx::raw_sql(
+            "UPDATE thin_session_state SET state='waiting_user',question='private question' WHERE session_id='dot028-wait';
+             DELETE FROM sessions WHERE id='dot028-deleted';"
+        ).execute(&db).await.unwrap();
+        db.close().await;
+        let db = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true),
+        ).await.unwrap();
+        let next = turn_view::status_batch(&db, &ids).await.unwrap();
+        assert_eq!(next["items"][0]["actor"], "user");
+        assert_eq!(next["items"][1]["status"], "ended");
+        assert_eq!(next["items"][4], json!({"session_id":"dot028-deleted","status":"not_found"}));
+        assert!(!next.to_string().contains("private"));
+        assert_eq!(next, turn_view::status_batch(&db, &ids).await.unwrap());
+        db.close().await;
+    }
 
     fn send_json(message: &str, delivery: Option<bool>) -> String {
         match delivery {

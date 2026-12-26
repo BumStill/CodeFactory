@@ -82,6 +82,27 @@ test("未知操作不会被猜成最接近的那个", async () => {
   assert.match(result.stderr, /unsupported operation/);
 });
 
+test("status_batch 只发送显式会话列表，拒绝空目标和未知字段", async () => {
+  const requests = [];
+  const server = await startStubServer((request) => {
+    requests.push(request);
+    return { ok: true, result: { mode: "snapshot", items: [] } };
+  });
+  try {
+    const query = { operation: "status_batch", session_ids: ["s-b", "s-a"] };
+    const send = (body) => runExample(JSON.stringify(body), { CODEFACTORY_DISPATCH_DIR: server.dir });
+    const reply = await send(query);
+    assert.equal(reply.code, 0, reply.stderr);
+    assert.equal(JSON.parse(reply.stdout).result.mode, "snapshot");
+    for (const extra of [{ session_ids: [] }, { session_ids: [" "] }, { session_ids: [1] }, { cursor: "old" }]) {
+      assert.equal((await send({ ...query, ...extra })).code, 1);
+    }
+    assert.deepEqual(requests, [query]);
+  } finally {
+    await server.close();
+  }
+});
+
 test("真实 socket 往返：成功应答原样输出并以 0 退出", async () => {
   const server = await startStubServer((request) => ({
     ok: true,
