@@ -6,6 +6,7 @@ use regex::Regex;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
+use crate::agent::persistence::{check_tool_owner, ToolWrite};
 use crate::errors::AppError;
 use crate::openrouter::types::ToolCall;
 
@@ -161,6 +162,8 @@ pub(crate) async fn record_bound_start(
 ) -> Result<bool, AppError> {
     let id = trace_record_id(session_id, provider_tool_call_id);
     let mut tx = crate::storage::db::begin_write(pool).await?;
+    check_tool_owner(&mut tx, session_id, &id, ToolWrite::Declare(message_id)).await?;
+    let bound = metadata.is_some();
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO tool_calls \
          (id, message_id, tool_name, arguments, status, created_at, metadata) \
@@ -174,6 +177,9 @@ pub(crate) async fn record_bound_start(
     .bind(metadata)
     .execute(&mut *tx)
     .await?;
+    if bound && inserted.rows_affected() != 1 {
+        return Err(AppError::Other("tool declaration already belongs to another attempt".into()));
+    }
     tx.commit().await?;
     Ok(inserted.rows_affected() == 1)
 }
@@ -239,6 +245,7 @@ pub(crate) async fn record_terminal_tool_outcome(
 
     let mut transaction = crate::storage::db::begin_write(pool).await?;
     let trace_id = trace_record_id(session_id, provider_tool_call_id);
+    check_tool_owner(&mut transaction, session_id, &trace_id, ToolWrite::Receipt).await?;
     let redacted_result = result.map(|text| redact_text(text, MAX_RESULT_CHARS));
     let redacted_error = error.map(|text| redact_text(text, MAX_ERROR_CHARS));
     let updated = sqlx::query(
@@ -293,7 +300,11 @@ pub(crate) async fn record_tool_call_metadata(
 ) -> Result<(), AppError> {
     let id = trace_record_id(session_id, provider_tool_call_id);
     let mut redacted = redact_json(metadata);
-    if let Some(fields) = redacted.as_object_mut() { fields.remove("native_process_exit"); }
+    if let Some(fields) = redacted.as_object_mut() {
+        fields.remove("native_process_exit");
+        fields.remove("write_owner");
+        fields.remove("execution_started_at_ms");
+    }
     let serialized = serde_json::to_string(&redacted)
         .map_err(|error| AppError::Other(format!("serialize tool metadata: {error}")))?;
     let compact_metadata = if serialized.chars().count() <= MAX_RESULT_CHARS {
@@ -330,14 +341,19 @@ pub(crate) async fn record_tool_call_metadata(
         "unreceipted_root": exit.get("unreceipted_root").and_then(Value::as_str)
     }).to_string());
     let mut transaction = crate::storage::db::begin_write(pool).await?;
+    check_tool_owner(&mut transaction, session_id, &id, ToolWrite::Receipt).await?;
+    // json_set on a scalar would silently discard the internal binding.
+    let object_metadata = if compact_metadata.starts_with('{') { &compact_metadata[..] } else { "{}" };
     let updated = sqlx::query("UPDATE tool_calls SET metadata = CASE \
         WHEN json_type(metadata, '$.write_owner')='object' AND json_extract(metadata, '$.execution_started_at_ms') IS NOT NULL \
         THEN json_set(?, '$.execution_started_at_ms', json_extract(metadata, '$.execution_started_at_ms'), '$.write_owner', json_extract(metadata, '$.write_owner')) \
+        WHEN json_type(metadata, '$.write_owner')='object' THEN json_set(?, '$.write_owner', json_extract(metadata, '$.write_owner')) \
         WHEN json_extract(metadata, '$.execution_started_at_ms') IS NOT NULL \
         THEN json_set(?, '$.execution_started_at_ms', json_extract(metadata, '$.execution_started_at_ms')) \
         ELSE ? END WHERE id = ?")
-        .bind(&compact_metadata)
-        .bind(&compact_metadata)
+        .bind(object_metadata)
+        .bind(object_metadata)
+        .bind(object_metadata)
         .bind(&compact_metadata)
         .bind(&id)
         .execute(&mut *transaction)
