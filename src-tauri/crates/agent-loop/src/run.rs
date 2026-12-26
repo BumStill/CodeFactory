@@ -2718,14 +2718,14 @@ pub async fn run_agent_loop(
                             delivery_failure_signature = Some(action.signature.clone());
                         }
                         delivery_recovery_action = Some(action);
-                    } else if tc.function.name != "deliver_changes"
-                        && output.metadata.as_ref().is_some_and(|metadata| {
-                            metadata
-                                .get("system_owned")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true)
-                        })
-                    {
+                    } else if output.metadata.as_ref().is_some_and(|metadata| {
+                        // Ordinary delivery blockers have their own summary. An
+                        // unverified prior effect must stop the entire batch.
+                        metadata.get("system_owned").and_then(serde_json::Value::as_bool) == Some(true)
+                            && (tc.function.name != "deliver_changes"
+                                || metadata.get("code").and_then(serde_json::Value::as_str)
+                                    == Some("tool_result_unknown"))
+                    }) {
                         system_owned_tool_wait_reason = Some(
                             output
                                 .metadata
@@ -4376,12 +4376,17 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
                 error: None,
-                metadata: Some(serde_json::json!({
+                metadata: Some(if call.function.name == "deliver_changes" {
+                    serde_json::json!({
+                        "code": "tool_result_unknown", "recoverable": false,
+                        "system_owned": true, "next_action": "inspect_preserved_work"
+                    })
+                } else { serde_json::json!({
                     "code": "external_state_uncertain",
                     "recoverable": true,
                     "system_owned": true,
                     "next_action": "observe_only_reconcile",
-                })),
+                }) }),
                 next_working_directory: None,
                 duration_ms: 1,
             })
@@ -6982,6 +6987,33 @@ mod tests {
                 "the transport turn may settle, but the objective remains owned by recovery"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn unknown_delivery_receipt_stops_the_batch_before_any_later_tool() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![
+                call("release", "deliver_changes", serde_json::json!({})),
+                call("later", "scripted", serde_json::json!({})),
+            ], 0),
+            response("unexpected follow-up", vec![], 0),
+        ]));
+        let events = Arc::new(CollectingEventSink::new());
+        let tools = Arc::new(SystemOwnedWaitingTools::default());
+        let mut svc = services(transport.clone(), Arc::new(RecordingPersistence::default()), events.clone());
+        svc.tools = tools.clone();
+        let mut cfg = config();
+        cfg.turn_capability = TurnCapability::Deliver;
+        let result = run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 1, "ran a later tool after an unknown delivery");
+        assert_eq!(result.stop_reason, StopReason::PlatformIncident);
+        assert_eq!(transport.requests().len(), 1);
+        assert!(events.events().iter().any(|event| matches!(event,
+            StreamEvent::TurnActivityUpdated { terminal_reason: Some(code), status, .. }
+            if code == "tool_result_unknown" && status == "waiting")));
+        assert!(events.events().iter().any(|event| matches!(event,
+            StreamEvent::ToolResult { tool_call_id, status, .. }
+            if tool_call_id == "later" && status == "cancelled")));
     }
 
     #[tokio::test]

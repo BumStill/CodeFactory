@@ -10,7 +10,7 @@ use crate::errors::AppError;
 use crate::openrouter::types::ToolCall;
 
 const MAX_ARGUMENT_CHARS: usize = 8_000;
-const MAX_RESULT_CHARS: usize = 4_000;
+pub(crate) const MAX_RESULT_CHARS: usize = 4_000;
 const MAX_ERROR_CHARS: usize = 1_000;
 
 static SENSITIVE_TEXT_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
@@ -131,7 +131,7 @@ pub(crate) fn redact_derived_message_for_storage(message: &str) -> String {
     }
 }
 
-fn redacted_arguments(arguments: &Value) -> String {
+pub(crate) fn redacted_arguments(arguments: &Value) -> String {
     let serialized = serde_json::to_string(&redact_json(arguments)).unwrap_or_else(|_| "{}".into());
     if serialized.chars().count() <= MAX_ARGUMENT_CHARS {
         serialized
