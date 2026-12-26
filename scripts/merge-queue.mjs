@@ -180,6 +180,9 @@ export function latestCheckOnHead(checks, name, headSha) {
 }
 
 export function evaluateEligibility(pr, { requiredChecks = REQUIRED_CHECKS } = {}) {
+  if (pr.baseRefName !== 'main') {
+    return { eligible: false, reason: 'the protected target must be main', terminal: false };
+  }
   if (pr.isDraft) {
     return { eligible: false, reason: 'still a draft', terminal: false };
   }
@@ -410,26 +413,37 @@ export async function releaseMergedBatch(adapter, merged) {
   }
 }
 
+// Only a marker we just removed can be stale during catch-up. Never
+// authorize a merge until the label has actually disappeared.
+function blockIdentity(pr) {
+  const label = pr.labels?.find(value => value.startsWith(BLOCKED_LABEL_PREFIX));
+  if (!label) return null;
+  return JSON.stringify([label, pr.blocked?.headSha, pr.blocked?.at ?? pr.blockedLabelAt, pr.blocked?.check]);
+}
+
 // A successful update-branch request only acknowledges receipt. Keep the
 // original head fenced across watch passes and pin the first replacement.
-function queueVerdict(pr, sync) {
+function queueVerdict(pr, sync, { canUpdate = false } = {}) {
   if (!sync) return evaluateEligibility(pr);
   const labels = pr.labels ?? [];
+  const block = blockIdentity(pr);
   if (sync.cancelled || pr.number !== sync.number || pr.headRefName !== sync.branch ||
       pr.baseRefName !== sync.baseRefName ||
       pr.isDraft || !labels.includes(ARM_LABEL) || labels.includes(HOLD_LABEL) ||
-      labels.some(label => label.startsWith(BLOCKED_LABEL_PREFIX))) {
+      (block && block !== sync.clearedBlock)) {
     sync.cancelled = true;
     return { eligible: false, terminal: false, reason: 'catch-up identity or authorization changed' };
   }
   const waiting = { eligible: false, terminal: false, syncPending: true,
     reason: 'waiting for an up-to-date head after branch synchronization' };
+  if (!block) sync.clearedBlock = null;
   if (!pr.headSha || sync.requested.has(pr.headSha)) return waiting;
   if (sync.combined && pr.headSha !== sync.combined) {
     sync.cancelled = true;
     return { eligible: false, terminal: false, reason: 'combined head changed during verification' };
   }
   sync.combined = pr.headSha;
+  if (block) return waiting;
   // A failure on this head remains conclusive while GitHub recomputes
   // mergeability. A green result alone cannot prove the branch caught up.
   const verdict = evaluateEligibility(pr);
@@ -438,7 +452,9 @@ function queueVerdict(pr, sync) {
   // GitHub still enforces its merge policy and the adapter pins the exact SHA.
   if (['CLEAN', 'UNSTABLE', 'HAS_HOOKS'].includes(pr.mergeStateStatus)) return verdict;
   const baseMoved = sync.baseRefOid && pr.baseRefOid && sync.baseRefOid !== pr.baseRefOid;
-  if (pr.mergeStateStatus === 'BEHIND' && (sync.mainMoved || baseMoved)) return verdict;
+  // Only a queue listing can schedule another update. A refresh that is
+  // already behind must never fall through to the merge call.
+  if (canUpdate && pr.mergeStateStatus === 'BEHIND' && (sync.mainMoved || baseMoved)) return verdict;
   return waiting;
 }
 
@@ -474,7 +490,7 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
       if (seen.has(pr.number)) continue;
       try {
       if (pr.error) throw new Error(pr.error);
-      const verdict = queueVerdict(pr, syncs.get(pr.number));
+      const verdict = queueVerdict(pr, syncs.get(pr.number), { canUpdate: true });
       if (verdict.eligible) {
         // M101-R2: a block recorded for a head that no longer exists is stale.
         // Remove the label before merging so the next run sees a clean PR.
@@ -509,11 +525,13 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
     const head = ordered[0];
 
     let target = head;
+    let synchronizing = false;
     try {
     if (head.mergeStateStatus === 'BEHIND') {
       // The catch-up nobody should do by hand: bring the branch onto latest
       // main, then require the checks to go green on the *combined* head.
       // A rejected update must not leave a phantom synchronization in the watcher.
+      synchronizing = true;
       await adapter.updateBranch(head.number, head.headSha);
       const requested = syncs.get(head.number)?.requested ?? new Set();
       requested.add(head.headSha);
@@ -522,10 +540,12 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
         branch: head.headRefName,
         baseRefName: head.baseRefName,
         baseRefOid: head.baseRefOid,
+        clearedBlock: blockIdentity(head),
         requested,
       };
       syncs.set(head.number, sync);
       target = await adapter.refreshPr(head.number);
+      synchronizing = false;
       if (stopRequested?.()) {
         outcomes.push({ status: 'stopped' });
         break;
@@ -571,7 +591,11 @@ export async function runQueue(adapter, { stopRequested, maxIterations = 100, in
     } catch (error) {
       if (error.mergedTrailerFailure) throw error;
       seen.add(head.number);
-      outcomes.push({ number: head.number, status: 'error', reason: String(error.message ?? error) });
+      // A transient synchronization error gets another fresh listing within
+      // the existing watch budget. Never replay a merge on this signal.
+      const reason = String(error.message ?? error);
+      const retry = synchronizing && /\b(?:HTTP 50[0234]|503 Service Unavailable)\b/i.test(reason);
+      outcomes.push({ number: head.number, status: retry ? 'sync-pending' : 'error', reason });
     }
   }
   // M120: merges that landed in THIS drain may authorize one release. This is

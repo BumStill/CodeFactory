@@ -253,6 +253,99 @@ test('U31: a confirmed external base advance can require a second catch-up', asy
   assert.deepEqual(calls.merges, [[1, SHA_C]]);
 });
 
+for (const change of ['green', 'withdraw', 'failed']) {
+  test(`U31: already behind on the first refresh requires re-listing (${change})`, async () => {
+    const { adapter, calls, candidate } = catchUpFixture('success');
+    candidate.baseRefName = 'main';
+    candidate.baseRefOid = 'e'.repeat(40);
+    adapter.updateBranch = async (number, head) => {
+      calls.updates.push([number, head]);
+      if (head === SHA_B) Object.assign(candidate, pr({ headSha: SHA_C }));
+      else {
+        Object.assign(candidate, pr({ headSha: SHA_B, mergeStateStatus: 'BEHIND' }));
+        candidate.baseRefOid = 'f'.repeat(40);
+      }
+    };
+    await watchQueue(adapter, {
+      maxPasses: 3,
+      sleep: async () => {
+        assert.deepEqual(calls.merges, []);
+        if (change === 'withdraw') candidate.labels = [];
+        if (change === 'failed') candidate.checks[0].conclusion = 'failure';
+      },
+    });
+    assert.deepEqual(calls.updates, change === 'green' ? [[1, SHA_A], [1, SHA_B]] : [[1, SHA_A]]);
+    assert.deepEqual(calls.merges, change === 'green' ? [[1, SHA_C]] : []);
+    assert.deepEqual(calls.blocks.map(b => b.details.headSha), change === 'failed' ? [SHA_B] : []);
+  });
+}
+
+for (const change of ['removed', 'legacy', 'new-block', 'hold', 'timeout', 'replaced']) {
+  test(`U31: allow a just-cleared block to disappear before checking the new head (${change})`, async () => {
+    const { adapter, calls, candidate } = catchUpFixture('success');
+    candidate.labels.push(BLOCKED_LABEL_PREFIX);
+    if (change === 'legacy') Object.assign(candidate, { blockedLabelAt: 100, headCommittedAt: 150 });
+    else candidate.blocked = { headSha: SHA_C, at: 100 };
+    let cleared = 0;
+    adapter.unmarkBlocked = async () => { cleared++; }; // still cached on first read
+    const result = await watchQueue(adapter, {
+      maxPasses: 3,
+      sleep: async () => {
+        assert.deepEqual(calls.merges, []);
+        candidate.mergeStateStatus = 'CLEAN';
+        if (change === 'timeout') return;
+        if (change === 'new-block') {
+          candidate.blocked = { headSha: SHA_B, at: 200 };
+          return;
+        }
+        if (change === 'replaced') {
+          candidate.headSha = SHA_C;
+          candidate.checks = greenChecks(SHA_C);
+        }
+        candidate.labels = change === 'hold' ? [ARM_LABEL, HOLD_LABEL] : [ARM_LABEL];
+      },
+    });
+    assert.equal(cleared, 1);
+    assert.deepEqual(calls.updates, [[1, SHA_A]]);
+    assert.deepEqual(calls.merges, ['removed', 'legacy'].includes(change) ? [[1, SHA_B]] : []);
+    assert.equal(Boolean(result.exhausted), change === 'timeout');
+    assert.equal(result.passes, change === 'timeout' ? 3 : 2);
+  });
+}
+
+for (const action of ['retarget', 'missing-base', 'update-503', 'refresh-503', 'forbidden']) {
+  test(`U31: recheck the target and the current head after sync errors (${action})`, async () => {
+    const { adapter, calls, candidate, open } = catchUpFixture('success');
+    const unrelated = pr({ number: 2, readyAt: 2000 });
+    const pending = ['retarget', 'missing-base'].includes(action);
+    if (pending) unrelated.checks = [];
+    open.push(unrelated);
+    adapter.updateBranch = async (number, head) => {
+      calls.updates.push([number, head]);
+      if (pending) throw new Error('HTTP 422');
+      if (action === 'forbidden') throw new Error('HTTP 403');
+      if (action === 'update-503' && calls.guards === 1) throw new Error('HTTP 503');
+      Object.assign(candidate, pr({ headSha: SHA_B }));
+    };
+    adapter.refreshPr = async () => {
+      if (action === 'refresh-503') throw new Error('check-runs HTTP 503');
+      return structuredClone(candidate);
+    };
+    const result = await watchQueue(adapter, {
+      maxPasses: 3,
+      sleep: async () => {
+        if (pending) {
+          unrelated.checks = greenChecks(SHA_A);
+          Object.assign(candidate, pr({ headSha: SHA_B, baseRefName: action === 'retarget' ? 'other' : null }));
+        }
+      },
+    });
+    assert.equal(result.passes, action === 'forbidden' ? 1 : 2);
+    assert.deepEqual(calls.updates, action === 'update-503' ? [[1, SHA_A], [1, SHA_A]] : [[1, SHA_A]]);
+    assert.deepEqual(calls.merges, pending || action === 'forbidden' ? [[2, SHA_A]] : [[2, SHA_A], [1, SHA_B]]);
+  });
+}
+
 for (const status of ['UNSTABLE', 'HAS_HOOKS']) {
   test(`U31: ${status} on the combined head still requires every mandatory check`, async () => {
     const { adapter, calls, candidate } = catchUpFixture('missing');
@@ -413,6 +506,7 @@ function pr(overrides = {}) {
     number: 1,
     title: 'fix: something',
     headRefName: 'feature/one',
+    baseRefName: 'main',
     headSha,
     isDraft: false,
     labels: [ARM_LABEL],
@@ -784,7 +878,7 @@ function ghFixture({
   const postedComments = [];
   const open = new Map([1, 2].map((number) => [number, {
     number, title: 'fix: synthetic change', headRefName: `synthetic-${number}`,
-    headRefOid: headOverrides[number] ?? String(number).repeat(40), isDraft: false,
+    baseRefName: 'main', headRefOid: headOverrides[number] ?? String(number).repeat(40), isDraft: false,
     labels: [
       { name: ARM_LABEL },
       ...(blockedNumbers.includes(number) ? [{ name: BLOCKED_LABEL_PREFIX }] : []),
@@ -1166,8 +1260,8 @@ test('M114-R8c: an unarmed open PR costs no check-runs or blocked-evidence calls
       calls.push(args.join(' '));
       if (args[1] === 'pr' && args[2] === 'list') {
         return JSON.stringify([
-          { number: 1, title: 'plain', headRefName: 'b1', headRefOid: 's1', isDraft: false, labels: [{ name: 'some-other-label' }], mergeStateStatus: 'CLEAN' },
-          { number: 2, title: 'armed', headRefName: 'b2', headRefOid: 's2', isDraft: false, labels: [{ name: ARM_LABEL }], mergeStateStatus: 'CLEAN' },
+          { number: 1, title: 'plain', headRefName: 'b1', baseRefName: 'main', headRefOid: 's1', isDraft: false, labels: [{ name: 'some-other-label' }], mergeStateStatus: 'CLEAN' },
+          { number: 2, title: 'armed', headRefName: 'b2', baseRefName: 'main', headRefOid: 's2', isDraft: false, labels: [{ name: ARM_LABEL }], mergeStateStatus: 'CLEAN' },
         ]);
       }
       if (Array.isArray(args) && args[1] === 'api' && String(args[2]).includes('/check-runs')) {
