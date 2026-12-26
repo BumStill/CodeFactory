@@ -924,6 +924,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dot048b_stop_and_completion_preserve_one_terminal_receipt() {
+        use crate::commands::queued_delivery as queue;
+        let (dir, db) = real_db().await;
+        let path = dir.path().to_str().unwrap();
+        let pm = ensure_project_pm(&db, path, "model", "safe", 2).await.unwrap().session_id;
+        let item = create_work_item(&db, &pm, path, "job", "job", Some("fixture"), None, 1).await.unwrap();
+        let worker = start_worker(&db, &pm, &item.id, "start", None).await.unwrap();
+        admit_workers(&db, std::slice::from_ref(&worker)).await;
+        let follow = message_worker(&db, &pm, &item.id, "follow", "follow").await.unwrap();
+        let id = &worker.worker_session_id;
+        let (done, stop) = tokio::join!(
+            worker_transition(&db, id, "done", Some("accepted")),
+            stop_worker(&db, id, "stopped"),
+        );
+        done.unwrap();
+        stop.unwrap();
+        let result = worker_status(&db, &pm, &item.id).await.unwrap().work_item;
+        assert!(matches!((result.status.as_str(), result.acceptance_evidence.as_deref()),
+            ("done", Some("accepted")) | ("blocked", Some("stopped"))));
+        let rows = queue::pending(&db, &pm).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        let event: serde_json::Value = serde_json::from_str(&rows[0].content).unwrap();
+        assert_eq!(event["status"], result.status);
+        assert_eq!(event["detail"], result.acceptance_evidence.unwrap());
+        assert_eq!(snapshot(&db, &pm).await.unwrap().decisions.len(), usize::from(result.status == "blocked"));
+        assert_eq!(queue::status_of(&db, id, &follow).await.unwrap().unwrap().status, "failed");
+        assert!(queue::claim_next_background(&db, id).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn dot032fq_full_pm_queue_recovers_each_result_once_after_restart() {
         use crate::commands::queued_delivery as queue;
         let (dir, db) = real_db().await;
