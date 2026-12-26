@@ -1366,16 +1366,15 @@ pub(crate) async fn reconcile_running_liveness(db: &SqlitePool) -> sqlx::Result<
 }
 
 pub async fn derive_state(db: &SqlitePool, session: &str) -> sqlx::Result<ThinState> {
-    if let Some(state) = super::thin_state::load(db, session).await?
-        .filter(|state| state.state == SessionState::WaitingWake) {
-        if crate::tools::delivery::pr_observation_pending(db,session).await? {
-            return Ok(state);
+    let previous = super::thin_state::load(db, session).await?;
+    if !matches!(previous.as_ref().map(|s| s.state), Some(SessionState::Ended | SessionState::WaitingUser)) {
+        if let Some((number, at)) = crate::tools::delivery::pr_wait_for_display(db, session).await? {
+            return Ok(super::thin_state::pr_wait_state(format!("等待 PR #{number} 的检查和合并"), at));
         }
     }
     // Reconciliation is not admission. Only a live executor or genuinely new
     // human input can supersede a persisted terminal projection.
-    if let Some(previous) = super::thin_state::load(db, session).await?
-        .filter(|state| state.state == SessionState::Ended) {
+    if let Some(previous) = previous.filter(|state| state.state == SessionState::Ended) {
         if crate::session_executor_alive(session) != Some(true) {
             let human_input = if has_table(db, "messages").await? {
                 let query = if has_table(db, "thin_system_wake_roots").await? {
@@ -1486,7 +1485,7 @@ async fn derive_candidate(db: &SqlitePool, session: &str) -> sqlx::Result<ThinSt
         // 不代表 thin 会话结束——v1.91.7 就是这样把还在跑 `sleep 60` 的会话判成
         // “已结束（目标已终态）”。已写坏的投影在这里被忽略。
         let end: Option<(i64, String)> = sqlx::query_as(
-            "SELECT COALESCE(completed_at,updated_at),terminal_reason FROM chat_turn_state WHERE session_id=? AND terminal_reason IS NOT NULL AND terminal_reason NOT IN ('objective_already_terminal','superseded_at_startup') ORDER BY COALESCE(completed_at,updated_at) DESC LIMIT 1",
+            "SELECT COALESCE(completed_at,updated_at),terminal_reason FROM chat_turn_state WHERE session_id=? AND terminal_reason IS NOT NULL AND terminal_reason NOT IN ('objective_already_terminal','superseded_at_startup','thin_pr_observation') ORDER BY COALESCE(completed_at,updated_at) DESC LIMIT 1",
         ).bind(session).fetch_optional(db).await?;
         if let Some(end) = end { if terminal.as_ref().is_none_or(|old| end.0 > old.0) { terminal = Some(end); } }
     }

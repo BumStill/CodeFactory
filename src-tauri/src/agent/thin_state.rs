@@ -293,13 +293,7 @@ async fn project_pr_observation_in_tx(
     .fetch_one(&mut **tx).await?;
     anyhow::ensure!(current, "PR observation no longer owns the thin turn");
     let mut state = match change.phase {
-        PrObservationPhase::Waiting => ThinState {
-            state: SessionState::WaitingWake,
-            waiting_for: Some(change.reason.clone()),
-            wake_source: Some(PR_WAKE_SOURCE.into()),
-            reason: Some(change.reason.clone()),
-            ..ThinState::running()
-        },
+        PrObservationPhase::Waiting => pr_wait_state(change.reason.clone(), change.at),
         PrObservationPhase::Merged => ThinState::ended(&change.reason, &change.event_id),
         PrObservationPhase::Failed | PrObservationPhase::RevokedBeforePark => ThinState {
             failure_signature: Some("pr_observation_failed".into()),
@@ -333,6 +327,17 @@ async fn project_pr_observation_in_tx(
     };
     anyhow::ensure!(projected.rows_affected() == 1, "missing thin PR turn or receipt");
     Ok(state)
+}
+
+pub(crate) fn pr_wait_state(reason: String, at: i64) -> ThinState {
+    ThinState {
+        state: SessionState::WaitingWake,
+        waiting_for: Some(reason.clone()),
+        wake_source: Some(PR_WAKE_SOURCE.into()),
+        reason: Some(reason),
+        updated_at: at,
+        ..ThinState::running()
+    }
 }
 
 const PR_WAKE_SOURCE: &str = "系统将在下次自动检查时更新结果";

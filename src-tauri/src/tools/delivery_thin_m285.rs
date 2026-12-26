@@ -264,8 +264,8 @@ fn preserve_remote_fields(args: &Value, guarded: &mut Value, pr: &Value) {
 pub(super) use legacy::finish_result;
 pub(super) use legacy::observe_due;
 pub(crate) use legacy::{
-    park_pr_observation, pr_observation_pending, restore_interrupted_pr_wait, PrObservationChange,
-    PrObservationPhase,
+    park_pr_observation, pr_observation_pending, pr_wait_for_display, restore_interrupted_pr_wait,
+    PrObservationChange, PrObservationPhase,
 };
 
 pub(super) async fn execute(

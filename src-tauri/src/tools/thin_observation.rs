@@ -475,6 +475,33 @@ pub(crate) async fn restore_interrupted_pr_wait(
     Ok(())
 }
 
+// Read-only projection. An expired grant may still own its local wait but
+// must never make the remote observer eligible or authorize a new wake.
+pub(crate) async fn pr_wait_for_display(
+    db: &sqlx::SqlitePool,
+    session: &str,
+) -> sqlx::Result<Option<(i64, i64)>> {
+    if !has_observations(db, Some(session)).await? {
+        return Ok(None);
+    }
+    sqlx::query_as(&format!(
+        "SELECT f.pr_number,t.updated_at FROM delivery_runs r
+         JOIN thin_delivery_refs f ON f.session_id=r.session_id
+         JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id AND t.session_id=r.session_id
+           AND t.objective_id=r.objective_id
+         WHERE r.session_id=? AND t.terminal_reason='thin_pr_observation'
+           AND t.status='waiting' AND t.completed_at IS NULL AND t.terminal_revision IS NULL
+           AND t.visible_final_message_id IS NULL
+           AND ((r.stage='pr_open' AND t.recent_activity_kind='tool_recovery_waiting')
+             OR (r.stage<>'pr_open' AND t.recent_activity_kind='thin_waiting_wake'))
+           AND {} LIMIT 1",
+        observation_owner(false)
+    ))
+    .bind(session)
+    .fetch_optional(db)
+    .await
+}
+
 pub(crate) async fn pr_observation_pending(
     db: &sqlx::SqlitePool,
     session: &str,
@@ -1539,7 +1566,7 @@ async fn run_restart_case(mode: &str, case: &str) {
         );
     }
     if !lost_host && matches!(case, "live_revoked" | "live_fenced") {
-        crate::commands::chat::apply_chat_objective_outcome(
+        let closed = crate::commands::chat::apply_chat_objective_outcome(
             &db,
             &created.id,
             created.revision,
@@ -1549,6 +1576,24 @@ async fn run_restart_case(mode: &str, case: &str) {
         )
         .await
         .unwrap();
+        if case == "live_revoked" {
+            assert_page_turn(&db, "failed").await;
+        } else {
+            let event = crate::commands::chat::chat_objective_event(&db, "turn", &closed)
+                .await
+                .unwrap()
+                .unwrap();
+            let crate::openrouter::types::StreamEvent::TurnActivityUpdated {
+                status,
+                terminal_reason,
+                ..
+            } = event
+            else {
+                panic!("wrong event");
+            };
+            assert_eq!(status, "failed");
+            assert!(terminal_reason.unwrap().contains("复查凭据"));
+        }
     } else if !lost_host {
         let parked = crate::commands::chat::apply_chat_objective_outcome(
             &db,
@@ -1699,6 +1744,9 @@ async fn check_restarted_case(
             .unwrap()
             .is_none());
     }
+    if before_marker || case == "lost_host" {
+        assert_page_turn(&db, "waiting").await;
+    }
     if revoke_before_park
         || matches!(
             case,
@@ -1817,6 +1865,7 @@ async fn check_restarted_case(
             .await
             .unwrap();
         assert!(!pr_observation_pending(&db, "s").await.unwrap());
+        assert_page_turn(&db, "waiting").await;
         observe_due_with(
             &db,
             true,
@@ -1846,7 +1895,9 @@ async fn check_restarted_case(
         )
         .await
         .unwrap();
+        assert_page_turn(&db, "waiting").await;
         assert_expiry(&db, due, true).await;
+        assert_page_turn(&db, "failed").await;
         db.close().await;
         return;
     }
@@ -2065,6 +2116,25 @@ async fn check_restarted_case(
     }));
     assert!(!text.contains("observe:"));
     db.close().await;
+}
+
+#[cfg(test)]
+async fn assert_page_turn(db: &sqlx::SqlitePool, expected: &str) {
+    let page = crate::commands::session::load_message_page(db, "s", None, 1)
+        .await
+        .unwrap();
+    let row = page
+        .turn_states
+        .iter()
+        .find(|t| t.root_turn_id == "turn")
+        .unwrap();
+    assert!(row.is_current_objective_turn);
+    assert_eq!(
+        row.status, expected,
+        "readback {:?} {:?}",
+        row.terminal_reason, row.recent_activity_kind
+    );
+    assert_ne!(row.terminal_reason.as_deref(), Some("thin_pr_observation"));
 }
 
 #[cfg(test)]

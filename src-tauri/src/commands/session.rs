@@ -970,7 +970,7 @@ impl MessagePageRow {
     }
 }
 
-async fn load_message_page(
+pub(crate) async fn load_message_page(
     pool: &sqlx::SqlitePool,
     session_id: &str,
     before_rowid: Option<i64>,
@@ -1241,6 +1241,9 @@ async fn load_turn_activity_states(
                     let (phase, status) = match derived.state {
                         SessionState::Running => ("working", "active"),
                         SessionState::WaitingWake | SessionState::WaitingUser => ("waiting", "waiting"),
+                        SessionState::Ended if turn.status == "failed" && turn.terminal_revision.is_some()
+                            && derived.failure_signature.as_deref() == Some("pr_observation_failed") =>
+                            ("finalizing", "failed"),
                         SessionState::Ended => ("finalizing", "completed"),
                     };
                     turn.phase = phase.into();

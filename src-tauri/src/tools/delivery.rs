@@ -3572,8 +3572,8 @@ async fn record_or_park_local_takeover_identity_conflict(
 }
 
 pub(crate) use super::delivery_thin::{
-    park_pr_observation, pr_observation_pending, restore_interrupted_pr_wait, PrObservationChange,
-    PrObservationPhase,
+    park_pr_observation, pr_observation_pending, pr_wait_for_display, restore_interrupted_pr_wait,
+    PrObservationChange, PrObservationPhase,
 };
 
 pub(crate) fn recovery_supervisor_poll_interval() -> std::time::Duration {

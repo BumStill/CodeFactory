@@ -2073,6 +2073,17 @@ async fn project_chat_objective(
     root_turn_id: &str,
     objective: &crate::agent::objective::ObjectiveSnapshot,
 ) -> Result<(), AppError> {
+    if let Some(event) = chat_objective_event(db, root_turn_id, objective).await? {
+        app.emit(event_name, event).ok();
+    }
+    Ok(())
+}
+
+pub(crate) async fn chat_objective_event(
+    db: &sqlx::SqlitePool,
+    root_turn_id: &str,
+    objective: &crate::agent::objective::ObjectiveSnapshot,
+) -> Result<Option<StreamEvent>, AppError> {
     let now = Utc::now().timestamp_millis();
     let ChatTurnProjection {
         mut phase,
@@ -2087,15 +2098,14 @@ async fn project_chat_objective(
                 if let Some((revision, label, reason, updated_at)) =
                     persisted_pr_wait(db, root_turn_id, &objective.id, objective.revision).await?
                 {
-                    app.emit(event_name, StreamEvent::TurnActivityUpdated {
+                    return Ok(Some(StreamEvent::TurnActivityUpdated {
                         root_turn_id: root_turn_id.into(), revision, phase: "waiting".into(),
                         status: "waiting".into(), recent_activity_kind: "thin_waiting_wake".into(),
                         recent_activity_label: label, waiting_reason: Some(reason), updated_at,
                         terminal_reason: Some("thin_pr_observation".into()),
                         objective_id: Some(objective.id.clone()), objective_status: Some(objective.status.as_str().into()),
                         recovery_owner: None, next_observation_at: None, last_progress_at: objective.last_progress_at,
-                    }).ok();
-                    return Ok(());
+                    }));
                 }
             }
             let projected = match objective.status {
@@ -2149,8 +2159,11 @@ async fn project_chat_objective(
     .await?;
     let revision = if let Some(revision) = revision {
         revision
-    } else if let Some(revision) = sqlx::query_scalar::<_, i64>(
-        "SELECT turn.revision FROM chat_turn_state turn
+    } else if let Some((revision, status, kind, label, reason, updated_at, is_pr)) =
+        sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>, i64, bool)>(
+        "SELECT turn.revision,turn.status,turn.recent_activity_kind,turn.recent_activity_label,
+                turn.terminal_reason,turn.updated_at,coalesce(turn.visible_final_message_id LIKE 'pr-observed:%',0)
+         FROM chat_turn_state turn
          WHERE turn.root_turn_id=? AND turn.objective_id=?
            AND turn.terminal_revision=?
            AND EXISTS (
@@ -2172,6 +2185,16 @@ async fn project_chat_objective(
             objective_revision = objective.revision,
             "published an already-persisted terminal projection without rewriting it"
         );
+        // The objective records legacy closeout. The turn owns the PR outcome.
+        if is_pr && kind.as_deref() == Some("thin_ended") && matches!(status.as_str(), "failed" | "completed") {
+            return Ok(Some(StreamEvent::TurnActivityUpdated {
+                root_turn_id: root_turn_id.into(), revision, phase: "finalizing".into(), status,
+                recent_activity_kind: "thin_ended".into(), recent_activity_label: label.unwrap_or_default(),
+                waiting_reason: None, updated_at, terminal_reason: reason,
+                objective_id: Some(objective.id.clone()), objective_status: Some(objective.status.as_str().into()),
+                recovery_owner: None, next_observation_at: None, last_progress_at: objective.last_progress_at,
+            }));
+        }
         revision
     } else {
         tracing::debug!(
@@ -2180,29 +2203,24 @@ async fn project_chat_objective(
             objective_status = %objective.status.as_str(),
             "ignored stale Chat projection after Objective advanced"
         );
-        return Ok(());
+        return Ok(None);
     };
-    app.emit(
-        event_name,
-        StreamEvent::TurnActivityUpdated {
-            root_turn_id: root_turn_id.to_string(),
-            revision,
-            phase: phase.into(),
-            status: objective.status.as_str().into(),
-            recent_activity_kind: activity_kind.into(),
-            recent_activity_label: activity_label.into(),
-            waiting_reason: waiting_reason.map(str::to_string),
-            updated_at: now,
-            terminal_reason: terminal_reason.map(str::to_string),
-            objective_id: Some(objective.id.clone()),
-            objective_status: Some(objective.status.as_str().into()),
-            recovery_owner: objective.recovery_owner.clone(),
-            next_observation_at: objective.next_observation_at,
-            last_progress_at: objective.last_progress_at,
-        },
-    )
-    .ok();
-    Ok(())
+    Ok(Some(StreamEvent::TurnActivityUpdated {
+        root_turn_id: root_turn_id.to_string(),
+        revision,
+        phase: phase.into(),
+        status: objective.status.as_str().into(),
+        recent_activity_kind: activity_kind.into(),
+        recent_activity_label: activity_label.into(),
+        waiting_reason: waiting_reason.map(str::to_string),
+        updated_at: now,
+        terminal_reason: terminal_reason.map(str::to_string),
+        objective_id: Some(objective.id.clone()),
+        objective_status: Some(objective.status.as_str().into()),
+        recovery_owner: objective.recovery_owner.clone(),
+        next_observation_at: objective.next_observation_at,
+        last_progress_at: objective.last_progress_at,
+    }))
 }
 
 async fn settle_chat_objective_from_outcome(
