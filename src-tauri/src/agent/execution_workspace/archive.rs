@@ -156,6 +156,20 @@ fn archive_checkout(candidate: &ArchiveCandidate, path: &Path) -> Result<Option<
     }))
 }
 
+// A readable bundle can still contain the wrong revision if HEAD moved
+// during creation and then moved back. Published commits need no bundle.
+pub(super) fn verify_archived_head(path: &Path, head: &str, bundle: Option<&Path>) -> Result<()> {
+    if let Some(bundle) = bundle {
+        let refs = git(path, &["bundle", "list-heads", &external_path_str(bundle)?])?;
+        if refs.lines().any(|line| line.split_whitespace().next() == Some(head)) {
+            return Ok(());
+        }
+    }
+    git(path, &["merge-base", "--is-ancestor", head, "refs/remotes/origin/main"])
+        .context("archive does not contain the original checkout commit")?;
+    Ok(())
+}
+
 fn archive_workspace(
     candidate: &ArchiveCandidate,
     path: &Path,
@@ -232,6 +246,10 @@ fn archive_workspace(
                 bundle = Some(file);
             }
         }
+    }
+
+    if let Some(snapshot) = &checkout {
+        verify_archived_head(path, &snapshot.head, bundle.as_deref())?;
     }
 
     // An empty scratch repository makes Git apply .gitignore rules even when
@@ -486,7 +504,11 @@ pub(super) async fn sweep(
                     if !eligible().await? || build_in_use(path)? { return Ok(false); }
                     validate_managed_path(path, &container)?;
                     anyhow::ensure!(verified_tip()? == original_tip, "managed branch moved during archiving");
-                    if archive_checkout(&candidate, path)? != archived_checkout { return Ok(false); }
+                    if archived_checkout.as_ref().map(|snapshot| snapshot.common.as_path()) != registered_repo
+                        || archive_checkout(&candidate, path)? != archived_checkout
+                    {
+                        return Ok(false);
+                    }
                     if linked && registered_repo == Some(Path::new(&candidate.git_common_dir))
                         && worktree_is_registered(root, path)? {
                         git(root, &["worktree", "remove", "--force", &external_path_str(path)?])?;

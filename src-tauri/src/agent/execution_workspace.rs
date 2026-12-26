@@ -5356,6 +5356,27 @@ mod tests {
         assert_eq!(text(&index), row);
     }
 
+    #[test]
+    fn m309e_readable_bundle_from_another_commit_cannot_authorize_cleanup() {
+        let (temp, root, _remote, _container) = init_repo();
+        let published = git(&root, &["rev-parse", "refs/remotes/origin/main"]);
+        git(&root, &["checkout", "--detach", &published]);
+        commit_file(&root, "first.txt", "first");
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "--detach", &published]);
+        commit_file(&root, "other.txt", "other");
+        let other = git(&root, &["rev-parse", "HEAD"]);
+        let bundle = temp.path().join("other.bundle");
+        let name = external_path_str(&bundle).unwrap();
+        git(&root, &["bundle", "create", &name, "HEAD"]);
+        git(&root, &["checkout", "--detach", &first]);
+        git(&root, &["bundle", "verify", &name]);
+        assert!(super::archive::verify_archived_head(&root, &first, Some(&bundle)).is_err());
+        assert!(super::archive::verify_archived_head(&root, &first, None).is_err());
+        super::archive::verify_archived_head(&root, &other, Some(&bundle)).unwrap();
+        super::archive::verify_archived_head(&root, &published, None).unwrap();
+    }
+
     #[tokio::test]
     async fn m309e_detached_commit_after_archive_is_kept_until_the_next_verified_bundle() {
         use std::future::{poll_fn, Future};
@@ -5389,10 +5410,13 @@ mod tests {
         .unwrap();
         let late = late.expect("the archive must have been published before removal");
         assert_ne!(first, late);
-        let receipt: serde_json::Value = serde_json::from_str(&text(&index)).unwrap();
-        let bundle = archive.join(receipt["path"].as_str().unwrap())
-            .with_extension("").with_extension("bundle");
-        let heads = || git(&root, &["bundle", "list-heads", &external_path_str(&bundle).unwrap()]);
+        let heads = || {
+            let entries = text(&index);
+            let receipt: serde_json::Value = serde_json::from_str(entries.lines().last().unwrap()).unwrap();
+            let bundle = archive.join(receipt["path"].as_str().unwrap())
+                .with_extension("").with_extension("bundle");
+            git(&root, &["bundle", "list-heads", &external_path_str(&bundle).unwrap()])
+        };
         assert!(heads().lines().any(|line| line == format!("{first} HEAD")));
         assert_eq!((outcome.closed, outcome.preserved), (0, 1));
         assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "active");
