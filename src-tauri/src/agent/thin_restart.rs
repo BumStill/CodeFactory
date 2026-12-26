@@ -287,29 +287,52 @@ pub(crate) async fn reconcile_interrupted_tool_calls_on_startup(
     .await?;
     let mut reconciled = 0usize;
     for session_id in sessions {
-        let tool_name: Option<String> = sqlx::query_scalar(
-            "SELECT tool.tool_name FROM tool_calls tool
-             JOIN messages message ON message.id=tool.message_id
-             WHERE message.session_id=?
-               AND tool.status IN ('pending','approved','running','waiting')
-               AND (tool.result IS NULL OR TRIM(tool.result)='')
-             ORDER BY tool.created_at DESC, tool.id DESC LIMIT 1",
+        // Startup runs off the UI thread. A new turn can already own tools,
+        // even if this session was selected before the user sent a message.
+        let mut tx = crate::storage::db::begin_write(db).await?;
+        let control: Option<String> = sqlx::query_scalar(
+            "SELECT created_process_instance FROM chat_run_controls
+             WHERE session_id=? AND status IN ('active','cancel_requested')",
         )
         .bind(&session_id)
-        .fetch_optional(db)
+        .fetch_optional(&mut *tx)
         .await?;
-        let marked = mark_interrupted_tool_calls(db, &session_id).await?;
-        if marked == 0 {
-            continue;
-        }
-        crate::storage::persist_turn_notice_once(
-            db,
-            &session_id,
-            "startup-interrupted-tools",
-            &crate::commands::chat::interrupt_notice_text(tool_name.as_deref()),
+        let has_live_writer = control
+            .is_some_and(|process| !process_instance_exited(&process));
+        // With a live writer, leave both its own tools and legacy calls of
+        // uncertain ownership alone. RETURNING ties the notice to the rows
+        // actually changed; a newer live tool must not supply its name.
+        let marked: Vec<(i64, String, String)> = sqlx::query_as(
+            "UPDATE tool_calls SET status='error', error=?
+             WHERE message_id IN (SELECT id FROM messages WHERE session_id=?)
+               AND status IN ('pending','approved','running','waiting')
+               AND (result IS NULL OR TRIM(result)='')
+               AND (NOT ? OR EXISTS (
+                   SELECT 1 FROM chat_run_controls old
+                   WHERE old.session_id=? AND old.status IN ('completed','cancelled')
+                     AND old.settled_at IS NOT NULL
+                     AND old.run_instance_id=CASE WHEN json_valid(tool_calls.metadata)
+                         THEN json_extract(tool_calls.metadata, '$.write_owner.run') END
+               ))
+             RETURNING created_at,id,tool_name",
         )
+        .bind(INTERRUPTED_TOOL_NOTE)
+        .bind(&session_id)
+        .bind(has_live_writer)
+        .bind(&session_id)
+        .fetch_all(&mut *tx)
         .await?;
-        reconciled += marked as usize;
+        if let Some((_, _, tool_name)) = marked.iter().max() {
+            crate::storage::persist_turn_notice_once_in_tx(
+                &mut tx,
+                &session_id,
+                "startup-interrupted-tools",
+                &crate::commands::chat::interrupt_notice_text(Some(tool_name)),
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        reconciled += marked.len();
     }
     Ok(reconciled)
 }
@@ -896,6 +919,79 @@ mod tests {
             .await
             .unwrap();
         assert!(selected.is_empty(), "不该接管：{selected:?}");
+    }
+
+    #[tokio::test]
+    async fn startup_tools_preserve_live_receipts_and_settle_only_interrupted_attempts() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(r#"
+            INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at)
+               VALUES ('mixed','fixture','/synthetic','m',1,1),('stopping','fixture','/synthetic','m',1,1),
+                      ('dead','fixture','/synthetic','m',1,1);
+            INSERT INTO messages(id,session_id,role,content,created_at)
+               VALUES ('a','mixed','assistant','',1),('b','stopping','assistant','',1),('c','dead','assistant','',1);
+            INSERT INTO chat_run_controls(run_instance_id,session_id,status,created_process_instance,created_at,updated_at,settled_at,cancel_requested_at)
+               VALUES ('old','mixed','completed','old-process',1,1,1,NULL),
+                      ('live','mixed','active','current',2,2,NULL,NULL),
+                      ('stop','stopping','cancel_requested','current',2,2,NULL,2),
+                      ('orphan','dead','active','2147483647:unknown-process-start',1,1,NULL,NULL);
+            INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at,metadata)
+               VALUES ('1','a','old_tool','{}','waiting',1,'{"write_owner":{"run":"old","attempt":"1"}}'),
+                      ('2','a','live_tool','{}','pending',2,'{"write_owner":{"run":"live","attempt":"2"}}'),
+                      ('3','b','stop_tool','{}','running',3,'{"write_owner":{"run":"stop","attempt":"3"}}'),
+                      ('4','c','orphan_tool','{}','approved',4,'{"write_owner":{"run":"orphan","attempt":"4"}}'),
+                      ('5','c','legacy_tool','{}','running',5,NULL),
+                      ('6','a','unbound','{}','pending',6,NULL);
+        "#).execute(&db).await.unwrap();
+        sqlx::query("UPDATE chat_run_controls SET created_process_instance=? WHERE created_process_instance='current'")
+            .bind(crate::agent::objective::current_process_instance()).execute(&db).await.unwrap();
+
+        let marked = reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap();
+        let states: Vec<String> = sqlx::query_scalar("SELECT status FROM tool_calls ORDER BY id")
+            .fetch_all(&db).await.unwrap();
+        assert_eq!(states, ["error", "pending", "running", "error", "error", "pending"]);
+        assert_eq!(marked, 3);
+        let notices: Vec<(String, String)> = sqlx::query_as(
+            "SELECT session_id,content FROM messages WHERE completion_state='turn_notice' ORDER BY session_id")
+            .fetch_all(&db).await.unwrap();
+        assert_eq!(notices, vec![
+            ("dead".into(), crate::commands::chat::interrupt_notice_text(Some("legacy_tool"))),
+            ("mixed".into(), crate::commands::chat::interrupt_notice_text(Some("old_tool"))),
+        ]);
+        assert_eq!(reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn startup_tools_rollback_status_and_marker_if_notice_fails_then_retry_once() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql("
+            INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at)
+               VALUES ('retry','fixture','/synthetic','m',1,1);
+            INSERT INTO messages(id,session_id,role,content,created_at)
+               VALUES ('a','retry','assistant','',1);
+            INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at)
+               VALUES ('1','a','read_file','{}','pending',1);
+            CREATE TRIGGER fail_notice BEFORE INSERT ON messages
+              WHEN NEW.completion_state='turn_notice' BEGIN SELECT RAISE(ABORT, 'synthetic failure'); END;
+        ").execute(&db).await.unwrap();
+        let error = reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap_err();
+        assert!(error.to_string().contains("synthetic failure"));
+        let before: (String, Option<String>, i64) = sqlx::query_as(
+            "SELECT status,error,(SELECT COUNT(*) FROM gate_events) FROM tool_calls WHERE id='1'")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(before, ("pending".into(), None, 0));
+        sqlx::query("DROP TRIGGER fail_notice").execute(&db).await.unwrap();
+        assert_eq!(reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 1);
+        assert_eq!(reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 0);
+        sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at)
+                     VALUES ('2','a','read_file','{}','pending',2)").execute(&db).await.unwrap();
+        assert_eq!(reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 1);
+        let after: (i64,i64,i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM tool_calls WHERE status='error'),
+                    (SELECT COUNT(*) FROM gate_events WHERE kind='notice_marker'),
+                    (SELECT COUNT(*) FROM messages WHERE completion_state='turn_notice')")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(after, (2,1,1));
     }
 
     #[tokio::test]
