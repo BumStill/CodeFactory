@@ -4415,14 +4415,29 @@ pub(crate) fn is_vitest_path(path: &str) -> bool {
             .iter().any(|suffix| path.ends_with(suffix))
 }
 
+// Classify the reviewed release helpers only. An unknown script or a product
+// file anywhere in the delivered tree must keep the normal release decision.
+fn release_helper(path: &str) -> bool {
+    matches!(path.strip_prefix("tools/release/"),
+        Some("classify_ci_infra.py" | "daily_release_decision.py" |
+            "observe_version_pr_checks.py" | "plan_release.py" |
+            "require_main_checks.py" | "stamp_tag_version.py" |
+            "test_daily_release_decision.py"))
+}
+
 fn internal_tree_kind(root: &Path, base: &str, target: &str) -> Option<&'static str> {
     let diff = git(root, &["diff-tree", "-r", "--raw", "--no-abbrev", "--no-renames", "--no-commit-id", base, target, "--"]).ok()?;
     let mut kind = None;
+    let mut release_tools = false;
     for line in diff.lines() {
         let (meta, path) = line.split_once('\t')?;
         let fields: Vec<_> = meta.strip_prefix(':')?.split_whitespace().collect();
         let [before, after, old, new, status] = fields.as_slice() else { return None };
         if !matches!((*before, *after, *status), ("100644", "100644", "M") | ("000000", "100644", "A") | ("100644", "000000", "D")) { return None; }
+        if release_helper(path) {
+            release_tools = true;
+            continue;
+        }
         if path.starts_with("docs/") && path.ends_with(".md") {
             kind.get_or_insert("docs");
             continue;
@@ -4447,7 +4462,7 @@ fn internal_tree_kind(root: &Path, base: &str, target: &str) -> Option<&'static 
         if (left == a && right == b) || left.trim_end() != right.trim_end() { return None; }
         kind = Some("test");
     }
-    kind
+    if release_tools { Some("ci") } else { kind }
 }
 
 pub(crate) fn tree_delivery_title(root: &Path, base: &str, target: &str, title: &str) -> String {
