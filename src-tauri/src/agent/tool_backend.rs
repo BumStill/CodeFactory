@@ -1445,7 +1445,7 @@ impl DesktopToolBackend {
             // argument preview no longer allows either command to be compared.
             // Only the latest matching request can authorize replay. Repeated actions
             // in that message are ambiguous, regardless of provider id ordering.
-            sqlx::query_as::<_, (bool, Option<String>, Option<String>)>(
+            sqlx::query_as::<_, (bool, Option<String>, Option<String>, Option<String>)>(
                 "SELECT COUNT(*) OVER (PARTITION BY m.id)=1
                         AND t.status='done' AND t.error IS NULL AND t.result IS NOT NULL
                         AND json_extract(t.metadata,'$.write_owner.action') IS ?
@@ -1453,7 +1453,9 @@ impl DesktopToolBackend {
                         AND CASE WHEN json_valid(r.content) THEN
                             json_extract(r.content,'$.status')='done'
                             AND t.id=m.session_id||':'||json_extract(r.content,'$.tool_call_id')
-                            ELSE 0 END, r.content, t.result
+                            ELSE 0 END, r.content, t.result,
+                        CASE WHEN json_type(t.metadata,'$.write_owner.replay_sha256') IS NOT NULL
+                             THEN COALESCE(CAST(json_extract(t.metadata,'$.write_owner.replay_sha256') AS TEXT),'') END
                  FROM thin_restart_claims claim
                  JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
                  JOIN chat_run_controls old USING(session_id,root_turn_id)
@@ -1488,7 +1490,7 @@ impl DesktopToolBackend {
             None
         };
         tx.commit().await.map_err(dispatch_db_error)?;
-        let Some((confirmed, payload, stored)) = prior else {
+        let Some((confirmed, payload, stored, digest)) = prior else {
             return Ok(dispatch);
         };
         if let (true, Some(recorded)) = (confirmed, stored) {
@@ -1496,8 +1498,11 @@ impl DesktopToolBackend {
                 .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
                 .and_then(|v| v["content"].as_str().map(str::to_owned))
                 .filter(|text| {
-                    crate::trajectory::redact_text(text, crate::trajectory::MAX_RESULT_CHARS) == recorded
-                        || crate::trajectory::redact_tool_result_for_storage(&recorded) == *text
+                    let preview = crate::trajectory::redact_text(text, crate::trajectory::MAX_RESULT_CHARS);
+                    match digest.as_deref() {
+                        Some(hash) => preview == recorded && format!("{:x}", Sha256::digest(text.as_bytes())) == hash,
+                        None => preview == recorded || crate::trajectory::redact_tool_result_for_storage(&recorded) == *text,
+                    }
                 })
             {
                 let mut result = replay_result(command, kind, None);
@@ -7075,6 +7080,24 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let mut call = call_with_args(id, "bash", &args);
             crate::register_session_executor(SESSION, &control);
             persistence::with_write_owner(Some(&control.cancel), async {
+                if id == "before" && !interrupt {
+                    // A read, an external result, and a denied sibling were
+                    // recorded under the old owner before its process exited.
+                    for (key, name, status) in [
+                        ("read", "read_file", "done"), ("external", "fixture_mcp", "done"),
+                        ("rejected", "fixture_publish", "denied"), ("failed", "fixture_error", "error"),
+                    ] {
+                        let prior = call_with_args(key, name, &serde_json::json!({}));
+                        let msg = journal.persist_message("assistant", "", None, None,
+                            Some(std::slice::from_ref(&prior)), None, None, None, None).await.unwrap().unwrap();
+                        journal.record_tool_call_started(&msg, &prior).await.unwrap();
+                        if status != "denied" {
+                            journal.tool_execution_started_at_ms(&prior, 40).await.unwrap();
+                        }
+                        journal.record_tool_call_outcome(&prior, status, (status == "done").then_some("ok"),
+                            (status != "done").then_some("not executed"), 1).await.unwrap();
+                    }
+                }
                 if root == "second" {
                     let batch = || vec![call_with_args("before", "bash", &args)];
                     sqlx::query("INSERT INTO thin_system_wake_roots VALUES ('second')").execute(db).await.unwrap();
@@ -7093,6 +7116,12 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                     assert!(journal.bind_restart_tool_ids(root, &mut batch()).await.is_err());
                     sqlx::query("UPDATE chat_turn_state SET completed_at=3 WHERE root_turn_id='first'")
                         .execute(db).await.unwrap();
+                    let mut terminal = vec![call_with_args("rejected", "read_file", &args),
+                        call_with_args("failed", "read_file", &args)];
+                    let mapped = journal.bind_restart_tool_ids(root, &mut terminal).await
+                        .expect("an old failure cannot reserve a provider id forever");
+                    assert_eq!(mapped.len(), 2);
+                    assert_ne!(terminal[0].id, terminal[1].id);
                     let mut call_batch = batch();
                     call_batch.push(call_with_args("new-call", "bash", &args));
                     let wire = journal.bind_restart_tool_ids(root, &mut call_batch).await
@@ -7108,6 +7137,19 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         "SELECT t.status, t.result, r.content FROM tool_calls t
                          LEFT JOIN messages r ON r.id=t.id||':result' WHERE t.id='thin-replay-fixture:before'");
                     let saved = original().fetch_one(db).await.unwrap();
+                    if !interrupt {
+                        for key in ["read", "external"] {
+                            for name in ["read_file", "fixture_mcp", "fixture_publish", "bash"] {
+                                let mut attempted = vec![call_with_args(key, name, &args)];
+                                assert!(journal.bind_restart_tool_ids(root, &mut attempted).await.is_err(),
+                                    "the same tool may already have succeeded or been denied under a sibling id");
+                            }
+                            let mut unrelated = vec![call_with_args(key, "list_dir", &args)];
+                            let mapped = journal.bind_restart_tool_ids(root, &mut unrelated).await;
+                            assert!(mapped.is_ok(), "new tool after {key} must not be aborted: {mapped:?}");
+                            assert_eq!(mapped.unwrap().get(&unrelated[0].id).map(String::as_str), Some(key));
+                        }
+                    }
                     let repeated = call_with_args("before", "bash", &args);
                     let mut batch = vec![repeated.clone()];
                     let mut duplicate = vec![repeated.clone(), repeated.clone()];
@@ -7168,7 +7210,14 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                     std::process::exit(73);
                 }
                 assert!(!out.is_error);
-                journal.record_tool_call_outcome(&call, "done", Some(&out.content), None, 1)
+                let result = if id == "before" {
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "result": out.content, "tail": "字".repeat(crate::trajectory::MAX_RESULT_CHARS + 1)
+                    })).unwrap()
+                } else {
+                    out.content.clone()
+                };
+                journal.record_tool_call_outcome(&call, "done", Some(&result), None, 1)
                     .await.unwrap();
                 if root == "second" {
                     let mut repeated = vec![call_with_args("before", "bash", &args)];
@@ -7192,6 +7241,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         ("stale", "effect.log"),
                         ("ambiguous", "effect.log"),
                         ("contradiction", "effect.log"),
+                        ("tail-mismatch", "effect.log"),
                         ("missing", "effect.log"),
                         ("legacy", "effect.log"),
                         ("legacy-preview", "effect.log"),
@@ -7208,6 +7258,11 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                                          SELECT 'thin-replay-fixture:a',message_id,tool_name,arguments,'cancelled',created_at,
                                                 json_set(metadata,'$.write_owner.attempt','sibling')
                                          FROM tool_calls WHERE id='thin-replay-fixture:before'")
+                                .execute(db).await.unwrap();
+                        } else if case == "tail-mismatch" {
+                            sqlx::query("UPDATE messages SET content=json_set(content,'$.content',
+                                         json_extract(content,'$.content')||'changed past preview')
+                                         WHERE id='thin-replay-fixture:before:result'")
                                 .execute(db).await.unwrap();
                         } else if case == "contradiction" {
                             sqlx::query("UPDATE messages SET content=json_set(content,'$.content','wrong result')
@@ -7260,7 +7315,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         if case == "ambiguous" {
                             sqlx::query("DELETE FROM tool_calls WHERE id='thin-replay-fixture:a'")
                                 .execute(db).await.unwrap();
-                        } else if case == "missing" || case == "contradiction" {
+                        } else if matches!(case, "missing" | "contradiction" | "tail-mismatch") {
                             sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at)
                                          VALUES ('thin-replay-fixture:before:result',?,'tool',?,4)
                                          ON CONFLICT(id) DO UPDATE SET content=excluded.content")

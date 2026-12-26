@@ -643,7 +643,7 @@ impl Persistence for SqlitePersistence {
                    SELECT 1 FROM chat_run_controls c
                    JOIN chat_turn_state fresh USING(session_id,root_turn_id,objective_id)
                    JOIN messages u ON u.id=c.root_turn_id AND u.session_id=c.session_id AND u.role='user'
-                   JOIN tool_calls t ON t.id=? AND t.status='done'
+                   JOIN tool_calls t ON t.id=? AND t.status IN ('done','denied','error')
                    JOIN messages m ON m.id=t.message_id AND m.session_id=c.session_id AND m.role='assistant'
                    JOIN chat_run_controls old ON old.session_id=c.session_id AND json_valid(t.metadata)
                      AND old.run_instance_id=json_extract(t.metadata,'$.write_owner.run')
@@ -657,7 +657,7 @@ impl Persistence for SqlitePersistence {
                      AND prior.completed_at IS NOT NULL AND prior.status IN ('completed','finalizing')
                      AND answer.role='assistant' AND length(trim(answer.content))>0
                      AND m.seq<r.seq AND r.seq<answer.seq AND answer.seq<u.seq
-                     AND CASE WHEN json_valid(r.content) THEN json_extract(r.content,'$.status')='done'
+                     AND CASE WHEN json_valid(r.content) THEN json_extract(r.content,'$.status')=t.status
                          AND t.id=c.session_id||':'||json_extract(r.content,'$.tool_call_id') ELSE 0 END
                      AND NOT EXISTS(SELECT 1 FROM chat_run_controls other WHERE other.session_id=c.session_id
                          AND other.root_turn_id=c.root_turn_id AND other.run_instance_id<>c.run_instance_id)
@@ -671,33 +671,46 @@ impl Persistence for SqlitePersistence {
                 wire.insert(call.id.clone(), id);
                 continue;
             }
-            // Recovery still requires an exited owner of the very same action.
+            // Never dispatch an old action just because the model recycled
+            // its id. An unrelated tool needs evidence it is new to this turn.
             if !restart { return Err(perr("tool call already recorded")); }
             let args = serde_json::from_str(&call.function.arguments).map_err(perr)?;
             let (action, _) = super::tool_backend::thin_write_action(
                 &session, root, &call.function.name, &args,
             );
-            let eligible: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM thin_restart_claims claim
+            let binding: Option<i64> = sqlx::query_scalar(
+                "SELECT CASE
+                   WHEN t.tool_name=?1 AND json_extract(t.metadata,'$.write_owner.action')=?2 THEN 1
+                   WHEN t.tool_name<>?1 AND t.status='done' AND t.result IS NOT NULL AND t.error IS NULL
+                     AND EXISTS(SELECT 1 FROM messages r WHERE r.id=t.id||':result'
+                         AND r.session_id=m.session_id AND r.role='tool'
+                         AND CASE WHEN json_valid(r.content) THEN json_extract(r.content,'$.status')='done'
+                             AND t.id=m.session_id||':'||json_extract(r.content,'$.tool_call_id') ELSE 0 END)
+                     AND NOT EXISTS(SELECT 1 FROM messages sibling JOIN tool_calls prior ON prior.message_id=sibling.id
+                         WHERE sibling.session_id=m.session_id AND sibling.seq>=u.seq AND prior.tool_name=?1)
+                     THEN 2 ELSE 0 END
+                   FROM thin_restart_claims claim
+                   JOIN messages u ON u.id=claim.root_turn_id AND u.session_id=claim.session_id AND u.role='user'
                    JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
                    JOIN chat_run_controls old USING(session_id,root_turn_id)
                    JOIN chat_run_controls current USING(session_id,root_turn_id)
                    JOIN messages m ON m.session_id=claim.session_id AND m.role='assistant'
                    JOIN tool_calls t ON t.message_id=m.id
-                 WHERE claim.session_id=? AND claim.root_turn_id=? AND current.run_instance_id=?
+                 WHERE claim.session_id=?3 AND claim.root_turn_id=?4 AND current.run_instance_id=?5
                    AND current.created_at>=claim.claimed_at AND current.status='active'
                    AND current.settled_at IS NULL AND current.objective_id=old.objective_id
                    AND current.created_process_instance<>i.process_instance
                    AND old.created_process_instance=i.process_instance
                    AND old.status='completed' AND old.settled_at IS NOT NULL
-                   AND t.id=? AND t.tool_name=? AND json_valid(t.metadata)
-                   AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
-                   AND json_extract(t.metadata,'$.write_owner.action')=?)",
-            ).bind(&session).bind(root).bind(&run)
-                .bind(if used { &local } else { &trace }).bind(&call.function.name)
-                .bind(action).fetch_one(&self.db).await.map_err(perr)?;
-            if !eligible { return Err(perr("tool call already recorded")); }
-            call.id = format!("call_{}", Uuid::new_v4().simple());
+                   AND t.id=?6 AND m.seq>u.seq AND json_valid(t.metadata)
+                   AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id",
+            ).bind(&call.function.name).bind(action).bind(&session).bind(root).bind(&run)
+                .bind(if used { &local } else { &trace }).fetch_optional(&self.db).await.map_err(perr)?;
+            call.id = match binding {
+                Some(1) => format!("call_{}", Uuid::new_v4().simple()),
+                Some(2) if !used => scoped,
+                _ => return Err(perr("tool call already recorded")),
+            };
             wire.insert(call.id.clone(), id);
         }
         Ok(wire)
