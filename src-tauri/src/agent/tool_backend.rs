@@ -1381,15 +1381,13 @@ impl DesktopToolBackend {
                 dispatch
             });
         };
-        // The native shell executes the command verbatim. Providers can revise
-        // its summary and timeout when reissuing the same operation on restart.
-        let mut identity = args.clone();
-        if call.function.name == "bash" && args["command"].is_string() {
-            if let Some(fields) = identity.as_object_mut() {
-                fields.remove("description");
-                fields.remove("timeout_sec");
-            }
-        }
+        // Use exactly the shell command parsed by tools::bash. A changed
+        // timeout, summary or ignored provider field is not a new operation.
+        // The effective directory, owner and user turn are checked separately.
+        let identity = match (call.function.name.as_str(), args["command"].as_str()) {
+            ("bash", Some(command)) => serde_json::json!({ "command": command }),
+            _ => args.clone(),
+        };
         let action = opaque_digest(&[session, root, &call.function.name, &canonical_json(&identity)]);
         let cwd = bytes_digest(ctx.working_directory.as_os_str().as_encoded_bytes());
         let mut tx = crate::storage::db::begin_write(&self.db)
@@ -1435,7 +1433,9 @@ impl DesktopToolBackend {
         let prior = if can_resume {
             // A steer can add real user intent without changing root_turn_id.
             // The old redacted arguments only identify an ambiguous legacy
-            // action; they can never authorize a successful replay.
+            // action; they can never authorize a successful replay. COALESCE
+            // keeps a legacy shell entry in the unknown set if a truncated
+            // argument preview no longer allows either command to be compared.
             // Only the latest matching request can authorize replay. Repeated actions
             // in that message are ambiguous, regardless of provider id ordering.
             sqlx::query_as::<_, (bool, Option<String>, Option<String>)>(
@@ -1465,9 +1465,9 @@ impl DesktopToolBackend {
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
                    AND (json_extract(t.metadata,'$.write_owner.action')=?
                         OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND (
-                            t.arguments=? OR (t.tool_name='bash' AND
+                            t.arguments=? OR (t.tool_name='bash' AND COALESCE(
                                 CASE WHEN json_valid(t.arguments) THEN json_extract(t.arguments,'$.command') END
-                                =json_extract(?, '$.command')))))
+                                =json_extract(?, '$.command'), 1)))))
                    AND NOT EXISTS (SELECT 1 FROM messages steer WHERE steer.session_id=m.session_id
                         AND steer.role='user' AND steer.completion_state IS NULL
                         AND steer.seq>m.seq AND steer.seq<request.seq)
@@ -7062,6 +7062,8 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let mut args = append_once_args();
             if id == "after" {
                 args["timeout_sec"] = serde_json::json!(60);
+                // Provider extensions are ignored by the native bash argument parser.
+                args["workdir"] = serde_json::json!(".");
             }
             let call = call_with_args(id, "bash", &args);
             crate::register_session_executor(SESSION, &control);
@@ -7073,7 +7075,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 let out = tools.dispatch_classified(&call, &args, &ctx).await.unwrap();
                 if id == "after" {
                     let lines = std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count();
-                    assert_eq!(lines, 1, "a timeout change must not repeat the append");
+                    assert_eq!(lines, 1, "non-executing fields must not repeat the append");
                     if interrupt {
                         assert_eq!(out.status, ToolExecutionStatus::Waiting);
                         assert_eq!(out.metadata.as_ref().unwrap()["code"], "tool_result_unknown");
@@ -7102,8 +7104,8 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                     assert_eq!(std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count(), 1);
                     let other = tempfile::tempdir().unwrap();
                     let mut mismatches = Vec::new();
-                    let (metadata, replay): (String, String) = sqlx::query_as(
-                        "SELECT t.metadata, r.content FROM tool_calls t JOIN messages r ON r.id=t.id||':result'
+                    let (metadata, replay, original_args): (String, String, String) = sqlx::query_as(
+                        "SELECT t.metadata, r.content, t.arguments FROM tool_calls t JOIN messages r ON r.id=t.id||':result'
                          WHERE t.id='thin-replay-fixture:before'",
                     ).fetch_one(db).await.unwrap();
                     for (case, command) in [
@@ -7116,6 +7118,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         ("contradiction", "effect.log"),
                         ("missing", "effect.log"),
                         ("legacy", "effect.log"),
+                        ("legacy-preview", "effect.log"),
                         ("steer", "effect.log"),
                     ] {
                         ctx.working_directory = if case == "changed-cwd" { other.path() } else { dir }.to_owned();
@@ -7141,6 +7144,14 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                             sqlx::query("UPDATE tool_calls SET metadata=json_remove(metadata, '$.write_owner.action')
                                          WHERE id='thin-replay-fixture:before'")
                                 .execute(db).await.unwrap();
+                        } else if case == "legacy-preview" {
+                            let mut earlier = append_once_args();
+                            earlier["description"] = serde_json::json!("x".repeat(8100));
+                            let preview = crate::trajectory::redacted_arguments(&earlier);
+                            assert!(preview.contains("truncated_preview"));
+                            sqlx::query("UPDATE tool_calls SET arguments=?,metadata=json_remove(metadata, '$.write_owner.action')
+                                         WHERE id='thin-replay-fixture:before'")
+                                .bind(preview).execute(db).await.unwrap();
                         }
                         let mut args = append_once_args();
                         args["command"] = serde_json::Value::String(
@@ -7178,9 +7189,9 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                                          VALUES ('thin-replay-fixture:before:result',?,'tool',?,4)
                                          ON CONFLICT(id) DO UPDATE SET content=excluded.content")
                                 .bind(SESSION).bind(&replay).execute(db).await.unwrap();
-                        } else if case == "legacy" {
-                            sqlx::query("UPDATE tool_calls SET metadata=? WHERE id='thin-replay-fixture:before'")
-                                .bind(&metadata).execute(db).await.unwrap();
+                        } else if matches!(case, "legacy" | "legacy-preview") {
+                            sqlx::query("UPDATE tool_calls SET metadata=?,arguments=? WHERE id='thin-replay-fixture:before'")
+                                .bind(&metadata).bind(&original_args).execute(db).await.unwrap();
                         }
                     }
                     assert!(!other.path().join("effect.log").exists());
