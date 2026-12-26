@@ -31,11 +31,13 @@ function runExample(requestJson, env) {
   });
 }
 
-/** 起一个只关心协议形状的本地 stub 服务端，返回 {dir, close}。 */
+/** 起一个只关心协议形状的本地 stub 服务端，返回 {dir, connectionCount, close}。 */
 function startStubServer(reply) {
   const dir = mkdtempSync(join(tmpdir(), "cf-dispatch-"));
   const socketPath = join(dir, "dispatch.sock");
+  let connections = 0;
   const server = createServer((connection) => {
+    connections++;
     let buffer = "";
     connection.on("data", (chunk) => {
       buffer += chunk;
@@ -53,6 +55,7 @@ function startStubServer(reply) {
       writeFileSync(join(dir, "dispatch.token"), TOKEN, { mode: 0o600 });
       resolve({
         dir,
+        connectionCount: () => connections,
         close: () =>
           new Promise((done) => {
             server.close(() => {
@@ -80,6 +83,54 @@ test("未知操作不会被猜成最接近的那个", async () => {
   });
   assert.equal(result.code, 1);
   assert.match(result.stderr, /unsupported operation/);
+});
+
+test("status_batch 只发送显式会话列表，拒绝空目标和未知字段", async () => {
+  const requests = [];
+  const server = await startStubServer((request) => {
+    requests.push(request);
+    return { ok: true, result: { mode: "snapshot", items: [] } };
+  });
+  try {
+    const query = { operation: "status_batch", session_ids: ["s-b", "s-a"] };
+    const send = (body) => runExample(JSON.stringify(body), { CODEFACTORY_DISPATCH_DIR: server.dir });
+    const reply = await send(query);
+    assert.equal(reply.code, 0, reply.stderr);
+    assert.equal(JSON.parse(reply.stdout).result.mode, "snapshot");
+    for (const extra of [{ session_ids: [] }, { session_ids: [" "] }, { session_ids: [1] }, { cursor: "old" }]) {
+      assert.equal((await send({ ...query, ...extra })).code, 1);
+    }
+    assert.deepEqual(requests, [query]);
+  } finally {
+    await server.close();
+  }
+});
+
+test("status_batch 对 1 和 200 个会话原样发送，0 和 201 个会话在连接前拒绝", async () => {
+  const requests = [];
+  const server = await startStubServer((request) => {
+    requests.push(request);
+    return { ok: true, result: { mode: "snapshot", items: [] } };
+  });
+  try {
+    for (const [count, valid] of [[0, false], [1, true], [200, true], [201, false]]) {
+      const input = {
+        operation: "status_batch",
+        session_ids: Array.from({ length: count }, (_, i) => `session-${i}`),
+      };
+      const before = server.connectionCount();
+      const reply = await runExample(JSON.stringify(input), { CODEFACTORY_DISPATCH_DIR: server.dir });
+      assert.equal(server.connectionCount() - before, valid ? 1 : 0, `数量 ${count} 的连接次数`);
+      assert.deepEqual(requests.splice(0), valid ? [input] : [], `数量 ${count} 的请求内容`);
+      assert.equal(reply.code, valid ? 0 : 1, `数量 ${count} 的退出码`);
+      if (!valid) {
+        assert.match(reply.stderr, /^invalid_request:/);
+        assert.equal(reply.stdout, "");
+      }
+    }
+  } finally {
+    await server.close();
+  }
 });
 
 test("真实 socket 往返：成功应答原样输出并以 0 退出", async () => {

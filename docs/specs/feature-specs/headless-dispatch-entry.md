@@ -61,16 +61,26 @@ does not isolate arbitrary code already running with the same user's file access
 is a **required** boolean with no default, so an unstated delivery request does
 not parse at all.
 
-Operations: `create_and_send`, `send`, `set_permission`, `status`, `set_model`,
+Operations: `create_and_send`, `send`, `set_permission`, `status`, `status_batch`, `set_model`,
 `switch_session`, `stop`, `list_approvals`, `resolve_approval`,
 `focus_main_display`.
 
 ### Who executes what
 Transport and security live in Rust (`headless_dispatch`). Behaviour lives where
-the GUI's behaviour already lives: the app forwards each request to the interface
+the GUI's behaviour already lives: the app forwards GUI-backed requests to the interface
 over one event and waits for the reply, so the entry point cannot drift from the
 GUI code path. `focus_main_display` is handled natively in Rust (window
-placement) because it has no interface-side equivalent.
+placement). `status_batch` reads the native turn view without a GUI round trip.
+
+### CF-DOT-028 批量读取当前回合
+
+`node scripts/dispatch-task.mjs '{"operation":"status_batch","session_ids":["s-b","s-a","s-b"]}'`
+
+沿用本机派单认证和 `status` 的只读等级。原生端一次读取会话列表范围内的持久状态，再按会话核对当前进程的执行者。保持单个 `status` 请求和返回不变。每次传入 1 至 200 个明确的会话 ID，按首次出现的顺序去重。批量审计只记录数量。
+
+结果为 `{"mode":"snapshot","items":[{"session_id":"s-b","status":"ended"},{"session_id":"s-a","status":"not_found"}]}`。运行中返回 `running` 和 `started_at`。等待返回 `waiting`、`started_at`、`actor`、`until`、`kind`。时间单位为毫秒，期限和类型允许为空。结果不含会话标题、路径、消息和工具内容。
+
+`ended` 仅说明回合结束，不证明交付成功。证据不足时返回 `unknown`。`not_found` 只说明本次在可见列表中找不到该会话。列表按更新时间取前 200 项，较早的会话更新后仍可重新出现。调用方须保留原任务和既有回执，不得据此标记删除、终止或重新派发。每批独立读取，跨批没有一致性承诺。无增量游标，无法发现首次读取前已被删除的事件。重启、丢失结果或无法确认连续性时重新请求快照，需要历史证据时另查原任务回执。
 
 ### Audit
 Every **parsed** request is appended to `<app data dir>/dispatch-audit.log`

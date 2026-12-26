@@ -151,37 +151,112 @@ pub(crate) fn observe_event(session: &str, event: &crate::openrouter::types::Str
     if let Some(next) = next { progress(session, next); }
 }
 
-pub(crate) async fn read(db: &SqlitePool, session: &str) -> sqlx::Result<TurnView> {
-    use super::thin_state::{self, SessionState};
-    // Read the live executor after the durable query, so a new admission wins
-    // over a terminal snapshot belonging to its predecessor.
-    if let Some(view) = crate::session_executor_view(session) {
-        return Ok(view.lock().unwrap_or_else(|e| e.into_inner()).clone());
-    }
-    let thin = thin_state::load(db, session).await?;
-    let fallback = match thin {
-        Some(thin) if thin.state == SessionState::WaitingWake || thin.state == SessionState::Running => {
-            if let Some(wait) = super::usage_windows::model_wait::load(db, session).await? {
-                TurnView::model_wait(super::failover::plain_model_wait(&wait.reason), wait.resume_at_ms, thin.updated_at)
-            } else if thin.state == SessionState::Running {
+fn live_view(session: &str) -> Option<TurnView> {
+    crate::session_executor_view(session)
+        .map(|view| view.lock().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+fn stored_view(
+    state: super::thin_state::SessionState,
+    started_at: i64,
+    detail: Option<String>,
+    model: Option<(String, Option<i64>)>,
+) -> TurnView {
+    use super::thin_state::SessionState;
+    match state {
+        SessionState::WaitingWake | SessionState::Running => {
+            if let Some((reason, until)) = model {
+                TurnView::model_wait(reason, until, started_at)
+            } else if state == SessionState::Running {
                 TurnView::ended("")
             } else {
                 TurnView::Waiting(Wait {
-                    on: thin.waiting_for.or(thin.reason).unwrap_or_else(|| "等待唤醒".into()),
-                    actor: Actor::System, until: None, started_at: thin.updated_at, kind: None,
+                    on: detail.unwrap_or_else(|| "等待唤醒".into()),
+                    actor: Actor::System, until: None, started_at, kind: None,
                 })
             }
         }
-        Some(thin) if thin.state == SessionState::WaitingUser => TurnView::Waiting(Wait {
-            on: thin.question.or(thin.reason).unwrap_or_else(|| "等待你的回复".into()),
-            actor: Actor::User, until: None, started_at: thin.updated_at, kind: None,
+        SessionState::WaitingUser => TurnView::Waiting(Wait {
+            on: detail.unwrap_or_else(|| "等待你的回复".into()),
+            actor: Actor::User, until: None, started_at, kind: None,
         }),
-        Some(thin) => TurnView::ended(thin.reason.unwrap_or_default()),
-        None => TurnView::ended(""),
+        SessionState::Ended => TurnView::ended(detail.unwrap_or_default()),
+    }
+}
+
+pub(crate) async fn read(db: &SqlitePool, session: &str) -> sqlx::Result<TurnView> {
+    use super::thin_state::{self, SessionState};
+    if let Some(view) = live_view(session) {
+        return Ok(view);
+    }
+    let fallback = if let Some(thin) = thin_state::load(db, session).await? {
+        let model = if matches!(thin.state, SessionState::WaitingWake | SessionState::Running) {
+            super::usage_windows::model_wait::load(db, session).await?
+                .map(|w| (super::failover::plain_model_wait(&w.reason), w.resume_at_ms))
+        } else { None };
+        let detail = match thin.state {
+            SessionState::WaitingWake => thin.waiting_for.or(thin.reason),
+            SessionState::WaitingUser => thin.question.or(thin.reason),
+            _ => thin.reason,
+        };
+        stored_view(thin.state, thin.updated_at, detail, model)
+    } else {
+        TurnView::ended("")
     };
-    Ok(crate::session_executor_view(session)
-        .map(|view| view.lock().unwrap_or_else(|e| e.into_inner()).clone())
-        .unwrap_or(fallback))
+    // A new admission wins over a terminal row belonging to its predecessor.
+    Ok(live_view(session).unwrap_or(fallback))
+}
+
+/// A single SQLite read for the requested visible sessions, followed by the
+/// current executor overlay. Never infer event continuity or deletion from a
+/// missing row. The scheduler gets no message, path, tool text or wait reason.
+pub(crate) async fn status_batch(db: &SqlitePool, ids: &[String]) -> sqlx::Result<serde_json::Value> {
+    use super::thin_state::SessionState;
+    use serde_json::json;
+    use sqlx::Row;
+
+    let rows = sqlx::query(&format!(
+        "WITH requested AS (SELECT value AS id,min(key) AS position FROM json_each(?) GROUP BY value),
+              visible AS (SELECT id FROM ({}))
+         SELECT r.id,s.id IS NOT NULL AS present,t.state,t.updated_at,w.session_id IS NOT NULL AS model,w.resume_at_ms
+         FROM requested r LEFT JOIN visible s ON s.id=r.id
+         LEFT JOIN thin_session_state t ON t.session_id=s.id
+         LEFT JOIN model_availability_waits w ON w.session_id=s.id
+         ORDER BY r.position",
+        crate::commands::session::LIST_SESSIONS_SQL,
+    ))
+    .bind(sqlx::types::Json(ids))
+    .fetch_all(db).await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        let session: String = row.try_get("id")?;
+        if !row.try_get::<bool, _>("present")? {
+            items.push(json!({"session_id":session,"status":"not_found"}));
+            continue;
+        }
+        let state = row.try_get::<Option<&str>, _>("state")?.and_then(SessionState::parse);
+        let view = if let Some(live) = live_view(&session) {
+            live
+        } else if let Some(state) = state {
+            let model = row.try_get::<bool, _>("model")?;
+            if state == SessionState::Running && !model {
+                items.push(json!({"session_id":session,"status":"unknown"}));
+                continue;
+            }
+            let wait = if model { Some((String::new(), row.try_get("resume_at_ms")?)) } else { None };
+            stored_view(state, row.try_get("updated_at")?, None, wait)
+        } else {
+            items.push(json!({"session_id":session,"status":"unknown"}));
+            continue;
+        };
+        items.push(match view {
+            TurnView::Running { started_at, .. } => json!({"session_id":session,"status":"running","started_at":started_at}),
+            TurnView::Waiting(wait) => json!({"session_id":session,"status":"waiting","actor":wait.actor,
+                "until":wait.until,"kind":wait.kind,"started_at":wait.started_at}),
+            TurnView::Ended { .. } => json!({"session_id":session,"status":"ended"}),
+        });
+    }
+    Ok(json!({"mode":"snapshot","items":items}))
 }
 
 /// Retire old projection rows only after restart admission has had its chance.
