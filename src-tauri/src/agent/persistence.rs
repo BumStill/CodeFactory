@@ -617,12 +617,62 @@ impl Persistence for SqlitePersistence {
             || !super::thin::is_thin(&self.db, &session).await {
             return Err(perr("tool call already recorded"));
         }
-        // Never use a provider id as evidence that a tool succeeded. Only an
-        // exited owner of this same action may yield its *id*. Dispatch still
-        // has to compare the workspace, receipt, and original user request.
+        // Some providers restart their counter at each user message. Separate
+        // this case from same-turn recovery: it never inherits a tool result.
+        let (admission, restart): (bool, bool) = sqlx::query_as(
+            "SELECT count(*) FILTER (WHERE name IN ('thin_system_wake_roots','queued_dispatch_messages'))=2,
+                    count(*) FILTER (WHERE name IN ('thin_restart_claims','thin_restart_interruptions'))=2
+             FROM sqlite_master WHERE type='table'",
+        ).fetch_one(&self.db).await.map_err(perr)?;
         for id in collisions {
             let call = calls.iter_mut().find(|c| c.id == id)
                 .ok_or_else(|| perr("missing tool call"))?;
+            // A second use within the new turn must hit the same local id,
+            // even after another process takes over. The batch transaction
+            // still rejects an existing id before writing any messages.
+            use sha2::{Digest, Sha256};
+            let key = serde_json::to_vec(&(&session, root, &id)).map_err(perr)?;
+            let digest = format!("{:x}", Sha256::digest(key));
+            let scoped = format!("call_{}", &digest[..32]);
+            let trace = crate::trajectory::trace_record_id(&session, &id);
+            let local = crate::trajectory::trace_record_id(&session, &scoped);
+            let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE id=?)")
+                .bind(&local).fetch_one(&self.db).await.map_err(perr)?;
+            if !used && admission && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(
+                   SELECT 1 FROM chat_run_controls c
+                   JOIN chat_turn_state fresh USING(session_id,root_turn_id,objective_id)
+                   JOIN messages u ON u.id=c.root_turn_id AND u.session_id=c.session_id AND u.role='user'
+                   JOIN tool_calls t ON t.id=? AND t.status='done'
+                   JOIN messages m ON m.id=t.message_id AND m.session_id=c.session_id AND m.role='assistant'
+                   JOIN chat_run_controls old ON old.session_id=c.session_id AND json_valid(t.metadata)
+                     AND old.run_instance_id=json_extract(t.metadata,'$.write_owner.run')
+                   JOIN chat_turn_state prior ON prior.session_id=c.session_id AND prior.root_turn_id=old.root_turn_id
+                   JOIN messages answer ON answer.id=prior.visible_final_message_id AND answer.session_id=c.session_id
+                   JOIN messages r ON r.id=t.id||':result' AND r.session_id=c.session_id AND r.role='tool'
+                   WHERE c.session_id=? AND c.root_turn_id=? AND c.run_instance_id=? AND c.created_process_instance=?
+                     AND c.status='active' AND c.settled_at IS NULL AND fresh.completed_at IS NULL
+                     AND fresh.terminal_reason IS NULL AND u.completion_state IS NULL
+                     AND old.root_turn_id<>c.root_turn_id AND old.status='completed' AND old.settled_at IS NOT NULL
+                     AND prior.completed_at IS NOT NULL AND prior.status IN ('completed','finalizing')
+                     AND answer.role='assistant' AND length(trim(answer.content))>0
+                     AND m.seq<r.seq AND r.seq<answer.seq AND answer.seq<u.seq
+                     AND CASE WHEN json_valid(r.content) THEN json_extract(r.content,'$.status')='done'
+                         AND t.id=c.session_id||':'||json_extract(r.content,'$.tool_call_id') ELSE 0 END
+                     AND NOT EXISTS(SELECT 1 FROM chat_run_controls other WHERE other.session_id=c.session_id
+                         AND other.root_turn_id=c.root_turn_id AND other.run_instance_id<>c.run_instance_id)
+                     AND NOT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=c.root_turn_id)
+                     AND NOT EXISTS(SELECT 1 FROM queued_dispatch_messages q WHERE q.session_id=c.session_id
+                         AND q.root_turn_id=c.root_turn_id AND (q.client_message_id IS NULL
+                         OR q.client_message_id GLOB 'pm-*' OR q.client_message_id GLOB 'local-store-retry:*')))",
+            ).bind(&trace).bind(&session).bind(root).bind(&run).bind(super::objective::current_process_instance())
+                .fetch_one(&self.db).await.map_err(perr)? {
+                call.id = scoped;
+                wire.insert(call.id.clone(), id);
+                continue;
+            }
+            // Recovery still requires an exited owner of the very same action.
+            if !restart { return Err(perr("tool call already recorded")); }
             let args = serde_json::from_str(&call.function.arguments).map_err(perr)?;
             let (action, _) = super::tool_backend::thin_write_action(
                 &session, root, &call.function.name, &args,
@@ -644,7 +694,7 @@ impl Persistence for SqlitePersistence {
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
                    AND json_extract(t.metadata,'$.write_owner.action')=?)",
             ).bind(&session).bind(root).bind(&run)
-                .bind(crate::trajectory::trace_record_id(&session,&id)).bind(&call.function.name)
+                .bind(if used { &local } else { &trace }).bind(&call.function.name)
                 .bind(action).fetch_one(&self.db).await.map_err(perr)?;
             if !eligible { return Err(perr("tool call already recorded")); }
             call.id = format!("call_{}", Uuid::new_v4().simple());

@@ -7072,9 +7072,37 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 // Provider extensions are ignored by the native bash argument parser.
                 args["workdir"] = serde_json::json!(".");
             }
-            let call = call_with_args(id, "bash", &args);
+            let mut call = call_with_args(id, "bash", &args);
             crate::register_session_executor(SESSION, &control);
             persistence::with_write_owner(Some(&control.cancel), async {
+                if root == "second" {
+                    let batch = || vec![call_with_args("before", "bash", &args)];
+                    sqlx::query("INSERT INTO thin_system_wake_roots VALUES ('second')").execute(db).await.unwrap();
+                    assert!(journal.bind_restart_tool_ids(root, &mut batch()).await.is_err());
+                    sqlx::query("DELETE FROM thin_system_wake_roots WHERE root_turn_id='second'").execute(db).await.unwrap();
+                    for source in ["local-store-retry:first", "pm-message:1", "pm-send:1", "pm-start:1"] {
+                        sqlx::query("INSERT INTO queued_dispatch_messages
+                           (id,session_id,root_turn_id,client_message_id,content,status,created_at,updated_at)
+                           VALUES ('q',?,'second',?,'test','delivered',4,4)")
+                            .bind(SESSION).bind(source).execute(db).await.unwrap();
+                        assert!(journal.bind_restart_tool_ids(root, &mut batch()).await.is_err(), "{source}");
+                        sqlx::query("DELETE FROM queued_dispatch_messages WHERE id='q'").execute(db).await.unwrap();
+                    }
+                    sqlx::query("UPDATE chat_turn_state SET completed_at=NULL WHERE root_turn_id='first'")
+                        .execute(db).await.unwrap();
+                    assert!(journal.bind_restart_tool_ids(root, &mut batch()).await.is_err());
+                    sqlx::query("UPDATE chat_turn_state SET completed_at=3 WHERE root_turn_id='first'")
+                        .execute(db).await.unwrap();
+                    let mut call_batch = batch();
+                    call_batch.push(call_with_args("new-call", "bash", &args));
+                    let wire = journal.bind_restart_tool_ids(root, &mut call_batch).await
+                        .expect("new user turn must not abort because a provider restarted its counter");
+                    assert_eq!(call_batch[1].id, "new-call");
+                    assert_eq!(wire.len(), 1);
+                    call = call_batch.remove(0);
+                    assert_ne!(call.id, "before");
+                    assert_eq!(wire.get(&call.id).map(String::as_str), Some("before"));
+                }
                 if id == "after" {
                     let original = || sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
                         "SELECT t.status, t.result, r.content FROM tool_calls t
@@ -7142,6 +7170,11 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 assert!(!out.is_error);
                 journal.record_tool_call_outcome(&call, "done", Some(&out.content), None, 1)
                     .await.unwrap();
+                if root == "second" {
+                    let mut repeated = vec![call_with_args("before", "bash", &args)];
+                    assert!(journal.bind_restart_tool_ids(root, &mut repeated).await.is_err(),
+                        "an already recorded call in this turn cannot be reissued");
+                }
                 if id == "after" {
                     assert_eq!(out.metadata.as_ref().unwrap()["receipt_replayed"], true);
                     assert_eq!(std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count(), 1);
@@ -7315,14 +7348,26 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 continue;
             }
             let resumed = count();
-            sqlx::raw_sql("UPDATE chat_run_controls SET status='completed',settled_at=3 WHERE status='active';
-                UPDATE chat_turn_state SET status='completed',terminal_reason='completed',completed_at=3 WHERE root_turn_id='first';
+            // A fresh launch can admit two direct messages before restart tables exist.
+            crate::commands::queued_delivery::ensure_schema(&db).await.unwrap();
+            sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY);
+                ALTER TABLE thin_restart_claims RENAME TO fixture_claims;
+                UPDATE chat_run_controls SET status='completed',settled_at=3 WHERE status='active';
+                INSERT INTO messages(id,session_id,role,content,created_at)
+                  VALUES ('answer','thin-replay-fixture','assistant','Done.',3);
+                UPDATE chat_turn_state SET status='finalizing',terminal_reason='completed',completed_at=3,
+                  visible_final_message_id='answer' WHERE root_turn_id='first';
                 INSERT INTO messages(id,session_id,role,content,created_at)
                   VALUES ('second','thin-replay-fixture','user','Append one more time.',4);
                 INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
                   VALUES ('second','thin-replay-fixture','running','running',4,4);")
                 .execute(&db).await.unwrap();
+            let saved = || sqlx::query_as::<_, (String,String,String,String)>(
+                    "SELECT t.status,t.result,t.metadata,r.content FROM tool_calls t JOIN messages r
+                     ON r.id=t.id||':result' WHERE t.id='thin-replay-fixture:before'");
+            let original = saved().fetch_one(&db).await.unwrap();
             append(&db, &dir, "second", "explicit", false).await;
+            assert_eq!(original,saved().fetch_one(&db).await.unwrap());
             let requested = count();
             db.close().await;
             assert_eq!(requested, resumed + 1, "a fresh explicit request must still run");
