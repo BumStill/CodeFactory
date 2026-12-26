@@ -84,7 +84,7 @@ describe("new-session token usage summary", () => {
     render(<WelcomeScreen onOpenUsage={onOpenUsage} />);
 
     const region = await screen.findByRole("region", { name: "今日用量与过去 4 周趋势" });
-    const trend = within(region).getByRole("grid", { name: "过去 4 周 Token 趋势" });
+    const trend = await within(region).findByRole("grid", { name: "过去 4 周 Token 趋势" });
     await waitFor(() => expect(within(trend).getAllByRole("gridcell")).toHaveLength(28));
     expect(trend).toHaveAttribute("aria-rowcount", "1");
     expect(trend).toHaveAttribute("aria-colcount", "28");
