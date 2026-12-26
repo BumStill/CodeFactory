@@ -494,9 +494,14 @@ async fn ensure_schema(pool: &SqlitePool) -> crate::errors::Result<()> {
 // CF-DOT-030-W. Use the same runtime schema sync as delivery_authorized.
 // A new SQLx slot would make older versions enter the M326 fallback on rollback.
 // Zero and NULL never authorize observation of historical deliveries.
-async fn ensure_delivery_epochs(pool: &SqlitePool) -> crate::errors::Result<()> {
+async fn ensure_delivery_epochs(pool: &SqlitePool, startup: bool) -> crate::errors::Result<()> {
     ensure_column(pool, "sessions", "delivery_auth_epoch", "INTEGER NOT NULL DEFAULT 0 CHECK(typeof(delivery_auth_epoch)='integer' AND delivery_auth_epoch>=0)").await?;
     ensure_column(pool, "delivery_runs", "observation_auth_epoch", "INTEGER CHECK(observation_auth_epoch IS NULL OR (typeof(observation_auth_epoch)='integer' AND observation_auth_epoch>0))").await?;
+    // Partial schema sync can precede creation of sessions. Defer only its
+    // triggers in that case. Runtime startup still requires all five triggers.
+    if !startup && !table_exists(pool, "sessions").await? {
+        return Ok(());
+    }
     // Old binaries never write the new columns. Keep the invalidation in SQLite.
     // A repeated explicit grant is a new generation, a policy no-op is not.
     let mut tx = begin_write(pool).await?;
@@ -1840,7 +1845,7 @@ async fn ensure_schema_inner(pool: &SqlitePool, startup: bool) -> crate::errors:
     // setup is idempotent because historical databases may have already used
     // migration version 4 for an older, now-consolidated migration.
     crate::agent::delivery_run::ensure_schema(pool).await?;
-    ensure_delivery_epochs(pool).await?;
+    ensure_delivery_epochs(pool, startup).await?;
 
     // Existing rows all carry a frozen activity time; pull them up to their
     // newest message so the sidebar's order is right on first launch after the
@@ -2069,6 +2074,23 @@ fn sidecar_path(db: &std::path::Path, suffix: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod delivery_epoch_tests {
     use super::*;
+    #[tokio::test]
+    async fn delivery_epoch_partial_schema_does_not_relax_startup() {
+        let db = SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE messages (id TEXT)")
+            .execute(&db)
+            .await
+            .unwrap();
+        ensure_schema(&db).await.unwrap();
+        sqlx::query("SELECT observation_auth_epoch FROM delivery_runs LIMIT 0")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(!table_exists(&db, "sessions").await.unwrap());
+        let error = ensure_schema_inner(&db, true).await.unwrap_err();
+        assert!(error.to_string().contains("sessions"), "{error}");
+    }
+
     #[tokio::test]
     async fn delivery_epoch_file_roundtrip() {
         use sqlx::sqlite::SqlitePoolOptions;
