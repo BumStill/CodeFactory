@@ -1438,7 +1438,10 @@ impl DesktopToolBackend {
         .await
         .map_err(dispatch_db_error)?;
         let prior = if can_resume {
-            // A steer can add real user intent without changing root_turn_id.
+            // Match executor registration order, not the clock: the clock
+            // can move backwards while waiting for a model to return.
+            // Applied instructions belong to the same turn, even after a
+            // takeover. An independent user message still separates requests.
             // The old redacted arguments only identify an ambiguous legacy
             // action; they can never authorize a successful replay. COALESCE
             // keeps a legacy shell entry in the unknown set if a truncated
@@ -1477,10 +1480,17 @@ impl DesktopToolBackend {
                  JOIN tool_calls t ON t.message_id=m.id
                  LEFT JOIN messages r ON r.id=t.id||':result' AND r.session_id=m.session_id AND r.role='tool'
                  WHERE claim.session_id=? AND claim.root_turn_id=?
-                   AND current.run_instance_id=? AND current.created_at>=claim.claimed_at
+                   AND current.run_instance_id=? AND current.rowid>old.rowid
                    AND current.objective_id=old.objective_id
-                   AND old.created_process_instance=i.process_instance
-                   AND old.created_process_instance<>current.created_process_instance
+                   AND current.created_process_instance<>i.process_instance
+                   AND old.run_instance_id<>current.run_instance_id
+                   AND (old.created_process_instance=i.process_instance OR (
+                        old.objective_revision<=current.objective_revision
+                        AND EXISTS (SELECT 1 FROM chat_run_controls original
+                          WHERE original.session_id=claim.session_id AND original.root_turn_id=claim.root_turn_id
+                            AND original.objective_id=current.objective_id
+                            AND original.created_process_instance=i.process_instance AND original.rowid<old.rowid
+                            AND original.status='completed' AND original.settled_at IS NOT NULL)))
                    AND old.status='completed' AND old.settled_at IS NOT NULL
                    AND t.tool_name=? AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
@@ -1496,8 +1506,10 @@ impl DesktopToolBackend {
                             ON actor.run_instance_id=e.content AND actor.session_id=e.session_id
                             WHERE e.session_id=m.session_id AND e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery') AND e.message_id=steer.id
                               AND actor.root_turn_id=old.root_turn_id AND actor.objective_id=old.objective_id
-                              AND actor.created_process_instance=i.process_instance
-                              AND actor.status='completed' AND actor.settled_at IS NOT NULL
+                              AND actor.objective_revision<=current.objective_revision
+                              AND ((actor.status='completed' AND actor.settled_at IS NOT NULL)
+                                OR (actor.run_instance_id=current.run_instance_id AND actor.status='active'
+                                    AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
                  ORDER BY m.seq DESC LIMIT 1")
                 .bind(&action).bind(&cwd).bind(&message)
@@ -7115,6 +7127,19 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let mut call = call_with_args(id, "bash", &args);
             crate::register_session_executor(SESSION, &control);
             persistence::with_write_owner(Some(&control.cancel), async {
+                if id == "after" {
+                    // With the synthetic earlier claimant, roll the live clock back before the claim.
+                    sqlx::query("UPDATE chat_run_controls SET created_at=9 WHERE run_instance_id=?
+                                 AND EXISTS (SELECT 1 FROM chat_run_controls WHERE run_instance_id='first-owner')")
+                        .bind(&control.run_instance_id).execute(db).await.unwrap();
+                }
+                if id == "after" && sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT 1 FROM messages WHERE id='applied')",
+                ).fetch_one(db).await.unwrap() {
+                    // A follow-up reaches the new executor just before its first model call.
+                    journal.persist_steer(Some(root), crate::agent::TurnCapability::Implement,
+                        "Also include a brief summary.").await.unwrap().unwrap();
+                }
                 if id == "before" && !interrupt {
                     // A read, an external result, and a denied sibling were
                     // recorded under the old owner before its process exited.
@@ -7422,7 +7447,10 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             return;
         }
 
-        for (interrupt, steered) in [(true, false), (false, false), (false, true), (true, true)] {
+        for (interrupt, steered, later_writer) in [
+            (true, false, false), (false, false, false), (false, true, false), (true, true, false),
+            (false, true, true), (true, true, true),
+        ] {
             let temp = tempfile::tempdir().unwrap();
             let dir = temp.path().join("isolated");
             let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
@@ -7455,6 +7483,18 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             ).await.unwrap();
             assert_eq!(eligible, vec![SESSION]);
             let key = thin_restart::claim_restart(&db, SESSION, "first").await.unwrap().unwrap();
+            if later_writer {
+                // A previous restart already held the one claim. The writer
+                // took over, then waited for the model before this new run.
+                sqlx::raw_sql("UPDATE thin_restart_interruptions SET process_instance='2147483646:old';
+                    UPDATE thin_restart_claims SET claimed_at=10;
+                    UPDATE chat_run_controls SET created_at=10 WHERE root_turn_id='first';
+                    INSERT INTO chat_run_controls(rowid,run_instance_id,session_id,root_turn_id,objective_id,
+                        objective_revision,status,created_process_instance,created_at,updated_at,settled_at)
+                    SELECT 0,'first-owner',session_id,root_turn_id,objective_id,objective_revision,
+                        'completed','2147483646:old',1,1,1 FROM chat_run_controls WHERE root_turn_id='first';")
+                    .execute(&db).await.unwrap();
+            }
             let mut history = crate::storage::load_agent_history(&db, SESSION).await.unwrap();
             assert_eq!(history.iter().any(|m| m.role == "tool" && m.id == "thin-replay-fixture:before:result"), !interrupt);
             crate::commands::chat::push_thin_resume_prompt(&db, SESSION, &key, 2, &mut history).await.unwrap();

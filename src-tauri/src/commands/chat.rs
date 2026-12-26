@@ -4777,12 +4777,19 @@ async fn restore_steer_limits(
     else {
         return Ok(None);
     };
-    for steer in history[start + 1..].iter_mut().filter(|m| m.role == "user") {
+    // Internal notices also travel with the user role on some providers.
+    // Like user_turn_root, authenticate only user-authored messages.
+    for steer in history[start + 1..]
+        .iter_mut()
+        .filter(|m| m.role == "user" && matches!(m.completion_state.as_deref(), None | Some("applied_steer")))
+    {
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT e.kind FROM gate_events e
              JOIN chat_run_controls r ON r.run_instance_id=e.content AND r.session_id=e.session_id
              JOIN chat_turn_state t ON t.session_id=r.session_id AND t.root_turn_id=r.root_turn_id
+             JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id
              WHERE e.session_id=? AND e.message_id=? AND r.root_turn_id=? AND t.objective_id=r.objective_id
+               AND r.objective_revision<=o.revision
                AND r.status='completed' AND r.settled_at IS NOT NULL AND r.cancel_requested_at IS NULL
                AND e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery')",
         )
@@ -4846,13 +4853,12 @@ async fn restart_still_current(
            AND NOT EXISTS (SELECT 1 FROM permission_intents i WHERE i.session_id=t.session_id
                AND (i.status='pending' OR (i.status='denied' AND i.objective_id=t.objective_id)))
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id=t.session_id AND m.seq>u.seq
-               AND ((m.role='user' AND NOT EXISTS (
+               AND ((m.role='user' AND m.completion_state IS NULL AND NOT EXISTS (
                      SELECT 1 FROM gate_events e
                      JOIN chat_run_controls prior ON prior.run_instance_id=e.content AND prior.session_id=e.session_id
-                     JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
                      WHERE e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery') AND e.session_id=m.session_id AND e.message_id=m.id
                        AND prior.root_turn_id=t.root_turn_id AND prior.objective_id=t.objective_id
-                       AND prior.objective_revision=o.revision AND prior.created_process_instance=i.process_instance
+                       AND prior.objective_revision<=o.revision
                        AND prior.status='completed' AND prior.settled_at IS NOT NULL
                        AND prior.cancel_requested_at IS NULL))
                  OR (m.role='assistant' AND trim(m.content)<>''
@@ -5170,7 +5176,7 @@ async fn finish_restart_setup(
     let users: Vec<String> = sqlx::query_scalar(
         "SELECT m.id FROM thin_restart_claims c
          JOIN messages u ON u.id=c.root_turn_id AND u.session_id=c.session_id
-         JOIN messages m ON m.session_id=c.session_id AND m.seq>=u.seq AND m.role='user'
+         JOIN messages m ON m.session_id=c.session_id AND m.seq>=u.seq AND m.role='user' AND m.completion_state IS NULL
          WHERE c.session_id=? AND c.claim_key=? ORDER BY m.seq",
     )
     .bind(session)
@@ -5179,7 +5185,11 @@ async fn finish_restart_setup(
     .await?;
     let start = history.iter().position(|m| Some(&m.id) == users.first());
     if !start.is_some_and(|i| {
-        history[i..].iter().filter(|m| m.role == "user").map(|m| &m.id).eq(users.iter())
+        history[i..]
+            .iter()
+            .filter(|m| m.role == "user" && matches!(m.completion_state.as_deref(), None | Some("applied_steer")))
+            .map(|m| &m.id)
+            .eq(users.iter())
     }) {
         tx.rollback().await?;
         release_rejected_restart(db, guard).await?;
@@ -5419,6 +5429,48 @@ mod restart_admission_tests {
         let root = history.iter().rev()
             .find(|m| m.role == "user" && m.completion_state.is_none()).unwrap();
         assert_eq!(root.id, "root");
+    }
+
+    #[tokio::test]
+    async fn internal_user_role_warnings_do_not_supersede_a_request() {
+        let session = "internal-warning";
+        let (db, _, _) = interrupted_session("sqlite::memory:", session).await;
+        for state in ["gate_warning", "turn_error", "turn_notice"] {
+            sqlx::query(
+                "INSERT INTO messages(id,session_id,role,content,completion_state,created_at)
+                 VALUES (?,?,'user','notice',?,2)",
+            )
+            .bind(state).bind(session).bind(state).execute(&db).await.unwrap();
+        }
+        let mut history = crate::storage::load_agent_history(&db, session).await.unwrap();
+        let restored = thin_resume_contract(
+            &db, session, "root", "implement", &mut history, crate::agent::TurnCapability::Implement,
+        ).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let current = restart_still_current(&mut conn, session, "root").await.unwrap();
+        assert_eq!((restored.is_some(), current), (true, true));
+        assert_eq!(history.last().unwrap().completion_state.as_deref(), Some("turn_notice"));
+    }
+
+    #[tokio::test]
+    async fn earlier_steer_remains_bound_across_objective_revisions() {
+        let session = "steer-revision";
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query("UPDATE chat_run_controls SET objective_id=?,objective_revision=? WHERE run_instance_id='old'")
+            .bind(&job).bind(rev).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('note',?,'user','note',2)")
+            .bind(session).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,message_id,created_at)
+                     VALUES ('event',?,'applied_steer_review','old','note',2)")
+            .bind(session).execute(&db).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        for (revision, actor, expected) in [(rev, rev, true), (rev + 1, rev, true), (rev, rev + 1, false)] {
+            sqlx::query("UPDATE chat_run_controls SET objective_revision=? WHERE run_instance_id='old'")
+                .bind(actor).execute(&mut *conn).await.unwrap();
+            sqlx::query("UPDATE objectives SET revision=? WHERE id=?")
+                .bind(revision).bind(&job).execute(&mut *conn).await.unwrap();
+            assert_eq!(restart_still_current(&mut conn, session, "root").await.unwrap(), expected, "revision {revision}");
+        }
     }
 
     #[tokio::test]
@@ -5896,6 +5948,9 @@ mod restart_admission_tests {
                 "aborted-startup"
             };
             let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,completion_state,created_at)
+                         VALUES ('notice',?,'user','internal','gate_warning',1)")
+                .bind(session).execute(&db).await.unwrap();
             sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a',?,'assistant','',2)")
                 .bind(session).execute(&db).await.unwrap();
             sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES ('call','a','read_file','{}','pending',2)")

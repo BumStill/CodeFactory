@@ -725,10 +725,17 @@ impl Persistence for SqlitePersistence {
                    JOIN messages m ON m.session_id=claim.session_id AND m.role='assistant'
                    JOIN tool_calls t ON t.message_id=m.id
                  WHERE claim.session_id=?3 AND claim.root_turn_id=?4 AND current.run_instance_id=?5
-                   AND current.created_at>=claim.claimed_at AND current.status='active'
+                   AND current.rowid>old.rowid AND current.status='active'
                    AND current.settled_at IS NULL AND current.objective_id=old.objective_id
                    AND current.created_process_instance<>i.process_instance
-                   AND old.created_process_instance=i.process_instance
+                   AND old.run_instance_id<>current.run_instance_id
+                   AND (old.created_process_instance=i.process_instance OR (
+                        old.objective_revision<=current.objective_revision
+                        AND EXISTS (SELECT 1 FROM chat_run_controls original
+                          WHERE original.session_id=claim.session_id AND original.root_turn_id=claim.root_turn_id
+                            AND original.objective_id=current.objective_id
+                            AND original.created_process_instance=i.process_instance AND original.rowid<old.rowid
+                            AND original.status='completed' AND original.settled_at IS NOT NULL)))
                    AND old.status='completed' AND old.settled_at IS NOT NULL
                    AND t.id=?6 AND m.seq>u.seq AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id",
