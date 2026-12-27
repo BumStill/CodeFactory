@@ -1909,19 +1909,10 @@ impl DesktopToolBackend {
                 if build_in_wake && only_current_edits == Some(true) {
                     return Ok(dispatch);
                 }
-                let file_output = matches!(call.function.name.as_str(), "write_file" | "edit_file")
-                    || office_output(&call.function.name, args).is_some();
-                if only_current_edits.is_some() || (file_output
-                    && !restart_files_current(&self.db, session, root, &run, &ctx.working_directory)
-                        .await.map_err(dispatch_db_error)?) {
-                    return Ok(MutationAdmission::Refused(mutation_refusal_result(
-                        command, kind, "tool_receipt_stale",
-                        "操作完成后还有新的变更，旧结果无法证明当前状态。请重新检查工作区，勿重复提交或发布。".into(),
-                    )));
-                }
                 // A durable success for opening a browser is not a durable
                 // handle. The previous run closes its leases at settlement.
-                // Never apply this exception to actions on a page.
+                // Reacquire a missing lease even after other edits. Live
+                // handles and actions on the page still face the stale check.
                 if call.function.name == "browser_session" {
                     if let Some(action @ ("open" | "attach")) = args["action"].as_str() {
                         let leases = tokio::task::spawn_blocking(crate::tools::browser_session::list_managed_sessions)
@@ -1934,6 +1925,16 @@ impl DesktopToolBackend {
                             ))),
                         }
                     }
+                }
+                let file_output = matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                    || office_output(&call.function.name, args).is_some();
+                if only_current_edits.is_some() || (file_output
+                    && !restart_files_current(&self.db, session, root, &run, &ctx.working_directory)
+                        .await.map_err(dispatch_db_error)?) {
+                    return Ok(MutationAdmission::Refused(mutation_refusal_result(
+                        command, kind, "tool_receipt_stale",
+                        "操作完成后还有新的变更，旧结果无法证明当前状态。请重新检查工作区，勿重复提交或发布。".into(),
+                    )));
                 }
                 let mut result = replay_result(command, kind, None);
                 result.content = content;
@@ -7695,6 +7696,9 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
     async fn dot048c_wake_reacquires_reclaimed_browser_handles_only() {
         check_wake_file_receipt("open").await;
         check_wake_file_receipt("attach").await;
+        check_wake_file_receipt("open-after-write").await;
+        check_wake_file_receipt("attach-after-write").await;
+        check_wake_file_receipt("click-after-write").await;
     }
 
     #[tokio::test]
@@ -7815,46 +7819,6 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         let journal = persistence::SqlitePersistence {
             db: db.clone(), session_id: session.clone(), anonymous: false,
         };
-        if matches!(case, "open" | "attach") {
-            // Preflight only: simulate the durable result of an already
-            // reclaimed session. Never connect to a user's browser here.
-            let args = serde_json::json!({"action":case});
-            let owner: String = session.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
-            let handle = format!("codefactory-{owner}-{}", uuid::Uuid::new_v4());
-            let content = if case == "open" {
-                format!("Managed browser session: {handle}\n")
-            } else {
-                format!("Attached user Chrome session: {handle}. Closing this session only detaches CodeFactory.\n")
-            };
-            for id in ["first", "after"] {
-                let run = crate::ChatRunControl::pending();
-                crate::commands::chat::bind_thin_restart(&db, &run, &session, "root", &target.id, target.revision)
-                    .await.unwrap();
-                crate::register_session_executor(&session, &run);
-                let request = persistence::with_write_owner(Some(&run.cancel), async {
-                    let call = call_with_args(id, "browser_session", &args);
-                    let msg = journal.persist_message("assistant", "", None, None,
-                        Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
-                    journal.record_tool_call_started(&msg, &call).await.unwrap();
-                    journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
-                    let (command, kind) = tools.classify(&call, &args);
-                    let admission = tools.thin_mutation_preflight(&call, &args, &ctx, &command, kind).await.unwrap();
-                    assert!(matches!(admission, MutationAdmission::Dispatch { .. }), "{case} {id}: dead lease replayed");
-                    if id == "first" {
-                        journal.record_tool_call_outcome(&call, "done", Some(&content), None, 1).await.unwrap();
-                    }
-                });
-                if id == "after" {
-                    thin_restart::MODEL_WAKE.scope((session.clone(), "root".into(), run.run_instance_id.clone()), request).await;
-                } else {
-                    request.await;
-                }
-                crate::unregister_session_executor(&session, &run);
-                sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id=?")
-                    .bind(&run.run_instance_id).execute(&db).await.unwrap();
-            }
-            return;
-        }
         let write = serde_json::json!({"path":"note.txt","content":"base"});
         let edit = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+ok"});
         let invoke = async |id: &str, name: &str, args: &serde_json::Value| {
@@ -7874,6 +7838,62 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             }
             out
         };
+        let action = case.strip_suffix("-after-write").unwrap_or(case);
+        if matches!(action, "open" | "attach" | "click") {
+            // Preflight only: simulate the durable result of an already
+            // reclaimed session. Never connect to a user's browser here.
+            let owner: String = session.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
+            let handle = format!("codefactory-{owner}-{}", uuid::Uuid::new_v4());
+            let args = if action == "click" {
+                serde_json::json!({"action":action, "session_id":handle, "selector":"#submit"})
+            } else {
+                serde_json::json!({"action":action})
+            };
+            let content = if action == "click" {
+                "Clicked button".into()
+            } else if action == "open" {
+                format!("Managed browser session: {handle}\n")
+            } else {
+                format!("Attached user Chrome session: {handle}. Closing this session only detaches CodeFactory.\n")
+            };
+            for id in ["first", "after"] {
+                let run = crate::ChatRunControl::pending();
+                crate::commands::chat::bind_thin_restart(&db, &run, &session, "root", &target.id, target.revision)
+                    .await.unwrap();
+                crate::register_session_executor(&session, &run);
+                let request = persistence::with_write_owner(Some(&run.cancel), async {
+                    let call = call_with_args(id, "browser_session", &args);
+                    let msg = journal.persist_message("assistant", "", None, None,
+                        Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+                    journal.record_tool_call_started(&msg, &call).await.unwrap();
+                    journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
+                    let (command, kind) = tools.classify(&call, &args);
+                    let admission = tools.thin_mutation_preflight(&call, &args, &ctx, &command, kind).await.unwrap();
+                    if action == "click" && id == "after" {
+                        assert!(matches!(admission, MutationAdmission::Refused(_)), "must not repeat click");
+                    } else {
+                        assert!(matches!(admission, MutationAdmission::Dispatch { .. }), "{case} {id}: dead lease replayed");
+                    }
+                    if id == "first" {
+                        journal.record_tool_call_outcome(&call, "done", Some(&content), None, 1).await.unwrap();
+                        if case != action {
+                            let out = invoke("intervening", "write_file", &write).await;
+                            assert!(!out.is_error, "{}", out.content);
+                            assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+                        }
+                    }
+                });
+                if id == "after" {
+                    thin_restart::MODEL_WAKE.scope((session.clone(), "root".into(), run.run_instance_id.clone()), request).await;
+                } else {
+                    request.await;
+                }
+                crate::unregister_session_executor(&session, &run);
+                sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id=?")
+                    .bind(&run.run_instance_id).execute(&db).await.unwrap();
+            }
+            return;
+        }
         if case == "prior-edit" {
             std::fs::write(&path, "base").unwrap();
             let a = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+A"});
