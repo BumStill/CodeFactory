@@ -922,6 +922,105 @@ pub(super) fn thin_write_action(
     (action, identity, exact)
 }
 
+fn current_digest(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.read(true).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut hash = Sha256::new();
+    if std::io::copy(&mut file.take(meta.len().saturating_add(1)), &mut hash).ok()? != meta.len() {
+        return None;
+    }
+    Some(format!("sha256:{:x}", hash.finalize()))
+}
+
+// Only successful native writes by previous owners of this root are evidence.
+// An edit supersedes a write to the same file. A replay never supersedes either.
+// Inspect the original declaration because tool_calls.arguments is only a preview.
+pub(crate) async fn restart_files_current(
+    db: &sqlx::SqlitePool, session: &str, root: &str, run: &str, cwd: &Path,
+) -> sqlx::Result<bool> {
+    let rows = sqlx::query(
+        "SELECT t.tool_name, json_extract(t.metadata,'$.write_owner') AS owner,
+                json_extract(t.metadata,'$.native_file') AS proof,
+                json_extract(decl.value,'$.function.arguments') AS args
+         FROM chat_run_controls current
+         JOIN chat_run_controls old USING(session_id,root_turn_id,objective_id)
+         JOIN messages m ON m.session_id=old.session_id AND m.role='assistant'
+         JOIN tool_calls t ON t.message_id=m.id
+         LEFT JOIN json_each(m.tool_calls) decl
+           ON t.id=m.session_id||':'||json_extract(decl.value,'$.id')
+              AND t.tool_name=json_extract(decl.value,'$.function.name')
+         WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
+           AND old.rowid<current.rowid AND old.status='completed' AND old.settled_at IS NOT NULL
+           AND t.status='done' AND t.tool_name IN ('write_file','edit_file')
+           AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
+           AND COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)=0
+         ORDER BY m.seq DESC, decl.key DESC"
+    ).bind(session).bind(root).bind(run).fetch_all(db).await?;
+    if rows.is_empty() {
+        return Ok(true);
+    }
+    // Never hold the SQLite write lock or block the executor while reading files.
+    let (session, root, cwd) = (session.to_owned(), root.to_owned(), cwd.to_owned());
+    Ok(tokio::task::spawn_blocking(move || -> Option<()> {
+        let workspace = cwd.canonicalize().ok()?;
+        let directory = bytes_digest(cwd.as_os_str().as_encoded_bytes());
+        let mut seen = HashSet::new();
+        for row in rows {
+            let name: &str = row.try_get("tool_name").ok()?;
+            let owner: serde_json::Value = serde_json::from_str(row.try_get("owner").ok()?).ok()?;
+            let args: serde_json::Value = serde_json::from_str(row.try_get("args").ok()?).ok()?;
+            let requested = args["path"].as_str()?;
+            let path = crate::tools::workspace_path::resolve_existing(&workspace, requested).ok()?;
+            if owner["cwd"].as_str()? != directory || !path.is_file() {
+                return None;
+            }
+            // Validate the original target BEFORE deduplication. Otherwise replacing
+            // a with a symlink to b could silently hide a missing output.
+            let proof = row.try_get::<Option<&str>,_>("proof").ok()?
+                .map(serde_json::from_str::<serde_json::Value>).transpose().ok()?.unwrap_or_default();
+            if proof.is_null() {
+                if workspace.join(requested) != path {
+                    return None;
+                }
+            } else if proof["target"].as_str()? != bytes_digest(path.as_os_str().as_encoded_bytes()) {
+                return None;
+            }
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            let expected = if proof.is_null() {
+                // Compatibility with interrupted pre-upgrade writes. Redacted
+                // arguments and old edits cannot independently prove the bytes.
+                if name != "write_file" || owner["action"].as_str()? != thin_write_action(&session, &root, name, &args).0 {
+                    return None;
+                }
+                bytes_digest(args["content"].as_str()?.as_bytes())
+            } else {
+                proof["expected"].as_str()?.to_owned()
+            };
+            if current_digest(&path)? != expected {
+                return None;
+            }
+        }
+        Some(())
+    }).await.ok().flatten().is_some())
+}
+
 /// Completion evidence and durable side-effect admission answer different
 /// questions. A background service remains `BackgroundServiceStart`, a POST
 /// probe may remain `RuntimeProbe`, and both still require an Objective-bound
@@ -1671,7 +1770,9 @@ impl DesktopToolBackend {
             {
                 // A successful operation is not proof for a later workspace.
                 // Avoid both a stale success and a second external side effect.
-                if intervening_write {
+                if intervening_write || (matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                    && !restart_files_current(&self.db, session, root, &run, &ctx.working_directory)
+                        .await.map_err(dispatch_db_error)?) {
                     return Ok(MutationAdmission::Refused(mutation_refusal_result(
                         command, kind, "tool_receipt_stale",
                         "操作完成后还有新的变更，旧结果无法证明当前状态。请重新检查工作区，勿重复提交或发布。".into(),
@@ -7571,6 +7672,89 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         assert_eq!(receipt.1, "committed");
         assert_eq!(Some(receipt.2.as_str()), attribution.2.as_deref());
     }
+
+    #[tokio::test]
+    async fn dot048c_restart_verifies_last_real_write_per_file_before_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        let db = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "CREATE TABLE chat_run_controls(session_id,root_turn_id,objective_id,run_instance_id,status,settled_at);
+             INSERT INTO chat_run_controls VALUES ('s','old','o','other','completed',1),
+               ('s','r','o','first','completed',2),('s','r','o','now','active',NULL);
+             CREATE TABLE messages(id,session_id,role,seq,tool_calls);
+             CREATE TABLE tool_calls(id,message_id,tool_name,arguments,status,metadata);"
+        ).execute(&db).await.unwrap();
+        let check = || restart_files_current(&db, "s", "r", "now", cwd);
+        let large = "文".repeat(9100);
+        for (n, run, path, value, replay) in [
+            (1, "other", "unrelated", "gone", false),
+            (2, "first", "./a", "before", false),
+            (3, "first", "a", "last", false),
+            (4, "first", "b", large.as_str(), false),
+            (5, "first", "a", "before", true),
+        ] {
+            let id = n.to_string();
+            let args = serde_json::json!({"path":path,"content":value});
+            let call = call_with_args(&id, "write_file", &args);
+            let action = thin_write_action("s", "r", "write_file", &args).0;
+            // Also cover in-flight pre-upgrade writes with only an action digest.
+            let output = crate::tools::write::execute(args.clone(), &crate::tools::ExecCtx::new(cwd.to_owned(), None))
+                .await.unwrap();
+            let proof = if n == 4 { None } else { Some(output.metadata.unwrap()["native_file"].clone()) };
+            let meta = serde_json::json!({"receipt_replayed": replay, "native_file":proof, "write_owner": {
+                "run":run, "cwd":bytes_digest(cwd.as_os_str().as_encoded_bytes()),
+                "action":action
+            }});
+            sqlx::query("INSERT INTO messages VALUES (?, 's', 'assistant', ?, ?)")
+                .bind(&id).bind(n).bind(crate::trajectory::redact_tool_calls_for_storage(&[call]).unwrap())
+                .execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO tool_calls VALUES (?, ?, 'write_file', ?, 'done', ?)")
+                .bind(format!("s:{n}")).bind(&id).bind(crate::trajectory::redacted_arguments(&args))
+                .bind(meta.to_string()).execute(&db).await.unwrap();
+        }
+        let a = cwd.join("a");
+        let b = cwd.join("b");
+        std::fs::write(&a, "last").unwrap();
+        std::fs::write(&b, &large).unwrap();
+        assert!(check().await.unwrap());
+        std::fs::write(&a, "user").unwrap();
+        assert!(!check().await.unwrap());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), "user");
+        std::fs::remove_file(&a).unwrap();
+        assert!(!check().await.unwrap());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&b, &a).unwrap();
+            assert!(!check().await.unwrap(), "a redirect must not collapse two different outputs");
+            std::fs::remove_file(&a).unwrap();
+        }
+        std::fs::write(&a, "last").unwrap();
+        assert!(check().await.unwrap());
+        std::fs::write(&b, "lost").unwrap();
+        assert!(!check().await.unwrap());
+        std::fs::write(&b, &large).unwrap();
+        let edit = serde_json::json!({"path":"a","old_string":"last","new_string":"updated"});
+        let output = crate::tools::edit::execute(edit.clone(), &crate::tools::ExecCtx::new(cwd.to_owned(), None))
+            .await.unwrap();
+        let proof = output.metadata.unwrap()["native_file"].clone();
+        assert_eq!(proof["expected"], bytes_digest(b"updated"));
+        let call = call_with_args("6", "edit_file", &edit);
+        let owner = serde_json::json!({"native_file":proof, "write_owner":{"run":"first",
+            "cwd":bytes_digest(cwd.as_os_str().as_encoded_bytes()),
+            "action":thin_write_action("s", "r", "edit_file", &edit).0}});
+        sqlx::query("INSERT INTO messages VALUES ('6', 's', 'assistant', 6, ?)")
+            .bind(crate::trajectory::redact_tool_calls_for_storage(&[call]).unwrap())
+            .execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO tool_calls VALUES ('s:6','6','edit_file',?,'done',?)")
+            .bind(edit.to_string()).bind(owner.to_string()).execute(&db).await.unwrap();
+        assert!(check().await.unwrap());
+        std::fs::write(&a, "last").unwrap();
+        assert!(!check().await.unwrap());
+        std::fs::write(&a, "updated").unwrap();
+        assert!(check().await.unwrap());
+    }
+
 
     #[tokio::test]
     async fn thin_restart_new_call_id_reuses_success_but_a_new_user_turn_can_repeat() {

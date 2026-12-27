@@ -114,7 +114,19 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     if test_path::is_test_path(&std::path::Path::new(&a.path)) {
         body = format!("{}\n{}", test_path::TEST_MODIFIED_BANNER, body);
     }
-    Ok(ToolOutput::ok(body))
+    Ok(verified_output(body, &path, &actual))
+}
+
+/// Both native writers call this while holding the file lock, after the
+/// read-back matched. Do not predict an edit from a second, unlocked read.
+pub(super) fn verified_output(body: String, path: &std::path::Path, actual: &[u8]) -> ToolOutput {
+    use sha2::{Digest, Sha256};
+    let digest = |data: &[u8]| format!("sha256:{:x}", Sha256::digest(data));
+    let target = path.canonicalize().ok()
+        .map(|p| digest(p.as_os_str().as_encoded_bytes()));
+    ToolOutput::ok(body).with_metadata(json!({
+        "native_file": { "target": target, "expected": digest(actual) }
+    }))
 }
 
 #[cfg(test)]
