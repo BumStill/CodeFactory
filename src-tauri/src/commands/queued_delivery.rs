@@ -88,9 +88,22 @@ pub async fn ensure_schema(db: &SqlitePool) -> Result<(), AppError> {
     )
     .execute(db)
     .await;
+    // Pre-client queues can contain repeated roots. Prefer an existing
+    // explicit key to a backfill, including after a partial old migration.
+    // Disambiguate storage keys only. Never invent new turn identities.
     sqlx::query(
-        "UPDATE queued_dispatch_messages SET client_message_id=root_turn_id \
-         WHERE client_message_id IS NULL OR client_message_id=''",
+        "WITH ranked AS (
+            SELECT rowid AS rid, ROW_NUMBER() OVER (
+                PARTITION BY session_id, COALESCE(NULLIF(client_message_id,''), root_turn_id)
+                ORDER BY CASE WHEN client_message_id IS NULL OR client_message_id='' THEN 2
+                              WHEN client_message_id=root_turn_id THEN 1 ELSE 0 END, rowid
+            ) AS ordinal FROM queued_dispatch_messages
+         )
+         UPDATE queued_dispatch_messages
+         SET client_message_id = CASE WHEN root_turn_id='' OR rowid IN (SELECT rid FROM ranked WHERE ordinal>1)
+             THEN 'legacy:' || lower(hex(randomblob(16))) ELSE root_turn_id END
+         WHERE client_message_id IS NULL OR client_message_id=''
+            OR (client_message_id=root_turn_id AND rowid IN (SELECT rid FROM ranked WHERE ordinal>1))",
     )
     .execute(db)
     .await?;
@@ -185,6 +198,9 @@ pub(super) async fn enqueue_in(
     client_message_id: &str,
     root_turn_id: Option<&str>,
 ) -> Result<QueuedDispatchMessage, AppError> {
+    if root_turn_id.is_some_and(|root| root.trim().is_empty()) {
+        return Err(AppError::Other("queued message has no root turn id".into()));
+    }
     if trimmed.is_empty() || client_message_id.trim().is_empty() {
         return Err(AppError::Other("queued message or key cannot be empty".into()));
     }
@@ -328,17 +344,22 @@ async fn claim_next_inner(
             tx.commit().await?;
             return Ok(None);
         };
-        let Some(receipt) = terminal_for_root(&mut tx, session_id, row.get("root_turn_id")).await? else {
-            break row;
-        };
-        // Older versions could leave a copy behind a terminal root. Admission
-        // refuses that root, so releasing it would block every later result.
-        let reason = if receipt.status == "failed" {
-            Some("blocked")
-        } else if receipt.content != row.get::<&str, _>("content") {
-            Some("queued message identity/content mismatch")
+        // Admission would mint a new id for a blank root, losing the original
+        // claim. Never replay it or borrow a receipt from another blank row.
+        let root: &str = row.get("root_turn_id");
+        let (reason, delivered_at) = if root.trim().is_empty() {
+            (Some("queued message has no root turn id"), None)
         } else {
-            None
+            let Some(receipt) = terminal_for_root(&mut tx, session_id, root).await? else {
+                break row;
+            };
+            if receipt.status == "failed" {
+                (Some("blocked"), None)
+            } else if receipt.content != row.get::<&str, _>("content") {
+                (Some("queued message identity/content mismatch"), None)
+            } else {
+                (None, receipt.delivered_at)
+            }
         };
         sqlx::query(
             "UPDATE queued_dispatch_messages
@@ -346,7 +367,7 @@ async fn claim_next_inner(
              WHERE id=? AND status='queued'",
         )
         .bind(if reason.is_none() { "delivered" } else { "failed" })
-        .bind(if reason.is_none() { receipt.delivered_at } else { None })
+        .bind(delivered_at)
         .bind(reason)
         .bind(at)
         .bind(row.get::<&str, _>("id"))
@@ -659,6 +680,95 @@ mod tests {
             .connect(&format!("sqlite:{}?mode=rwc", path.display()))
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn dot048b_blank_pre_client_rows_cannot_block_queue_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        sqlx::raw_sql("CREATE TABLE queued_dispatch_messages (
+            id TEXT PRIMARY KEY, session_id TEXT NOT NULL, content TEXT NOT NULL,
+            root_turn_id TEXT NOT NULL, status TEXT NOT NULL, attempts INTEGER NOT NULL,
+            created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, delivered_at INTEGER,
+            failure_reason TEXT);").execute(&db).await.unwrap();
+        for (i, root) in ["", "", "\u{3000}", "\u{3000}", "valid", "valid"].iter().enumerate() {
+            sqlx::query("INSERT INTO queued_dispatch_messages VALUES (?, 's', 'text', ?, 'queued', 0, 1, 1, NULL, NULL)")
+                .bind(i.to_string()).bind(*root).execute(&db).await.unwrap();
+        }
+        ensure_schema(&db).await.unwrap();
+        let good = claim_next_background(&db, "s").await.unwrap().unwrap();
+        assert_eq!(good.client_message_id, "valid");
+        assert_eq!(good.id, "4");
+        mark_delivered(&db, "s", &good.id).await.unwrap();
+        assert!(claim_next_background(&db, "s").await.unwrap().is_none());
+        let rows = history(&db, Some("s")).await.unwrap();
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows.iter().filter(|r| r.status == "failed").count(), 4);
+        assert_eq!(rows.iter().filter(|r| r.status == "delivered").count(), 2);
+    }
+
+    #[tokio::test]
+    async fn dot048b_backfill_never_takes_an_existing_client_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        ensure_schema(&db).await.unwrap();
+        sqlx::query("DROP INDEX idx_queued_dispatch_client_message").execute(&db).await.unwrap();
+        for (s, root, first) in [("a","A",true), ("b","A",false), ("c","B",true), ("d","B",false)] {
+            for keyed in [first, !first] {
+                sqlx::query("INSERT INTO queued_dispatch_messages
+                    (id, session_id, content, root_turn_id, client_message_id, status, attempts, created_at, updated_at)
+                    VALUES (?, ?, 'same', ?, ?, 'queued', 0, 1, 1)")
+                    .bind(format!("{s}-{keyed}")).bind(s).bind(if keyed { root } else { "A" })
+                    .bind(keyed.then_some("A")).execute(&db).await.unwrap();
+            }
+        }
+        ensure_schema(&db).await.unwrap();
+        for s in ["a", "b", "c", "d"] {
+            let kept = enqueue(&db, s, "same", "A", None).await.unwrap();
+            assert_eq!(kept.id, format!("{s}-true"));
+            assert_eq!(history(&db, Some(s)).await.unwrap().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048b_blank_explicit_roots_cannot_enter_the_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        for root in ["", " \t\n", "\u{3000}"] {
+            assert!(enqueue(&db, "s", "one", "client", Some(root)).await.is_err());
+        }
+        assert!(history(&db, Some("s")).await.unwrap().is_empty());
+        let fresh = enqueue(&db, "s", "one", "client", None).await.unwrap();
+        assert!(!fresh.root_turn_id.trim().is_empty());
+        assert_eq!(enqueue(&db, "s", "one", "client", None).await.unwrap().id, fresh.id);
+    }
+
+    #[tokio::test]
+    async fn dot048b_blank_legacy_roots_never_inherit_delivery_or_hold_the_head() {
+        for background in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = temp_db(dir.path()).await;
+            let accepted = enqueue(&db, "s", "same", "done", None).await.unwrap();
+            mark_delivered(&db, "s", &accepted.id).await.unwrap();
+            let stale = enqueue(&db, "s", "same", "stale", None).await.unwrap();
+            let invalid = enqueue(&db, "s", "other", "copy", None).await.unwrap();
+            let next = enqueue(&db, "s", "same", "new", None).await.unwrap();
+            sqlx::raw_sql("UPDATE queued_dispatch_messages SET root_turn_id='' WHERE client_message_id IN ('stale','done');
+                UPDATE queued_dispatch_messages SET status='delivering', updated_at=0 WHERE client_message_id='stale';
+                UPDATE queued_dispatch_messages SET root_turn_id='　' WHERE client_message_id='copy';")
+                .execute(&db).await.unwrap();
+            db.close().await;
+            let db = temp_db(dir.path()).await;
+            let claimed = if background { claim_next_background(&db, "s").await } else { claim_next(&db, "s").await };
+            assert_eq!(claimed.unwrap().unwrap().id, next.id);
+            for broken in [&stale, &invalid] {
+                let row = status_of(&db, "s", &broken.id).await.unwrap().unwrap();
+                assert_eq!(row.status, "failed");
+                assert!(row.delivered_at.is_none());
+                assert_eq!(row.failure_reason.as_deref(), Some("queued message has no root turn id"));
+            }
+            assert_eq!(status_of(&db, "s", &accepted.id).await.unwrap().unwrap().status, "delivered");
+        }
     }
 
     #[tokio::test]
