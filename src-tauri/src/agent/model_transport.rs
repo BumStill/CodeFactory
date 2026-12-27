@@ -18,7 +18,7 @@
 //! observe identical state. Shared helpers live in the parent `agent` module and
 //! are reached via `super::` (this is a child module, so it sees them).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -1948,7 +1948,8 @@ impl DesktopModelTransport {
         let mut byte_stream = response.bytes_stream();
         let mut text_buf = String::new();
         let mut reasoning_buf = String::new();
-        let mut tc_map: HashMap<u32, (String, String, String)> = HashMap::new();
+        // Journal and dispatch in stream index order. Provider IDs are opaque.
+        let mut tc_map: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
         let mut usage: Option<Usage> = None;
         let mut saw_terminal_marker = false;
         let mut malformed_data_lines = 0_usize;
@@ -2111,7 +2112,6 @@ impl DesktopModelTransport {
                 },
             })
             .collect();
-        tool_calls.sort_by_key(|tc| tc.id.clone());
 
         if text_buf.trim().is_empty() && tool_calls.is_empty() && reasoning_buf.trim().is_empty() {
             return Err(crate::errors::AppError::Other("MODEL_OUTPUT_EMPTY: 模型没有返回可用内容或工具调用".into()));
@@ -4078,6 +4078,64 @@ pub(crate) mod tests {
         assert_eq!(result.tool_calls[0].function.name, "read_pptx");
         let usage = result.usage.unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (321, 1800));
+    }
+
+    async fn assert_stream_tool_order(style: ApiStyle, body: &'static str) {
+        let (url, hits) = serve_responses(vec![("200 OK", "text/event-stream", body)]);
+        let mut t = transport();
+        t.base_url = url;
+        t.api_style = style;
+        let mut tool = deepseek_tool();
+        tool.function.name = "write_file".into();
+        tool.function.description = "write file content".into();
+        tool.function.parameters = json!({"type":"object", "properties":{"content":{"type":"string"}}});
+        let result = t
+            .complete(&[cm("user", "write B before A")], &[tool], &RoundOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let calls: Vec<_> = result
+            .tool_calls
+            .iter()
+            .map(|tc| (tc.id.as_str(), tc.function.arguments.as_str()))
+            .collect();
+        assert_eq!(calls, [("z", r#"{"content":"B"}"#), ("a", r#"{"content":"A"}"#)]);
+    }
+
+    #[tokio::test]
+    async fn dot048c_stream_tool_order_openai_uses_indices_across_fragments() {
+        // The final fragments arrive in reverse order. Neither arrival nor the
+        // opaque call ID determines the order of mutations in the journal.
+        let body = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"z","function":{"name":"write_file","arguments":"{\"content\":"}},{"index":1,"id":"a","function":{"name":"write_file","arguments":"{\"content\":"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"A\"}"}},{"index":0,"function":{"arguments":"\"B\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+        assert_stream_tool_order(ApiStyle::Openai, body).await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_stream_tool_order_anthropic_preserves_block_indices() {
+        let body = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"z","name":"write_file"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"content\":\"B\"}"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"write_file"}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"content\":\"A\"}"}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+
+data: {"type":"message_stop"}
+
+"#;
+        assert_stream_tool_order(ApiStyle::Anthropic, body).await;
     }
 
     #[tokio::test]
