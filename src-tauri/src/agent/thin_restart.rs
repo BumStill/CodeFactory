@@ -141,6 +141,49 @@ pub(crate) async fn filter_restart_candidates(
     Ok(eligible)
 }
 
+// A due model wait registers a new executor but does not consume a process
+// restart claim. The wait row is cleared on the first successful model response,
+// so retain the admitted identity only for this run of the chat loop.
+tokio::task_local! {
+    pub(crate) static MODEL_WAKE: (String, String, String);
+}
+
+pub(super) fn is_file_wake(session: &str, root: &str, run: &str, name: &str) -> bool {
+    matches!(name, "write_file" | "edit_file")
+        && MODEL_WAKE.try_with(|(s, t, r)| s == session && t == root && r == run).unwrap_or(false)
+}
+
+// The collision check and actual dispatch must see exactly the same owners.
+// This fragment contains only fixed SQL. Session, root and run are bound by
+// the caller, which also verifies the attempted action and journal owner.
+pub(super) fn receipt_owners(file_wake: bool) -> &'static str {
+    if file_wake {
+        "chat_run_controls current JOIN chat_run_controls old
+           ON old.session_id=current.session_id AND old.root_turn_id=current.root_turn_id
+          AND old.objective_id=current.objective_id AND old.objective_revision<=current.objective_revision
+          AND old.rowid<current.rowid AND old.run_instance_id<>current.run_instance_id
+          AND old.status='completed' AND old.settled_at IS NOT NULL AND old.cancel_requested_at IS NULL
+          AND current.status='active' AND current.settled_at IS NULL AND current.cancel_requested_at IS NULL"
+    } else {
+        "thin_restart_claims claim
+         JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
+         JOIN chat_run_controls old USING(session_id,root_turn_id)
+         JOIN chat_run_controls current
+           ON current.session_id=claim.session_id AND current.root_turn_id=claim.root_turn_id
+          AND current.objective_id=old.objective_id AND current.rowid>old.rowid
+          AND current.created_process_instance<>i.process_instance
+          AND old.run_instance_id<>current.run_instance_id
+          AND (old.created_process_instance=i.process_instance OR (
+               old.objective_revision<=current.objective_revision
+               AND EXISTS (SELECT 1 FROM chat_run_controls original
+                   WHERE original.session_id=claim.session_id AND original.root_turn_id=claim.root_turn_id
+                     AND original.objective_id=current.objective_id
+                     AND original.created_process_instance=i.process_instance AND original.rowid<old.rowid
+                     AND original.status='completed' AND original.settled_at IS NOT NULL)))
+          AND old.status='completed' AND old.settled_at IS NOT NULL"
+    }
+}
+
 /// M189：按工具调用身份（无工具时按根回合）原子认领，跨进程也最多一次。
 /// 先落 claim 再调用模型；崩溃后的不确定结果不能靠换时间戳无限重放。
 pub(crate) async fn begin_restart_claim(
@@ -524,6 +567,21 @@ mod tests {
     use super::*;
     use crate::util::no_window::NoWindow;
 
+
+    #[tokio::test]
+    async fn dot048c_file_wake_never_crosses_session_root_run_or_tool() {
+        assert!(!is_file_wake("s", "root", "next", "write_file"));
+        MODEL_WAKE.scope(("s".into(), "root".into(), "next".into()), async {
+            assert!(is_file_wake("s", "root", "next", "write_file"));
+            assert!(is_file_wake("s", "root", "next", "edit_file"));
+            assert!(!is_file_wake("other", "root", "next", "write_file"));
+            assert!(!is_file_wake("s", "other", "next", "write_file"));
+            assert!(!is_file_wake("s", "root", "other", "write_file"));
+            assert!(!is_file_wake("s", "root", "next", "bash"));
+            assert!(!tokio::spawn(async { is_file_wake("s", "root", "next", "write_file") }).await.unwrap());
+        }).await;
+        assert!(!is_file_wake("s", "root", "next", "write_file"));
+    }
 
     async fn fixture() -> SqlitePool {
         let db = SqlitePool::connect("sqlite::memory:").await.unwrap();

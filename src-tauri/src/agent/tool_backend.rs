@@ -894,6 +894,21 @@ pub(super) fn thin_write_action(
     // Match the exact pre-upgrade key as well as the separator-insensitive
     // key. A timeout or description is not part of the executed command.
     let digest = |v: &serde_json::Value| opaque_digest(&[session, root, name, &canonical_json(v)]);
+    // The single-edit parser defaults replace_all to false. Older
+    // receipts can carry either spelling. Never merge a true replacement,
+    // a batch or a change to the actual edit.
+    if name == "edit_file" && args.get("edits").is_none()
+        && args["old_string"].is_string() && args["new_string"].is_string()
+        && args.get("replace_all").is_none_or(|v| v.as_bool() == Some(false))
+    {
+        let mut implicit = args.clone();
+        if let Some(map) = implicit.as_object_mut() {
+            map.remove("replace_all");
+        }
+        let mut explicit = implicit.clone();
+        explicit["replace_all"] = false.into();
+        return (digest(&implicit), implicit, digest(&explicit));
+    }
     let Some(command) = bash_action_command(name, args) else {
         let action = digest(args);
         return (action.clone(), args.clone(), action);
@@ -1548,7 +1563,9 @@ impl DesktopToolBackend {
         .fetch_one(&mut *tx)
         .await
         .map_err(dispatch_db_error)?;
-        let prior = if can_resume {
+        let file_wake = super::thin_restart::is_file_wake(session, root, &run, &call.function.name);
+        let prior = if can_resume || file_wake {
+            let owners = super::thin_restart::receipt_owners(file_wake);
             // Match executor registration order, not the clock: the clock
             // can move backwards while waiting for a model to return.
             // Applied instructions belong to the same turn, even after a
@@ -1562,7 +1579,7 @@ impl DesktopToolBackend {
             // Apply the same identity check to failure and success. Filtering
             // ambiguous rows out in WHERE could authorize a second write.
             sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>, bool)>(
-                "SELECT CASE WHEN COUNT(*) OVER (PARTITION BY m.id)=1
+                &format!("SELECT CASE WHEN COUNT(*) OVER (PARTITION BY m.id)=1
                         AND json_extract(t.metadata,'$.write_owner.action') IN (?,?)
                         AND json_extract(t.metadata,'$.write_owner.cwd') IS ?
                         AND CASE WHEN json_valid(r.content) THEN
@@ -1582,27 +1599,12 @@ impl DesktopToolBackend {
                                   json_extract(t.metadata,'$.write_owner.action')
                               AND COALESCE(json_extract(change.metadata,'$.receipt_replayed'),0)=0
                               AND change.status NOT IN ('denied','blocked'))
-                 FROM thin_restart_claims claim
-                 JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
-                 JOIN chat_run_controls old USING(session_id,root_turn_id)
-                 JOIN chat_run_controls current USING(session_id,root_turn_id)
-                 JOIN messages m ON m.session_id=claim.session_id AND m.role='assistant'
+                 FROM {owners}
+                 JOIN messages m ON m.session_id=current.session_id AND m.role='assistant'
                  JOIN messages request ON request.id=? AND request.session_id=m.session_id
                  JOIN tool_calls t ON t.message_id=m.id
                  LEFT JOIN messages r ON r.id=t.id||':result' AND r.session_id=m.session_id AND r.role='tool'
-                 WHERE claim.session_id=? AND claim.root_turn_id=?
-                   AND current.run_instance_id=? AND current.rowid>old.rowid
-                   AND current.objective_id=old.objective_id
-                   AND current.created_process_instance<>i.process_instance
-                   AND old.run_instance_id<>current.run_instance_id
-                   AND (old.created_process_instance=i.process_instance OR (
-                        old.objective_revision<=current.objective_revision
-                        AND EXISTS (SELECT 1 FROM chat_run_controls original
-                          WHERE original.session_id=claim.session_id AND original.root_turn_id=claim.root_turn_id
-                            AND original.objective_id=current.objective_id
-                            AND original.created_process_instance=i.process_instance AND original.rowid<old.rowid
-                            AND original.status='completed' AND original.settled_at IS NOT NULL)))
-                   AND old.status='completed' AND old.settled_at IS NOT NULL
+                 WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
                    AND t.tool_name=? AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
                    AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?)
@@ -1622,7 +1624,7 @@ impl DesktopToolBackend {
                                 OR (actor.run_instance_id=current.run_instance_id AND actor.status='active'
                                     AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
-                 ORDER BY m.seq DESC LIMIT 1")
+                 ORDER BY m.seq DESC LIMIT 1"))
                 .bind(&action).bind(&exact).bind(&cwd).bind(&message)
                 .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
                 .bind(crate::trajectory::redacted_arguments(args))
@@ -4039,6 +4041,23 @@ mod tests {
         for cmd in ["cat result", "grep '<(script)' log", r#"grep "<(script)" log"#] {
             assert!(!bash_needs_replay_guard(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn dot048c_only_equivalent_single_edit_defaults_share_receipts() {
+        let mut edit = serde_json::json!({"path":"a","old_string":"x","new_string":"xy"});
+        let keys = |v: &serde_json::Value| thin_write_action("s", "root", "edit_file", v);
+        let original = keys(&edit);
+        edit["replace_all"] = false.into();
+        assert_eq!(keys(&edit), original);
+        assert_ne!(original.0, original.2);
+        for value in [serde_json::json!(true), serde_json::Value::Null, serde_json::json!("false")] {
+            edit["replace_all"] = value;
+            assert_ne!(keys(&edit).0, original.0);
+        }
+        edit["replace_all"] = false.into();
+        edit["new_string"] = "different".into();
+        assert_ne!(keys(&edit).0, original.0);
     }
 
     #[test]
