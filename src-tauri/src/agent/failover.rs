@@ -648,6 +648,11 @@ pub(crate) fn plain_model_wait(notice: &str) -> String {
             .into_iter().find(|(key, _)| lower.trim_start().starts_with(key)).map(|(_, label)| label);
         if let Some(label) = label {
             let detail = lower.trim_start()[label.len()..].trim_start_matches([' ', ':', '：']);
+            // exhausted_error stored attempts as "label / model：reason"
+            // or "label / model（reason）". Model IDs may contain '/' or ':'.
+            let detail = detail.strip_prefix("/ ")
+                .and_then(|attempt| attempt.split_once(['：', '（']))
+                .map_or(detail, |(_, reason)| reason);
             let reason = if lower.contains("余额不足") || is_payment_failure(detail) {
                 "余额不足，充值后自动继续"
             } else if lower.contains("今日预算") || lower.contains("daily_budget_exhausted") {
@@ -2057,6 +2062,26 @@ mod tests {
         for reason in ["ChatGPT 402", "DeepSeek：HTTP 402 Payment Required", "ChatGPT 后端请求失败（402）"] {
             assert!(plain_model_wait(reason).contains("余额不足"), "{reason}");
         }
+    }
+
+    #[test]
+    fn legacy_attempts_distinguish_http_payment_from_model_and_request_ids() {
+        let mut plan = RouteCandidatePlan::new(route("openrouter", "vendor/model:free"));
+        plan.push_fallback(route("deepseek", "model-402"));
+        let state = ActiveRouteState::from_plan_with_health(
+            plan,
+            EndpointHealthRegistry::new(Duration::from_secs(60)),
+        );
+        state.advance_after_failure("HTTP 402 Payment Required: no credits").unwrap();
+        let encoded = state.exhausted_error("HTTP 503 Service Unavailable: req-402");
+        let wait = ModelUnavailable::parse(&encoded).unwrap();
+        assert!(wait.notice.contains("OpenRouter / vendor/model:free：HTTP 402"));
+        let plain = plain_model_wait(&wait.notice);
+        assert!(plain.contains("OpenRouter 余额不足"), "{plain}");
+        assert!(!plain.contains("DeepSeek 余额不足"), "{plain}");
+        assert!(!plain.contains("no credits"));
+        assert!(plain_model_wait("DeepSeek / v4（HTTP 402 Payment Required）").contains("余额不足"));
+        assert!(!plain_model_wait("DeepSeek / 402：HTTP 503: req-402").contains("余额不足"));
     }
 
     /// M274/R3/R4/R7: once the OpenAI API USD budget is gone this candidate
