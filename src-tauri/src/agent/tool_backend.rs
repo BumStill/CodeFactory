@@ -769,7 +769,7 @@ fn bash_is_explicit_read_only(command: &str) -> bool {
     bash_read_only_segments(command, codefactory_agent_core::is_project_test_command)
 }
 
-fn bash_read_only_segments(command: &str, is_check: fn(&str) -> bool) -> bool {
+fn bash_read_only_segments(command: &str, is_check: impl Fn(&str) -> bool) -> bool {
     if contains_command_substitution(command) {
         return false;
     }
@@ -790,6 +790,21 @@ fn bash_action_command<'a>(name: &str, args: &'a serde_json::Value) -> Option<&'
     if name == "bash" { args.get("command")?.as_str() } else { None }
 }
 
+// Only fold separators in simple argument lists. Quoting, escapes,
+// expansion, redirection, comments and line breaks retain byte identity.
+// Never rewrite what is dispatched, displayed or saved in the journal.
+fn shell_replay_key(command: &str) -> std::borrow::Cow<'_, str> {
+    if (command.contains("  ") || command.contains('\t')
+        || command.starts_with(' ') || command.ends_with(' '))
+        && command.bytes().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, b' ' | b'\t' | b'.' | b'/' | b'_' | b'-' | b'&'))
+    {
+        command.split_ascii_whitespace().collect::<Vec<_>>().join(" ").into()
+    } else {
+        command.into()
+    }
+}
+
 /// A fresh read may observe intervening changes. Guard writes and opaque
 /// scripts only when the stream retries the same command.
 pub(super) fn same_bash_write(
@@ -800,35 +815,96 @@ pub(super) fn same_bash_write(
     let Some(command) = bash_action_command(name, completed) else {
         return false;
     };
-    if bash_action_command(name, retry) != Some(command) {
+    if !bash_action_command(name, retry).is_some_and(|next| shell_replay_key(next) == shell_replay_key(command)) {
         return false;
     }
     let (_, kind) = desktop_command_and_kind(name, completed);
-    // Completion kinds describe evidence, not side effects. Even a verification
-    // can run an export before checking its output. Only allow a fresh command
-    // when it needs no mutation receipt and is explicitly read-only.
     native_requires_mutation_receipt(name, completed, &kind)
-        || !bash_read_only_segments(command, |segment| {
-            // A runner name in an argument (e.g. export.py pytest) is not a
-            // test invocation. Do not let a check mask a redirected write.
-            !contains_active(segment, &['>', '<', '&'])
-                && (segment.split_whitespace().next() == Some("test")
-                    || codefactory_agent_core::starts_project_test_command(segment))
-        })
+        || bash_needs_replay_guard(command)
+}
+
+// Completion kinds describe evidence, not side effects. A verification can
+// run an export before a check. Stream and process retries must agree on
+// which commands can be repeated without consulting a previous result.
+fn bash_needs_replay_guard(command: &str) -> bool {
+    bash_replay_guard(command, false)
+}
+
+fn bash_replay_guard(command: &str, allow_live_queries: bool) -> bool {
+    // Process substitutions run a nested command even under a read-only
+    // outer verb. Do this before the segmenter's read-only short circuit.
+    let mut chars = shell_active_chars(command).peekable();
+    while let Some((ch, active)) = chars.next() {
+        if active && matches!(ch, '<' | '>') && chars.peek() == Some(&('(', true)) {
+            return true;
+        }
+    }
+    !bash_read_only_segments(command, |segment| {
+        // A runner name in an argument (e.g. export.py pytest) is not a
+        // test invocation. Do not let a check mask a redirected write.
+        !contains_active(segment, &['>', '<', '&'])
+            && (segment.split_whitespace().next() == Some("test")
+                || codefactory_agent_core::starts_project_test_command(segment)
+                || (allow_live_queries && literal_live_query(segment)))
+    })
+}
+
+// Only exempt a literal live query, never a script that happens to contain
+// one. The broader "functional probe" class also includes writes and downloads.
+fn literal_live_query(segment: &str) -> bool {
+    let words = segment.split_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        ["redis-cli", "GET", _] | ["redis-cli", "-h", "127.0.0.1" | "localhost", "GET", _] => true,
+        ["curl", flags @ .., url] => {
+            let mut flags = flags.iter();
+            while let Some(&flag) = flags.next() {
+                if flag == "--max-time" {
+                    if !flags.next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 0) {
+                        return false;
+                    }
+                } else if !flag.strip_prefix('-').is_some_and(|opts| {
+                    !opts.is_empty() && opts.chars().all(|c| "fsSLI".contains(c))
+                }) {
+                    return false;
+                }
+            }
+            let url = ['\'', '"'].into_iter().find_map(|q| {
+                url.strip_prefix(q)?.strip_suffix(q)
+            }).unwrap_or(url);
+            (url.starts_with("http://") || url.starts_with("https://"))
+                && !url.contains(['\'', '"', '$', '`', '\\'])
+        }
+        _ => false,
+    }
+}
+
+fn bash_needs_restart_guard(name: &str, args: &serde_json::Value, kind: &ToolKind) -> bool {
+    let Some(command) = bash_action_command(name, args) else {
+        return false;
+    };
+    // A final check can mask an opaque script or a write in an earlier
+    // segment. Require positive evidence for *every* segment, just as for
+    // a stream retry. Keep plain live queries fresh across process exits.
+    bash_replay_guard(command, matches!(kind, ToolKind::FunctionalProbe { .. }))
 }
 
 pub(super) fn thin_write_action(
     session: &str, root: &str, name: &str, args: &serde_json::Value,
-) -> (String, serde_json::Value) {
-    // Use exactly the shell command parsed by tools::bash. A changed
-    // timeout, summary or ignored provider field is not a new operation.
-    // The effective directory, owner and user turn are checked separately.
-    let identity = match bash_action_command(name, args) {
-        Some(command) => serde_json::json!({ "command": command }),
-        _ => args.clone(),
+) -> (String, serde_json::Value, String) {
+    // Match the exact pre-upgrade key as well as the separator-insensitive
+    // key. A timeout or description is not part of the executed command.
+    let digest = |v: &serde_json::Value| opaque_digest(&[session, root, name, &canonical_json(v)]);
+    let Some(command) = bash_action_command(name, args) else {
+        let action = digest(args);
+        return (action.clone(), args.clone(), action);
     };
-    let action = opaque_digest(&[session, root, name, &canonical_json(&identity)]);
-    (action, identity)
+    let identity = serde_json::json!({ "command": command });
+    let exact = digest(&identity);
+    let action = match shell_replay_key(command) {
+        std::borrow::Cow::Borrowed(_) => exact.clone(),
+        key => digest(&serde_json::json!({ "command": key })),
+    };
+    (action, identity, exact)
 }
 
 /// Completion evidence and durable side-effect admission answer different
@@ -1430,7 +1506,7 @@ impl DesktopToolBackend {
                 dispatch
             });
         };
-        let (action, identity) = thin_write_action(session, root, &call.function.name, args);
+        let (action, identity, exact) = thin_write_action(session, root, &call.function.name, args);
         let cwd = bytes_digest(ctx.working_directory.as_os_str().as_encoded_bytes());
         let mut tx = crate::storage::db::begin_write(&self.db)
             .await
@@ -1487,7 +1563,7 @@ impl DesktopToolBackend {
             // ambiguous rows out in WHERE could authorize a second write.
             sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>, bool)>(
                 "SELECT CASE WHEN COUNT(*) OVER (PARTITION BY m.id)=1
-                        AND json_extract(t.metadata,'$.write_owner.action') IS ?
+                        AND json_extract(t.metadata,'$.write_owner.action') IN (?,?)
                         AND json_extract(t.metadata,'$.write_owner.cwd') IS ?
                         AND CASE WHEN json_valid(r.content) THEN
                             json_extract(r.content,'$.status')=t.status
@@ -1529,7 +1605,7 @@ impl DesktopToolBackend {
                    AND old.status='completed' AND old.settled_at IS NOT NULL
                    AND t.tool_name=? AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
-                   AND (json_extract(t.metadata,'$.write_owner.action')=?
+                   AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?)
                         OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND (
                             t.arguments=? OR (t.tool_name='bash' AND COALESCE(
                                 CASE WHEN json_valid(t.arguments) THEN json_extract(t.arguments,'$.command') END
@@ -1547,8 +1623,8 @@ impl DesktopToolBackend {
                                     AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
                  ORDER BY m.seq DESC LIMIT 1")
-                .bind(&action).bind(&cwd).bind(&message)
-                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action)
+                .bind(&action).bind(&exact).bind(&cwd).bind(&message)
+                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
                 .bind(crate::trajectory::redacted_arguments(args))
                 .bind(crate::trajectory::redacted_arguments(&identity))
                 .fetch_optional(&mut *tx).await.map_err(dispatch_db_error)?
@@ -3027,6 +3103,21 @@ impl ToolBackend for DesktopToolBackend {
         let admission = if requires_receipt {
             self.mutation_preflight(call, args, ctx, &command, kind.clone(), is_mcp_tool)
                 .await?
+        } else if bash_needs_restart_guard(&call.function.name, args, &kind)
+            && ctx.session_id.is_some()
+            // Anonymous chat has a routing ID but no session row. Only a
+            // successful lookup may rule out a durable thin session.
+            && sqlx::query_scalar::<_, bool>("SELECT delivery_mode='thin' FROM sessions WHERE id=?")
+                .bind(ctx.session_id.as_deref())
+                .fetch_optional(&self.db)
+                .await
+                .map_err(dispatch_db_error)?
+                .unwrap_or(false)
+        {
+            // A script can be a runtime probe and still write. Bind its
+            // identity before execution without changing approval or making
+            // legacy probes require an Objective receipt.
+            self.thin_mutation_preflight(call, args, ctx, &command, kind.clone()).await?
         } else {
             MutationAdmission::Unbound
         };
@@ -3342,7 +3433,8 @@ mod tests {
             "CREATE TABLE sessions (
                  id TEXT PRIMARY KEY,
                  cwd TEXT NOT NULL,
-                 kind TEXT NOT NULL DEFAULT 'project'
+                 kind TEXT NOT NULL DEFAULT 'project',
+                 delivery_mode TEXT NOT NULL DEFAULT 'legacy' CHECK (delivery_mode IN ('thin', 'legacy'))
              );
              CREATE TABLE messages (
                  id TEXT PRIMARY KEY,
@@ -3840,7 +3932,7 @@ mod tests {
     #[tokio::test]
     async fn thin_mutation_dispatches_without_any_receipt_even_with_unknown_legacy_effect() {
         let backend = objective_backend(true).await;
-        sqlx::query("ALTER TABLE sessions ADD COLUMN delivery_mode TEXT DEFAULT 'thin'").execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE sessions SET delivery_mode='thin'").execute(&backend.db).await.unwrap();
         let args = serde_json::json!({"command":"synthetic-command"});
         let call = call_with_args("thin-bash", "bash", &args);
         let (command, kind) = backend.classify(&call, &args);
@@ -3898,6 +3990,129 @@ mod tests {
         let (_, kind) = desktop_command_and_kind("bash", &args);
         assert!(matches!(kind, ToolKind::FunctionalProbe { .. }));
         assert!(same_bash_write("bash", &args, &replay));
+    }
+
+    #[tokio::test]
+    async fn dot048c_anonymous_routing_id_without_session_row_can_run_script() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("collect.py"), "print('anonymous-ok')").unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = serde_json::json!({"command": format!("{python} -I -B collect.py")});
+        let call = call_with_args("anonymous-probe", "bash", &args);
+        // Anonymous chat uses a routing ID and has no durable session or journal.
+        let mut ctx = objective_ctx(dir.path());
+        ctx.session_id = Some("anonymous-routing-id".into());
+        ctx.trajectory_session_id = ctx.session_id.clone();
+        let out = backend.dispatch_classified(&call, &args, &ctx).await.unwrap();
+        assert_eq!(out.status, ToolExecutionStatus::Done);
+        assert!(out.content.contains("anonymous-ok"));
+        assert!(!sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)")
+            .bind(ctx.session_id.as_deref()).fetch_one(&backend.db).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn dot048c_unreadable_session_mode_cannot_authorize_an_opaque_script() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("collect.py"), "open('effect.log', 'a').write('hit')").unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = serde_json::json!({"command": format!("{python} -I -B collect.py")});
+        let call = call_with_args("unreadable-mode", "bash", &args);
+        register_tool_call(&backend, &call, &args).await;
+        // Fail just the mode lookup. Other reads, including the router check, still work.
+        sqlx::query("ALTER TABLE sessions RENAME COLUMN delivery_mode TO unavailable")
+            .execute(&backend.db).await.unwrap();
+        let outcome = backend.dispatch_classified(&call, &args, &objective_ctx(dir.path())).await;
+        assert!(!dir.path().join("effect.log").exists(), "mode lookup failure must stop dispatch");
+        assert!(matches!(outcome, Err(DispatchFailure::Fatal(e)) if e.message.contains("delivery_mode")));
+    }
+
+    #[test]
+    fn dot048c_process_substitution_is_execution_even_in_a_read_pipeline() {
+        for cmd in ["cat <(bash export.sh) && test -s effects", "cat <(python3 collect.py)"] {
+            let args = serde_json::json!({"command":cmd});
+            let (_, kind) = desktop_command_and_kind("bash", &args);
+            assert!(bash_needs_restart_guard("bash", &args, &kind), "{cmd}");
+            assert!(same_bash_write("bash", &args, &args));
+        }
+        for cmd in ["cat result", "grep '<(script)' log", r#"grep "<(script)" log"#] {
+            assert!(!bash_needs_replay_guard(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn dot048c_timed_health_read_stays_live_after_restart() {
+        for (cmd, guard) in [
+            ("curl --max-time 2 http://127.0.0.1:8080/health", false),
+            ("curl -fsS --max-time 3 http://localhost/health", false),
+            (r#"curl -fsS --max-time 2 "http://127.0.0.1:8080/health""#, false),
+            ("curl -fsS 'https://localhost/health'", false),
+            ("curl -fsS 'http://localhost/health' -o out", true),
+            ("curl -fsS 'http://localhost/health' && bash export.sh", true),
+            ("curl --max-time 2 -o out http://localhost/health", true),
+            ("curl --max-time 2 http://localhost/health && bash export.sh", true),
+            ("cat <(bash export.sh) && curl -fsS http://localhost/health", true),
+            ("curl --max-time -o http://localhost/health", true),
+            ("curl --max-time 2 -X POST http://localhost/health", true),
+        ] {
+            let args = serde_json::json!({"command":cmd});
+            let (_, kind) = desktop_command_and_kind("bash", &args);
+            assert_eq!(bash_needs_restart_guard("bash", &args, &kind), guard, "{cmd} {kind:?}");
+        }
+    }
+
+    #[test]
+    fn dot048c_shell_retry_uses_only_unambiguous_argument_separators() {
+        let args = |cmd: &str| serde_json::json!({"command":cmd});
+        let action = |cmd: &str| thin_write_action("s", "root", "bash", &args(cmd)).0;
+        for (before, after, same) in [
+            ("python3 -I -B collect.py && test -s effects", "python3  -I -B collect.py && test -s effects", true),
+            ("bash export.sh", "bash\texport.sh", true),
+            ("bash export.sh", " bash export.sh ", true),
+            ("bash export.sh", "bash other.sh", false),
+            ("echo 'a  b' >> log", "echo 'a b' >> log", false),
+            (r#"echo "a  b" >> log"#, r#"echo "a b" >> log"#, false),
+            ("cat <<EOF\na  b\nEOF", "cat <<EOF\na b\nEOF", false),
+            (r"bash a\  b", r"bash a\ b", false),
+            ("bash a\nb", "bash a b", false),
+        ] {
+            assert_eq!(action(before) == action(after), same, "{before:?}");
+            assert_eq!(same_bash_write("bash", &args(before), &args(after)), same, "{before:?}");
+        }
+    }
+
+    #[test]
+    fn dot048c_restart_checks_scripts_without_caching_live_queries() {
+        for (command, guard) in [
+            ("python3 -I -B collect.py", true),
+            ("node export.js", true),
+            ("./submit", true),
+            ("python3 export.py && cargo test", true),
+            ("python3 export.py && curl -fsS http://localhost/health", true),
+            ("bash export.sh && test -s effects", true),
+            ("bash export.sh && cargo test", true),
+            ("/usr/bin/python3 collect.py && cargo test", true),
+            ("sh submit.sh && curl -fsS http://localhost/health", true),
+            ("python3 -c 'import export' && cargo test", true),
+            ("redis-cli -h 127.0.0.1 RPUSH jobs x", true),
+            ("redis-cli -h 127.0.0.1 GET jobs > saved", true),
+            ("redis-cli -h 127.0.0.1 RPUSH jobs GET", true),
+            ("curl -fsS http://localhost/health -o out", true),
+            ("curl -fsS http://localhost/health && bash export.sh", true),
+            ("redis-cli -h 127.0.0.1 GET jobs", false),
+            ("redis-cli -h 127.0.0.1 GET jobs && bash export.sh", true),
+            ("curl -fsS http://localhost/health", false),
+            ("gh run view 123", false),
+            ("python3 -m pytest tests", false),
+            ("cargo test", false),
+            ("cat result", false),
+        ] {
+            let args = serde_json::json!({"command": command});
+            let (_, kind) = desktop_command_and_kind("bash", &args);
+            assert_eq!(bash_needs_restart_guard("bash", &args, &kind), guard, "{command} {kind:?}");
+            assert!(!bash_needs_restart_guard("read_file", &args, &kind));
+        }
     }
 
     #[test]
@@ -7213,7 +7428,15 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let journal = persistence::SqlitePersistence {
                 db: db.clone(), session_id: SESSION.into(), anonymous: false,
             };
-            let mut args = append_once_args();
+            let append_args = || {
+                if dir.ends_with("script") {
+                    let python = if cfg!(windows) { "python" } else { "python3" };
+                    serde_json::json!({"command": format!("{python} -I -B collect.py effect.log")})
+                } else {
+                    append_once_args()
+                }
+            };
+            let mut args = append_args();
             if id == "after" {
                 args["timeout_sec"] = serde_json::json!(60);
                 // Provider extensions are ignored by the native bash argument parser.
@@ -7450,7 +7673,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                                          WHERE id='thin-replay-fixture:before'")
                                 .execute(db).await.unwrap();
                         } else if matches!(case, "legacy-preview" | "failed-legacy") {
-                            let mut earlier = append_once_args();
+                            let mut earlier = append_args();
                             earlier["description"] = serde_json::json!("x".repeat(8100));
                             let preview = crate::trajectory::redacted_arguments(&earlier);
                             assert!(preview.contains("truncated_preview"));
@@ -7458,7 +7681,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                                          WHERE id='thin-replay-fixture:before'")
                                 .bind(preview).execute(db).await.unwrap();
                         }
-                        let mut args = append_once_args();
+                        let mut args = append_args();
                         args["command"] = serde_json::Value::String(
                             args["command"].as_str().unwrap().replace("effect.log", command));
                         if matches!(case, "description" | "legacy") {
@@ -7528,6 +7751,10 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let dir = std::path::PathBuf::from(path);
             let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
             std::fs::create_dir(&dir).unwrap();
+            if dir.ends_with("script") {
+                std::fs::write(dir.join("collect.py"),
+                    "import sys\nwith open(sys.argv[1], 'a') as f:\n    print('once', file=f)\n").unwrap();
+            }
             let db = crate::storage::db::connect(&url).await.unwrap();
             sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
                 VALUES (?,'synthetic',?,'model',1,1,'thin')")
@@ -7542,12 +7769,14 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             return;
         }
 
-        for (interrupt, steered, later_writer) in [
-            (true, false, false), (false, false, false), (false, true, false), (true, true, false),
-            (false, true, true), (true, true, true),
+        for (fixture, interrupt, steered, later_writer) in [
+            ("script", false, false, false), ("script", true, false, false),
+            ("shell", true, false, false), ("shell", false, false, false),
+            ("shell", false, true, false), ("shell", true, true, false),
+            ("shell", false, true, true), ("shell", true, true, true),
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let dir = temp.path().join("isolated");
+            let dir = temp.path().join(fixture);
             let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
             let count = || std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap()).no_window();
