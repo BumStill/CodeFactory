@@ -3313,6 +3313,19 @@ async fn admit_turn_with_queue_claim(
                 else { "stopped worker dispatch" };
             return Err(AppError::Other(format!("CHAT_RUN_BUSY: {reason}")));
         }
+        // Verify the specific consumer before admission. The same writer lock
+        // covers the receipt below, so a released claim cannot admit a turn.
+        if let Some((id, attempt)) = claim {
+            let owns_claim: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages
+                 WHERE id=? AND attempts=? AND status='delivering'
+                   AND session_id=? AND root_turn_id=? AND content=?)")
+                .bind(id).bind(attempt).bind(session_id).bind(&root_turn_id).bind(content)
+                .fetch_one(&mut *tx).await?;
+            if !owns_claim {
+                return Err(AppError::Other("CHAT_RUN_BUSY: queued dispatch claim expired".into()));
+            }
+        }
         sqlx::query("DELETE FROM workspace_recovery_budget WHERE session_id=?")
             .bind(session_id).execute(&mut *tx).await?;
     }
@@ -3886,18 +3899,9 @@ async fn admit_turn_with_queue_claim(
             .bind(now).bind(session_id).execute(&mut *tx).await?;
     }
     if origin.is_user() {
-        // A background consumer must still own exactly the row and attempt it claimed.
-        // A lost claim rolls the entire admission back, including the message and turn.
-        let (id, attempt) = claim.unzip();
-        let receipt = sqlx::query(
-            "UPDATE queued_dispatch_messages SET status='delivered', delivered_at=?1, updated_at=?1, failure_reason=NULL
-             WHERE session_id=?2 AND root_turn_id=?3 AND content=?4 AND status IN ('queued','delivering')
-               AND (?5 IS NULL OR (id=?5 AND status='delivering' AND attempts=?6))")
-            .bind(now).bind(session_id).bind(&root_turn_id).bind(content)
-            .bind(id).bind(attempt).execute(&mut *tx).await?;
-        if claim.is_some() && receipt.rows_affected() != 1 {
-            return Err(AppError::Other("CHAT_RUN_BUSY: queued dispatch claim expired".into()));
-        }
+        // A single accepted turn also settles queued copies of that exact input.
+        sqlx::query("UPDATE queued_dispatch_messages SET status='delivered', delivered_at=?, updated_at=?, failure_reason=NULL WHERE session_id=? AND root_turn_id=? AND content=? AND status IN ('queued','delivering')")
+            .bind(now).bind(now).bind(session_id).bind(&root_turn_id).bind(content).execute(&mut *tx).await?;
     }
     if let Some(ack) = local_ack {
         if control_status != "active" || control.cancel.load(Ordering::SeqCst) {
@@ -9926,6 +9930,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[tokio::test]
+    async fn dot048b_repeated_root_does_not_block_the_next_message() {
+        use super::super::queued_delivery as queue;
+        use crate::agent::objective::TurnOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("queue.db").display());
+        let db = crate::storage::db::connect_startup(&url).await.unwrap();
+        let session = "synthetic-repeat";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES (?,'synthetic','/synthetic','model',1,1,'thin')")
+            .bind(session).execute(&db).await.unwrap();
+        let first = queue::enqueue(&db, session, "one", "a", Some("root-a")).await.unwrap();
+        let retry = queue::enqueue(&db, session, "one", "b", Some("root-a")).await.unwrap();
+        let next = queue::enqueue(&db, session, "two", "c", Some("root-b")).await.unwrap();
+        for expected in [&first, &next] {
+            let row = queue::claim_next_background(&db, session).await.unwrap().unwrap();
+            assert_eq!(row.root_turn_id, expected.root_turn_id, "a duplicate stalled the queue");
+            let control = crate::ChatRunControl::pending();
+            Box::pin(admit_turn_with_queue_claim(&db, &control, session, Some(&row.root_turn_id),
+                &row.content, TurnOrigin::User, Some((&row.id, row.attempts)))).await.unwrap();
+            settle_chat_run_control(&db, &control.run_instance_id).await.unwrap();
+        }
+        assert_eq!(queue::status_of(&db, session, &retry.id).await.unwrap().unwrap().status, "delivered");
+        assert!(queue::claim_next_background(&db, session).await.unwrap().is_none());
+        let turns: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_turn_state WHERE session_id=?")
+            .bind(session).fetch_one(&db).await.unwrap();
+        assert_eq!(turns, 2);
+    }
 
     #[tokio::test]
     async fn dot048b_background_claim_cannot_move_between_workers_or_attempts() {
