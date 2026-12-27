@@ -6965,7 +6965,7 @@ mod restart_admission_tests {
     #[tokio::test]
     async fn only_a_dead_preparation_may_transfer_once() {
         for case in [
-            "legacy", "stop", "newer", "answer", "revision", "sent", "sent-stale", "woken", "woken-wait", "spent", "wait", "system",
+            "legacy", "stop", "newer", "answer", "revision", "sent", "sent-stale", "woken", "woken-wait", "woken-again", "spent", "wait", "system",
         ] {
             let session = format!("handoff-{case}");
             let session = session.as_str();
@@ -6984,7 +6984,7 @@ mod restart_admission_tests {
             for round in 0..=usize::from(matches!(case, "spent" | "system")) {
                 let owner = Arc::new(crate::ChatRunControl::pending());
                 let (mut guard, key) = get(owner.clone()).await.unwrap().unwrap();
-                if matches!(case, "sent" | "sent-stale" | "woken" | "woken-wait" | "wait") {
+                if matches!(case, "sent" | "sent-stale" | "woken" | "woken-again" | "woken-wait" | "wait") {
                     assert!(start_restart_dispatch(&db, session, &key, &owner)
                         .await
                         .unwrap());
@@ -6997,7 +6997,7 @@ mod restart_admission_tests {
                 }
                 clear_chat_running_if_current(&runs, session, &owner).await;
                 guard.disarm();
-                let owner = if matches!(case, "woken" | "woken-wait") {
+                let owner = if matches!(case, "woken" | "woken-again" | "woken-wait") {
                     // The original restart settled while waiting for the model.
                     // Its later executor is the one that actually crashed.
                     settle_chat_run_control(&db, &owner.run_instance_id).await.unwrap();
@@ -7009,17 +7009,36 @@ mod restart_admission_tests {
                 };
                 // The cross-process test covers the real exit. Exercise each
                 // fence between death and adoption with an isolated database.
-                sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:fixture' WHERE run_instance_id=?")
-                    .bind(&owner.run_instance_id).execute(&db).await.unwrap();
-                crate::agent::thin_restart::capture_restart_interruptions(&db)
-                    .await
-                    .unwrap();
-                crate::agent::objective::ObjectiveStore::new(db.clone())
-                    .reconcile_stale_chat_run_controls(
-                        &crate::agent::objective::current_process_instance(),
-                    )
-                    .await
-                    .unwrap();
+                let interrupt = |owner: Arc<crate::ChatRunControl>| {
+                    let db = db.clone();
+                    async move {
+                        sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:fixture' WHERE run_instance_id=?")
+                            .bind(&owner.run_instance_id).execute(&db).await.unwrap();
+                        crate::agent::thin_restart::capture_restart_interruptions(&db)
+                            .await
+                            .unwrap();
+                        crate::agent::objective::ObjectiveStore::new(db.clone())
+                            .reconcile_stale_chat_run_controls(
+                                &crate::agent::objective::current_process_instance(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                };
+                if case == "woken-again" {
+                    sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',0,2)")
+                        .bind(session).execute(&db).await.unwrap();
+                }
+                interrupt(owner).await;
+                if case == "woken-again" {
+                    assert!(get(Arc::new(crate::ChatRunControl::pending()))
+                        .await.unwrap().is_none());
+                    let last = Arc::new(crate::ChatRunControl::pending());
+                    bind_thin_restart(&db, &last, session, "root", &job, rev).await.unwrap();
+                    crate::agent::usage_windows::model_wait::clear(&db, session)
+                        .await.unwrap();
+                    interrupt(last).await;
+                }
                 if matches!(case, "spent" | "system") && round == 0 {
                     continue;
                 }
@@ -7079,10 +7098,10 @@ mod restart_admission_tests {
             .unwrap();
             assert_eq!(
                 counts,
-                (1, 0, i64::from(matches!(case, "spent" | "sent" | "sent-stale" | "woken" | "system"))),
+                (1, 0, i64::from(matches!(case, "spent" | "sent" | "sent-stale" | "woken" | "woken-again" | "system"))),
                 "{case}"
             );
-            if matches!(case, "spent" | "sent" | "sent-stale" | "woken" | "system") {
+            if matches!(case, "spent" | "sent" | "sent-stale" | "woken" | "woken-again" | "system") {
                 assert!(
                     matches!(crate::agent::turn_view::read(&db,session).await.unwrap(),
                     crate::agent::turn_view::TurnView::Ended {reason} if !reason.is_empty()),
