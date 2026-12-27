@@ -50,6 +50,10 @@ impl std::fmt::Debug for CompletedTools {
 }
 
 impl CompletedTools {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn remember(&mut self, call: &ToolCall, args: &serde_json::Value) {
         std::sync::Arc::make_mut(&mut self.0).push((
             call.id.clone(), call.function.name.clone(), args.clone(),
