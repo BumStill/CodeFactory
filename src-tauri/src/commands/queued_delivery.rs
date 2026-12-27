@@ -120,6 +120,39 @@ fn row_to_message(row: &sqlx::sqlite::SqliteRow, position: Option<i64>) -> Queue
     }
 }
 
+// A retry may have a different client key. Honor accepted turns and explicit
+// PM stops for this root only. Other failures and normal completion do not
+// prevent a follow-up.
+async fn terminal_for_root(
+    tx: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    root: &str,
+) -> Result<Option<QueuedDispatchMessage>, AppError> {
+    let row = sqlx::query(
+        "SELECT * FROM queued_dispatch_messages
+         WHERE session_id=? AND root_turn_id=? AND
+            (status='delivered' OR (status='failed' AND failure_reason='blocked'
+             AND (client_message_id GLOB 'pm-start:*' OR client_message_id GLOB 'pm-message:*')))
+         ORDER BY (status='delivered') DESC, rowid LIMIT 1",
+    )
+    .bind(session_id)
+    .bind(root)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(row) = row else { return Ok(None) };
+    let receipt = row_to_message(&row, None);
+    if receipt.status == "failed" {
+        let worker: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND kind='pm_worker')",
+        )
+        .bind(session_id)
+        .fetch_one(tx)
+        .await?;
+        if !worker { return Ok(None); }
+    }
+    Ok(Some(receipt))
+}
+
 /// Persist a message that must be delivered after the running turn.
 ///
 /// Returns only after the row is committed, so a `queued` answer from
@@ -170,6 +203,17 @@ pub(super) async fn enqueue_in(
             return Err(AppError::Other("queued message identity/content mismatch".into()));
         }
         return Ok(existing);
+    }
+    if let Some(root) = root_turn_id {
+        if let Some(receipt) = terminal_for_root(tx, session_id, root).await? {
+            if receipt.status == "failed" {
+                return Err(AppError::Other("stopped worker dispatch".into()));
+            }
+            if receipt.content != trimmed {
+                return Err(AppError::Other("queued message identity/content mismatch".into()));
+            }
+            return Ok(receipt);
+        }
     }
     let pending: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM queued_dispatch_messages \
@@ -258,6 +302,9 @@ async fn claim_next_inner(
     exclusive: bool,
 ) -> Result<Option<QueuedDispatchMessage>, AppError> {
     ensure_schema(db).await?;
+    // Keep stale recovery, duplicate settlement and the next claim on the
+    // same snapshot as the writer that admits a turn.
+    let mut tx = crate::storage::db::begin_write(db).await?;
     let at = now_ms();
     sqlx::query(
         "UPDATE queued_dispatch_messages SET status='queued', updated_at=? \
@@ -266,17 +313,46 @@ async fn claim_next_inner(
     .bind(at)
     .bind(session_id)
     .bind(at - DELIVERING_STALE_MS)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
 
-    let row = sqlx::query(
-        "SELECT * FROM queued_dispatch_messages \
-         WHERE session_id=? AND status='queued' ORDER BY created_at, rowid LIMIT 1",
-    )
-    .bind(session_id)
-    .fetch_optional(db)
-    .await?;
-    let Some(row) = row else { return Ok(None) };
+    let row = loop {
+        let row = sqlx::query(
+            "SELECT * FROM queued_dispatch_messages \
+             WHERE session_id=? AND status='queued' ORDER BY created_at, rowid LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let Some(receipt) = terminal_for_root(&mut tx, session_id, row.get("root_turn_id")).await? else {
+            break row;
+        };
+        // Older versions could leave a copy behind a terminal root. Admission
+        // refuses that root, so releasing it would block every later result.
+        let reason = if receipt.status == "failed" {
+            Some("blocked")
+        } else if receipt.content != row.get::<&str, _>("content") {
+            Some("queued message identity/content mismatch")
+        } else {
+            None
+        };
+        sqlx::query(
+            "UPDATE queued_dispatch_messages
+             SET status=?, delivered_at=?, failure_reason=?, updated_at=?
+             WHERE id=? AND status='queued'",
+        )
+        .bind(if reason.is_none() { "delivered" } else { "failed" })
+        .bind(if reason.is_none() { receipt.delivered_at } else { None })
+        .bind(reason)
+        .bind(at)
+        .bind(row.get::<&str, _>("id"))
+        .execute(&mut *tx)
+        .await?;
+    };
     let id: String = row.get("id");
     let claimed = sqlx::query(
         "UPDATE queued_dispatch_messages \
@@ -287,8 +363,9 @@ async fn claim_next_inner(
     .bind(&id)
     .bind(exclusive)
     .bind(session_id)
-    .execute(db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if claimed.rows_affected() != 1 {
         // Another drain won the race; the caller will be woken by its own turn.
         return Ok(None);
@@ -698,6 +775,106 @@ mod tests {
         assert_eq!(rows[0].status, "failed");
         assert_eq!(rows[0].client_message_id, "client-same");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dot048b_late_replay_reuses_the_receipt_even_at_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        let original = enqueue(&db, "s", "one", "first", Some("root")).await.unwrap();
+        let accepted = mark_delivered(&db, "s", &original.id).await.unwrap();
+        let other = enqueue(&db, "other", "one", "second", Some("root")).await.unwrap();
+        assert_eq!(other.status, "queued");
+        for n in 0..QUEUED_DISPATCH_MAX {
+            enqueue(&db, "s", "one", &format!("new-{n}"), Some(&format!("next-{n}"))).await.unwrap();
+        }
+        let late = enqueue(&db, "s", " one ", "second", Some("root")).await.unwrap();
+        assert_eq!(late.id, accepted.id);
+        assert_eq!(late.delivered_at, accepted.delivered_at);
+        assert_eq!(late.status, "delivered");
+        assert_eq!(claim_next_background(&db, "s").await.unwrap().unwrap().root_turn_id, "next-0");
+    }
+
+    #[tokio::test]
+    async fn dot048b_conflicting_replay_cannot_claim_a_delivered_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        let accepted = enqueue(&db, "s", "one", "first", Some("root")).await.unwrap();
+        mark_delivered(&db, "s", &accepted.id).await.unwrap();
+        let result = enqueue(&db, "s", "changed", "other", Some("root")).await;
+        assert!(result.is_err(), "another input cannot reuse the accepted root");
+        assert!(pending(&db, "s").await.unwrap().is_empty());
+        let next = enqueue(&db, "s", "one", "other", Some("next")).await.unwrap();
+        assert_eq!(next.status, "queued");
+    }
+
+    #[tokio::test]
+    async fn dot048b_old_replays_cannot_strand_a_worker_result_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        let first = enqueue(&db, "s", "one", "a", Some("root")).await.unwrap();
+        let delivered = mark_delivered(&db, "s", &first.id).await.unwrap();
+        // Reproduce rows left by an older build, independent of new enqueue validation.
+        for (id, text) in [("copy", "one"), ("conflict", "two")] {
+            sqlx::query("INSERT INTO queued_dispatch_messages
+                (id, session_id, content, client_message_id, root_turn_id, status, created_at, updated_at)
+                VALUES (?, 's', ?, ?, 'root', 'queued', 1, 1)")
+                .bind(id).bind(text).bind(id).execute(&db).await.unwrap();
+        }
+        let next = enqueue(&db, "s", "one", "pm-result:later", None).await.unwrap();
+        db.close().await;
+        let reopened = temp_db(dir.path()).await;
+        let row = claim_next_background(&reopened, "s").await.unwrap().unwrap();
+        assert_eq!(row.id, next.id, "replayed root blocks the next result");
+        let copy = status_of(&reopened, "s", "copy").await.unwrap().unwrap();
+        let conflict = status_of(&reopened, "s", "conflict").await.unwrap().unwrap();
+        assert_eq!(copy.status, "delivered");
+        assert_eq!(copy.delivered_at, delivered.delivered_at);
+        assert_eq!(copy.attempts, 0);
+        assert_eq!(conflict.status, "failed");
+        assert!(conflict.failure_reason.is_some());
+        assert!(conflict.delivered_at.is_none());
+        assert!(claim_next(&reopened, "s").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn dot048b_only_explicitly_stopped_worker_roots_retire_late_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        sqlx::raw_sql("CREATE TABLE sessions (id TEXT PRIMARY KEY, kind TEXT);
+            INSERT INTO sessions VALUES ('worker', 'pm_worker'), ('other', 'normal');")
+            .execute(&db).await.unwrap();
+        for (session, client, reason, stopped) in [
+            ("worker", "pm-start:one", "blocked", true),
+            ("worker", "pm-message:two", "blocked", true),
+            ("worker", "manual", "blocked", false),
+            ("worker", "pm-message:three", "transport", false),
+            ("other", "pm-start:one", "blocked", false),
+        ] {
+            let original = enqueue(&db, session, "message", client, None).await.unwrap();
+            mark_failed(&db, session, &original.id, reason).await.unwrap();
+            let late = enqueue(&db, session, "message", &format!("retry:{client}"), Some(&original.root_turn_id)).await;
+            if stopped {
+                assert!(late.is_err(), "an explicit stop must fence this root");
+                sqlx::query("INSERT INTO queued_dispatch_messages
+                    (id, session_id, content, client_message_id, root_turn_id, status, created_at, updated_at)
+                    VALUES (?, ?, 'message', ?, ?, 'queued', 1, 1)")
+                    .bind(client).bind(session).bind(client.to_owned() + ":legacy").bind(&original.root_turn_id)
+                    .execute(&db).await.unwrap();
+                let next = enqueue(&db, session, "message", &format!("next:{client}"), None).await.unwrap();
+                let claimed = claim_next_background(&db, session).await.unwrap().unwrap();
+                assert_eq!(claimed.id, next.id);
+                let old = status_of(&db, session, client).await.unwrap().unwrap();
+                assert_eq!(old.status, "failed");
+                assert_eq!(old.attempts, 0);
+                assert_eq!(old.failure_reason.as_deref(), Some("blocked"));
+                mark_delivered(&db, session, &claimed.id).await.unwrap();
+            } else {
+                let claimed = claim_next(&db, session).await.unwrap().unwrap();
+                assert_eq!(claimed.id, late.unwrap().id);
+                mark_delivered(&db, session, &claimed.id).await.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
