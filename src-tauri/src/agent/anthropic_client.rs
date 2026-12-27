@@ -3,7 +3,7 @@
 
 use codefactory_agent_core::sanitize_completion_summary;
 use reqwest::Client;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -98,7 +98,8 @@ pub(super) async fn stream_anthropic(
 
     let mut text_buf = String::new();
     // tool call accumulation: index -> (id, name, input_json_buf)
-    let mut tool_map: HashMap<usize, (String, String, String)> = HashMap::new();
+    // Journal and dispatch in stream index order. Provider IDs are opaque.
+    let mut tool_map: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
     // current block index and type
     let mut current_block_idx: usize = 0;
     let mut current_block_type: Option<String> = None;
@@ -289,7 +290,6 @@ pub(super) async fn stream_anthropic(
             },
         })
         .collect();
-    tool_calls.sort_by_key(|tc| tc.id.clone());
     if !cancelled && text_buf.trim().is_empty() && tool_calls.is_empty() {
         return Err(crate::errors::AppError::Other("MODEL_OUTPUT_EMPTY: 模型没有返回可用内容或工具调用".into()));
     }

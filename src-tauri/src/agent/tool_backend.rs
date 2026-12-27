@@ -888,15 +888,68 @@ fn bash_needs_restart_guard(name: &str, args: &serde_json::Value, kind: &ToolKin
     bash_replay_guard(command, matches!(kind, ToolKind::FunctionalProbe { .. }))
 }
 
+// Use the dispatch classification for provider-id collisions too.
+// A model may ask for the same side effect under a fresh id after a wait.
+// Live probes and ordinary reads must still reach the tool.
+pub(super) fn is_receipt_wake(
+    session: &str, root: &str, run: &str, name: &str, args: &serde_json::Value,
+) -> bool {
+    if matches!(name, "write_file" | "edit_file") {
+        return super::thin_restart::is_file_wake(session, root, run, name);
+    }
+    if !super::thin_restart::is_model_wake(session, root, run) {
+        return false;
+    }
+    let (_, kind) = desktop_command_and_kind(name, args);
+    if name == "bash" {
+        return native_requires_mutation_receipt(name, args, &kind) || bash_needs_restart_guard(name, args, &kind);
+    }
+    // Unknown/MCP tools have no native journal contract. Live reads must
+    // not inherit the conservative mutation default used at dispatch.
+    name != "view_image" && !matches!(kind, ToolKind::ReadOnly)
+        && native_requires_mutation_receipt(name, args, &kind)
+        && crate::tools::all_definitions().iter().any(|d| d.function.name == name)
+}
+
 pub(super) fn thin_write_action(
     session: &str, root: &str, name: &str, args: &serde_json::Value,
-) -> (String, serde_json::Value, String) {
+) -> (String, serde_json::Value, String, Option<String>) {
     // Match the exact pre-upgrade key as well as the separator-insensitive
     // key. A timeout or description is not part of the executed command.
     let digest = |v: &serde_json::Value| opaque_digest(&[session, root, name, &canonical_json(v)]);
+    // Both PPTX parsers default an absent/null output to the source. Keep
+    // all three pre-upgrade digests, without resolving or folding paths.
+    if matches!(name, "edit_pptx" | "format_pptx") && args["path"].is_string()
+        && (args["out_path"].is_null() || args["out_path"] == args["path"])
+    {
+        let mut form = args.clone();
+        form["out_path"] = args["path"].clone();
+        let explicit = digest(&form);
+        form["out_path"] = serde_json::Value::Null;
+        let null = digest(&form);
+        if let Some(map) = form.as_object_mut() {
+            map.remove("out_path");
+        }
+        return (digest(&form), form, explicit, Some(null));
+    }
+    // The single-edit parser defaults replace_all to false. Older
+    // receipts can carry either spelling. Never merge a true replacement,
+    // a batch or a change to the actual edit.
+    if name == "edit_file" && args.get("edits").is_none()
+        && args["old_string"].is_string() && args["new_string"].is_string()
+        && args.get("replace_all").is_none_or(|v| v.as_bool() == Some(false))
+    {
+        let mut implicit = args.clone();
+        if let Some(map) = implicit.as_object_mut() {
+            map.remove("replace_all");
+        }
+        let mut explicit = implicit.clone();
+        explicit["replace_all"] = false.into();
+        return (digest(&implicit), implicit, digest(&explicit), None);
+    }
     let Some(command) = bash_action_command(name, args) else {
         let action = digest(args);
-        return (action.clone(), args.clone(), action);
+        return (action.clone(), args.clone(), action, None);
     };
     let identity = serde_json::json!({ "command": command });
     let exact = digest(&identity);
@@ -904,7 +957,7 @@ pub(super) fn thin_write_action(
         std::borrow::Cow::Borrowed(_) => exact.clone(),
         key => digest(&serde_json::json!({ "command": key })),
     };
-    (action, identity, exact)
+    (action, identity, exact, None)
 }
 
 fn current_digest(path: &Path) -> Option<String> {
@@ -932,32 +985,85 @@ fn current_digest(path: &Path) -> Option<String> {
     Some(format!("sha256:{:x}", hash.finalize()))
 }
 
-// Only successful native writes by previous owners of this root are evidence.
+// Reuse the same lease inventory as the native browser tool. Match only
+// its verified first line, never a handle mentioned in untrusted page data.
+// Some(false) permits normal admission of a new handle, not a page action.
+fn browser_handle_live(
+    owner: &str, action: &str, content: &str, leases: &[crate::tools::browser_session::BrowserSessionView],
+) -> Option<bool> {
+    let header = content.lines().next()?;
+    let (id, kind) = match action {
+        "open" => (header.strip_prefix("Managed browser session: ")?, "managed"),
+        "attach" => (
+            header.strip_prefix("Attached user Chrome session: ")?
+                .strip_suffix(". Closing this session only detaches CodeFactory.")?,
+            "attached_chrome",
+        ),
+        _ => return None,
+    };
+    let prefix: String = owner.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
+    let suffix = id.strip_prefix(&format!("codefactory-{prefix}-"))?;
+    if uuid::Uuid::parse_str(suffix).ok()?.to_string() != suffix {
+        return None;
+    }
+    let Some(lease) = leases.iter().find(|x| x.session_id == id) else {
+        return Some(false);
+    };
+    if lease.owner_session_id.as_deref() != Some(owner) || lease.task_id.is_some() || lease.kind != kind {
+        return None;
+    }
+    if lease.expired { return Some(false); }
+    (lease.status == "active").then_some(true)
+}
+
+fn office_output(name: &str, args: &serde_json::Value) -> Option<String> {
+    let path = match name {
+        "edit_pptx" | "format_pptx" if !args["out_path"].is_null() => &args["out_path"],
+        "edit_pptx" | "format_pptx" | "write_docx" | "write_pptx" | "edit_xlsx" => &args["path"],
+        _ => return None,
+    };
+    path.as_str().map(str::to_owned)
+}
+
+// Only successful native writes by admitted owners of this root are evidence.
 // An edit supersedes a write to the same file. A replay never supersedes either.
 // Inspect the original declaration because tool_calls.arguments is only a preview.
 pub(crate) async fn restart_files_current(
     db: &sqlx::SqlitePool, session: &str, root: &str, run: &str, cwd: &Path,
 ) -> sqlx::Result<bool> {
-    let rows = sqlx::query(
+    // Before restart only completed predecessors count. Inside an admitted
+    // model wake a later call can repeat the current executor's own edit.
+    // Match the same owners used to select that receipt in preflight.
+    let wake = super::thin_restart::is_model_wake(session, root, run);
+    let owners = if wake {
+        super::thin_restart::receipt_owners(true)
+    } else {
+        "chat_run_controls current JOIN chat_run_controls old
+           ON old.session_id=current.session_id AND old.root_turn_id=current.root_turn_id
+          AND old.objective_id=current.objective_id AND old.rowid<current.rowid
+          AND old.status='completed' AND old.settled_at IS NOT NULL"
+    };
+    let rows = sqlx::query(&format!(
         "SELECT t.tool_name, json_extract(t.metadata,'$.write_owner') AS owner,
                 json_extract(t.metadata,'$.native_file') AS proof,
                 json_extract(decl.value,'$.function.arguments') AS args
-         FROM chat_run_controls current
-         JOIN chat_run_controls old USING(session_id,root_turn_id,objective_id)
+         FROM {owners}
          JOIN messages m ON m.session_id=old.session_id AND m.role='assistant'
          JOIN tool_calls t ON t.message_id=m.id
          LEFT JOIN json_each(m.tool_calls) decl
            ON t.id=m.session_id||':'||json_extract(decl.value,'$.id')
               AND t.tool_name=json_extract(decl.value,'$.function.name')
          WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
-           AND old.rowid<current.rowid AND old.status='completed' AND old.settled_at IS NOT NULL
-           AND t.status='done' AND t.tool_name IN ('write_file','edit_file')
+           AND t.status='done' AND t.tool_name IN ('write_file','edit_file','write_docx',
+                'write_pptx','edit_pptx','format_pptx','edit_xlsx')
            AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
            AND COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)=0
          ORDER BY m.seq DESC, decl.key DESC"
-    ).bind(session).bind(root).bind(run).fetch_all(db).await?;
+    )).bind(session).bind(root).bind(run).fetch_all(db).await?;
     if rows.is_empty() {
-        return Ok(true);
+        // A fresh restart may have no outputs. A wake replay must have
+        // an actual completed write, even if an earlier replay was recorded.
+        return Ok(!wake);
     }
     // Never hold the SQLite write lock or block the executor while reading files.
     let (session, root, cwd) = (session.to_owned(), root.to_owned(), cwd.to_owned());
@@ -969,7 +1075,8 @@ pub(crate) async fn restart_files_current(
             let name: &str = row.try_get("tool_name").ok()?;
             let owner: serde_json::Value = serde_json::from_str(row.try_get("owner").ok()?).ok()?;
             let args: serde_json::Value = serde_json::from_str(row.try_get("args").ok()?).ok()?;
-            let requested = args["path"].as_str()?;
+            let office = office_output(name, &args);
+            let requested = office.as_deref().or_else(|| args["path"].as_str())?;
             let path = crate::tools::workspace_path::resolve_existing(&workspace, requested).ok()?;
             if owner["cwd"].as_str()? != directory || !path.is_file() {
                 return None;
@@ -1605,7 +1712,7 @@ impl DesktopToolBackend {
                 dispatch
             });
         };
-        let (action, identity, exact) = thin_write_action(session, root, &call.function.name, args);
+        let (action, identity, exact, legacy_null) = thin_write_action(session, root, &call.function.name, args);
         let cwd = bytes_digest(ctx.working_directory.as_os_str().as_encoded_bytes());
         let mut tx = crate::storage::db::begin_write(&self.db)
             .await
@@ -1647,7 +1754,13 @@ impl DesktopToolBackend {
         .fetch_one(&mut *tx)
         .await
         .map_err(dispatch_db_error)?;
-        let prior = if can_resume {
+        let receipt_wake = is_receipt_wake(session, root, &run, &call.function.name, args);
+        let build_in_wake = receipt_wake && call.function.name == "bash"
+            && matches!(kind, ToolKind::Verification)
+            && matches!(shell_replay_key(command).as_ref(),
+                "cargo build" | "cargo check" | "npm run build" | "pnpm build" | "yarn build");
+        let prior = if can_resume || receipt_wake {
+            let owners = super::thin_restart::receipt_owners(receipt_wake);
             // Match executor registration order, not the clock: the clock
             // can move backwards while waiting for a model to return.
             // Applied instructions belong to the same turn, even after a
@@ -1656,13 +1769,25 @@ impl DesktopToolBackend {
             // action; they can never authorize a successful replay. COALESCE
             // keeps a legacy shell entry in the unknown set if a truncated
             // argument preview no longer allows either command to be compared.
-            // Only the latest matching request can authorize replay. Repeated actions
-            // in that message are ambiguous, regardless of provider id ordering.
+            // The active wake owner may also own a completed write. Exclude
+            // the pending call whose action was bound above. Other calls
+            // in this batch have no action until their own preflight. A
+            // failed edit in the live run may be corrected and tried again.
+            // Within one message, journal row order distinguishes earlier
+            // mutations from the current request and later pending siblings.
+            // Prior executors still require the full ambiguity checks.
+            // Only a build in this live wake may have multiple real receipts
+            // in one batch (build, edit, rebuild). Use journal order for those
+            // builds. Multiple receipts from an earlier run remain ambiguous.
             // Apply the same identity check to failure and success. Filtering
             // ambiguous rows out in WHERE could authorize a second write.
-            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>, bool)>(
-                "SELECT CASE WHEN COUNT(*) OVER (PARTITION BY m.id)=1
-                        AND json_extract(t.metadata,'$.write_owner.action') IN (?,?)
+            // A replay is not another execution. Prefer the actual receipt,
+            // but keep a lone replay as unknown if its original is missing.
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>, Option<bool>)>(
+                &format!("SELECT CASE WHEN COUNT(*) FILTER (
+                            WHERE COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)=0
+                        ) OVER (PARTITION BY m.id, CASE WHEN ? AND old.rowid=current.rowid THEN t.rowid END)=1
+                        AND json_extract(t.metadata,'$.write_owner.action') IN (?,?,?)
                         AND json_extract(t.metadata,'$.write_owner.cwd') IS ?
                         AND CASE WHEN json_valid(r.content) THEN
                             json_extract(r.content,'$.status')=t.status
@@ -1672,8 +1797,23 @@ impl DesktopToolBackend {
                         THEN t.status END, r.content, t.result,
                         CASE WHEN json_type(t.metadata,'$.write_owner.replay_sha256') IS NOT NULL
                              THEN COALESCE(CAST(json_extract(t.metadata,'$.write_owner.replay_sha256') AS TEXT),'') END,
-                        EXISTS (SELECT 1 FROM messages later JOIN tool_calls change ON change.message_id=later.id
-                            WHERE later.session_id=m.session_id AND later.seq>=m.seq AND later.seq<request.seq
+                        (SELECT MIN(CASE
+                              WHEN ? AND old.rowid=current.rowid
+                                AND change.tool_name='edit_file' AND change.status='error'
+                                AND change.error IS NOT NULL AND change.result IS NULL
+                                AND json_extract(change.metadata,'$.write_owner.run')=current.run_instance_id
+                                AND json_type(change.metadata,'$.native_file.edit_not_dispatched')='true'
+                                AND json_type(change.metadata,'$.native_file.expected') IS NULL
+                              THEN NULL
+                              WHEN old.rowid=current.rowid
+                                AND change.tool_name IN ('write_file','edit_file')
+                                AND change.status='done' AND change.error IS NULL
+                                AND json_extract(change.metadata,'$.write_owner.run')=current.run_instance_id
+                                AND json_type(change.metadata,'$.native_file.expected')='text'
+                              THEN 1 ELSE 0 END)
+                            FROM messages later JOIN tool_calls change ON change.message_id=later.id
+                            WHERE later.session_id=m.session_id AND later.seq>=m.seq
+                              AND (later.seq<request.seq OR (later.seq=request.seq AND change.rowid<pending.rowid))
                               AND (later.seq>m.seq OR change.rowid>t.rowid)
                               AND json_valid(change.metadata)
                               AND json_type(change.metadata,'$.write_owner.action')='text'
@@ -1681,30 +1821,19 @@ impl DesktopToolBackend {
                                   json_extract(t.metadata,'$.write_owner.action')
                               AND COALESCE(json_extract(change.metadata,'$.receipt_replayed'),0)=0
                               AND change.status NOT IN ('denied','blocked'))
-                 FROM thin_restart_claims claim
-                 JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
-                 JOIN chat_run_controls old USING(session_id,root_turn_id)
-                 JOIN chat_run_controls current USING(session_id,root_turn_id)
-                 JOIN messages m ON m.session_id=claim.session_id AND m.role='assistant'
+                 FROM {owners}
+                 JOIN messages m ON m.session_id=current.session_id AND m.role='assistant'
                  JOIN messages request ON request.id=? AND request.session_id=m.session_id
+                 JOIN tool_calls pending ON pending.message_id=request.id AND pending.id=?
                  JOIN tool_calls t ON t.message_id=m.id
                  LEFT JOIN messages r ON r.id=t.id||':result' AND r.session_id=m.session_id AND r.role='tool'
-                 WHERE claim.session_id=? AND claim.root_turn_id=?
-                   AND current.run_instance_id=? AND current.rowid>old.rowid
-                   AND current.objective_id=old.objective_id
-                   AND current.created_process_instance<>i.process_instance
-                   AND old.run_instance_id<>current.run_instance_id
-                   AND (old.created_process_instance=i.process_instance OR (
-                        old.objective_revision<=current.objective_revision
-                        AND EXISTS (SELECT 1 FROM chat_run_controls original
-                          WHERE original.session_id=claim.session_id AND original.root_turn_id=claim.root_turn_id
-                            AND original.objective_id=current.objective_id
-                            AND original.created_process_instance=i.process_instance AND original.rowid<old.rowid
-                            AND original.status='completed' AND original.settled_at IS NOT NULL)))
-                   AND old.status='completed' AND old.settled_at IS NOT NULL
+                 WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
                    AND t.tool_name=? AND json_valid(t.metadata)
+                   AND (m.seq<request.seq OR (m.seq=request.seq AND t.rowid<pending.rowid))
+                   AND (old.rowid<>current.rowid OR (
+                        json_type(t.metadata,'$.write_owner.action')='text' AND t.status<>'error'))
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
-                   AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?)
+                   AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?,?)
                         OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND (
                             t.arguments=? OR (t.tool_name='bash' AND COALESCE(
                                 CASE WHEN json_valid(t.arguments) THEN json_extract(t.arguments,'$.command') END
@@ -1721,9 +1850,10 @@ impl DesktopToolBackend {
                                 OR (actor.run_instance_id=current.run_instance_id AND actor.status='active'
                                     AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
-                 ORDER BY m.seq DESC LIMIT 1")
-                .bind(&action).bind(&exact).bind(&cwd).bind(&message)
-                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
+                 ORDER BY COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)<>0, m.seq DESC, t.rowid DESC LIMIT 1"))
+                .bind(build_in_wake).bind(&action).bind(&exact).bind(&legacy_null).bind(&cwd)
+                .bind(build_in_wake).bind(&message).bind(&trace)
+                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact).bind(&legacy_null)
                 .bind(crate::trajectory::redacted_arguments(args))
                 .bind(crate::trajectory::redacted_arguments(&identity))
                 .fetch_optional(&mut *tx).await.map_err(dispatch_db_error)?
@@ -1731,7 +1861,23 @@ impl DesktopToolBackend {
             None
         };
         tx.commit().await.map_err(dispatch_db_error)?;
-        let Some((status, payload, stored, digest, intervening_write)) = prior else {
+        let Some((status, payload, stored, digest, only_current_edits)) = prior else {
+            // Only a refusal here, before entering the editor, proves no
+            // write occurred. Never infer that from a tool's error message.
+            // Test the prior receipt first: a completed edit may no longer
+            // match the original text by design.
+            if receipt_wake && call.function.name == "edit_file" {
+                if let FileObservationAdmission::Refused(message) =
+                    prepare_file_observation("edit_file", args, &ctx.working_directory).await
+                {
+                    let output = crate::tools::ToolOutput::err(message).with_metadata(serde_json::json!({
+                        "native_file": { "edit_not_dispatched": true }
+                    }));
+                    return Ok(MutationAdmission::Refused(invocation_from_output(
+                        output, command.to_owned(), kind,
+                    )));
+                }
+            }
             return Ok(dispatch);
         };
         // A known refusal is not a missing result. Never repeat that action
@@ -1756,7 +1902,33 @@ impl DesktopToolBackend {
             {
                 // A successful operation is not proof for a later workspace.
                 // Avoid both a stale success and a second external side effect.
-                if intervening_write || (matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                // MIN ignores verified pre-write rejections. Without an actual
+                // edit it is NULL, so the original build is never rerun. Only a verified
+                // build first executed in this wake can run again after
+                // confirmed local edits. Never infer safety from a script name.
+                if build_in_wake && only_current_edits == Some(true) {
+                    return Ok(dispatch);
+                }
+                // A durable success for opening a browser is not a durable
+                // handle. The previous run closes its leases at settlement.
+                // Reacquire a missing lease even after other edits. Live
+                // handles and actions on the page still face the stale check.
+                if call.function.name == "browser_session" {
+                    if let Some(action @ ("open" | "attach")) = args["action"].as_str() {
+                        let leases = tokio::task::spawn_blocking(crate::tools::browser_session::list_managed_sessions)
+                            .await.ok();
+                        match leases.as_deref().and_then(|rows| browser_handle_live(session, action, &content, rows)) {
+                            Some(true) => {}
+                            Some(false) => return Ok(dispatch),
+                            None => return Ok(MutationAdmission::Waiting(waiting_result(
+                                command, kind, "tool_result_unknown",
+                            ))),
+                        }
+                    }
+                }
+                let file_output = matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                    || office_output(&call.function.name, args).is_some();
+                if only_current_edits.is_some() || (file_output
                     && !restart_files_current(&self.db, session, root, &run, &ctx.working_directory)
                         .await.map_err(dispatch_db_error)?) {
                     return Ok(MutationAdmission::Refused(mutation_refusal_result(
@@ -3325,6 +3497,25 @@ impl ToolBackend for DesktopToolBackend {
         };
 
         let mut result = invocation_from_output(output, command, kind);
+        // Office tools report success without a byte receipt. Observe their
+        // resolved output at completion, before returning it to the model.
+        // Missing evidence must never authorize a fresh write on recovery.
+        if !is_mcp_tool && result.status == ToolExecutionStatus::Done {
+            if let Some(requested) = office_output(&call.function.name, args) {
+                let cwd = ctx.working_directory.clone();
+                let proof = tokio::task::spawn_blocking(move || {
+                    let path = crate::tools::workspace_path::resolve_existing(&cwd, &requested).ok()?;
+                    let expected = current_digest(&path)?;
+                    Some(serde_json::json!({
+                        "target": bytes_digest(path.as_os_str().as_encoded_bytes()),
+                        "expected": expected,
+                    }))
+                }).await.ok().flatten();
+                if let Some(proof) = proof {
+                    result.metadata.get_or_insert_with(|| serde_json::json!({}))["native_file"] = proof;
+                }
+            }
+        }
         if let Some(reference) = local_backup {
             let metadata = result.metadata.get_or_insert_with(|| serde_json::json!({}));
             metadata["workspace_scope"] = serde_json::json!("own_task");
@@ -4153,6 +4344,23 @@ mod tests {
         for cmd in ["cat result", "grep '<(script)' log", r#"grep "<(script)" log"#] {
             assert!(!bash_needs_replay_guard(cmd), "{cmd}");
         }
+    }
+
+    #[test]
+    fn dot048c_only_equivalent_single_edit_defaults_share_receipts() {
+        let mut edit = serde_json::json!({"path":"a","old_string":"x","new_string":"xy"});
+        let keys = |v: &serde_json::Value| thin_write_action("s", "root", "edit_file", v);
+        let original = keys(&edit);
+        edit["replace_all"] = false.into();
+        assert_eq!(keys(&edit), original);
+        assert_ne!(original.0, original.2);
+        for value in [serde_json::json!(true), serde_json::Value::Null, serde_json::json!("false")] {
+            edit["replace_all"] = value;
+            assert_ne!(keys(&edit).0, original.0);
+        }
+        edit["replace_all"] = false.into();
+        edit["new_string"] = "different".into();
+        assert_ne!(keys(&edit).0, original.0);
     }
 
     #[test]
@@ -7442,6 +7650,664 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 .unwrap();
         assert_eq!(status, "waiting");
         assert_eq!(error, None);
+    }
+
+    #[tokio::test]
+    async fn dot048c_wake_receipt_rejects_external_edit() {
+        check_wake_file_receipt("replaced").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_wake_receipt_rejects_missing_output() {
+        check_wake_file_receipt("missing").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_wake_receipt_accepts_latest_real_edit_across_runs() {
+        check_wake_file_receipt("updated").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_restart_rejects_edit_before_interrupted_model_wake() {
+        check_wake_file_receipt("prior-edit").await;
+    }
+
+    #[test]
+    fn dot048c_browser_receipt_checks_live_owner_and_native_heading() {
+        let owner = "synthetic-048-lease";
+        let id = format!("codefactory-synthetic048lease-{}", uuid::Uuid::new_v4());
+        let heading = format!("Attached user Chrome session: {id}. Closing this session only detaches CodeFactory.\n");
+        let mut leases = [crate::tools::browser_session::BrowserSessionView {
+            session_id: id.clone(), task_id: None, owner_session_id: Some(owner.into()),
+            kind: "attached_chrome".into(), status: "active".into(), expired: false,
+            updated_at_unix_secs: 0, pane_url: None, current_host: None, page_title: None,
+        }];
+        assert_eq!(browser_handle_live(owner, "attach", &heading, &leases), Some(true));
+        assert_eq!(browser_handle_live(owner, "open", &format!("Managed browser session: {id}\n"), &leases), None);
+        assert_eq!(browser_handle_live(owner, "click", &heading, &leases), None);
+        assert_eq!(browser_handle_live(owner, "attach", &format!("page body\n{heading}"), &leases), None);
+        leases[0].expired = true;
+        assert_eq!(browser_handle_live(owner, "attach", &heading, &leases), Some(false));
+        leases[0].owner_session_id = Some("another-owner".into());
+        assert_eq!(browser_handle_live(owner, "attach", &heading, &leases), None);
+    }
+
+    #[tokio::test]
+    async fn dot048c_wake_reacquires_reclaimed_browser_handles_only() {
+        check_wake_file_receipt("open").await;
+        check_wake_file_receipt("attach").await;
+        check_wake_file_receipt("open-after-write").await;
+        check_wake_file_receipt("attach-after-write").await;
+        check_wake_file_receipt("click-after-write").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_native_wake_guards_actions_but_keeps_observations_live() {
+        let args = serde_json::json!({});
+        let wake = |name, args: &serde_json::Value| is_receipt_wake("s", "root", "next", name, args);
+        assert!(!wake("write_docx", &args));
+        crate::agent::thin_restart::MODEL_WAKE.scope(("s".into(), "root".into(), "next".into()), async {
+            for name in ["write_docx", "write_pptx", "edit_pptx", "format_pptx", "edit_xlsx",
+                         "deliver_changes", "pm_start_worker"] {
+                assert!(wake(name, &args), "{name}");
+            }
+            for name in ["view_image", "read_file", "read_xlsx", "read_pptx", "web_fetch",
+                         "background_task_list", "background_task_output", "pm_worker_status",
+                         "pm_observe", "update_plan", "memory_save", "unknown_tool"] {
+                assert!(!wake(name, &args), "{name}");
+            }
+            for action in ["snapshot", "tabs", "read", "find", "click", "press", "fill"] {
+                assert_eq!(wake("browser_session", &serde_json::json!({"action":action})),
+                           matches!(action, "click" | "press" | "fill"), "{action}");
+            }
+            assert!(!is_receipt_wake("s", "other", "next", "write_docx", &args));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_native_wake_does_not_append_a_slide_paragraph_twice() {
+        check_wake_file_receipt("pptx").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_native_wake_preserves_pptx_legacy_output_forms() {
+        for case in ["pptx-explicit", "pptx-null", "pptx-format", "pptx-format-explicit", "pptx-format-null"] {
+            check_wake_file_receipt(case).await;
+        }
+    }
+
+    #[test]
+    fn dot048c_native_wake_keeps_distinct_pptx_output_paths() {
+        for name in ["edit_pptx", "format_pptx"] {
+            let mut args = serde_json::json!({"path":"slides.pptx"});
+            let keys = |v: &serde_json::Value| thin_write_action("s", "root", name, v);
+            let original = keys(&args);
+            for path in ["./slides.pptx", "Slides.pptx", "", "copy.pptx"] {
+                args["out_path"] = path.into();
+                let other = keys(&args);
+                assert_ne!(other.0, original.0);
+                assert_eq!(other.0, other.2);
+                assert!(other.3.is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048c_native_wake_preserves_a_changed_office_output() {
+        check_wake_file_receipt("docx").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_replays_shell_append_without_restart_claim() {
+        check_wake_file_receipt("shell").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_can_rebuild_after_editing_new_input() {
+        check_wake_file_receipt("rebuild").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_can_rebuild_after_corrected_edit_miss() {
+        check_wake_file_receipt("failed-edit").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_unconfirmed_edit_error_still_fences_build() {
+        check_wake_file_receipt("unconfirmed-edit").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_same_batch_reuses_latest_rebuild() {
+        check_wake_file_receipt("batch-build").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_does_not_repeat_a_pre_wait_build() {
+        check_wake_file_receipt("prior-build").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_edit_does_not_reauthorize_an_opaque_script() {
+        check_wake_file_receipt("opaque").await;
+    }
+
+    async fn check_wake_file_receipt(case: &str) {
+        use crate::agent::{objective, persistence, thin_restart};
+        use codefactory_agent_loop::journal::Persistence;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("note.txt");
+        let session = format!("wake-file-{case}");
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES (?,'synthetic',?,'model',1,1,'thin')")
+            .bind(&session).bind(dir.to_str().unwrap()).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at)
+            VALUES ('root',?,'user','Update note',1)").bind(&session).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+            VALUES ('root',?,'running','running',1,1)").bind(&session).execute(&db).await.unwrap();
+        let target = objective::ObjectiveStore::new(db.clone()).ensure_chat_objective(
+            &session, "root", objective::ObjectiveKind::LocalMutation, "validated_change",
+        ).await.unwrap();
+        let mut tools = backend().await;
+        tools.db = db.clone();
+        let mut ctx = objective_ctx(dir);
+        ctx.session_id = Some(session.clone());
+        ctx.trajectory_session_id = ctx.session_id.clone();
+        ctx.root_turn_id = Some("root".into());
+        let journal = persistence::SqlitePersistence {
+            db: db.clone(), session_id: session.clone(), anonymous: false,
+        };
+        let write = serde_json::json!({"path":"note.txt","content":"base"});
+        let edit = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+ok"});
+        let invoke = async |id: &str, name: &str, args: &serde_json::Value| {
+            let call = call_with_args(id, name, args);
+            let msg = journal.persist_message("assistant", "", None, None,
+                Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+            journal.record_tool_call_started(&msg, &call).await.unwrap();
+            journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
+            let out = tools.dispatch_classified(&call, args, &ctx).await.unwrap();
+            if out.is_error {
+                journal.record_tool_call_outcome(&call, "error", None, Some(&out.content), 1).await.unwrap();
+            } else {
+                journal.record_tool_call_outcome(&call, "done", Some(&out.content), None, 1).await.unwrap();
+            }
+            if let Some(metadata) = &out.metadata {
+                journal.record_tool_call_metadata(&call, metadata).await.unwrap();
+            }
+            out
+        };
+        let action = case.strip_suffix("-after-write").unwrap_or(case);
+        if matches!(action, "open" | "attach" | "click") {
+            // Preflight only: simulate the durable result of an already
+            // reclaimed session. Never connect to a user's browser here.
+            let owner: String = session.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
+            let handle = format!("codefactory-{owner}-{}", uuid::Uuid::new_v4());
+            let args = if action == "click" {
+                serde_json::json!({"action":action, "session_id":handle, "selector":"#submit"})
+            } else {
+                serde_json::json!({"action":action})
+            };
+            let content = if action == "click" {
+                "Clicked button".into()
+            } else if action == "open" {
+                format!("Managed browser session: {handle}\n")
+            } else {
+                format!("Attached user Chrome session: {handle}. Closing this session only detaches CodeFactory.\n")
+            };
+            for id in ["first", "after"] {
+                let run = crate::ChatRunControl::pending();
+                crate::commands::chat::bind_thin_restart(&db, &run, &session, "root", &target.id, target.revision)
+                    .await.unwrap();
+                crate::register_session_executor(&session, &run);
+                let request = persistence::with_write_owner(Some(&run.cancel), async {
+                    let call = call_with_args(id, "browser_session", &args);
+                    let msg = journal.persist_message("assistant", "", None, None,
+                        Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+                    journal.record_tool_call_started(&msg, &call).await.unwrap();
+                    journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
+                    let (command, kind) = tools.classify(&call, &args);
+                    let admission = tools.thin_mutation_preflight(&call, &args, &ctx, &command, kind).await.unwrap();
+                    if action == "click" && id == "after" {
+                        assert!(matches!(admission, MutationAdmission::Refused(_)), "must not repeat click");
+                    } else {
+                        assert!(matches!(admission, MutationAdmission::Dispatch { .. }), "{case} {id}: dead lease replayed");
+                    }
+                    if id == "first" {
+                        journal.record_tool_call_outcome(&call, "done", Some(&content), None, 1).await.unwrap();
+                        if case != action {
+                            let out = invoke("intervening", "write_file", &write).await;
+                            assert!(!out.is_error, "{}", out.content);
+                            assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+                        }
+                    }
+                });
+                if id == "after" {
+                    thin_restart::MODEL_WAKE.scope((session.clone(), "root".into(), run.run_instance_id.clone()), request).await;
+                } else {
+                    request.await;
+                }
+                crate::unregister_session_executor(&session, &run);
+                sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id=?")
+                    .bind(&run.run_instance_id).execute(&db).await.unwrap();
+            }
+            return;
+        }
+        if case == "prior-edit" {
+            std::fs::write(&path, "base").unwrap();
+            let a = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+A"});
+            let b = serde_json::json!({"path":"note.txt","old_string":"base+A","new_string":"base+A+B"});
+            for (id, args) in [("first-edit", &a), ("wake-edit", &b), ("new-id", &a)] {
+                let run = crate::ChatRunControl::pending();
+                crate::commands::chat::bind_thin_restart(&db, &run, &session, "root", &target.id, target.revision)
+                    .await.unwrap();
+                crate::register_session_executor(&session, &run);
+                let call = persistence::with_write_owner(Some(&run.cancel), invoke(id, "edit_file", args));
+                let out = if id == "wake-edit" {
+                    thin_restart::MODEL_WAKE.scope((session.clone(), "root".into(), run.run_instance_id.clone()), call).await
+                } else {
+                    call.await
+                };
+                crate::unregister_session_executor(&session, &run);
+                if id == "new-id" {
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "base+A+B", "repeated the first edit");
+                    assert_eq!(out.status, ToolExecutionStatus::Error);
+                    assert_eq!(out.metadata.unwrap()["code"], "tool_receipt_stale");
+                    return;
+                }
+                assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), args["new_string"].as_str().unwrap());
+                if id == "first-edit" {
+                    sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2,
+                        created_process_instance='2147483646:first' WHERE run_instance_id=?")
+                        .bind(&run.run_instance_id).execute(&db).await.unwrap();
+                } else {
+                    // Only B was interrupted. A's settled edit still belongs to this root.
+                    sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483645:wake' WHERE run_instance_id=?")
+                        .bind(&run.run_instance_id).execute(&db).await.unwrap();
+                    thin_restart::capture_restart_interruptions(&db).await.unwrap();
+                    assert_eq!(objective::ObjectiveStore::new(db.clone())
+                        .reconcile_stale_chat_run_controls(&objective::current_process_instance()).await.unwrap(), 1);
+                    assert_eq!(sqlx::query_scalar::<_, String>("SELECT process_instance FROM thin_restart_interruptions WHERE root_turn_id='root'")
+                        .fetch_one(&db).await.unwrap(), "2147483645:wake");
+                    assert!(thin_restart::claim_restart(&db, &session, "root").await.unwrap().is_some());
+                }
+            }
+        }
+        let shell = append_once_args();
+        let build = serde_json::json!({"command":"npm run build"});
+        if matches!(case, "rebuild" | "prior-build" | "batch-build" | "failed-edit" | "unconfirmed-edit") {
+            std::fs::write(&path, "base").unwrap();
+            std::fs::write(dir.join("package.json"), r#"{"private":true,"scripts":{"build":"node build.js"}}"#).unwrap();
+            std::fs::write(dir.join("build.js"),
+                "const fs = require('node:fs'); fs.appendFileSync('builds', fs.readFileSync('note.txt') + '\\n');").unwrap();
+        }
+        let docx = serde_json::json!({"path":"report.docx","blocks":[{"kind":"paragraph","text":"initial"}]});
+        let pptx = case.starts_with("pptx");
+        let (pptx_tool, mut slide) = if case.starts_with("pptx-format") {
+            ("format_pptx", serde_json::json!({"path":"slides.pptx","rules":[{"scope":"all","bold":true}]}))
+        } else {
+            ("edit_pptx", serde_json::json!({"path":"slides.pptx","edits":[
+                {"op":"insert_after","slide":1,"frame":1,"para":0,"texts":["extra"]}]}))
+        };
+        if case.ends_with("-explicit") { slide["out_path"] = "slides.pptx".into(); }
+        if case.ends_with("-null") { slide["out_path"] = serde_json::Value::Null; }
+        if pptx || matches!(case, "updated" | "shell" | "prior-build" | "docx") {
+            let prior = crate::ChatRunControl::pending();
+            crate::commands::chat::bind_thin_restart(&db, &prior, &session, "root", &target.id, target.revision)
+                .await.unwrap();
+            crate::register_session_executor(&session, &prior);
+            let (name, args) = match case {
+                _ if pptx => {
+                    let deck = serde_json::json!({"path":"slides.pptx","slides":[{"title":"Title","bullets":["first"]}]});
+                    let setup = persistence::with_write_owner(Some(&prior.cancel),
+                        invoke("setup", "write_pptx", &deck)).await;
+                    assert_eq!(setup.status, ToolExecutionStatus::Done, "{setup:?}");
+                    (pptx_tool, &slide)
+                }
+                "docx" => ("write_docx", &docx),
+                "shell" => ("bash", &shell),
+                "prior-build" => ("bash", &build),
+                _ => ("write_file", &write),
+            };
+            let original = persistence::with_write_owner(Some(&prior.cancel),
+                invoke("before", name, args)).await;
+            assert_eq!(original.status, ToolExecutionStatus::Done);
+            if pptx && slide.get("out_path").is_some() {
+                // The previous version stored the raw argument digest, including explicit null.
+                let old = opaque_digest(&[&session, "root", name, &canonical_json(args)]);
+                assert_eq!(sqlx::query("UPDATE tool_calls SET metadata=json_set(metadata,'$.write_owner.action',?) WHERE id=?")
+                    .bind(old).bind(format!("{session}:before")).execute(&db).await.unwrap().rows_affected(), 1);
+            }
+            crate::unregister_session_executor(&session, &prior);
+            sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id=?")
+                .bind(&prior.run_instance_id).execute(&db).await.unwrap();
+        } else if case == "replaced" {
+            std::fs::write(&path, "base").unwrap();
+        }
+        let current = crate::ChatRunControl::pending();
+        crate::commands::chat::bind_thin_restart(&db, &current, &session, "root", &target.id, target.revision)
+            .await.unwrap();
+        crate::register_session_executor(&session, &current);
+        let owner = (session.clone(), "root".into(), current.run_instance_id.clone());
+        thin_restart::MODEL_WAKE.scope(owner, persistence::with_write_owner(Some(&current.cancel), async {
+            if pptx {
+                let path = dir.join("slides.pptx");
+                let before = std::fs::read(&path).unwrap();
+                let insertions = |bytes: &[u8]| {
+                    use std::io::Read;
+                    let mut deck = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+                    let mut xml = String::new();
+                    deck.by_name("ppt/slides/slide1.xml").unwrap().read_to_string(&mut xml).unwrap();
+                    xml.matches(">extra<").count()
+                };
+                if pptx_tool == "edit_pptx" { assert_eq!(insertions(&before), 1); }
+                for (id, output) in [("new-id", None), ("explicit", Some("slides.pptx".into())),
+                                     ("null", Some(serde_json::Value::Null))] {
+                    let mut args = slide.clone();
+                    args.as_object_mut().unwrap().remove("out_path");
+                    if let Some(value) = output { args["out_path"] = value; }
+                    let replay = invoke(id, pptx_tool, &args).await;
+                    assert!(std::fs::read(&path).unwrap() == before, "duplicate insertion {case} -> {id}");
+                    assert_eq!(replay.status, ToolExecutionStatus::Done, "{replay:?}");
+                    assert_eq!(replay.metadata.unwrap()["receipt_replayed"], true, "{case} -> {id}");
+                    let mut recycled = [call_with_args("before", pptx_tool, &args)];
+                    journal.bind_restart_tool_ids("root", &mut recycled).await.unwrap();
+                    assert_ne!(recycled[0].id, "before");
+                    let again = invoke(&recycled[0].id, pptx_tool, &args).await;
+                    assert_eq!(again.metadata.unwrap()["receipt_replayed"], true);
+                    assert!(std::fs::read(&path).unwrap() == before);
+                }
+                slide["out_path"] = "copy.pptx".into();
+                let copy = invoke("copy", pptx_tool, &slide).await;
+                assert_eq!(copy.status, ToolExecutionStatus::Done, "{copy:?}");
+                let copied = std::fs::read(dir.join("copy.pptx")).unwrap();
+                assert!(copied.starts_with(b"PK"));
+                if pptx_tool == "edit_pptx" { assert_eq!(insertions(&copied), 2); }
+                assert!(std::fs::read(&path).unwrap() == before);
+                return;
+            }
+            if case == "docx" {
+                let output = dir.join("report.docx");
+                assert!(std::fs::read(&output).unwrap().starts_with(b"PK"));
+                std::fs::write(&output, "changed after completion").unwrap();
+                let refused = invoke("fresh", "write_docx", &docx).await;
+                assert!(std::fs::read(&output).unwrap() == b"changed after completion", "file overwritten");
+                assert_eq!(refused.metadata.unwrap()["code"], "tool_receipt_stale");
+                return;
+            }
+            if case == "opaque" {
+                let python = if cfg!(windows) { "python" } else { "python3" };
+                let script = serde_json::json!({"command": format!("{python} -I -B build.py")});
+                std::fs::write(dir.join("build.py"),
+                    "with open('effects', 'a') as f:\n    f.write('hit')\n").unwrap();
+                assert_eq!(invoke("once", "bash", &script).await.status, ToolExecutionStatus::Done);
+                assert_eq!(invoke("unrelated", "write_file", &write).await.status, ToolExecutionStatus::Done);
+                let out = invoke("again", "bash", &script).await;
+                assert_eq!(out.metadata.unwrap()["code"], "tool_receipt_stale");
+                assert_eq!(std::fs::read_to_string(dir.join("effects")).unwrap(), "hit");
+                return;
+            }
+            if case == "batch-build" {
+                let calls = [
+                    call_with_args("build", "bash", &build),
+                    call_with_args("revise", "edit_file", &edit),
+                    call_with_args("again", "bash", &build),
+                    call_with_args("repeat", "bash", &build),
+                ];
+                let msg = journal.persist_message("assistant", "", None, None,
+                    Some(&calls), None, None, None, None).await.unwrap().unwrap();
+                for call in &calls {
+                    journal.record_tool_call_started(&msg, call).await.unwrap();
+                }
+                for call in &calls {
+                    journal.tool_execution_started_at_ms(call, 43).await.unwrap();
+                    let args = if call.id == "revise" { &edit } else { &build };
+                    let result = tools.dispatch_classified(call, args, &ctx).await.unwrap();
+                    assert_eq!(result.status, ToolExecutionStatus::Done, "{}: {result:?}", call.id);
+                    journal.record_tool_call_outcome(call, "done", Some(&result.content), None, 1).await.unwrap();
+                    if let Some(meta) = &result.metadata {
+                        journal.record_tool_call_metadata(call, meta).await.unwrap();
+                    }
+                    assert_eq!(result.metadata.is_some_and(|m| m["receipt_replayed"] == true), call.id == "repeat");
+                }
+                let builds = std::fs::read_to_string(dir.join("builds")).unwrap();
+                assert_eq!(builds.lines().collect::<Vec<_>>(), ["base", "base+ok"]);
+                return;
+            }
+            if matches!(case, "rebuild" | "prior-build" | "failed-edit" | "unconfirmed-edit") {
+                if case != "prior-build" {
+                    let first = invoke("build", "bash", &build).await;
+                    assert_eq!(first.status, ToolExecutionStatus::Done, "{first:?}");
+                }
+                if matches!(case, "failed-edit" | "unconfirmed-edit") {
+                    let miss = serde_json::json!({"path":"note.txt","old_string":"missing","new_string":"fix"});
+                    let refused = invoke("miss", "edit_file", &miss).await;
+                    assert_eq!(refused.status, ToolExecutionStatus::Error);
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+                    if case == "unconfirmed-edit" {
+                        // A crash before the metadata commit leaves the same error text.
+                        assert_eq!(sqlx::query("UPDATE tool_calls SET metadata=json_remove(metadata,'$.native_file')
+                            WHERE id=? AND json_type(metadata,'$.native_file.edit_not_dispatched')='true'")
+                            .bind(format!("{session}:miss")).execute(&db).await.unwrap().rows_affected(), 1);
+                    } else {
+                        // A rejected plan is not itself a change that warrants a new build.
+                        let unchanged = invoke("unchanged", "bash", &build).await;
+                        assert_eq!(unchanged.metadata.unwrap()["receipt_replayed"], true);
+                    }
+                }
+                assert_eq!(invoke("revise", "edit_file", &edit).await.status, ToolExecutionStatus::Done);
+                let out = invoke("rebuild", "bash", &build).await;
+                let builds = std::fs::read_to_string(dir.join("builds")).unwrap();
+                if matches!(case, "rebuild" | "failed-edit") {
+                    assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
+                    assert!(!out.metadata.is_some_and(|m| m["receipt_replayed"] == true));
+                    assert_eq!(builds.lines().collect::<Vec<_>>(), ["base", "base+ok"]);
+                } else {
+                    assert_eq!(out.metadata.unwrap()["code"], "tool_receipt_stale");
+                    assert_eq!(builds.trim(), "base");
+                }
+                return;
+            }
+            if case == "shell" {
+                let effect = || std::fs::read_to_string(dir.join("effect.log")).unwrap();
+                assert_eq!(effect().trim(), "once");
+                let mut replayed = [false; 2];
+                for (i, id) in ["before", "fresh"].into_iter().enumerate() {
+                    let mut batch = [call_with_args(id, "bash", &shell)];
+                    if let Err(err) = journal.bind_restart_tool_ids("root", &mut batch).await {
+                        eprintln!("{id}: {err}");
+                        continue;
+                    }
+                    let out = invoke(&batch[0].id, "bash", &shell).await;
+                    replayed[i] = out.status == ToolExecutionStatus::Done
+                        && out.metadata.is_some_and(|m| m["receipt_replayed"] == true);
+                }
+                assert_eq!((effect().trim(), replayed), ("once", [true, true]));
+                // Editing after the wake cannot authorize another pre-wait append.
+                assert_eq!(invoke("revise", "write_file", &write).await.status, ToolExecutionStatus::Done);
+                let blocked = invoke("after-edit", "bash", &shell).await;
+                assert_eq!(blocked.metadata.unwrap()["code"], "tool_receipt_stale");
+                assert_eq!(effect().trim(), "once");
+                return;
+            }
+            let (name, args) = if case == "missing" { ("write_file", &write) } else { ("edit_file", &edit) };
+            let actual = invoke("after", name, args).await;
+            assert_eq!(actual.status, ToolExecutionStatus::Done, "{actual:?}");
+            assert!(actual.metadata.unwrap()["native_file"]["expected"].is_string());
+            if case == "updated" {
+                let replay = invoke("same", name, args).await;
+                assert_eq!(replay.status, ToolExecutionStatus::Done, "latest edit not recognized: {replay:?}");
+                assert_eq!(replay.metadata.unwrap()["receipt_replayed"], true);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "base+ok");
+            }
+            if case == "missing" {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                std::fs::write(&path, "base").unwrap();
+            }
+            let stale = invoke("retry", name, args).await;
+            assert_eq!(stale.status, ToolExecutionStatus::Error, "stale receipt replayed: {stale:?}");
+            assert_eq!(stale.metadata.unwrap()["code"], "tool_receipt_stale");
+            if case == "missing" {
+                assert!(!path.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+            }
+        })).await;
+        crate::unregister_session_executor(&session, &current);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_does_not_apply_the_same_edit_twice_after_resuming() {
+        use crate::agent::{objective, persistence, thin_restart};
+        use codefactory_agent_loop::journal::Persistence;
+        const SESSION: &str = "wake-edit-request";
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES (?,'synthetic',?,'model',1,1,'thin')")
+            .bind(SESSION).bind(dir.to_str().unwrap()).execute(&db).await.unwrap();
+        sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at)
+              VALUES ('first','wake-edit-request','user','Append once, then report.',1);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+              VALUES ('first','wake-edit-request','running','running',1,1);")
+            .execute(&db).await.unwrap();
+        let target = objective::ObjectiveStore::new(db.clone()).ensure_chat_objective(
+            SESSION, "first", objective::ObjectiveKind::LocalMutation, "validated_change",
+        ).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        assert!(crate::commands::chat::bind_thin_restart(
+            &db, &control, SESSION, "first", &target.id, target.revision,
+        ).await.unwrap().is_none());
+        let mut tools = backend().await;
+        tools.db = db.clone();
+        let mut ctx = objective_ctx(dir);
+        ctx.session_id = Some(SESSION.into());
+        ctx.trajectory_session_id = ctx.session_id.clone();
+        ctx.root_turn_id = Some("first".into());
+        let journal = persistence::SqlitePersistence {
+            db: db.clone(), session_id: SESSION.into(), anonymous: false,
+        };
+        let path = dir.join("note.txt");
+        std::fs::write(&path, "base").unwrap();
+        crate::register_session_executor(SESSION, &control);
+        let owner = (SESSION.into(), "first".into(), control.run_instance_id.clone());
+        thin_restart::MODEL_WAKE.scope(owner, persistence::with_write_owner(Some(&control.cancel), async {
+            for (id, replay) in [("once", false), ("retry", true)] {
+                let mut args = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+ok"});
+                if replay { args["replace_all"] = false.into(); }
+                let call = call_with_args(id, "edit_file", &args);
+                let msg = journal.persist_message("assistant", "", None, None,
+                    Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+                journal.record_tool_call_started(&msg, &call).await.unwrap();
+                journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
+                let result = tools.dispatch_classified(&call, &args, &ctx).await.unwrap();
+                assert_eq!(result.status, ToolExecutionStatus::Done, "{result:?}");
+                journal.record_tool_call_outcome(&call, "done", Some(&result.content), None, 1)
+                    .await.unwrap();
+                journal.record_tool_call_metadata(&call, result.metadata.as_ref().unwrap()).await.unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "base+ok", "unexpected edit at {id}");
+                assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), replay);
+            }
+            // All siblings are pending before the first tool starts.
+            let batch = dir.join("batch.txt");
+            std::fs::write(&batch, "base").unwrap();
+            let args = serde_json::json!({"path":"batch.txt","old_string":"base","new_string":"base+ok"});
+            let calls = ["left", "right"].map(|id| call_with_args(id, "edit_file", &args));
+            let msg = journal.persist_message("assistant", "", None, None,
+                Some(&calls), None, None, None, None).await.unwrap().unwrap();
+            for call in &calls {
+                journal.record_tool_call_started(&msg, call).await.unwrap();
+            }
+            for call in &calls {
+                journal.tool_execution_started_at_ms(call, 43).await.unwrap();
+                let result = tools.dispatch_classified(call, &args, &ctx).await.unwrap();
+                assert_eq!(result.status, ToolExecutionStatus::Done, "pending sibling: {result:?}");
+                journal.record_tool_call_outcome(call, "done", Some(&result.content), None, 1).await.unwrap();
+                journal.record_tool_call_metadata(call, result.metadata.as_ref().unwrap()).await.unwrap();
+                assert_eq!(std::fs::read_to_string(&batch).unwrap(), "base+ok");
+                assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), call.id == "right");
+            }
+            // The second call in the batch only replayed the first. It must
+            // not make the original result ambiguous for the next request.
+            let third = call_with_args("third", "edit_file", &args);
+            let msg = journal.persist_message("assistant", "", None, None,
+                Some(std::slice::from_ref(&third)), None, None, None, None).await.unwrap().unwrap();
+            journal.record_tool_call_started(&msg, &third).await.unwrap();
+            journal.tool_execution_started_at_ms(&third, 44).await.unwrap();
+            let out = tools.dispatch_classified(&third, &args, &ctx).await.unwrap();
+            assert_eq!(out.status, ToolExecutionStatus::Done, "third request: {out:?}");
+            assert_eq!(out.metadata.as_ref().unwrap()["receipt_replayed"], true);
+            assert_eq!(std::fs::read_to_string(&batch).unwrap(), "base+ok");
+            journal.record_tool_call_outcome(&third, "done", Some(&out.content), None, 1).await.unwrap();
+            journal.record_tool_call_metadata(&third, out.metadata.as_ref().unwrap()).await.unwrap();
+
+            // The first write cannot prove success after another change,
+            // even when the two writes arrived together.
+            for split in [false, true] {
+                let name = if split { "split.txt" } else { "one.txt" };
+                let mut requests = Vec::new();
+                for (index, text) in ["A", "B", "A"].into_iter().enumerate() {
+                    let args = serde_json::json!({"path":name,"content":text});
+                    let call = call_with_args(&format!("sequence_{split}_{index}"), "write_file", &args);
+                    requests.push((call, args));
+                }
+                let groups = if split { vec![&requests[..1], &requests[1..]] } else { vec![&requests[..]] };
+                let mut index = 0;
+                for group in groups {
+                    let calls: Vec<_> = group.iter().map(|(c, _)| c.clone()).collect();
+                    let msg = journal.persist_message("assistant", "", None, None,
+                        Some(&calls), None, None, None, None).await.unwrap().unwrap();
+                    for call in &calls {
+                        journal.record_tool_call_started(&msg, call).await.unwrap();
+                    }
+                    for (call, args) in group {
+                        journal.tool_execution_started_at_ms(call, 45).await.unwrap();
+                        let out = tools.dispatch_classified(call, args, &ctx).await.unwrap();
+                        if index == 2 {
+                            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "B");
+                            assert_eq!(out.status, ToolExecutionStatus::Error, "stale batch replay: {out:?}");
+                            assert_eq!(out.metadata.as_ref().unwrap()["code"], "tool_receipt_stale");
+                            journal.record_tool_call_outcome(call, "error", None, Some(&out.content), 1).await.unwrap();
+                        } else {
+                            assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
+                            journal.record_tool_call_outcome(call, "done", Some(&out.content), None, 1).await.unwrap();
+                            journal.record_tool_call_metadata(call, out.metadata.as_ref().unwrap()).await.unwrap();
+                        }
+                        index += 1;
+                    }
+                }
+            }
+
+            // A failed match has no result to replay after the file is corrected.
+            let repair = dir.join("repair.txt");
+            let args = serde_json::json!({"path":"repair.txt","old_string":"base","new_string":"base+ok"});
+            for (id, content) in [("missing", "seed"), ("corrected", "base")] {
+                std::fs::write(&repair, content).unwrap();
+                let call = call_with_args(id, "edit_file", &args);
+                let msg = journal.persist_message("assistant", "", None, None,
+                    Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+                journal.record_tool_call_started(&msg, &call).await.unwrap();
+                journal.tool_execution_started_at_ms(&call, 44).await.unwrap();
+                let result = tools.dispatch_classified(&call, &args, &ctx).await.unwrap();
+                if id == "missing" {
+                    assert!(result.is_error);
+                    assert_eq!(std::fs::read_to_string(&repair).unwrap(), "seed");
+                    journal.record_tool_call_outcome(&call, "error", None, Some(&result.content), 1).await.unwrap();
+                } else {
+                    assert_eq!(result.status, ToolExecutionStatus::Done, "corrected retry: {result:?}");
+                    assert_eq!(std::fs::read_to_string(&repair).unwrap(), "base+ok");
+                    journal.record_tool_call_outcome(&call, "done", Some(&result.content), None, 1).await.unwrap();
+                }
+            }
+        })).await;
+        crate::unregister_session_executor(SESSION, &control);
+        db.close().await;
     }
 
     #[tokio::test]

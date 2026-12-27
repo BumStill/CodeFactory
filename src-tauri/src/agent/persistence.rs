@@ -657,6 +657,11 @@ impl Persistence for SqlitePersistence {
             let local = crate::trajectory::trace_record_id(&session, &scoped);
             let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE id=?)")
                 .bind(&local).fetch_one(&self.db).await.map_err(perr)?;
+            // Fresh ids belong to a new user turn, independently of tool type.
+            // A later batch in this same execution can recycle a different id.
+            // Missing, malformed or foreign owners still exclude a fresh binding.
+            // Reusing an action below still requires a matching recovery owner.
+            let model_wake = super::thin_restart::is_model_wake(&session, root, &run);
             let fresh = if !used && admission { sqlx::query_scalar::<_, bool>(
                 "SELECT answer.id IS NOT NULL FROM chat_run_controls c
                    JOIN chat_turn_state fresh USING(session_id,root_turn_id,objective_id)
@@ -682,12 +687,21 @@ impl Persistence for SqlitePersistence {
                      AND CASE WHEN json_valid(r.content) THEN json_extract(r.content,'$.status')=t.status
                          AND t.id=c.session_id||':'||json_extract(r.content,'$.tool_call_id') ELSE 0 END
                      AND NOT EXISTS(SELECT 1 FROM chat_run_controls other WHERE other.session_id=c.session_id
-                         AND other.root_turn_id=c.root_turn_id AND other.run_instance_id<>c.run_instance_id)
+                         AND other.root_turn_id=c.root_turn_id AND other.run_instance_id<>c.run_instance_id
+                         AND NOT COALESCE((? AND answer.id IS NOT NULL
+                           AND other.status='completed' AND other.settled_at IS NOT NULL
+                           AND other.cancel_requested_at IS NULL AND other.rowid<c.rowid
+                           AND other.objective_id IS c.objective_id AND other.objective_revision<=c.objective_revision
+                           AND NOT EXISTS (SELECT 1 FROM messages step JOIN tool_calls tool ON tool.message_id=step.id
+                                          WHERE step.session_id=c.session_id AND step.seq>u.seq
+                                            AND CASE WHEN json_valid(tool.metadata)
+                                                THEN json_extract(tool.metadata,'$.write_owner.run') IS NOT c.run_instance_id
+                                                ELSE 1 END)),0))
                      AND NOT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=c.root_turn_id)
                      AND NOT EXISTS(SELECT 1 FROM queued_dispatch_messages q WHERE q.session_id=c.session_id
                          AND q.root_turn_id=c.root_turn_id AND (q.client_message_id IS NULL
                          OR q.client_message_id GLOB 'pm-*' OR q.client_message_id GLOB 'local-store-retry:*'))",
-            ).bind(&trace).bind(&session).bind(root).bind(&run).bind(super::objective::current_process_instance())
+            ).bind(&trace).bind(&session).bind(root).bind(&run).bind(super::objective::current_process_instance()).bind(model_wake)
                 .fetch_optional(&self.db).await.map_err(perr)? } else { None };
             if let Some(has_answer) = fresh {
                 // A technical handoff is not a final answer. Never reopen its
@@ -701,15 +715,19 @@ impl Persistence for SqlitePersistence {
             }
             // Never dispatch an old action just because the model recycled
             // its id. An unrelated tool needs evidence it is new to this turn.
-            if !restart { return Err(perr("tool call already recorded")); }
             let args = serde_json::from_str(&call.function.arguments).map_err(perr)?;
-            let (action, _, exact) = super::tool_backend::thin_write_action(
+            let receipt_wake = super::tool_backend::is_receipt_wake(
+                &session, root, &run, &call.function.name, &args,
+            );
+            if !restart && !receipt_wake { return Err(perr("tool call already recorded")); }
+            let owners = super::thin_restart::receipt_owners(receipt_wake);
+            let (action, _, exact, legacy_null) = super::tool_backend::thin_write_action(
                 &session, root, &call.function.name, &args,
             );
-            let binding: Option<i64> = sqlx::query_scalar(
+            let binding: Option<i64> = sqlx::query_scalar(&format!(
                 "SELECT CASE
-                   WHEN t.tool_name=?1 AND json_extract(t.metadata,'$.write_owner.action') IN (?2,?7) THEN 1
-                   WHEN t.tool_name<>?1 AND t.status='done' AND t.result IS NOT NULL AND t.error IS NULL
+                   WHEN t.tool_name=?1 AND json_extract(t.metadata,'$.write_owner.action') IN (?2,?7,?9) THEN 1
+                   WHEN NOT ?8 AND t.tool_name<>?1 AND t.status='done' AND t.result IS NOT NULL AND t.error IS NULL
                      AND EXISTS(SELECT 1 FROM messages r WHERE r.id=t.id||':result'
                          AND r.session_id=m.session_id AND r.role='tool'
                          AND CASE WHEN json_valid(r.content) THEN json_extract(r.content,'$.status')='done'
@@ -717,30 +735,17 @@ impl Persistence for SqlitePersistence {
                      AND NOT EXISTS(SELECT 1 FROM messages sibling JOIN tool_calls prior ON prior.message_id=sibling.id
                          WHERE sibling.session_id=m.session_id AND sibling.seq>=u.seq AND prior.tool_name=?1)
                      THEN 2 ELSE 0 END
-                   FROM thin_restart_claims claim
-                   JOIN messages u ON u.id=claim.root_turn_id AND u.session_id=claim.session_id AND u.role='user'
-                   JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
-                   JOIN chat_run_controls old USING(session_id,root_turn_id)
-                   JOIN chat_run_controls current USING(session_id,root_turn_id)
-                   JOIN messages m ON m.session_id=claim.session_id AND m.role='assistant'
+                   FROM {owners}
+                   JOIN messages u ON u.id=current.root_turn_id AND u.session_id=current.session_id AND u.role='user'
+                   JOIN messages m ON m.session_id=current.session_id AND m.role='assistant'
                    JOIN tool_calls t ON t.message_id=m.id
-                 WHERE claim.session_id=?3 AND claim.root_turn_id=?4 AND current.run_instance_id=?5
-                   AND current.rowid>old.rowid AND current.status='active'
-                   AND current.settled_at IS NULL AND current.objective_id=old.objective_id
-                   AND current.created_process_instance<>i.process_instance
-                   AND old.run_instance_id<>current.run_instance_id
-                   AND (old.created_process_instance=i.process_instance OR (
-                        old.objective_revision<=current.objective_revision
-                        AND EXISTS (SELECT 1 FROM chat_run_controls original
-                          WHERE original.session_id=claim.session_id AND original.root_turn_id=claim.root_turn_id
-                            AND original.objective_id=current.objective_id
-                            AND original.created_process_instance=i.process_instance AND original.rowid<old.rowid
-                            AND original.status='completed' AND original.settled_at IS NOT NULL)))
-                   AND old.status='completed' AND old.settled_at IS NOT NULL
+                 WHERE current.session_id=?3 AND current.root_turn_id=?4 AND current.run_instance_id=?5
+                   AND current.status='active' AND current.settled_at IS NULL
                    AND t.id=?6 AND m.seq>u.seq AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id",
-            ).bind(&call.function.name).bind(action).bind(&session).bind(root).bind(&run)
-                .bind(if used { &local } else { &trace }).bind(exact).fetch_optional(&self.db).await.map_err(perr)?;
+            )).bind(&call.function.name).bind(action).bind(&session).bind(root).bind(&run)
+                .bind(if used { &local } else { &trace }).bind(exact).bind(receipt_wake).bind(legacy_null)
+                .fetch_optional(&self.db).await.map_err(perr)?;
             call.id = match binding {
                 Some(1) => format!("call_{}", Uuid::new_v4().simple()),
                 Some(2) if !used => scoped,
@@ -1266,7 +1271,7 @@ mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
-    async fn recycled_id_fixture(session: &str, unknown: bool) {
+    async fn recycled_id_fixture(session: &str, unknown: bool, multiple: bool) {
         use crate::agent::{objective, thin_state};
         let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
         crate::commands::queued_delivery::ensure_schema(&db).await.unwrap();
@@ -1306,6 +1311,14 @@ mod tests {
         let bind = |name: &str| serde_json::from_value::<ToolCall>(serde_json::json!({
             "id":"zero","type":"function","function":{"name":name,"arguments":"{}"}
         })).unwrap();
+        if !unknown {
+            // The new user waited for a model before their first tool. A
+            // provider can then restart its counter at the previous turn's id.
+            sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,objective_id,
+                objective_revision,status,created_process_instance,created_at,updated_at,settled_at)
+                VALUES ('paused',?,'second',?,?,'completed','previous',4,5,5)")
+                .bind(session).bind(&job.id).bind(job.revision).execute(&db).await.unwrap();
+        }
         for restart in [false, true] {
             let control = crate::ChatRunControl::pending();
             if restart {
@@ -1321,6 +1334,53 @@ mod tests {
                 .await.unwrap();
             crate::register_session_executor(session,&control);
             with_write_owner(Some(&control.cancel), async {
+                if !unknown && !restart {
+                    for name in ["read_file", "list_dir", "grep", "bash", "write_file", "edit_file"] {
+                        assert!(journal.bind_restart_tool_ids("second", &mut [bind(name)]).await.is_err());
+                        let mut calls = [bind(name)];
+                        let owner = (session.to_owned(), "second".to_owned(), control.run_instance_id.clone());
+                        let wire = crate::agent::thin_restart::MODEL_WAKE
+                            .scope(owner, journal.bind_restart_tool_ids("second", &mut calls))
+                            .await.unwrap_or_else(|e| panic!("fresh user first {name} after model wake: {e:?}"));
+                        assert_ne!(calls[0].id, "zero");
+                        assert_eq!(wire.get(&calls[0].id).map(String::as_str), Some("zero"));
+                    }
+                    let owner = (session.to_owned(), "second".to_owned(), control.run_instance_id.clone());
+                    let wrong = (session.to_owned(), "second".to_owned(), "another-run".to_owned());
+                    let wake = &crate::agent::thin_restart::MODEL_WAKE;
+                    assert!(wake.scope(wrong, journal.bind_restart_tool_ids("second", &mut [bind("read_file")])).await.is_err());
+                    sqlx::query("UPDATE chat_run_controls SET cancel_requested_at=5 WHERE run_instance_id='paused'")
+                        .execute(&db).await.unwrap();
+                    assert!(wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut [bind("bash")])).await.is_err());
+                    sqlx::query("UPDATE chat_run_controls SET cancel_requested_at=NULL WHERE run_instance_id='paused'")
+                        .execute(&db).await.unwrap();
+                    if multiple {
+                        // The first call has been persisted by this executor. A
+                        // provider using a counter can now recycle the next id too.
+                        let mut calls = [bind("read_file")];
+                        wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut calls)).await.unwrap();
+                        let m = journal.persist_message("assistant","",None,None,Some(&calls),None,None,None,None).await.unwrap().unwrap();
+                        journal.record_tool_call_started(&m,&calls[0]).await.unwrap();
+                        journal.record_tool_call_outcome(&calls[0],"done",Some("current"),None,1).await.unwrap();
+                        let mut next = [ToolCall { id:"other".into(), ..bind("list_dir") }];
+                        let wire = wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut next))
+                            .await.expect("next recycled id after current wake executor persisted its own first tool");
+                        assert_ne!(calls[0].id, next[0].id);
+                        assert_eq!(wire.get(&next[0].id).map(String::as_str), Some("other"));
+                        assert!(wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut [bind("read_file")])).await.is_err());
+                        // Unknown ownership and a previous executor's action must
+                        // both block fresh allocation even for another provider id.
+                        for data in [None, Some("not-json"), Some("{}"), Some(r#"{"write_owner":{"run":"paused"}}"#)] {
+                            sqlx::query("UPDATE tool_calls SET metadata=? WHERE message_id=?")
+                                .bind(data).bind(&m).execute(&db).await.unwrap();
+                            let mut other = [ToolCall { id:"other".into(), ..bind("list_dir") }];
+                            assert!(wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut other)).await.is_err());
+                        }
+                        return;
+                    }
+                    sqlx::query("DELETE FROM chat_run_controls WHERE run_instance_id='paused'")
+                        .execute(&db).await.unwrap();
+                }
                 if unknown {
                     assert!(journal.bind_restart_tool_ids("second", &mut [ToolCall { id:"other".into(), ..bind("list_dir") }]).await.is_err());
                     sqlx::query("UPDATE messages SET created_at=1 WHERE id='second'").execute(&db).await.unwrap();
@@ -1351,18 +1411,23 @@ mod tests {
                 }
             }).await;
             crate::unregister_session_executor(session,&control);
-            if unknown { break; }
+            if unknown || multiple { break; }
         }
     }
 
     #[tokio::test]
     async fn complete_sibling_can_reuse_id_after_unknown_handoff() {
-        recycled_id_fixture("new-after-unknown",true).await;
+        recycled_id_fixture("new-after-unknown", true, false).await;
     }
 
     #[tokio::test]
     async fn restarted_second_turn_can_change_tools_after_reusing_an_id() {
-        recycled_id_fixture("restart-second",false).await;
+        recycled_id_fixture("restart-second", false, false).await;
+    }
+
+    #[tokio::test]
+    async fn model_wake_allows_sequential_ids_only_from_the_current_executor() {
+        recycled_id_fixture("wake-multiple", false, true).await;
     }
 
 
