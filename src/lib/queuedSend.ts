@@ -35,6 +35,8 @@ export interface QueuedSendRecord {
   position: number | null;
 }
 
+export type QueueClaim = Pick<QueuedSendRecord, "id" | "attempts">;
+
 /** Storage + delivery bookkeeping. Injectable so the drain logic is testable
  *  without a Tauri runtime. */
 export interface QueuedSendPort {
@@ -42,8 +44,8 @@ export interface QueuedSendPort {
   list(sessionId: string): Promise<QueuedSendRecord[]>;
   listHistory?(sessionId?: string): Promise<QueuedSendRecord[]>;
   claimNext(sessionId: string): Promise<QueuedSendRecord | null>;
-  markDelivered(sessionId: string, id: string): Promise<void>;
-  markFailed(sessionId: string, id: string, reason: string): Promise<void>;
+  markDelivered(sessionId: string, id: string, attempts: number): Promise<void>;
+  markFailed(sessionId: string, id: string, reason: string, attempts: number): Promise<void>;
   status(sessionId: string, id: string): Promise<QueuedSendRecord | null>;
   sessionsWithPending(): Promise<string[]>;
   failPending(sessionId: string, reason: string): Promise<QueuedSendRecord[]>;
@@ -68,10 +70,10 @@ export const tauriQueuedSendPort: QueuedSendPort = {
     }),
   claimNext: (sessionId) =>
     invoke<QueuedSendRecord | null>("claim_next_queued_dispatch_message", { sessionId }),
-  markDelivered: (sessionId, id) =>
-    invoke("mark_queued_dispatch_message_delivered", { sessionId, id }).then(() => undefined),
-  markFailed: (sessionId, id, reason) =>
-    invoke("mark_queued_dispatch_message_failed", { sessionId, id, reason }).then(() => undefined),
+  markDelivered: (sessionId, id, attempts) =>
+    invoke("mark_queued_dispatch_message_delivered", { sessionId, id, attempts }).then(() => undefined),
+  markFailed: (sessionId, id, reason, attempts) =>
+    invoke("mark_queued_dispatch_message_failed", { sessionId, id, reason, attempts }).then(() => undefined),
   status: (sessionId, id) =>
     invoke<QueuedSendRecord | null>("dispatch_message_status", { sessionId, messageId: id }),
   sessionsWithPending: () =>
@@ -129,7 +131,7 @@ export interface DrainResult {
 export async function drainQueuedSends(
   port: QueuedSendPort,
   sessionId: string,
-  send: (content: string, rootTurnId: string) => Promise<void>,
+  send: (content: string, rootTurnId: string, claim: QueueClaim) => Promise<void>,
   options: { limit?: number; failReasonPrefix?: string } = {},
 ): Promise<DrainResult> {
   const limit = options.limit ?? 1;
@@ -140,14 +142,14 @@ export async function drainQueuedSends(
       return { delivered, failed: null, empty: delivered.length === 0 };
     }
     try {
-      await send(record.content, record.rootTurnId);
+      await send(record.content, record.rootTurnId, { id: record.id, attempts: record.attempts });
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
       const reason = `${options.failReasonPrefix ?? "queued message was not delivered"}: ${raw}`;
-      await port.markFailed(sessionId, record.id, reason);
+      await port.markFailed(sessionId, record.id, reason, record.attempts);
       return { delivered, failed: { record, reason }, empty: false };
     }
-    await port.markDelivered(sessionId, record.id);
+    await port.markDelivered(sessionId, record.id, record.attempts);
     delivered.push(record);
   }
   return { delivered, failed: null, empty: delivered.length === 0 };
@@ -161,7 +163,7 @@ export async function drainQueuedSends(
 export async function drainBeforeWake(
   port: QueuedSendPort,
   sessionId: string,
-  send: (content: string, rootTurnId: string) => Promise<void>,
+  send: (content: string, rootTurnId: string, claim: QueueClaim) => Promise<void>,
 ): Promise<boolean> {
   const result = await drainQueuedSends(port, sessionId, send);
   return result.delivered.length > 0;

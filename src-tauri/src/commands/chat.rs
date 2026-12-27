@@ -3301,16 +3301,22 @@ async fn admit_turn_with_queue_claim(
         // A PM stop can retire a claimed dispatch before its consumer reaches admission.
         // Check the exact root under the writer lock, not the worker's terminal status:
         // ordinary completion still allows a queued follow-up.
+        // A direct first send can race the drainer. Once claimed, even a
+        // caller with the same root must present the exact queue attempt.
         let terminal: Option<String> = sqlx::query_scalar(
             "SELECT status FROM queued_dispatch_messages WHERE session_id=?1 AND root_turn_id=?2
-             AND (status='delivered' OR (status='failed' AND failure_reason='blocked'
+             AND (status='delivered' OR (?3 AND (status='delivering' OR (status='queued' AND attempts>0)))
+                  OR (status='failed' AND failure_reason='blocked'
                   AND (client_message_id GLOB 'pm-start:*' OR client_message_id GLOB 'pm-message:*')
                   AND EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND kind='pm_worker')))
              LIMIT 1")
-            .bind(session_id).bind(&root_turn_id).fetch_optional(&mut *tx).await?;
+            .bind(session_id).bind(&root_turn_id).bind(claim.is_none()).fetch_optional(&mut *tx).await?;
         if let Some(status) = terminal {
-            let reason = if status == "delivered" { "queued user message was already delivered" }
-                else { "stopped worker dispatch" };
+            let reason = match status.as_str() {
+                "delivered" => "queued user message was already delivered",
+                "failed" => "stopped worker dispatch",
+                _ => "queued dispatch claim expired",
+            };
             return Err(AppError::Other(format!("CHAT_RUN_BUSY: {reason}")));
         }
         // Verify the specific consumer before admission. The same writer lock
@@ -4122,12 +4128,19 @@ where
     result
 }
 
+#[derive(serde::Deserialize)]
+pub struct RendererQueueClaim {
+    id: String,
+    attempts: i64,
+}
+
 #[tauri::command]
 pub async fn send_message(
     app: AppHandle,
     session_id: String,
     content: String,
     root_turn_id: Option<String>,
+    queue_claim: Option<RendererQueueClaim>,
     state: State<'_, AppState>,
     mcp: State<'_, Arc<McpManager>>,
 ) -> Result<(), AppError> {
@@ -4137,7 +4150,7 @@ pub async fn send_message(
         content,
         root_turn_id,
         crate::agent::objective::TurnOrigin::User,
-        None,
+        queue_claim.map(|claim| (claim.id, claim.attempts)),
         state,
         mcp,
     )
@@ -9932,6 +9945,90 @@ mod tests {
 
 
     #[tokio::test]
+    async fn dot048b_stale_renderer_must_not_admit_the_reclaimed_turn() {
+        use super::super::queued_delivery as queue;
+        use crate::agent::objective::TurnOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("stale.db").display());
+        let db = crate::storage::db::connect_startup(&url).await.unwrap();
+        let session = "synthetic-stale";
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES (?,'synthetic','/synthetic','model',1,1,'thin')",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        queue::enqueue(&db, session, "only once", "client", Some("root"))
+            .await
+            .unwrap();
+        let old = queue::claim_next(&db, session).await.unwrap().unwrap();
+        let worker = crate::storage::db::connect_startup(&url).await.unwrap();
+        sqlx::query("UPDATE queued_dispatch_messages SET updated_at=0 WHERE id=?")
+            .bind(&old.id)
+            .execute(&worker)
+            .await
+            .unwrap();
+        let current = queue::claim_next_background(&worker, session)
+            .await
+            .unwrap()
+            .unwrap();
+        let late = Box::pin(admit_turn_with_queue_claim(
+            &db,
+            &crate::ChatRunControl::pending(),
+            session,
+            Some(&old.root_turn_id),
+            &old.content,
+            TurnOrigin::User,
+            None,
+        ))
+        .await;
+        let n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id=? AND role='user'")
+                .bind(session)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(n, 0, "stale renderer wrote before the current owner");
+        assert!(late.is_err());
+        let stale = Box::pin(admit_turn_with_queue_claim(
+            &db,
+            &crate::ChatRunControl::pending(),
+            session,
+            Some(&old.root_turn_id),
+            &old.content,
+            TurnOrigin::User,
+            Some((&old.id, old.attempts)),
+        )).await;
+        assert!(stale.is_err());
+        let ok = crate::ChatRunControl::pending();
+        Box::pin(admit_turn_with_queue_claim(
+            &worker,
+            &ok,
+            session,
+            Some(&current.root_turn_id),
+            &current.content,
+            TurnOrigin::User,
+            Some((&current.id, current.attempts)),
+        ))
+        .await
+        .unwrap();
+        let n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id=? AND role='user'")
+                .bind(session)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(n, 1);
+        let row = queue::status_of(&db, session, &old.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((row.status.as_str(), row.attempts), ("delivered", 2));
+    }
+
+    #[tokio::test]
     async fn dot048b_repeated_root_does_not_block_the_next_message() {
         use super::super::queued_delivery as queue;
         use crate::agent::objective::TurnOrigin;
@@ -10032,8 +10129,9 @@ mod tests {
         let worker = pm::start_worker(&db, &session, &item.id, "start", None).await.unwrap().worker_session_id;
         if follow {
             let start = queue::claim_next_background(&db, &worker).await.unwrap().unwrap();
-            Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
-                &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User)).await.unwrap();
+            Box::pin(admit_turn_with_queue_claim(&db, &crate::ChatRunControl::pending(),
+                &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User,
+                Some((&start.id, start.attempts)))).await.unwrap();
             pm::message_worker(&db, &session, &item.id, "follow", "follow-up").await.unwrap();
             pm::worker_transition(&db, &worker, "done", Some("accepted")).await.unwrap();
         }
@@ -10086,8 +10184,9 @@ mod tests {
         let item = pm::create_work_item(&db, &session, path, "job", "job", Some("fixture"), None, 1).await.unwrap();
         let worker = pm::start_worker(&db, &session, &item.id, "start", None).await.unwrap().worker_session_id;
         let start = queue::claim_next_background(&db, &worker).await.unwrap().unwrap();
-        Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
-            &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User)).await.unwrap();
+        Box::pin(admit_turn_with_queue_claim(&db, &crate::ChatRunControl::pending(),
+            &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User,
+            Some((&start.id, start.attempts)))).await.unwrap();
         for i in 0..5 {
             queue::enqueue(&db, &session, "ordinary", &format!("ordinary:{i}"), None).await.unwrap();
         }
@@ -10193,7 +10292,8 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(30), consume_queued_head(&pool, session, false, |row| {
             let pool = &pool;
             async move {
-                admit_persisted_chat_turn_with_origin(pool, &crate::ChatRunControl::pending(), session, Some(&row.root_turn_id), &row.content, TurnOrigin::User).await?;
+                admit_turn_with_queue_claim(pool, &crate::ChatRunControl::pending(), session,
+                    Some(&row.root_turn_id), &row.content, TurnOrigin::User, Some((&row.id, row.attempts))).await?;
                 Ok(())
             }
         })).await.unwrap().unwrap();
