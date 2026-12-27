@@ -613,9 +613,15 @@ pub struct BrowserSessionView {
 /// Use the executor's schema, including its defaults. Unknown provider metadata
 /// is ignored, but an explicit empty string (e.g. clearing a field) is a value.
 pub(crate) fn same_recovery_action(previous: &Value, next: &Value, latest: bool) -> bool {
-    let (Ok(old), Ok(new)) = (Args::deserialize(previous), Args::deserialize(next)) else {
+    let (Ok(mut old), Ok(mut new)) = (Args::deserialize(previous), Args::deserialize(next)) else {
         return false;
     };
+    // Both execution paths allocate a new ID for open/attach. A provider
+    // echoing the ID from the result has not requested a different operation.
+    if old.action == new.action && matches!(old.action.as_str(), "open" | "attach") {
+        old.session_id = None;
+        new.session_id = None;
+    }
     // A later browser operation may have changed the current tab or page.
     // Do not extend matching to stale reads across that boundary.
     let read = matches!(old.action.as_str(), "tabs" | "read" | "find" | "snapshot");

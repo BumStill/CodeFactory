@@ -149,16 +149,36 @@ fn dot027c_browser_replay_respects_action_arguments_and_tab_changes() {
     assert!(done.contains_with_recency(&call("new", &read), same_recovery_action));
 }
 
+#[test]
+fn dot027c_browser_replay_only_creation_ignores_returned_session_id() {
+    use super::super::same_recovery_action;
+
+    for action in ["open", "attach"] {
+        let original = json!({"action":action,"url":"https://fixture.invalid/page"});
+        let mut echoed = original.clone();
+        echoed["session_id"] = json!("codefactory-returned");
+        assert!(same_recovery_action("browser_session", &original, &echoed, true), "{action}");
+        echoed["url"] = json!("https://fixture.invalid/other");
+        assert!(!same_recovery_action("browser_session", &original, &echoed, true));
+    }
+    for action in ["read", "click", "close", "select_tab", "find", "fill", "press"] {
+        let a = json!({"action":action,"session_id":"first"});
+        let b = json!({"action":action,"session_id":"second"});
+        assert!(!same_recovery_action("browser_session", &a, &b, true), "{action}");
+    }
+}
+
 #[tokio::test]
 async fn dot027c_win_browser_followup() {
     use StopReason::{Cancelled, FailedInternal, Finished};
     // The capture server serves static bodies. Reordering JSON keys must not
     // turn a replay into a different operation. Mixed batches are atomic.
-    static FRAMES: std::sync::LazyLock<[String; 7]> = std::sync::LazyLock::new(|| {
+    static FRAMES: std::sync::LazyLock<[String; 8]> = std::sync::LazyLock::new(|| {
         let page = r#"{"action":"open","url":"https://fixture.invalid/page"}"#;
         let reversed = r#"{"url":"https://fixture.invalid/page","action":"open"}"#;
         let extra = r#"{"action":"open","url":"https://fixture.invalid/page","description":"read page"}"#;
         let nullable = r#"{"action":"open","url":"https://fixture.invalid/page","target":null}"#;
+        let echoed = r#"{"action":"open","url":"https://fixture.invalid/page","session_id":"codefactory-returned"}"#;
         let other = r#"{"action":"open","url":"https://fixture.invalid/other"}"#;
         [
             calls(&[("read-1", page)], false),
@@ -168,9 +188,10 @@ async fn dot027c_win_browser_followup() {
             calls(&[("fresh", other), ("new-id", reversed)], false),
             calls(&[("read-2", extra)], false),
             calls(&[("read-2", nullable)], false),
+            calls(&[("read-2", echoed)], false),
         ]
     });
-    let [open, metered, same_id, reordered, mixed, extra, nullable] = FRAMES.each_ref().map(String::as_str);
+    let [open, metered, same_id, reordered, mixed, extra, nullable, echoed] = FRAMES.each_ref().map(String::as_str);
     let ok = OPENAI_OK.2;
     for (name, stream, expected) in [
         ("empty", vec![open, EMPTY, ok], Finished),
@@ -180,6 +201,7 @@ async fn dot027c_win_browser_followup() {
         ("mixed", vec![open, EMPTY, mixed, ok], Finished),
         ("extra description", vec![open, EOF, extra, ok], Finished),
         ("nullable option", vec![open, EOF, nullable, ok], Finished),
+        ("echoed session", vec![open, EOF, echoed, ok], Finished),
         (
             "replay-exhausted",
             vec![open, EMPTY, reordered, same_id],
