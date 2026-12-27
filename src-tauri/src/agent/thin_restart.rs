@@ -62,6 +62,24 @@ pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Resu
                   AND created_process_instance=? AND status='active' AND cancel_requested_at IS NULL
                   AND settled_at IS NULL)")
             .bind(&session).bind(&root).bind(&owner).execute(&mut *tx).await?;
+        // A claimed restart can itself settle into a model wait. If a later
+        // executor of that same turn dies, retain the spent claim and bind
+        // only its uncertain outcome to the last owner. No new dispatch.
+        sqlx::query(
+            "UPDATE thin_restart_preparations AS p
+             SET phase='uncertain', run_instance_id=dead.run_instance_id
+             FROM chat_run_controls prior JOIN chat_run_controls dead
+               ON dead.session_id=prior.session_id AND dead.root_turn_id=prior.root_turn_id
+              AND dead.objective_id=prior.objective_id AND dead.objective_revision>=prior.objective_revision
+              AND dead.rowid>prior.rowid
+             WHERE p.phase='started' AND p.run_instance_id=prior.run_instance_id
+               AND prior.status='completed' AND prior.settled_at IS NOT NULL AND prior.cancel_requested_at IS NULL
+               AND dead.session_id=? AND dead.root_turn_id=? AND dead.created_process_instance=?
+               AND dead.status='active' AND dead.cancel_requested_at IS NULL AND dead.settled_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM chat_run_controls newer
+                 WHERE newer.session_id=dead.session_id AND newer.rowid>dead.rowid)",
+        )
+        .bind(&session).bind(&root).bind(&owner).execute(&mut *tx).await?;
         // A pending approval is a live waiter only while its response channel
         // exists. Close the dead channel before restart admission, even when
         // its wall-clock TTL has not elapsed. Never carry approval forward.
