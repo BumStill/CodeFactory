@@ -3068,6 +3068,16 @@ impl ToolBackend for DesktopToolBackend {
     async fn dispatch_classified(
         &self, call: &ToolCall, args: &serde_json::Value, ctx: &ToolCtx,
     ) -> Result<ToolInvocationResult, DispatchFailure> {
+        if let (Some(session), Some(root), None) =
+            (ctx.session_id.as_deref(), ctx.root_turn_id.as_deref(), ctx.task_id.as_ref())
+        {
+            crate::commands::chat::turn_directory::check_tool(
+                &self.db, session, root, &ctx.working_directory,
+            ).await.map_err(|error| match error {
+                crate::errors::AppError::Db(db) => dispatch_db_error(db),
+                other => DispatchFailure::Fatal(ToolError { message: other.to_string() }),
+            })?;
+        }
         let mcp_server = self.mcp_manager.find_tool_server(&call.function.name).await;
         if let Some(session) = ctx.session_id.as_deref() {
             use crate::commands::pm_runtime::{is_local_router, router_tool_allowed, ROUTER_DENIAL};
@@ -3409,6 +3419,9 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
+        sqlx::query("CREATE TABLE gate_events (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+            kind TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', message_id TEXT, created_at INTEGER NOT NULL)")
+            .execute(&db).await.unwrap();
         DesktopToolBackend {
             db,
             mcp_manager: std::sync::Arc::new(crate::mcp::McpManager::new()),
