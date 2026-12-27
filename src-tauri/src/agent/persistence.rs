@@ -660,7 +660,7 @@ impl Persistence for SqlitePersistence {
             // Fresh ids belong to a new user turn, independently of tool type.
             // A later batch in this same execution can recycle a different id.
             // Missing, malformed or foreign owners still exclude a fresh binding.
-            // Reusing a completed action below still requires a file wake.
+            // Reusing an action below still requires a matching recovery owner.
             let model_wake = super::thin_restart::is_model_wake(&session, root, &run);
             let fresh = if !used && admission { sqlx::query_scalar::<_, bool>(
                 "SELECT answer.id IS NOT NULL FROM chat_run_controls c
@@ -715,10 +715,12 @@ impl Persistence for SqlitePersistence {
             }
             // Never dispatch an old action just because the model recycled
             // its id. An unrelated tool needs evidence it is new to this turn.
-            let file_wake = super::thin_restart::is_file_wake(&session, root, &run, &call.function.name);
-            if !restart && !file_wake { return Err(perr("tool call already recorded")); }
-            let owners = super::thin_restart::receipt_owners(file_wake);
             let args = serde_json::from_str(&call.function.arguments).map_err(perr)?;
+            let receipt_wake = super::tool_backend::is_receipt_wake(
+                &session, root, &run, &call.function.name, &args,
+            );
+            if !restart && !receipt_wake { return Err(perr("tool call already recorded")); }
+            let owners = super::thin_restart::receipt_owners(receipt_wake);
             let (action, _, exact) = super::tool_backend::thin_write_action(
                 &session, root, &call.function.name, &args,
             );
@@ -742,7 +744,7 @@ impl Persistence for SqlitePersistence {
                    AND t.id=?6 AND m.seq>u.seq AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id",
             )).bind(&call.function.name).bind(action).bind(&session).bind(root).bind(&run)
-                .bind(if used { &local } else { &trace }).bind(exact).bind(file_wake).fetch_optional(&self.db).await.map_err(perr)?;
+                .bind(if used { &local } else { &trace }).bind(exact).bind(receipt_wake).fetch_optional(&self.db).await.map_err(perr)?;
             call.id = match binding {
                 Some(1) => format!("call_{}", Uuid::new_v4().simple()),
                 Some(2) if !used => scoped,

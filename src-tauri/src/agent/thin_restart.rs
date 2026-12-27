@@ -161,9 +161,9 @@ pub(super) fn is_file_wake(session: &str, root: &str, run: &str, name: &str) -> 
 // The collision check and actual dispatch must see exactly the same owners.
 // This fragment contains only fixed SQL. Session, root and run are bound by
 // the caller, which also verifies the attempted action and journal owner.
-pub(super) fn receipt_owners(file_wake: bool) -> &'static str {
-    if file_wake {
-        // A second batch after wake can repeat an edit completed by this
+pub(super) fn receipt_owners(receipt_wake: bool) -> &'static str {
+    if receipt_wake {
+        // A second batch after wake can repeat a write completed by this
         // same executor. Keep the same turn boundary and ignore cancelled runs.
         "chat_run_controls current JOIN chat_run_controls old
            ON old.session_id=current.session_id AND old.root_turn_id=current.root_turn_id

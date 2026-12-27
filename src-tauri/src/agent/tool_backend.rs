@@ -888,6 +888,22 @@ fn bash_needs_restart_guard(name: &str, args: &serde_json::Value, kind: &ToolKin
     bash_replay_guard(command, matches!(kind, ToolKind::FunctionalProbe { .. }))
 }
 
+// Use the dispatch classification for provider-id collisions too.
+// A model may ask for the same side effect under a fresh id after a wait.
+// Live probes and ordinary reads must still reach the tool.
+pub(super) fn is_receipt_wake(
+    session: &str, root: &str, run: &str, name: &str, args: &serde_json::Value,
+) -> bool {
+    if name != "bash" {
+        return super::thin_restart::is_file_wake(session, root, run, name);
+    }
+    if !super::thin_restart::is_model_wake(session, root, run) {
+        return false;
+    }
+    let (_, kind) = desktop_command_and_kind(name, args);
+    native_requires_mutation_receipt(name, args, &kind) || bash_needs_restart_guard(name, args, &kind)
+}
+
 pub(super) fn thin_write_action(
     session: &str, root: &str, name: &str, args: &serde_json::Value,
 ) -> (String, serde_json::Value, String) {
@@ -1674,9 +1690,9 @@ impl DesktopToolBackend {
         .fetch_one(&mut *tx)
         .await
         .map_err(dispatch_db_error)?;
-        let file_wake = super::thin_restart::is_file_wake(session, root, &run, &call.function.name);
-        let prior = if can_resume || file_wake {
-            let owners = super::thin_restart::receipt_owners(file_wake);
+        let receipt_wake = is_receipt_wake(session, root, &run, &call.function.name, args);
+        let prior = if can_resume || receipt_wake {
+            let owners = super::thin_restart::receipt_owners(receipt_wake);
             // Match executor registration order, not the clock: the clock
             // can move backwards while waiting for a model to return.
             // Applied instructions belong to the same turn, even after a
@@ -1685,7 +1701,7 @@ impl DesktopToolBackend {
             // action; they can never authorize a successful replay. COALESCE
             // keeps a legacy shell entry in the unknown set if a truncated
             // argument preview no longer allows either command to be compared.
-            // The active wake owner may also own a completed edit. Exclude
+            // The active wake owner may also own a completed write. Exclude
             // the pending call whose action was bound above. Other calls
             // in this batch have no action until their own preflight. A
             // failed edit in the live run may be corrected and tried again.
@@ -7507,6 +7523,11 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         check_wake_file_receipt("prior-edit").await;
     }
 
+    #[tokio::test]
+    async fn dot048c_model_wake_replays_shell_append_without_restart_claim() {
+        check_wake_file_receipt("shell").await;
+    }
+
     async fn check_wake_file_receipt(case: &str) {
         use crate::agent::{objective, persistence, thin_restart};
         use codefactory_agent_loop::journal::Persistence;
@@ -7548,7 +7569,9 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             } else {
                 journal.record_tool_call_outcome(&call, "done", Some(&out.content), None, 1).await.unwrap();
             }
-            journal.record_tool_call_metadata(&call, out.metadata.as_ref().unwrap()).await.unwrap();
+            if let Some(metadata) = &out.metadata {
+                journal.record_tool_call_metadata(&call, metadata).await.unwrap();
+            }
             out
         };
         if case == "prior-edit" {
@@ -7592,13 +7615,15 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 }
             }
         }
-        if case == "updated" {
+        let shell = append_once_args();
+        if matches!(case, "updated" | "shell") {
             let prior = crate::ChatRunControl::pending();
             crate::commands::chat::bind_thin_restart(&db, &prior, &session, "root", &target.id, target.revision)
                 .await.unwrap();
             crate::register_session_executor(&session, &prior);
+            let (name, args) = if case == "shell" { ("bash", &shell) } else { ("write_file", &write) };
             let original = persistence::with_write_owner(Some(&prior.cancel),
-                invoke("before", "write_file", &write)).await;
+                invoke("before", name, args)).await;
             assert_eq!(original.status, ToolExecutionStatus::Done);
             crate::unregister_session_executor(&session, &prior);
             sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id=?")
@@ -7612,6 +7637,23 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         crate::register_session_executor(&session, &current);
         let owner = (session.clone(), "root".into(), current.run_instance_id.clone());
         thin_restart::MODEL_WAKE.scope(owner, persistence::with_write_owner(Some(&current.cancel), async {
+            if case == "shell" {
+                let effect = || std::fs::read_to_string(dir.join("effect.log")).unwrap();
+                assert_eq!(effect().trim(), "once");
+                let mut replayed = [false; 2];
+                for (i, id) in ["before", "fresh"].into_iter().enumerate() {
+                    let mut batch = [call_with_args(id, "bash", &shell)];
+                    if let Err(err) = journal.bind_restart_tool_ids("root", &mut batch).await {
+                        eprintln!("{id}: {err}");
+                        continue;
+                    }
+                    let out = invoke(&batch[0].id, "bash", &shell).await;
+                    replayed[i] = out.status == ToolExecutionStatus::Done
+                        && out.metadata.is_some_and(|m| m["receipt_replayed"] == true);
+                }
+                assert_eq!((effect().trim(), replayed), ("once", [true, true]));
+                return;
+            }
             let (name, args) = if case == "missing" { ("write_file", &write) } else { ("edit_file", &edit) };
             let actual = invoke("after", name, args).await;
             assert_eq!(actual.status, ToolExecutionStatus::Done, "{actual:?}");
