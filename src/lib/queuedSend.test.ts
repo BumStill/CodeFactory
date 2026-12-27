@@ -110,7 +110,7 @@ describe("M236 queued send delivery", () => {
     const result = await drainQueuedSends(port, "s1", send);
 
     expect(send).toHaveBeenCalledTimes(1);
-    expect(send).toHaveBeenCalledWith("先别合并", outcome.record.rootTurnId);
+    expect(send).toHaveBeenCalledWith("先别合并", outcome.record.rootTurnId, { id: outcome.record.id, attempts: 1 });
     expect(result.delivered).toHaveLength(1);
     const status = await port.status("s1", outcome.record.id);
     expect(status?.status).toBe("delivered");
@@ -164,7 +164,7 @@ describe("M236 queued send delivery", () => {
     const send = vi.fn(async (_content: string, _rootTurnId: string) => {});
     const first = await drainQueuedSends(afterRestart, "s1", send);
     expect(first.delivered).toHaveLength(1);
-    expect(send).toHaveBeenCalledWith("重启后继续", "root-restart");
+    expect(send).toHaveBeenCalledWith("重启后继续", "root-restart", { id: db.rows[0].id, attempts: 1 });
 
     // A second drain after the restart must not deliver it again.
     const second = await drainQueuedSends(afterRestart, "s1", send);

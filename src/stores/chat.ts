@@ -17,6 +17,7 @@ import type {
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { turnPlanFromEvent } from "../lib/chatPlan";
 import {
+  type QueueClaim,
   drainQueuedSends,
   enqueueDurableQueuedSend,
   tauriQueuedSendPort,
@@ -193,7 +194,7 @@ interface ChatStore {
   renameSession: (id: string, title: string) => Promise<void>;
   /** Send to `sessionId` (default: the active session). Targeting lets the
    *  queue-drain fire the next message into a background session too. */
-  sendMessage: (content: string, sessionId?: string, rootTurnId?: string) => Promise<void>;
+  sendMessage: (content: string, sessionId?: string, rootTurnId?: string, queueClaim?: QueueClaim) => Promise<void>;
   /** Send right now if idle, enqueue if streaming, or materialize an active draft. */
   sendOrQueue: (content: string) => Promise<"sent" | "queued" | "full" | "failed">;
   /** CF-HDE-R0/R8: queue a message for ONE named session (no UI switch). */
@@ -673,7 +674,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }));
   },
 
-  sendMessage: async (content, sessionId, rootTurnId) => {
+  sendMessage: async (content, sessionId, rootTurnId, queueClaim) => {
     const target = sessionId ? findSession(get(), sessionId) : get().activeSession;
     if (!target) return;
     const id = target.id;
@@ -766,11 +767,36 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       };
     });
 
+    // Recovered messages can share a root with this provisional send. Only
+    // remove the two objects we inserted, never a later committed copy.
+    const discardPendingSend = () => set((s) => {
+      const prev = s.runtime[id];
+      if (!prev) return {};
+      const ownsSlot = s._streamingMsgId[id] === assistantMsgId;
+      const _streamingMsgId = { ...s._streamingMsgId };
+      if (ownsSlot) delete _streamingMsgId[id];
+      return {
+        _streamingMsgId,
+        runtime: {
+          ...s.runtime,
+          [id]: {
+            ...prev,
+            messages: prev.messages.filter((m) => m !== userMsg && m !== assistantMsg),
+            streaming: ownsSlot ? false : prev.streaming,
+            revision: prev.revision + 1,
+          },
+        },
+      };
+    });
+
     const unlisten = await onStream(id, (event: StreamEvent) => {
       // Read the open bubble per event rather than closing over it: a steer
       // splits the turn mid-flight, and a captured id would keep feeding the
       // bubble that was closed at the split.
       handleStreamEvent(event, id, get()._streamingMsgId[id] ?? assistantMsgId, set, get);
+    }).catch((error) => {
+      if (queueClaim) discardPendingSend();
+      throw error;
     });
     set((s) => ({ _unlisten: { ...s._unlisten, [id]: unlisten } }));
 
@@ -790,6 +816,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           sessionId: id,
           content,
           rootTurnId: exactRootTurnId,
+          ...(queueClaim && { queueClaim }),
         });
         set((s) => {
           const runtime = s.runtime[id];
@@ -802,6 +829,12 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       }
     } catch (e) {
       if (isChatRunBusyError(e)) {
+        const terminal = /CHAT_RUN_BUSY: (queued user message was already delivered|stopped worker dispatch)/.test(String(e));
+        if (terminal || String(e).includes("CHAT_RUN_BUSY: queued dispatch claim expired")) {
+          discardPendingSend();
+          if (terminal && queueClaim) forgetQueuedMirror(id, queueClaim.id);
+          return;
+        }
         set((s) => {
           const prev = s.runtime[id];
           if (!prev) return {};
@@ -820,12 +853,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
                 localMessages: prev.localMessages.filter(
                   (message) => message.id !== userMsg.id && message.id !== assistantMsgId,
                 ),
-                // The optimistic bubbles were rejected, but CHAT_RUN_BUSY is
-                // positive evidence that another run still owns the session.
-                // Its turn_settled event remains the only terminal authority.
+                // A live owner still owes turn_settled. A durable claim
+                // already has its own queue row, so don't add a second one.
                 streaming: true,
                 transportDoneSucceeded: false,
-                queue: [
+                queue: queueClaim ? prev.queue : [
                   {
                     id: userMsg.id,
                     clientMessageId: userMsg.id,
@@ -1587,8 +1619,8 @@ async function drainNextQueuedMessage(sessionId: string): Promise<boolean> {
     const result = await drainQueuedSends(
       tauriQueuedSendPort,
       sessionId,
-      async (content, rootTurnId) => {
-        await useChatStore.getState().sendMessage(content, sessionId, rootTurnId);
+      async (content, rootTurnId, claim) => {
+        await useChatStore.getState().sendMessage(content, sessionId, rootTurnId, claim);
       },
     );
     for (const record of result.delivered) forgetQueuedMirror(sessionId, record.id);
