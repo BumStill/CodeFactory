@@ -894,14 +894,21 @@ fn bash_needs_restart_guard(name: &str, args: &serde_json::Value, kind: &ToolKin
 pub(super) fn is_receipt_wake(
     session: &str, root: &str, run: &str, name: &str, args: &serde_json::Value,
 ) -> bool {
-    if name != "bash" {
+    if matches!(name, "write_file" | "edit_file") {
         return super::thin_restart::is_file_wake(session, root, run, name);
     }
     if !super::thin_restart::is_model_wake(session, root, run) {
         return false;
     }
     let (_, kind) = desktop_command_and_kind(name, args);
-    native_requires_mutation_receipt(name, args, &kind) || bash_needs_restart_guard(name, args, &kind)
+    if name == "bash" {
+        return native_requires_mutation_receipt(name, args, &kind) || bash_needs_restart_guard(name, args, &kind);
+    }
+    // Unknown/MCP tools have no native journal contract. Live reads must
+    // not inherit the conservative mutation default used at dispatch.
+    name != "view_image" && !matches!(kind, ToolKind::ReadOnly)
+        && native_requires_mutation_receipt(name, args, &kind)
+        && crate::tools::all_definitions().iter().any(|d| d.function.name == name)
 }
 
 pub(super) fn thin_write_action(
@@ -963,6 +970,15 @@ fn current_digest(path: &Path) -> Option<String> {
     Some(format!("sha256:{:x}", hash.finalize()))
 }
 
+fn office_output(name: &str, args: &serde_json::Value) -> Option<String> {
+    let path = match name {
+        "edit_pptx" | "format_pptx" if !args["out_path"].is_null() => &args["out_path"],
+        "edit_pptx" | "format_pptx" | "write_docx" | "write_pptx" | "edit_xlsx" => &args["path"],
+        _ => return None,
+    };
+    path.as_str().map(str::to_owned)
+}
+
 // Only successful native writes by admitted owners of this root are evidence.
 // An edit supersedes a write to the same file. A replay never supersedes either.
 // Inspect the original declaration because tool_calls.arguments is only a preview.
@@ -992,7 +1008,8 @@ pub(crate) async fn restart_files_current(
            ON t.id=m.session_id||':'||json_extract(decl.value,'$.id')
               AND t.tool_name=json_extract(decl.value,'$.function.name')
          WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
-           AND t.status='done' AND t.tool_name IN ('write_file','edit_file')
+           AND t.status='done' AND t.tool_name IN ('write_file','edit_file','write_docx',
+                'write_pptx','edit_pptx','format_pptx','edit_xlsx')
            AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
            AND COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)=0
          ORDER BY m.seq DESC, decl.key DESC"
@@ -1012,7 +1029,8 @@ pub(crate) async fn restart_files_current(
             let name: &str = row.try_get("tool_name").ok()?;
             let owner: serde_json::Value = serde_json::from_str(row.try_get("owner").ok()?).ok()?;
             let args: serde_json::Value = serde_json::from_str(row.try_get("args").ok()?).ok()?;
-            let requested = args["path"].as_str()?;
+            let office = office_output(name, &args);
+            let requested = office.as_deref().or_else(|| args["path"].as_str())?;
             let path = crate::tools::workspace_path::resolve_existing(&workspace, requested).ok()?;
             if owner["cwd"].as_str()? != directory || !path.is_file() {
                 return None;
@@ -1733,7 +1751,15 @@ impl DesktopToolBackend {
                         THEN t.status END, r.content, t.result,
                         CASE WHEN json_type(t.metadata,'$.write_owner.replay_sha256') IS NOT NULL
                              THEN COALESCE(CAST(json_extract(t.metadata,'$.write_owner.replay_sha256') AS TEXT),'') END,
-                        (SELECT MIN(CASE WHEN old.rowid=current.rowid
+                        (SELECT MIN(CASE
+                              WHEN ? AND old.rowid=current.rowid
+                                AND change.tool_name='edit_file' AND change.status='error'
+                                AND change.error IS NOT NULL AND change.result IS NULL
+                                AND json_extract(change.metadata,'$.write_owner.run')=current.run_instance_id
+                                AND json_type(change.metadata,'$.native_file.edit_not_dispatched')='true'
+                                AND json_type(change.metadata,'$.native_file.expected') IS NULL
+                              THEN NULL
+                              WHEN old.rowid=current.rowid
                                 AND change.tool_name IN ('write_file','edit_file')
                                 AND change.status='done' AND change.error IS NULL
                                 AND json_extract(change.metadata,'$.write_owner.run')=current.run_instance_id
@@ -1779,7 +1805,8 @@ impl DesktopToolBackend {
                                     AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
                  ORDER BY COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)<>0, m.seq DESC, t.rowid DESC LIMIT 1"))
-                .bind(build_in_wake).bind(&action).bind(&exact).bind(&cwd).bind(&message).bind(&trace)
+                .bind(build_in_wake).bind(&action).bind(&exact).bind(&cwd)
+                .bind(build_in_wake).bind(&message).bind(&trace)
                 .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
                 .bind(crate::trajectory::redacted_arguments(args))
                 .bind(crate::trajectory::redacted_arguments(&identity))
@@ -1789,6 +1816,22 @@ impl DesktopToolBackend {
         };
         tx.commit().await.map_err(dispatch_db_error)?;
         let Some((status, payload, stored, digest, only_current_edits)) = prior else {
+            // Only a refusal here, before entering the editor, proves no
+            // write occurred. Never infer that from a tool's error message.
+            // Test the prior receipt first: a completed edit may no longer
+            // match the original text by design.
+            if receipt_wake && call.function.name == "edit_file" {
+                if let FileObservationAdmission::Refused(message) =
+                    prepare_file_observation("edit_file", args, &ctx.working_directory).await
+                {
+                    let output = crate::tools::ToolOutput::err(message).with_metadata(serde_json::json!({
+                        "native_file": { "edit_not_dispatched": true }
+                    }));
+                    return Ok(MutationAdmission::Refused(invocation_from_output(
+                        output, command.to_owned(), kind,
+                    )));
+                }
+            }
             return Ok(dispatch);
         };
         // A known refusal is not a missing result. Never repeat that action
@@ -1813,13 +1856,16 @@ impl DesktopToolBackend {
             {
                 // A successful operation is not proof for a later workspace.
                 // Avoid both a stale success and a second external side effect.
-                // MIN is NULL for no intervening writes. Only a verified
+                // MIN ignores verified pre-write rejections. Without an actual
+                // edit it is NULL, so the original build is never rerun. Only a verified
                 // build first executed in this wake can run again after
                 // confirmed local edits. Never infer safety from a script name.
                 if build_in_wake && only_current_edits == Some(true) {
                     return Ok(dispatch);
                 }
-                if only_current_edits.is_some() || (matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                let file_output = matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                    || office_output(&call.function.name, args).is_some();
+                if only_current_edits.is_some() || (file_output
                     && !restart_files_current(&self.db, session, root, &run, &ctx.working_directory)
                         .await.map_err(dispatch_db_error)?) {
                     return Ok(MutationAdmission::Refused(mutation_refusal_result(
@@ -3388,6 +3434,25 @@ impl ToolBackend for DesktopToolBackend {
         };
 
         let mut result = invocation_from_output(output, command, kind);
+        // Office tools report success without a byte receipt. Observe their
+        // resolved output at completion, before returning it to the model.
+        // Missing evidence must never authorize a fresh write on recovery.
+        if !is_mcp_tool && result.status == ToolExecutionStatus::Done {
+            if let Some(requested) = office_output(&call.function.name, args) {
+                let cwd = ctx.working_directory.clone();
+                let proof = tokio::task::spawn_blocking(move || {
+                    let path = crate::tools::workspace_path::resolve_existing(&cwd, &requested).ok()?;
+                    let expected = current_digest(&path)?;
+                    Some(serde_json::json!({
+                        "target": bytes_digest(path.as_os_str().as_encoded_bytes()),
+                        "expected": expected,
+                    }))
+                }).await.ok().flatten();
+                if let Some(proof) = proof {
+                    result.metadata.get_or_insert_with(|| serde_json::json!({}))["native_file"] = proof;
+                }
+            }
+        }
         if let Some(reference) = local_backup {
             let metadata = result.metadata.get_or_insert_with(|| serde_json::json!({}));
             metadata["workspace_scope"] = serde_json::json!("own_task");
@@ -7545,6 +7610,39 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
     }
 
     #[tokio::test]
+    async fn dot048c_native_wake_guards_actions_but_keeps_observations_live() {
+        let args = serde_json::json!({});
+        let wake = |name, args: &serde_json::Value| is_receipt_wake("s", "root", "next", name, args);
+        assert!(!wake("write_docx", &args));
+        crate::agent::thin_restart::MODEL_WAKE.scope(("s".into(), "root".into(), "next".into()), async {
+            for name in ["write_docx", "write_pptx", "edit_pptx", "format_pptx", "edit_xlsx",
+                         "deliver_changes", "pm_start_worker"] {
+                assert!(wake(name, &args), "{name}");
+            }
+            for name in ["view_image", "read_file", "read_xlsx", "read_pptx", "web_fetch",
+                         "background_task_list", "background_task_output", "pm_worker_status",
+                         "pm_observe", "update_plan", "memory_save", "unknown_tool"] {
+                assert!(!wake(name, &args), "{name}");
+            }
+            for action in ["snapshot", "tabs", "read", "find", "click", "press", "fill"] {
+                assert_eq!(wake("browser_session", &serde_json::json!({"action":action})),
+                           matches!(action, "click" | "press" | "fill"), "{action}");
+            }
+            assert!(!is_receipt_wake("s", "other", "next", "write_docx", &args));
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_native_wake_does_not_append_a_slide_paragraph_twice() {
+        check_wake_file_receipt("pptx").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_native_wake_preserves_a_changed_office_output() {
+        check_wake_file_receipt("docx").await;
+    }
+
+    #[tokio::test]
     async fn dot048c_model_wake_replays_shell_append_without_restart_claim() {
         check_wake_file_receipt("shell").await;
     }
@@ -7552,6 +7650,16 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
     #[tokio::test]
     async fn dot048c_model_wake_can_rebuild_after_editing_new_input() {
         check_wake_file_receipt("rebuild").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_can_rebuild_after_corrected_edit_miss() {
+        check_wake_file_receipt("failed-edit").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_unconfirmed_edit_error_still_fences_build() {
+        check_wake_file_receipt("unconfirmed-edit").await;
     }
 
     #[tokio::test]
@@ -7658,18 +7766,29 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         }
         let shell = append_once_args();
         let build = serde_json::json!({"command":"npm run build"});
-        if matches!(case, "rebuild" | "prior-build" | "batch-build") {
+        if matches!(case, "rebuild" | "prior-build" | "batch-build" | "failed-edit" | "unconfirmed-edit") {
             std::fs::write(&path, "base").unwrap();
             std::fs::write(dir.join("package.json"), r#"{"private":true,"scripts":{"build":"node build.js"}}"#).unwrap();
             std::fs::write(dir.join("build.js"),
                 "const fs = require('node:fs'); fs.appendFileSync('builds', fs.readFileSync('note.txt') + '\\n');").unwrap();
         }
-        if matches!(case, "updated" | "shell" | "prior-build") {
+        let docx = serde_json::json!({"path":"report.docx","blocks":[{"kind":"paragraph","text":"initial"}]});
+        let insert = serde_json::json!({"path":"slides.pptx","edits":[
+            {"op":"insert_after","slide":1,"frame":1,"para":0,"texts":["extra"]}]});
+        if matches!(case, "updated" | "shell" | "prior-build" | "docx" | "pptx") {
             let prior = crate::ChatRunControl::pending();
             crate::commands::chat::bind_thin_restart(&db, &prior, &session, "root", &target.id, target.revision)
                 .await.unwrap();
             crate::register_session_executor(&session, &prior);
             let (name, args) = match case {
+                "pptx" => {
+                    let deck = serde_json::json!({"path":"slides.pptx","slides":[{"title":"Title","bullets":["first"]}]});
+                    let setup = persistence::with_write_owner(Some(&prior.cancel),
+                        invoke("setup", "write_pptx", &deck)).await;
+                    assert_eq!(setup.status, ToolExecutionStatus::Done, "{setup:?}");
+                    ("edit_pptx", &insert)
+                }
+                "docx" => ("write_docx", &docx),
                 "shell" => ("bash", &shell),
                 "prior-build" => ("bash", &build),
                 _ => ("write_file", &write),
@@ -7689,6 +7808,30 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         crate::register_session_executor(&session, &current);
         let owner = (session.clone(), "root".into(), current.run_instance_id.clone());
         thin_restart::MODEL_WAKE.scope(owner, persistence::with_write_owner(Some(&current.cancel), async {
+            if case == "pptx" {
+                let path = dir.join("slides.pptx");
+                let before = std::fs::read(&path).unwrap();
+                let replay = invoke("new-id", "edit_pptx", &insert).await;
+                assert!(std::fs::read(&path).unwrap() == before, "duplicate insertion");
+                assert_eq!(replay.status, ToolExecutionStatus::Done, "{replay:?}");
+                assert_eq!(replay.metadata.unwrap()["receipt_replayed"], true);
+                let mut recycled = [call_with_args("before", "edit_pptx", &insert)];
+                journal.bind_restart_tool_ids("root", &mut recycled).await.unwrap();
+                assert_ne!(recycled[0].id, "before");
+                let again = invoke(&recycled[0].id, "edit_pptx", &insert).await;
+                assert_eq!(again.metadata.unwrap()["receipt_replayed"], true);
+                assert!(std::fs::read(&path).unwrap() == before);
+                return;
+            }
+            if case == "docx" {
+                let output = dir.join("report.docx");
+                assert!(std::fs::read(&output).unwrap().starts_with(b"PK"));
+                std::fs::write(&output, "changed after completion").unwrap();
+                let refused = invoke("fresh", "write_docx", &docx).await;
+                assert!(std::fs::read(&output).unwrap() == b"changed after completion", "file overwritten");
+                assert_eq!(refused.metadata.unwrap()["code"], "tool_receipt_stale");
+                return;
+            }
             if case == "opaque" {
                 let python = if cfg!(windows) { "python" } else { "python3" };
                 let script = serde_json::json!({"command": format!("{python} -I -B build.py")});
@@ -7728,15 +7871,31 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 assert_eq!(builds.lines().collect::<Vec<_>>(), ["base", "base+ok"]);
                 return;
             }
-            if matches!(case, "rebuild" | "prior-build") {
-                if case == "rebuild" {
+            if matches!(case, "rebuild" | "prior-build" | "failed-edit" | "unconfirmed-edit") {
+                if case != "prior-build" {
                     let first = invoke("build", "bash", &build).await;
                     assert_eq!(first.status, ToolExecutionStatus::Done, "{first:?}");
+                }
+                if matches!(case, "failed-edit" | "unconfirmed-edit") {
+                    let miss = serde_json::json!({"path":"note.txt","old_string":"missing","new_string":"fix"});
+                    let refused = invoke("miss", "edit_file", &miss).await;
+                    assert_eq!(refused.status, ToolExecutionStatus::Error);
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+                    if case == "unconfirmed-edit" {
+                        // A crash before the metadata commit leaves the same error text.
+                        assert_eq!(sqlx::query("UPDATE tool_calls SET metadata=json_remove(metadata,'$.native_file')
+                            WHERE id=? AND json_type(metadata,'$.native_file.edit_not_dispatched')='true'")
+                            .bind(format!("{session}:miss")).execute(&db).await.unwrap().rows_affected(), 1);
+                    } else {
+                        // A rejected plan is not itself a change that warrants a new build.
+                        let unchanged = invoke("unchanged", "bash", &build).await;
+                        assert_eq!(unchanged.metadata.unwrap()["receipt_replayed"], true);
+                    }
                 }
                 assert_eq!(invoke("revise", "edit_file", &edit).await.status, ToolExecutionStatus::Done);
                 let out = invoke("rebuild", "bash", &build).await;
                 let builds = std::fs::read_to_string(dir.join("builds")).unwrap();
-                if case == "rebuild" {
+                if matches!(case, "rebuild" | "failed-edit") {
                     assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
                     assert!(!out.metadata.is_some_and(|m| m["receipt_replayed"] == true));
                     assert_eq!(builds.lines().collect::<Vec<_>>(), ["base", "base+ok"]);
