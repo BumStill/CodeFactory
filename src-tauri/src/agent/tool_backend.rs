@@ -821,23 +821,34 @@ fn bash_needs_replay_guard(command: &str) -> bool {
     })
 }
 
+// Only exempt a literal live query, never a script that happens to contain
+// one. The broader "functional probe" class also includes writes and downloads.
+fn literal_live_query(segment: &str) -> bool {
+    let words = segment.split_whitespace().collect::<Vec<_>>();
+    match words.as_slice() {
+        ["redis-cli", "GET", _] | ["redis-cli", "-h", "127.0.0.1" | "localhost", "GET", _] => true,
+        ["curl", flags @ .., url] => {
+            (url.starts_with("http://") || url.starts_with("https://"))
+                && flags.iter().all(|flag| flag.strip_prefix('-').is_some_and(|opts| {
+                    !opts.is_empty() && opts.chars().all(|c| "fsSLI".contains(c))
+                }))
+        }
+        _ => false,
+    }
+}
+
 fn bash_needs_restart_guard(name: &str, args: &serde_json::Value, kind: &ToolKind) -> bool {
     let Some(command) = bash_action_command(name, args) else {
         return false;
     };
-    // A following check can mask the script in the overall classification.
-    // Inspect executable segments, not strings inside an argument. A plain
-    // health query or test run should still observe the current state.
-    let runs_script = match kind {
-        ToolKind::RuntimeProbe => true,
-        ToolKind::Verification | ToolKind::FunctionalProbe { .. } => {
-            codefactory_agent_core::command_executable_segments(command).iter().any(|segment| {
-                matches!(codefactory_agent_core::classify_command(segment, 0), ToolKind::RuntimeProbe)
-            })
-        }
-        _ => false,
-    };
-    runs_script && bash_needs_replay_guard(command)
+    // A final check can mask an opaque script or a write in an earlier
+    // segment. Require positive evidence for *every* segment, just as for
+    // a stream retry. Keep plain live queries fresh across process exits.
+    bash_needs_replay_guard(command)
+        && !(matches!(kind, ToolKind::FunctionalProbe { .. })
+            && bash_read_only_segments(command, |segment| {
+                !contains_active(segment, &['>', '<', '&']) && literal_live_query(segment)
+            }))
 }
 
 pub(super) fn thin_write_action(
@@ -3052,13 +3063,12 @@ impl ToolBackend for DesktopToolBackend {
                 .await?
         } else if bash_needs_restart_guard(&call.function.name, args, &kind)
             && ctx.session_id.is_some()
-            && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND delivery_mode='thin')",
-            )
-            .bind(ctx.session_id.as_deref())
-            .fetch_one(&self.db)
-            .await
-            .map_err(dispatch_db_error)?
+            // A failed lookup must not turn a replay into a fresh execution.
+            && sqlx::query_scalar::<_, bool>("SELECT delivery_mode='thin' FROM sessions WHERE id=?")
+                .bind(ctx.session_id.as_deref())
+                .fetch_one(&self.db)
+                .await
+                .map_err(dispatch_db_error)?
         {
             // A script can be a runtime probe and still write. Bind its
             // identity before execution without changing approval or making
@@ -3379,7 +3389,8 @@ mod tests {
             "CREATE TABLE sessions (
                  id TEXT PRIMARY KEY,
                  cwd TEXT NOT NULL,
-                 kind TEXT NOT NULL DEFAULT 'project'
+                 kind TEXT NOT NULL DEFAULT 'project',
+                 delivery_mode TEXT NOT NULL DEFAULT 'legacy' CHECK (delivery_mode IN ('thin', 'legacy'))
              );
              CREATE TABLE messages (
                  id TEXT PRIMARY KEY,
@@ -3877,7 +3888,7 @@ mod tests {
     #[tokio::test]
     async fn thin_mutation_dispatches_without_any_receipt_even_with_unknown_legacy_effect() {
         let backend = objective_backend(true).await;
-        sqlx::query("ALTER TABLE sessions ADD COLUMN delivery_mode TEXT DEFAULT 'thin'").execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE sessions SET delivery_mode='thin'").execute(&backend.db).await.unwrap();
         let args = serde_json::json!({"command":"synthetic-command"});
         let call = call_with_args("thin-bash", "bash", &args);
         let (command, kind) = backend.classify(&call, &args);
@@ -3937,6 +3948,23 @@ mod tests {
         assert!(same_bash_write("bash", &args, &replay));
     }
 
+    #[tokio::test]
+    async fn dot048c_unreadable_session_mode_cannot_authorize_an_opaque_script() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("collect.py"), "open('effect.log', 'a').write('hit')").unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = serde_json::json!({"command": format!("{python} -I -B collect.py")});
+        let call = call_with_args("unreadable-mode", "bash", &args);
+        register_tool_call(&backend, &call, &args).await;
+        // Fail just the mode lookup. Other reads, including the router check, still work.
+        sqlx::query("ALTER TABLE sessions RENAME COLUMN delivery_mode TO unavailable")
+            .execute(&backend.db).await.unwrap();
+        let outcome = backend.dispatch_classified(&call, &args, &objective_ctx(dir.path())).await;
+        assert!(!dir.path().join("effect.log").exists(), "mode lookup failure must stop dispatch");
+        assert!(matches!(outcome, Err(DispatchFailure::Fatal(e)) if e.message.contains("delivery_mode")));
+    }
+
     #[test]
     fn dot048c_restart_checks_scripts_without_caching_live_queries() {
         for (command, guard) in [
@@ -3945,7 +3973,18 @@ mod tests {
             ("./submit", true),
             ("python3 export.py && cargo test", true),
             ("python3 export.py && curl -fsS http://localhost/health", true),
+            ("bash export.sh && test -s effects", true),
+            ("bash export.sh && cargo test", true),
+            ("/usr/bin/python3 collect.py && cargo test", true),
+            ("sh submit.sh && curl -fsS http://localhost/health", true),
+            ("python3 -c 'import export' && cargo test", true),
+            ("redis-cli -h 127.0.0.1 RPUSH jobs x", true),
+            ("redis-cli -h 127.0.0.1 GET jobs > saved", true),
+            ("redis-cli -h 127.0.0.1 RPUSH jobs GET", true),
+            ("curl -fsS http://localhost/health -o out", true),
+            ("curl -fsS http://localhost/health && bash export.sh", true),
             ("redis-cli -h 127.0.0.1 GET jobs", false),
+            ("redis-cli -h 127.0.0.1 GET jobs && bash export.sh", true),
             ("curl -fsS http://localhost/health", false),
             ("gh run view 123", false),
             ("python3 -m pytest tests", false),
