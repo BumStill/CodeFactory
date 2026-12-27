@@ -237,6 +237,19 @@ enum ProviderFailureAction {
     DurableWaiting,
 }
 
+fn same_recovery_action(
+    name: &str,
+    previous: &serde_json::Value,
+    next: &serde_json::Value,
+    latest: bool,
+) -> bool {
+    match name {
+        "browser_session" => crate::tools::browser_session::same_recovery_action(previous, next, latest),
+        "bash" => super::tool_backend::same_bash_write(name, previous, next),
+        _ => false,
+    }
+}
+
 // CF-DOT-027E. Stream the first answer normally. A recovery attempt is
 // provisional until its prefix and the entire batch of tools are validated.
 struct ResumeEvents {
@@ -2719,7 +2732,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                 let after_tool = opts.tool_outcomes_so_far > 0;
                 let failure = match &result {
                     Ok(reply) if recovering && reply.tool_calls.iter().any(|call| {
-                        opts.completed_tools.contains_with(call, super::tool_backend::same_bash_write)
+                        opts.completed_tools.contains_with_recency(call, same_recovery_action)
                     }) =>
                         Some("MODEL_OUTPUT_REPLAY"),
                     Ok(reply) if reply.text.trim().is_empty() && reply.tool_calls.is_empty() =>
