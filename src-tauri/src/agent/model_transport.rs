@@ -237,6 +237,19 @@ enum ProviderFailureAction {
     DurableWaiting,
 }
 
+fn same_recovery_action(
+    name: &str,
+    previous: &serde_json::Value,
+    next: &serde_json::Value,
+    latest: bool,
+) -> bool {
+    match name {
+        "browser_session" => crate::tools::browser_session::same_recovery_action(previous, next, latest),
+        "bash" => super::tool_backend::same_bash_write(name, previous, next),
+        _ => false,
+    }
+}
+
 // CF-DOT-027E. Stream the first answer normally. A recovery attempt is
 // provisional until its prefix and the entire batch of tools are validated.
 struct ResumeEvents {
@@ -271,7 +284,7 @@ pub(super) fn stream_error(event: &serde_json::Value) -> crate::errors::AppError
     let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or("");
     let message = match code {
         "invalid_api_key" | "authentication_error" | "permission_error" | "unauthorized"
-            | "access_denied" | "401" | "403" =>
+            | "permission_denied" | "access_denied" | "401" | "403" =>
             "MODEL_OUTPUT_REJECTED: authentication",
         "model_not_found" | "unsupported_model" | "model_not_supported" | "unknown_model" =>
             "MODEL_OUTPUT_REJECTED: model_not_found",
@@ -2717,8 +2730,32 @@ impl ModelTransport for RoutedDesktopModelTransport {
             let result = Box::pin(transport.complete(messages, tools, opts)).await;
             if resume && !transport.is_cancelled() {
                 let after_tool = opts.tool_outcomes_so_far > 0;
+                // Only a completed tool qualifies. The attempt count also
+                // includes failed tools. Keep subscription recovery separate.
+                // check_status puts the real HTTP status before the colon.
+                // A gateway can quote an unrelated status in the body.
+                let status = result.as_ref().err()
+                    .filter(|_| !opts.completed_tools.is_empty() && route.api_style != ApiStyle::Chatgpt
+                        && !round_side_effect_started.load(Ordering::SeqCst)
+                        && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst))
+                    .and_then(|error| error.message().split_once(": ").map(|(status, _)| status));
+                if let Some(reason @ ("HTTP 401 Unauthorized" | "HTTP 403 Forbidden")) = status {
+                    // A fresh 403 can still use the configured fallback. A
+                    // recovery request is bound to its original route.
+                    if !recovering && classify_provider_failure(reason).permits_endpoint_failover() {
+                        if let Some(change) = self.route_state.advance_after_failure(reason) {
+                            transitions.push(change);
+                            continue;
+                        }
+                    } else {
+                        self.route_state.record_current_failure(reason);
+                    }
+                    return Err(TransportError::Fatal("MODEL_OUTPUT_REJECTED: authentication".into()));
+                }
                 let failure = match &result {
-                    Ok(reply) if recovering && reply.tool_calls.iter().any(|call| opts.completed_tools.contains(call)) =>
+                    Ok(reply) if recovering && reply.tool_calls.iter().any(|call| {
+                        opts.completed_tools.contains_with_recency(call, same_recovery_action)
+                    }) =>
                         Some("MODEL_OUTPUT_REPLAY"),
                     Ok(reply) if reply.text.trim().is_empty() && reply.tool_calls.is_empty() =>
                         Some("MODEL_OUTPUT_EMPTY"),
@@ -2733,6 +2770,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
                             Some("MODEL_OUTPUT_STREAM")
                         }
                     }
+                    Err(_) if matches!(status, Some("HTTP 429 Too Many Requests" | "HTTP 502 Bad Gateway"
+                        | "HTTP 503 Service Unavailable" | "HTTP 504 Gateway Timeout")) =>
+                        Some("MODEL_OUTPUT_STREAM"),
                     Err(error) if route.api_style == ApiStyle::Chatgpt
                         && subscription_http_interruption(error.message())
                         && !output_started.load(Ordering::SeqCst)
@@ -4125,6 +4165,16 @@ pub(crate) mod tests {
         }
     }
 
+    fn openai_test_plan(primary: RouteCandidate, fallback: Option<RouteCandidate>)
+        -> super::super::failover::RouteCandidatePlan
+    {
+        let mut plan = super::super::failover::RouteCandidatePlan::new(primary);
+        if let Some(route) = fallback {
+            plan.push_fallback(route);
+        }
+        plan
+    }
+
     fn test_client() -> Client {
         // Local fixtures must never leak through a developer or CI machine's
         // ambient HTTP proxy. A proxy-generated 502 would otherwise look like
@@ -5128,6 +5178,36 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     }
 
     #[tokio::test]
+    async fn permission_denied_before_first_tool_does_not_retry() {
+        for style in [ApiStyle::Openai, ApiStyle::Chatgpt, ApiStyle::Anthropic] {
+            let frame = ("200 OK", "text/event-stream",
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"permission_denied\",\"message\":\"private-detail\"}}\n\n");
+            let (url, hits, _) = serve_captured_responses(vec![frame]);
+            let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES ('denied','fixture','/synthetic','fixture','denied','fixed',1,1,'thin')")
+                .execute(&db).await.unwrap();
+            let mut transport = fixture_chatgpt_transport(db, "denied", "r", false);
+            if style != ApiStyle::Chatgpt {
+                let mut route = openai_candidate("denied", "fixture", url.clone());
+                route.api_style = style.clone();
+                transport.route_state = ActiveRouteState::from_plan_with_health(
+                    openai_test_plan(route, None),
+                    super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120)),
+                );
+            }
+            let events = Arc::new(super::super::events::CollectingEventSink::new());
+            transport.events = events.clone();
+            let error = LOCAL_RESPONSES.scope(url, transport.complete(
+                &[cm("user", "read")], &[], &RoundOptions::default(),
+            )).await.unwrap_err();
+            let retries = events.events().iter().filter(|e| matches!(e, StreamEvent::TransportRetry { .. })).count();
+            assert_eq!(retries, 0, "{style:?}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(error.message(), "MODEL_OUTPUT_REJECTED: authentication");
+        }
+    }
+
+    #[tokio::test]
     async fn resume_after_tool_reuses_same_history_across_model_dialects() {
         let empty = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let partial = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"o\"},\"finish_reason\":\"length\"}]}\n\n";
@@ -5226,6 +5306,57 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     #[cfg(unix)]
     #[tokio::test]
     async fn dot027h_append_once_after_stream_eof() {
+        assert_append_once_after_stream_eof(ShellRetry::Answer).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_changed_bash_description_appends_once() {
+        assert_append_once_after_stream_eof(ShellRetry::Append("finish the append", 10)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_changed_bash_timeout_appends_once() {
+        assert_append_once_after_stream_eof(ShellRetry::Append("append fixture record", 30)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_of_script_does_not_repeat_its_effect() {
+        assert_append_once_after_stream_eof(ShellRetry::Script("python3 -I -B export.py")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_of_script_with_a_postcondition_does_not_repeat_its_effect() {
+        let command = "python3 -I -B export.py && test -s effects";
+        assert_append_once_after_stream_eof(ShellRetry::Script(command)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_a_test_name_in_an_export_argument_is_not_a_test_run() {
+        let command = "python3 -I -B export.py pytest";
+        assert_append_once_after_stream_eof(ShellRetry::Script(command)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_recovery_rereads_changed_file() {
+        assert_append_once_after_stream_eof(ShellRetry::ReadAgain).await;
+    }
+
+    #[cfg(unix)]
+    enum ShellRetry {
+        Answer,
+        Append(&'static str, u64),
+        Script(&'static str),
+        ReadAgain,
+    }
+
+    #[cfg(unix)]
+    async fn assert_append_once_after_stream_eof(retry: ShellRetry) {
         use crate::agent::{events::CollectingEventSink, AgentLoop, AgentMode};
 
         let dir = tempfile::tempdir().unwrap();
@@ -5239,25 +5370,52 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         let history = crate::storage::load_agent_history(&db, &id).await.unwrap();
         let token = uuid::Uuid::new_v4().to_string();
         std::fs::write(dir.path().join("receipt"), &token).unwrap();
-        let args = json!({
-            "command": "echo hit >> effects && cat receipt",
-            "description": "append fixture record",
-            "timeout_sec": 10
-        });
-        let delta = json!({"choices": [{
-            "index": 0,
-            "delta": {"tool_calls": [{
-                "index": 0, "id": "append-1", "type": "function",
-                "function": {"name": "bash", "arguments": args.to_string()}
-            }]},
-            "finish_reason": "tool_calls"
-        }]});
-        let first = format!("data: {delta}\n\ndata: [DONE]\n\n");
-        let (base, hits, requests) = serve_captured_responses(vec![
-            ("200 OK", "text/event-stream", Box::leak(first.into_boxed_str())),
-            ("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"),
-            OPENAI_OK,
-        ]);
+        fn bash(id: &str, command: &str, description: &str, timeout: u64) -> (&'static str, &'static str, &'static str) {
+            let args = json!({"command": command, "description": description, "timeout_sec": timeout});
+            let delta = json!({"choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0, "id": id, "type": "function",
+                    "function": {"name": "bash", "arguments": args.to_string()}
+                }]},
+                "finish_reason": "tool_calls"
+            }]});
+            let frame = format!("data: {delta}\n\ndata: [DONE]\n\n");
+            ("200 OK", "text/event-stream", Box::leak(frame.into_boxed_str()))
+        }
+
+        let append = if let ShellRetry::Script(command) = retry {
+            std::fs::write(
+                dir.path().join("export.py"),
+                "with open('effects', 'a') as f: print('hit', file=f)\nprint(open('receipt').read())\n",
+            ).unwrap();
+            command
+        } else {
+            "echo hit >> effects && cat receipt"
+        };
+        let mut responses = Vec::new();
+        if matches!(retry, ShellRetry::ReadAgain) {
+            std::fs::write(&path, "").unwrap();
+            responses.push(bash("before", "cat effects", "read before append", 10));
+        }
+        responses.push(bash("append-1", append, "append fixture record", 10));
+        let after_append = responses.len();
+        responses.push(("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"));
+        match retry {
+            ShellRetry::Answer => {}
+            ShellRetry::Script(_) => {
+                responses.push(bash("append-2", append, "confirm export", 10));
+            }
+            ShellRetry::Append(description, timeout) => {
+                responses.push(bash("append-2", append, description, timeout));
+            }
+            ShellRetry::ReadAgain => {
+                responses.push(bash("after", "cat effects", "verify after append", 10));
+            }
+        }
+        responses.push(OPENAI_OK);
+        let expected = responses.len();
+        let (base, hits, requests) = serve_captured_responses(responses);
         let sink = Arc::new(CollectingEventSink::new());
         let mut agent = AgentLoop::new_headless(
             sink.clone(),
@@ -5282,15 +5440,31 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hit\n");
         assert_eq!(outcome.final_text, "ok");
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(hits.load(Ordering::SeqCst), expected);
+        if matches!(retry, ShellRetry::Append(..) | ShellRetry::Script(_)) {
+            assert!(sink.events().iter().any(|e| matches!(
+                e,
+                StreamEvent::TransportRetry { attempt: 2, .. }
+            )));
+        }
         assert!(sink.events().iter().any(|e| matches!(
             e,
             StreamEvent::TransportRetry { attempt: 1, .. }
         )));
         let requests = requests.lock().unwrap();
         assert!(!requests[0].contains(&token));
-        for request in &requests[1..] {
+        if matches!(retry, ShellRetry::ReadAgain) {
+            let body: serde_json::Value = serde_json::from_str(
+                requests.last().unwrap().split_once("\r\n\r\n").unwrap().1,
+            ).unwrap();
+            assert!(body["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "tool" && m["tool_call_id"] == "after"
+                    && m["content"].to_string().contains("hit")
+            }), "recovery must see the updated file");
+        }
+        for request in &requests[after_append..] {
             let body: serde_json::Value =
                 serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert!(body["messages"].as_array().unwrap().iter().any(|m| {

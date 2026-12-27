@@ -2,10 +2,10 @@
 //! CF-DOT-027C-WIN: real thin loop, routed HTTP transport and SQLite.
 //! Only the provider responses and the browser action are synthetic.
 use super::super::RoutedDesktopModelTransport;
-use super::{cm, openai_candidate, serve_captured_responses, test_client, OPENAI_OK};
+use super::{cm, openai_candidate, openai_test_plan, serve_captured_responses, test_client, OPENAI_OK};
 use crate::agent::{
     context_policy::DesktopContextPolicy,
-    failover::{ActiveRouteState, EndpointHealthRegistry, RouteCandidatePlan},
+    failover::{ActiveRouteState, EndpointHealthRegistry},
     permission_gateway::DesktopPermissionGateway,
     persistence::SqlitePersistence,
 };
@@ -112,14 +112,73 @@ fn calls(items: &[(&str, &str)], metered: bool) -> String {
     format!("data: {frame}\n\ndata: [DONE]\n\n")
 }
 
+#[test]
+fn dot027c_browser_replay_respects_action_arguments_and_tab_changes() {
+    use super::super::same_recovery_action;
+    use codefactory_agent_loop::transport::CompletedTools;
+
+    let read = json!({"action":"read","session_id":"s","target":"tab"});
+    let with_note = json!({"action":"read","session_id":"s","target":"tab","description":"again"});
+    for (field, value) in [
+        ("session_id", "other"), ("url", "https://fixture.invalid/another"),
+        ("target", "other"), ("action", "snapshot"), ("query", "other"),
+        ("text", ""), ("expected_url", "https://fixture.invalid/expected"), ("path", "file"),
+    ] {
+        let mut changed = read.clone();
+        changed[field] = json!(value);
+        assert!(!same_recovery_action("browser_session", &read, &changed, true), "{field}");
+    }
+    assert!(!same_recovery_action("browser_session", &json!({}), &json!({"description":"x"}), true));
+    assert!(!same_recovery_action("other", &read, &with_note, true));
+    let call = |id: &str, args: &Value| ToolCall {
+        id: id.to_string(),
+        r#type: "function".into(),
+        function: crate::openrouter::types::FunctionCall {
+            name: "browser_session".into(),
+            arguments: args.to_string(),
+        },
+    };
+    let retry = call("retry", &with_note);
+    let mut done = CompletedTools::default();
+    done.remember(&call("first", &read), &read);
+    assert!(done.contains_with_recency(&retry, same_recovery_action));
+    let select = json!({"action":"select_tab","session_id":"s","target":"next"});
+    done.remember(&call("select", &select), &select);
+    assert!(!done.contains_with_recency(&retry, same_recovery_action));
+    assert!(done.contains_with_recency(&call("first", &select), same_recovery_action));
+    assert!(done.contains_with_recency(&call("new", &read), same_recovery_action));
+}
+
+#[test]
+fn dot027c_browser_replay_only_creation_ignores_returned_session_id() {
+    use super::super::same_recovery_action;
+
+    for action in ["open", "attach"] {
+        let original = json!({"action":action,"url":"https://fixture.invalid/page"});
+        let mut echoed = original.clone();
+        echoed["session_id"] = json!("codefactory-returned");
+        assert!(same_recovery_action("browser_session", &original, &echoed, true), "{action}");
+        echoed["url"] = json!("https://fixture.invalid/other");
+        assert!(!same_recovery_action("browser_session", &original, &echoed, true));
+    }
+    for action in ["read", "click", "close", "select_tab", "find", "fill", "press"] {
+        let a = json!({"action":action,"session_id":"first"});
+        let b = json!({"action":action,"session_id":"second"});
+        assert!(!same_recovery_action("browser_session", &a, &b, true), "{action}");
+    }
+}
+
 #[tokio::test]
 async fn dot027c_win_browser_followup() {
     use StopReason::{Cancelled, FailedInternal, Finished};
     // The capture server serves static bodies. Reordering JSON keys must not
     // turn a replay into a different operation. Mixed batches are atomic.
-    static FRAMES: std::sync::LazyLock<[String; 5]> = std::sync::LazyLock::new(|| {
+    static FRAMES: std::sync::LazyLock<[String; 8]> = std::sync::LazyLock::new(|| {
         let page = r#"{"action":"open","url":"https://fixture.invalid/page"}"#;
         let reversed = r#"{"url":"https://fixture.invalid/page","action":"open"}"#;
+        let extra = r#"{"action":"open","url":"https://fixture.invalid/page","description":"read page"}"#;
+        let nullable = r#"{"action":"open","url":"https://fixture.invalid/page","target":null}"#;
+        let echoed = r#"{"action":"open","url":"https://fixture.invalid/page","session_id":"codefactory-returned"}"#;
         let other = r#"{"action":"open","url":"https://fixture.invalid/other"}"#;
         [
             calls(&[("read-1", page)], false),
@@ -127,9 +186,12 @@ async fn dot027c_win_browser_followup() {
             calls(&[("read-1", other)], false),
             calls(&[("new-id", reversed)], false),
             calls(&[("fresh", other), ("new-id", reversed)], false),
+            calls(&[("read-2", extra)], false),
+            calls(&[("read-2", nullable)], false),
+            calls(&[("read-2", echoed)], false),
         ]
     });
-    let [open, metered, same_id, reordered, mixed] = FRAMES.each_ref().map(String::as_str);
+    let [open, metered, same_id, reordered, mixed, extra, nullable, echoed] = FRAMES.each_ref().map(String::as_str);
     let ok = OPENAI_OK.2;
     for (name, stream, expected) in [
         ("empty", vec![open, EMPTY, ok], Finished),
@@ -137,6 +199,9 @@ async fn dot027c_win_browser_followup() {
         ("same-id", vec![open, EOF, same_id, ok], Finished),
         ("new-id", vec![open, EMPTY, reordered, ok], Finished),
         ("mixed", vec![open, EMPTY, mixed, ok], Finished),
+        ("extra description", vec![open, EOF, extra, ok], Finished),
+        ("nullable option", vec![open, EOF, nullable, ok], Finished),
+        ("echoed session", vec![open, EOF, echoed, ok], Finished),
         (
             "replay-exhausted",
             vec![open, EMPTY, reordered, same_id],
@@ -156,25 +221,59 @@ async fn dot027c_win_browser_followup() {
     ] {
         tokio::time::timeout(
             Duration::from_secs(30),
-            Box::pin(check_case(name, stream, expected)),
+            Box::pin(check_case(name, stream.into_iter().map(sse).collect(), expected)),
         )
         .await
         .expect(name);
     }
 }
 
-async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason) {
+type Response = (&'static str, &'static str, &'static str);
+
+fn sse(body: &'static str) -> Response {
+    ("200 OK", "text/event-stream", body)
+}
+
+#[tokio::test]
+async fn dot027c_browser_permission_denial() {
+    static OPEN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        calls(&[("read-1", r#"{"action":"open","url":"https://fixture.invalid/page"}"#)], false)
+    });
+    let open = sse(&OPEN);
+    let auth = ("401 Unauthorized", "application/json", r#"{"error":"private-detail"}"#);
+    let denied = ("403 Forbidden", "application/json", r#"{"error":"private-detail"}"#);
+    let event = sse("data: {\"error\":{\"code\":\"permission_denied\",\"message\":\"private-detail\"}}\n\n");
+    for (name, stream) in [
+        ("auth-401", vec![open, auth]),
+        ("auth-403", vec![open, denied]),
+        ("auth-recovery", vec![open, sse(EOF), denied]),
+        ("auth-event", vec![open, event]),
+    ] {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(check_case(name, stream, StopReason::FailedInternal)),
+        ).await.expect(name);
+    }
+    let quoted = ("403 Forbidden", "application/json", r#"{"error":"HTTP 401 Unauthorized"}"#);
+    let busy = ("503 Service Unavailable", "application/json", r#"{"error":"HTTP 403 Forbidden"}"#);
+    let limited = ("429 Too Many Requests", "application/json", r#"{"error":"HTTP 403 Forbidden"}"#);
+    for (name, response) in [
+        ("fallback", denied), ("fallback", quoted), ("busy", busy), ("limited", limited),
+    ] {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            Box::pin(check_case(name, vec![open, response, OPENAI_OK], StopReason::Finished)),
+        ).await.expect(name);
+    }
+}
+
+async fn check_case(name: &str, stream: Vec<Response>, expected: StopReason) {
     let dir = tempfile::tempdir().unwrap();
     let db = crate::storage::db::connect("sqlite::memory:")
         .await
         .unwrap();
     let n = stream.len();
-    let (url, hits, captures) = serve_captured_responses(
-        stream
-            .into_iter()
-            .map(|body| ("200 OK", "text/event-stream", body))
-            .collect(),
-    );
+    let (url, hits, captures) = serve_captured_responses(stream);
     let id = uuid::Uuid::new_v4().to_string();
     let root = uuid::Uuid::new_v4().to_string();
     sqlx::query(
@@ -212,8 +311,10 @@ async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason)
     // Use the app-independent desktop services directly. The Windows test
     // executable must not pull in Tauri's AppHandle through AgentLoop (#166).
     let route = openai_candidate("synthetic-endpoint", "synthetic-model", url.clone());
+    let fallback = matches!(name, "fallback" | "auth-recovery" | "auth-401")
+        .then(|| openai_candidate("secondary", "fallback-model", url.clone()));
     let route_state = ActiveRouteState::from_plan_with_health(
-        RouteCandidatePlan::new(route),
+        openai_test_plan(route, fallback),
         EndpointHealthRegistry::new(Duration::from_secs(120)),
     );
     let settings = Arc::new(tokio::sync::RwLock::new(Default::default()));
@@ -323,7 +424,7 @@ async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason)
             .iter()
             .filter(|e| matches!(e, StreamEvent::TransportRetry { .. }))
             .count(),
-        if sink.stop_on_retry { 1 } else { n - 2 },
+        if sink.stop_on_retry { 1 } else if name == "fallback" { 0 } else { n - 2 },
         "{name}"
     );
     let receipts: Vec<_> = events
@@ -408,8 +509,18 @@ async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason)
         assert_eq!(notices.len(), 1, "{name}");
         assert!(notices[0].contains("模型"), "{name}");
         assert_eq!(visible, notices, "{name}");
+        if name.starts_with("auth-") {
+            assert!(notices[0].contains("凭据或访问权限"), "{name}");
+            assert!(!notices[0].contains("private-detail"), "{name}");
+        }
     } else {
-        assert!(notices.is_empty(), "{name}");
+        if name == "fallback" {
+            assert_eq!(notices.len(), 1);
+            assert!(notices[0].contains("fallback-model"));
+            assert!(!notices[0].contains("private-detail"));
+        } else {
+            assert!(notices.is_empty(), "{name}");
+        }
         if expected == StopReason::Finished {
             assert_eq!(outcome.final_text, "ok", "{name}");
             let text: String = events
@@ -424,9 +535,10 @@ async fn check_case(name: &str, stream: Vec<&'static str>, expected: StopReason)
     }
     let requests = captures.lock().unwrap();
     assert!(!requests[0].contains(&tools.body));
-    for capture in &requests[1..] {
+    for (i, capture) in requests[1..].iter().enumerate() {
         let req: Value = serde_json::from_str(capture.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(req["model"], "synthetic-model");
+        let model = if name == "fallback" && i == 1 { "fallback-model" } else { "synthetic-model" };
+        assert_eq!(req["model"], model);
         let results: Vec<_> = req["messages"]
             .as_array()
             .unwrap()

@@ -119,6 +119,16 @@ pub trait Persistence: Send + Sync {
         Ok(())
     }
 
+    /// A provider may start numbering at zero again after a restart. Rebind
+    /// only proven collisions, returning local -> provider ids for this round.
+    async fn bind_restart_tool_ids(
+        &self,
+        _root: &str,
+        _calls: &mut [ToolCall],
+    ) -> PersistResult<std::collections::HashMap<String, String>> {
+        Ok(Default::default())
+    }
+
     /// A redacted user/assistant/tool message. Returns the new id, or `None`
     /// when not written (anonymous) — the `None` is control-flow load-bearing.
     #[allow(clippy::too_many_arguments)]
@@ -134,6 +144,25 @@ pub trait Persistence: Send + Sync {
         model_id: Option<&str>,
         usage_request_id: Option<&str>,
     ) -> PersistResult<Option<String>>;
+
+    /// A durable queue item must be claimed in the same transaction as the
+    /// user message. For such an item None means another consumer won.
+    /// Memory-only input can be applied without a stored message id.
+    async fn persist_steer(
+        &self,
+        _root_turn_id: Option<&str>,
+        _capability: crate::run::TurnCapability,
+        content: &str,
+        queue_id: Option<&str>,
+    ) -> PersistResult<Option<String>> {
+        if queue_id.is_some() {
+            return Err(PersistError {
+                message: "the journal cannot acknowledge durable steering".into(),
+            });
+        }
+        self.persist_message("user", content, None, None, None, None, None, None, None)
+            .await
+    }
 
     /// A RAW (un-redacted) gate/notice row, role `user`, tagged with a
     /// `completion_state` (`gate_recovery` / `gate_ready` / `gate_warning` /

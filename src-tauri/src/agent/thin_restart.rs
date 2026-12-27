@@ -22,6 +22,13 @@ pub(crate) const RUNNING_WITHOUT_EXECUTOR_GRACE_MS: i64 = 10 * 60 * 1_000;
 pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Result<()> {
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, process_instance TEXT NOT NULL)")
         .execute(db).await?;
+    // No inference from an old claim or the absence of model logs. Only a
+    // committed, unconsumed preparation belonging to a dead active run can move.
+    sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_preparations (
+        claim_key TEXT PRIMARY KEY, run_instance_id TEXT NOT NULL UNIQUE,
+        phase TEXT NOT NULL CHECK (phase IN ('preparing','interrupted','started','uncertain')),
+        transfers INTEGER NOT NULL DEFAULT 0 CHECK (transfers IN (0,1)))")
+        .execute(db).await?;
     let previous = sqlx::query_as::<_, (String, String, String)>(
         "SELECT turn.root_turn_id,turn.session_id,control.created_process_instance
          FROM chat_turn_state turn JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
@@ -42,6 +49,13 @@ pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Resu
         let mut tx = crate::storage::db::begin_write(db).await?;
         sqlx::query("INSERT OR IGNORE INTO thin_restart_interruptions(root_turn_id,session_id,process_instance) VALUES (?,?,?)")
             .bind(&root).bind(&session).bind(&owner).execute(&mut *tx).await?;
+        sqlx::query("UPDATE thin_restart_preparations
+            SET phase=CASE WHEN phase='preparing' THEN 'interrupted' ELSE 'uncertain' END
+            WHERE phase IN ('preparing','started') AND run_instance_id IN (
+                SELECT run_instance_id FROM chat_run_controls WHERE session_id=? AND root_turn_id=?
+                  AND created_process_instance=? AND status='active' AND cancel_requested_at IS NULL
+                  AND settled_at IS NULL)")
+            .bind(&session).bind(&root).bind(&owner).execute(&mut *tx).await?;
         // A pending approval is a live waiter only while its response channel
         // exists. Close the dead channel before restart admission, even when
         // its wall-clock TTL has not elapsed. Never carry approval forward.
@@ -67,7 +81,7 @@ pub(crate) fn process_instance_exited(owner: &str) -> bool {
 }
 
 /// M189：恢复资格必须来自未结束的旧进程回合，而非过期的 running 投影。
-async fn filter_restart_candidates(
+pub(crate) async fn filter_restart_candidates(
     db: &SqlitePool,
     now_ms: i64,
     rows: Vec<String>,
@@ -101,16 +115,21 @@ async fn filter_restart_candidates(
             "SELECT CASE WHEN control.status='active' THEN control.created_process_instance ELSE interrupted.process_instance END FROM chat_turn_state turn
              JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
              LEFT JOIN thin_restart_interruptions interrupted ON interrupted.root_turn_id=turn.root_turn_id
+             LEFT JOIN messages root ON root.id=turn.root_turn_id AND root.session_id=turn.session_id AND root.role='user'
              WHERE turn.session_id=? AND (? IS NULL OR turn.root_turn_id=?)
                AND turn.completed_at IS NULL AND turn.terminal_reason IS NULL
                AND ((control.status='active' AND control.created_process_instance<>?)
                  OR (control.status<>'active' AND interrupted.root_turn_id IS NOT NULL))
                    AND NOT EXISTS (SELECT 1 FROM permission_intents denied
                      WHERE denied.session_id=turn.session_id AND denied.status='denied'
-                       AND denied.created_at>=turn.started_at
-                       AND denied.created_process_instance=control.created_process_instance)
+                       AND CASE WHEN turn.objective_id IS NOT NULL AND denied.objective_id IS NOT NULL
+                           THEN denied.objective_id=turn.objective_id
+                           ELSE denied.created_at>=turn.started_at
+                                AND denied.created_process_instance=control.created_process_instance END)
                AND NOT EXISTS (SELECT 1 FROM messages answer WHERE answer.session_id=turn.session_id
-                 AND answer.role='assistant' AND answer.created_at>=turn.started_at
+                 AND answer.role='assistant'
+                 AND CASE WHEN root.seq IS NOT NULL AND answer.seq IS NOT NULL
+                          THEN answer.seq>root.seq ELSE answer.created_at>=turn.started_at END
                  AND TRIM(answer.content)<>''
                  AND (answer.tool_calls IS NULL OR answer.tool_calls='' OR answer.tool_calls='[]')
                  AND NOT EXISTS (SELECT 1 FROM tool_calls invocation WHERE invocation.message_id=answer.id)
@@ -125,31 +144,51 @@ async fn filter_restart_candidates(
 
 /// M189：按工具调用身份（无工具时按根回合）原子认领，跨进程也最多一次。
 /// 先落 claim 再调用模型；崩溃后的不确定结果不能靠换时间戳无限重放。
-pub(crate) async fn claim_restart(
+pub(crate) async fn begin_restart_claim(
     db: &SqlitePool,
     session: &str,
     root: &str,
-) -> sqlx::Result<Option<String>> {
+) -> sqlx::Result<Option<(String, i64, sqlx::Transaction<'static, sqlx::Sqlite>)>> {
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_claims (claim_key TEXT PRIMARY KEY, session_id TEXT NOT NULL, root_turn_id TEXT NOT NULL, claimed_at INTEGER NOT NULL)")
         .execute(db).await?;
     if filter_restart_candidates(db, chrono::Utc::now().timestamp_millis(), vec![session.to_string()], Some(root)).await?.is_empty() {
         return Ok(None);
     }
     sqlx::query("CREATE UNIQUE INDEX IF NOT EXISTS thin_restart_claim_root ON thin_restart_claims(root_turn_id)").execute(db).await?;
+    let mut tx = crate::storage::db::begin_write(db).await?;
     let tool: Option<String> = sqlx::query_scalar(
         "SELECT tool.id FROM tool_calls tool JOIN messages message ON message.id=tool.message_id
          JOIN chat_turn_state turn ON turn.root_turn_id=? AND turn.session_id=message.session_id
          WHERE message.session_id=? AND tool.created_at>=turn.started_at
            AND tool.status IN ('pending','approved') AND (tool.result IS NULL OR TRIM(tool.result)='')
          ORDER BY tool.created_at DESC,tool.id DESC LIMIT 1")
-        .bind(root).bind(session).fetch_optional(db).await?;
+        .bind(root).bind(session).fetch_optional(&mut *tx).await?;
     let key = tool.map_or_else(|| format!("turn:{root}"), |id| format!("tool:{id}"));
+    let now = chrono::Utc::now().timestamp_millis();
     let written = sqlx::query("INSERT OR IGNORE INTO thin_restart_claims(claim_key,session_id,root_turn_id,claimed_at) VALUES (?,?,?,?)")
-        .bind(&key).bind(session).bind(root).bind(chrono::Utc::now().timestamp_millis())
-        .execute(db).await?.rows_affected();
-    // Keep interruption evidence so startup reconciliation cannot settle the
-    // original root between this claim and durable owner registration.
-    Ok((written == 1).then_some(key))
+        .bind(&key).bind(session).bind(root).bind(now)
+        .execute(&mut *tx).await?.rows_affected();
+    if written != 1 {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    // The caller must bind its owner before committing. Keep interruption
+    // evidence intact for the subsequent reconciliation of the old attempt.
+    Ok(Some((key, now, tx)))
+}
+
+// Direct restart fixtures exercise the unique claim without starting a model.
+#[cfg(test)]
+pub(crate) async fn claim_restart(
+    db: &SqlitePool,
+    session: &str,
+    root: &str,
+) -> sqlx::Result<Option<String>> {
+    let Some((key, _, tx)) = begin_restart_claim(db, session, root).await? else {
+        return Ok(None);
+    };
+    tx.commit().await?;
+    Ok(Some(key))
 }
 
 /// 纯查询 + 可注入的「活执行者」判定，合成 fixture 可直接驱动。
@@ -318,14 +357,39 @@ pub(crate) async fn reconcile_interrupted_tool_calls_on_startup(
         .bind(&session_id)
         .fetch_all(&mut *tx)
         .await?;
-        if let Some((_, _, tool_name)) = marked.iter().max() {
-            crate::storage::persist_turn_notice_once_in_tx(
-                &mut tx,
-                &session_id,
-                "startup-interrupted-tools",
-                &crate::commands::chat::interrupt_notice_text(Some(tool_name)),
-            )
-            .await?;
+        if let Some((at, _, tool_name)) = marked.iter().max() {
+            // Startup proves interruption, not that a resume will be admitted.
+            // Only a captured, unsettled root may later promote its own notice.
+            let captured: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_restart_interruptions')",
+            ).fetch_one(&mut *tx).await?;
+            let root: Option<String> = if captured && !has_live_writer {
+                sqlx::query_scalar(
+                    "SELECT t.root_turn_id FROM thin_restart_interruptions i
+                     JOIN chat_turn_state t USING(session_id,root_turn_id)
+                     WHERE t.session_id=? AND t.started_at<=?
+                       AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                     ORDER BY t.started_at DESC, t.rowid DESC LIMIT 1",
+                ).bind(&session_id).bind(at).fetch_optional(&mut *tx).await?
+            } else { None };
+            let marker = root.as_ref().map_or_else(
+                || "startup-interrupted-tools".to_owned(),
+                |root| format!("startup-interrupted-tools:{root}"),
+            );
+            let inserted = crate::storage::persist_turn_notice_once_in_tx(
+                &mut tx, &session_id, &marker,
+                &crate::commands::chat::interrupted_step_text(tool_name),
+            ).await?;
+            // persist_turn_notice_once_in_tx inserts the message last. Bind
+            // its exact row, never a session-wide "most recent" message.
+            if inserted && root.is_some() {
+                sqlx::query(
+                    "UPDATE gate_events SET message_id=(
+                         SELECT id FROM messages WHERE rowid=last_insert_rowid()
+                           AND session_id=? AND role='system' AND completion_state='turn_notice')
+                     WHERE session_id=? AND kind='notice_marker' AND content=?",
+                ).bind(&session_id).bind(&session_id).bind(&marker).execute(&mut *tx).await?;
+            }
         }
         tx.commit().await?;
         reconciled += marked.len();
@@ -369,7 +433,12 @@ impl ResumeOrigin {
                 ).bind(now_ms).fetch_all(db).await?;
                 Ok(rows.into_iter().filter(|session| !has_live_executor(session)).collect())
             }
-            Self::Startup => running_interrupted_by_restart(db, now_ms, has_live_executor).await,
+            // Startup is a single scan. Queue only captured interruptions even
+            // if a local slot is temporarily occupied. Actual admission waits
+            // for its release and fences the exact root again before dispatch.
+            Self::Startup => running_interrupted_by_restart(db, now_ms, |session| {
+                crate::session_executor_alive(session).is_none()
+            }).await,
             Self::Heartbeat => {
                 running_without_executor(
                     db,
@@ -816,9 +885,9 @@ mod tests {
         sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode) VALUES ('awaiting','fixture','/synthetic','model',1,1,'thin')").execute(&db).await.unwrap();
         seed_interruption(&db, "awaiting", now - 66_000).await;
         // Use a minimal approval table so this test only exercises the scanner's predicate.
-        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, created_process_instance TEXT);")
+        sqlx::raw_sql("DROP TABLE permission_intents; CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT, expires_at INTEGER, created_at INTEGER, created_process_instance TEXT, objective_id TEXT);")
             .execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO permission_intents VALUES ('i1','awaiting','pending',?,1,NULL)")
+        sqlx::query("INSERT INTO permission_intents VALUES ('i1','awaiting','pending',?,1,NULL,NULL)")
             .bind(now + 120_000).execute(&db).await.unwrap();
         assert!(
             running_interrupted_by_restart(&db, now, |_| false).await.unwrap().is_empty(),
@@ -868,7 +937,7 @@ mod tests {
         sqlx::raw_sql("DROP TABLE permission_intents;
             CREATE TABLE permission_intents (intent_id TEXT, session_id TEXT, status TEXT,
                 expires_at INTEGER, created_at INTEGER, created_process_instance TEXT,
-                decided_at INTEGER, updated_at INTEGER, failure_code TEXT);
+                decided_at INTEGER, updated_at INTEGER, failure_code TEXT, objective_id TEXT);
             INSERT INTO permission_intents(intent_id, session_id, status, expires_at, created_at, created_process_instance)
             VALUES ('old-approval','m332','pending',9223372036854775807,1,'2147483647:unknown-process-start');")
             .execute(&db).await.unwrap();
@@ -951,8 +1020,8 @@ mod tests {
             "SELECT session_id,content FROM messages WHERE completion_state='turn_notice' ORDER BY session_id")
             .fetch_all(&db).await.unwrap();
         assert_eq!(notices, vec![
-            ("dead".into(), crate::commands::chat::interrupt_notice_text(Some("legacy_tool"))),
-            ("mixed".into(), crate::commands::chat::interrupt_notice_text(Some("old_tool"))),
+            ("dead".into(), crate::commands::chat::interrupted_step_text("legacy_tool")),
+            ("mixed".into(), crate::commands::chat::interrupted_step_text("old_tool")),
         ]);
         assert_eq!(reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap(), 0);
     }
@@ -1024,6 +1093,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(notices, 1, "startup interruption notice must be visible and idempotent");
+        let text: String = sqlx::query_scalar("SELECT content FROM messages WHERE completion_state='turn_notice'").fetch_one(&db).await.unwrap();
+        assert!(text.contains("结果未知") && !text.contains("自动继续"), "ended session announced an unstarted resume");
     }
 
     /// R2：重启后不可能再拿到真实结果的工具调用必须写成「中断，结果未知」，

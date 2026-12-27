@@ -312,21 +312,28 @@ impl ContextCompactor for NoOpCompactor {
     }
 }
 
-/// Mid-run user input. The loop drains this at a round boundary — the same
+/// Snapshot of a correction. A durable id is consumed by persistence,
+/// never by reading the inbox. Memory-only surfaces do not have an id.
+pub struct PendingSteer {
+    pub queue_id: Option<String>,
+    pub content: String,
+}
+
+/// Mid-run user input. The loop reads this at a round boundary — the same
 /// place it polls the cancel flag, and for the same reason: an in-flight tool
 /// call is never interrupted, but the user should not have to wait out a
 /// 150-step turn to correct its course.
 ///
-/// Drained messages are real user input. Unlike the completion gate's injected
+/// These messages are real user input. Unlike the completion gate's injected
 /// prompts they are persisted to the transcript and replayed to the model.
 ///
 /// Desktop reads the session's queue from the shared `InterjectionQueue`, which
-/// the task scheduler drains at its own boundary — one inbox, one command, two
+/// the task scheduler also reads at its own boundary — one inbox, one command, two
 /// consumers. Headless uses [`NoSteering`].
 #[async_trait::async_trait]
 pub trait SteerInbox: Send + Sync {
-    /// Take everything pending, leaving the inbox empty. Oldest first.
-    async fn drain(&self) -> Vec<String>;
+    /// Oldest first. Concurrent snapshots may contain the same durable id.
+    async fn pending(&self) -> crate::journal::PersistResult<Vec<PendingSteer>>;
 
     /// A real user steer may change the current turn's structural capability.
     /// Surfaces without an intent dispatcher keep the current capability.
@@ -341,8 +348,8 @@ pub struct NoSteering;
 
 #[async_trait::async_trait]
 impl SteerInbox for NoSteering {
-    async fn drain(&self) -> Vec<String> {
-        Vec::new()
+    async fn pending(&self) -> crate::journal::PersistResult<Vec<PendingSteer>> {
+        Ok(Vec::new())
     }
 }
 
