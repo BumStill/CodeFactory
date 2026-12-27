@@ -7870,6 +7870,45 @@ pub(crate) async fn resume_thin_running_session(
         }
     };
 
+    // An old success must not reach a model if the file was removed or
+    // changed while the process or the provider was unavailable.
+    if !crate::agent::thin_restart::restart_files_current(
+        &db, &session_id, &root_turn_id, &running_guard.control.run_instance_id, &effective_cwd,
+    ).await? {
+        let mut tx = crate::storage::db::begin_write(&db).await?;
+        let current = if model_resume {
+            // Model waits have no restart claim. Retire only the due wait
+            // still owned by this exact active run, never a later turn.
+            sqlx::query(
+                "DELETE FROM model_availability_waits WHERE session_id=?1
+                   AND (resume_at_ms IS NULL OR resume_at_ms<=?2)
+                   AND EXISTS (SELECT 1 FROM chat_run_controls r
+                     JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
+                     JOIN objectives o ON o.id=t.objective_id
+                     WHERE r.session_id=?1 AND r.root_turn_id=?3 AND r.run_instance_id=?4
+                       AND r.status='active' AND r.cancel_requested_at IS NULL AND r.settled_at IS NULL
+                       AND o.revision=r.objective_revision AND o.status IN ('active','waiting_system')
+                       AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=?1 AND n.rowid>t.rowid)
+                       AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
+                                       WHERE c.session_id=?1 AND c.status='requested'))"
+            ).bind(&session_id).bind(Utc::now().timestamp_millis()).bind(&root_turn_id)
+             .bind(&running_guard.control.run_instance_id).execute(&mut *tx).await?.rows_affected() == 1
+        } else {
+            restart_matches(&mut tx, &session_id, &resume_key, &running_guard.control, "started").await?
+        };
+        if current && owns_restart(&session_id, &running_guard.control) {
+            crate::agent::thin_state::stop_interrupted_restart(
+                &db, tx, &session_id, &root_turn_id,
+                "无法确认中断前写入的文件是否仍与原结果一致，已停止本轮执行，未重复写入。",
+            ).await?;
+        } else {
+            tx.rollback().await?;
+        }
+        release_rejected_restart(&db, &mut running_guard).await?;
+        return Ok(());
+    }
+
     let mut history = match stage_chat_documents(history, &session.cwd, &effective_cwd, contract.capability).await {
         Ok(history) => history,
         Err(error) => {
