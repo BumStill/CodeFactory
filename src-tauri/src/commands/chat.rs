@@ -6222,8 +6222,54 @@ mod restart_admission_tests {
     }
 
     #[tokio::test]
+    async fn dot048c_wake_text_requires_ownership_before_streaming_or_settling() {
+        use crate::agent::{model_transport::tests::{wake_round, WakeReply}, thin_restart::MODEL_WAKE, usage_windows::model_wait};
+        let session = "wake-text";
+        let (db, job, rev) = interrupted_model_wake(session).await;
+        let control = crate::ChatRunControl::pending();
+        bind_thin_restart(&db, &control, session, "root", &job, rev).await.unwrap();
+        crate::register_session_executor(session, &control);
+        let request = |kind| MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), control.run_instance_id.clone()),
+            wake_round(&db, session, "root", kind),
+        );
+        // First answer lost its wait to a later retry. A late answer must not
+        // stream, close the turn, or consume the newer timer.
+        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'new',9999999999999)")
+            .bind(session).execute(&db).await.unwrap();
+        for reply in [WakeReply::MissingAuth, WakeReply::Obsolete] {
+            let stale = request(reply).await.expect_err("new wait superseded this answer");
+            assert!(stale.forbids_replay());
+            assert!(stale.message().ends_with(crate::agent::model_transport::WAKE_RESPONSE_REJECTED));
+        }
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        sqlx::query("UPDATE model_availability_waits SET updated_at=1").execute(&db).await.unwrap();
+        let missing = request(WakeReply::MissingAuth).await.expect_err("current missing credential");
+        assert!(!missing.message().ends_with(crate::agent::model_transport::WAKE_RESPONSE_REJECTED));
+        let cancelled = request(WakeReply::CancelRetry).await.expect_err("cancelled during retry");
+        assert!(cancelled.forbids_replay());
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        // A retry can use different wording because the partial text was
+        // never delivered. Only the complete, accepted answer is emitted.
+        assert_eq!(request(WakeReply::Truncated).await.unwrap(), 0);
+        assert!(model_wait::load(&db, session).await.unwrap().is_none());
+        // Later responses without a pending timer still need a current objective.
+        assert_eq!(request(WakeReply::Text).await.unwrap(), 0);
+        // A completed failure must not leave the parent claiming future
+        // messages. It also must not clear a newer wait on a late error.
+        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'due',1)")
+            .bind(session).execute(&db).await.unwrap();
+        let exhausted = request(WakeReply::Exhausted).await.expect_err("truncated three times");
+        assert!(exhausted.message().starts_with("MODEL_OUTPUT_TRUNCATED"));
+        assert!(model_wait::load(&db, session).await.unwrap().is_none());
+        sqlx::query("UPDATE objectives SET revision=revision+1").execute(&db).await.unwrap();
+        assert!(request(WakeReply::Obsolete).await.expect_err("late answer to an old objective").forbids_replay());
+        crate::unregister_session_executor(session, &control);
+    }
+
+    #[tokio::test]
     async fn dot048c_model_response_retires_only_its_own_wait_and_projection() {
-        use crate::agent::{thin_restart::MODEL_WAKE, thin_state, usage_windows::model_wait};
+        use crate::agent::{model_transport::tests::{wake_round, WakeReply}, thin_restart::MODEL_WAKE, thin_state, usage_windows::model_wait};
         let session = "response-wake";
         let (db, job, rev) = interrupted_model_wake(session).await;
         let control = crate::ChatRunControl::pending();
@@ -6231,7 +6277,7 @@ mod restart_admission_tests {
         sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'busy',1)")
             .bind(session).execute(&db).await.unwrap();
         let respond = |run: String| MODEL_WAKE.scope(
-            (session.to_owned(), "root".to_owned(), run), model_wait::clear_after_response(&db, session),
+            (session.to_owned(), "root".to_owned(), run), model_wait::clear_after_response(&db, session, Some(control.cancel.as_ref())),
         );
         assert!(!respond("old".to_owned()).await.unwrap());
         assert!(model_wait::load(&db, session).await.unwrap().is_some(), "late response erased a newer wait");
@@ -6243,11 +6289,16 @@ mod restart_admission_tests {
         assert!(!respond(run.clone()).await.unwrap());
         assert!(model_wait::load(&db, session).await.unwrap().is_some());
         sqlx::query("UPDATE model_availability_waits SET updated_at=1").execute(&db).await.unwrap();
+        control.cancel.store(true, Ordering::SeqCst);
+        assert!(!respond(run.clone()).await.unwrap());
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        assert_eq!(state().await.unwrap().unwrap().state, thin_state::SessionState::WaitingWake);
+        control.cancel.store(false, Ordering::SeqCst);
         sqlx::query("CREATE TRIGGER reject_projection BEFORE UPDATE ON thin_session_state BEGIN SELECT RAISE(ABORT,'blocked'); END")
             .execute(&db).await.unwrap();
         let request = || MODEL_WAKE.scope(
             (session.to_owned(), "root".to_owned(), run.clone()),
-            crate::agent::model_transport::tests::wake_tool_round(&db, session, "root"),
+            wake_round(&db, session, "root", WakeReply::Tool),
         );
         let error = request().await.expect_err("rolled-back wake returned an executable tool");
         assert!(error.forbids_replay(), "{error}");
@@ -6261,7 +6312,10 @@ mod restart_admission_tests {
         // Losing the objective revision between rounds invalidates the
         // executor even if it successfully consumed its original wait.
         sqlx::query("UPDATE objectives SET revision=revision+1").execute(&db).await.unwrap();
-        let stale = request().await.expect_err("obsolete objective returned an executable tool");
+        let stale = MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), run.clone()),
+            wake_round(&db, session, "root", WakeReply::ObsoleteTool),
+        ).await.expect_err("obsolete objective reached the provider");
         assert!(stale.forbids_replay());
         sqlx::query("UPDATE objectives SET revision=revision-1").execute(&db).await.unwrap();
         // A transient write-lock failure can clear before the final ownership
@@ -8194,7 +8248,7 @@ pub(crate) async fn resume_thin_running_session(
         match result {
             Err(crate::agent::ChatRunError::Loop(codefactory_agent_loop::run::LoopError::Transport(e)))
                 if model_resume && e.message().strip_prefix(codefactory_agent_loop::transport::NO_REPLAY)
-                    == Some(crate::agent::model_transport::WAKE_TOOL_REJECTED) => Ok(None),
+                    == Some(crate::agent::model_transport::WAKE_RESPONSE_REJECTED) => Ok(None),
             other => other.map(Some),
         }
     })
