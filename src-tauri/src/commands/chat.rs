@@ -385,7 +385,9 @@ pub(crate) mod turn_directory {
             let tmp = tempfile::tempdir().unwrap();
             let repo = tmp.path().join("src");
             let git = |cwd: &Path, args: &[&str]| {
+                use crate::util::no_window::NoWindow;
                 let output = std::process::Command::new("git")
+                    .no_window()
                     .args([
                         "-c",
                         "user.name=Test",
