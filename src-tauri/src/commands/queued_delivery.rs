@@ -601,13 +601,22 @@ pub async fn list_queued_dispatch_message_history(
     history(&db, session_id.as_deref()).await
 }
 
+// The renderer can resume a session between a background claim and turn
+// admission. Both consumers must honor the same in-flight handoff.
+pub(super) async fn claim_next_for_renderer(
+    db: &SqlitePool,
+    session_id: &str,
+) -> Result<Option<QueuedDispatchMessage>, AppError> {
+    claim_next_background(db, session_id).await
+}
+
 #[command]
 pub async fn claim_next_queued_dispatch_message(
     session_id: String,
     state: State<'_, AppState>,
 ) -> Result<Option<QueuedDispatchMessage>, AppError> {
     let db = state.db.read().await.clone();
-    claim_next(&db, &session_id).await
+    claim_next_for_renderer(&db, &session_id).await
 }
 
 #[command]
@@ -814,6 +823,59 @@ mod tests {
         assert!(status.delivered_at.is_some());
         assert_eq!(status.position, None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn dot048b_renderer_and_background_cannot_overtake_an_unfinished_handoff() {
+        for renderer_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let bg = temp_db(dir.path()).await;
+            let ui = temp_db(dir.path()).await;
+            let first = enqueue(&bg, "s", "one", "a", None).await.unwrap();
+            let next = enqueue(&bg, "s", "two", "b", None).await.unwrap();
+            let other = enqueue(&bg, "other", "parallel", "c", None).await.unwrap();
+
+            let held = if renderer_first {
+                claim_next_for_renderer(&ui, "s").await
+            } else {
+                claim_next_background(&bg, "s").await
+            }
+            .unwrap()
+            .unwrap();
+            assert_eq!(held.id, first.id);
+            assert!(claim_next_for_renderer(&ui, "s").await.unwrap().is_none());
+            assert!(claim_next_background(&bg, "s").await.unwrap().is_none());
+            assert_eq!(
+                claim_next_for_renderer(&ui, "other")
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                other.id
+            );
+            assert_eq!(
+                status_of(&bg, "s", &next.id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .attempts,
+                0
+            );
+
+            // A transient busy response returns the original head to the queue.
+            release_claim(&bg, &held).await.unwrap();
+            let retry = claim_next_for_renderer(&ui, "s").await.unwrap().unwrap();
+            assert_eq!((&retry.id, retry.attempts), (&first.id, 2));
+            mark_delivered(&ui, "s", &retry.id).await.unwrap();
+            let ready = if renderer_first {
+                claim_next_background(&bg, "s").await
+            } else {
+                claim_next_for_renderer(&ui, "s").await
+            }
+            .unwrap()
+            .unwrap();
+            assert_eq!((ready.id, ready.attempts), (next.id, 1));
+        }
     }
 
     #[tokio::test]
