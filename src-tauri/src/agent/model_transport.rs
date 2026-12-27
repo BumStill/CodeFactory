@@ -537,6 +537,7 @@ fn should_use_openai_responses(base_url: &str, model_id: &str) -> bool {
 
 const STREAM_INTERRUPTION_RETRY_LIMIT: u32 = 2;
 const STREAM_INTERRUPTION_RETRY_BASE_MS: u64 = 250;
+const CUT_TOOL_ARGUMENTS: &str = "MODEL_OUTPUT_STREAM: incomplete tool arguments before dispatch";
 
 pub(super) fn chatgpt_timeout_detail(error: &str) -> Option<(&str, &'static str)> {
     let (_, detail) = error.split_once("provider_stream_interrupted_no_side_effect: ")?;
@@ -1989,6 +1990,22 @@ impl DesktopModelTransport {
                 first_reply_deadline.saturating_duration_since(tokio::time::Instant::now())
             };
             let chunk = match super::next_stream_item_with_timeout(&mut byte_stream, self.cancel.as_ref(), timeout).await {
+                StreamPoll::Item(None | Some(Err(_))) | StreamPoll::TimedOut
+                    if self.single_http_attempt && !self.is_cancelled()
+                        && !saw_terminal_marker && !tc_map.is_empty() =>
+                {
+                    // Nothing has been dispatched. Retry on the same route only
+                    // when every call is still missing arguments. Never clear
+                    // the wire latch or replay a possibly complete batch.
+                    let fragments_only = malformed_data_lines == 0 && tc_map.values().all(|(_, _, args)| {
+                        serde_json::from_str::<serde::de::IgnoredAny>(args).is_err_and(|e| e.is_eof())
+                    });
+                    return Err(crate::errors::AppError::Other(if fragments_only {
+                        CUT_TOOL_ARGUMENTS
+                    } else {
+                        "MODEL_OUTPUT_STREAM: interrupted tool batch"
+                    }.into()));
+                }
                 StreamPoll::Item(Some(chunk)) => chunk,
                 StreamPoll::Item(None) | StreamPoll::Cancelled => break,
                 StreamPoll::TimedOut => {
@@ -2777,6 +2794,11 @@ impl ModelTransport for RoutedDesktopModelTransport {
                         && subscription_http_interruption(error.message())
                         && !output_started.load(Ordering::SeqCst)
                         && !round_side_effect_started.load(Ordering::SeqCst)
+                        && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst) =>
+                        Some("MODEL_OUTPUT_STREAM"),
+                    Err(error) if after_tool && !opts.completed_tools.is_empty()
+                        && route.api_style == ApiStyle::Openai && error.message() == CUT_TOOL_ARGUMENTS
+                        && round_side_effect_started.load(Ordering::SeqCst)
                         && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst) =>
                         Some("MODEL_OUTPUT_STREAM"),
                     Err(error) if !round_side_effect_started.load(Ordering::SeqCst)
@@ -5267,6 +5289,15 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
 
     #[tokio::test]
     async fn resume_after_tool_reuses_same_history_across_model_dialects() {
+        let name_only = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"cut","type":"function","function":{"name":"edit_file","arguments":""}}]},"finish_reason":null}]}
+
+"#;
+        let mixed = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ready","type":"function","function":{"name":"edit_file","arguments":"{}"}},{"index":1,"id":"cut","type":"function","function":{"name":"edit_file","arguments":"{"}}]},"finish_reason":null}]}
+
+"#;
+        let cut_args = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"cut","type":"function","function":{"name":"edit_file","arguments":"{"}}]},"finish_reason":null}]}
+
+"#;
         let empty = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let partial = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"o\"},\"finish_reason\":\"length\"}]}\n\n";
         let silent = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"stop\"}]}\n\n";
@@ -5276,6 +5307,11 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         let anthropic_ok = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
         let frame = |body| ("200 OK", "text/event-stream", body);
         for (name, style, model, replies, success) in [
+            ("mixed-tool-batch", ApiStyle::Openai, "local", vec![frame(mixed)], false),
+            ("tool-name-only", ApiStyle::Openai, "local", vec![frame(name_only),OPENAI_OK], true),
+            ("cut-tool-args", ApiStyle::Openai, "local", vec![frame(cut_args),OPENAI_OK], true),
+            ("cut-tool-replay", ApiStyle::Openai, "local", vec![frame(cut_args),frame(duplicate),OPENAI_OK], true),
+            ("cut-tool-exhaust", ApiStyle::Openai, "local", vec![frame(cut_args);3], false),
             ("enterprise", ApiStyle::Openai, "local", vec![frame(empty),frame(duplicate),OPENAI_OK], true),
             ("partial", ApiStyle::Openai, "local", vec![frame(partial),OPENAI_OK], true),
             ("eof", ApiStyle::Openai, "local", vec![frame("data: {bad}\n\n"),OPENAI_OK], true),
@@ -5346,6 +5382,12 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
             }
             assert_eq!(stream.iter().filter(|e| matches!(e,StreamEvent::TransportRetry{..})).count(),expected-1,"{name}");
             assert!(!stream.iter().any(|e| matches!(e,StreamEvent::Error{..}|StreamEvent::ToolCallStart{..})), "{name}");
+            if name == "mixed-tool-batch" {
+                assert!(reply.as_ref().unwrap_err().message().starts_with("MODEL_OUTPUT_STREAM:"));
+            }
+            if name == "cut-tool-exhaust" {
+                assert_eq!(reply.as_ref().unwrap_err().message(), "MODEL_OUTPUT_STREAM: retry budget exhausted");
+            }
             if name == "duplicate-exhaust" {
                 assert!(reply.as_ref().unwrap_err().message().starts_with("MODEL_OUTPUT_REPLAY:"));
             }

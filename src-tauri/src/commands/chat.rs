@@ -2719,11 +2719,13 @@ async fn persist_chat_objective_projection(
            AND terminal_revision IS NULL
            AND (completed_at IS NULL OR terminal_reason IS NOT 'tool_result_unknown')
            AND NOT (
-             ?='thin_running' AND completed_at IS NOT NULL AND recent_activity_kind IS 'thin_ended'
-             AND EXISTS (
-               SELECT 1 FROM thin_session_state stopped
-               WHERE stopped.session_id=chat_turn_state.session_id AND stopped.state='ended'
-                 AND stopped.failure_signature='round_stopped' AND stopped.reason=chat_turn_state.terminal_reason
+             ?='thin_running' AND completed_at IS NOT NULL AND (
+               (status IS 'failed_internal' AND terminal_reason IS 'model_output_incomplete')
+               OR (recent_activity_kind IS 'thin_ended' AND EXISTS (
+                 SELECT 1 FROM thin_session_state stopped
+                 WHERE stopped.session_id=chat_turn_state.session_id AND stopped.state='ended'
+                   AND stopped.failure_signature='round_stopped' AND stopped.reason=chat_turn_state.terminal_reason
+               ))
              )
            )
            AND EXISTS (
@@ -10068,6 +10070,49 @@ mod tests {
         assert!(state.reason.as_deref().unwrap().starts_with("cancelled"));
     }
 
+
+    #[tokio::test]
+    async fn dot048c_active_objective_cannot_reopen_exhausted_model_output() {
+        use crate::agent::thin_state;
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-projection";
+        let root = "old-root";
+        crate::commands::session::materialize_session_and_first_message(
+            &db, session, "project", "/synthetic", "chatgpt", "fixture", "fixed", root,
+            "export", 1,
+        ).await.unwrap();
+        let run = crate::ChatRunControl::pending();
+        let turn = admit_persisted_chat_turn_with_origin(
+            &db, &run, session, Some(root), "export", crate::agent::objective::TurnOrigin::User,
+        ).await.unwrap();
+        assert!(crate::agent::thin::is_thin(&db, session).await);
+        let active = &turn.objective;
+        let event = persist_chat_objective_projection(&db, root, active).await.unwrap();
+        assert!(matches!(event, Some(StreamEvent::TurnActivityUpdated { ref phase, .. }) if phase == "working"));
+        sqlx::query(
+            "UPDATE chat_turn_state SET status='failed_internal', phase='finalizing',
+             recent_activity_kind='model_output_incomplete', terminal_reason='model_output_incomplete',
+             completed_at=42 WHERE root_turn_id=?",
+        ).bind(root).execute(&db).await.unwrap();
+        let stopped = thin_state::settle_outcome(
+            &db, session, root, false, false, "", "FailedInternal", None,
+        ).await.unwrap();
+        thin_state::close_objective(&db, &active.id, &stopped).await.unwrap();
+        for _ in 0..2 {
+            let event = persist_chat_objective_projection(&db, root, active).await.unwrap();
+            let fact: (String, Option<String>, Option<i64>) = sqlx::query_as(
+                "SELECT status,terminal_reason,completed_at FROM chat_turn_state WHERE root_turn_id=?",
+            ).bind(root).fetch_one(&db).await.unwrap();
+            assert_eq!(fact, ("failed_internal".into(), Some("model_output_incomplete".into()), Some(42)));
+            assert!(event.is_none());
+        }
+        settle_chat_run_control(&db, &run.run_instance_id).await.unwrap();
+        let next = admit_persisted_chat_turn(
+            &db, &crate::ChatRunControl::pending(), session, None, "next request",
+        ).await.unwrap();
+        assert_ne!(next.root_turn_id, root);
+        assert!(persist_chat_objective_projection(&db, &next.root_turn_id, &next.objective).await.unwrap().is_some());
+    }
 
     #[tokio::test]
     async fn dot048c_projection_keeps_a_stopped_turn_and_allows_new_work() {
