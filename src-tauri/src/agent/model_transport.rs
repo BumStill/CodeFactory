@@ -610,6 +610,8 @@ fn provider_digest(parts: &[&[u8]]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
+pub(crate) const WAKE_TOOL_REJECTED: &str = "model wake tool admission rejected";
+
 fn provider_transport_error(context: &str, error: impl std::fmt::Display) -> TransportError {
     TransportError::Fatal(format!("{context}: {error}"))
 }
@@ -2839,8 +2841,17 @@ impl ModelTransport for RoutedDesktopModelTransport {
                         attempt.commit_response(&response).await?;
                     }
                     self.route_state.mark_current_success();
-                    if let Err(error) = super::usage_windows::model_wait::clear_after_response(&self.db, &self.session_id).await {
-                        tracing::warn!("model availability wait reset failed: {error}");
+                    let ready = super::usage_windows::model_wait::clear_after_response(&self.db, &self.session_id)
+                        .await.unwrap_or_else(|error| {
+                            tracing::warn!("model availability wait reset failed: {error}");
+                            false
+                        });
+                    if !ready && !response.tool_calls.is_empty()
+                        && super::thin_restart::MODEL_WAKE.try_with(|_| ()).is_ok()
+                    {
+                        return Err(TransportError::Fatal(format!(
+                            "{}{}", super::dispatch_subscription_policy::NO_REPLAY, WAKE_TOOL_REJECTED,
+                        )));
                     }
                     if route.api_style == ApiStyle::Chatgpt {
                         if let Some(usage) = response.usage.as_ref() {
@@ -6781,6 +6792,48 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         assert!(reason.contains("DeepSeek 余额不足") && reason.contains("OpenRouter 缺少可用凭据"), "{reason}");
         assert!(!reason.contains("402") && !reason.contains("CREDENTIAL_UNAVAILABLE"));
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE session_id='m329'").fetch_one(&db).await.unwrap(), 1);
+    }
+
+    pub(crate) async fn wake_tool_round(
+        pool: &SqlitePool, session: &str, root: &str,
+    ) -> std::result::Result<usize, TransportError> {
+        let body = r#"data: {"id":"wake","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"edit","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"fresh.txt\",\"old_string\":\"base\",\"new_string\":\"base+ok\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"wake","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+        let (url, hits) = serve_responses(vec![("200 OK", "text/event-stream", body)]);
+        let transport = RoutedDesktopModelTransport {
+            http: test_client(),
+            events: Arc::new(super::super::events::CollectingEventSink::new()),
+            session_id: session.to_owned(),
+            route_state: ActiveRouteState::from_plan_with_health(
+                super::super::failover::RouteCandidatePlan::new(openai_candidate("synthetic", "model", url)),
+                super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120))),
+            cancel: None,
+            turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
+            db: pool.clone(), root_turn_id: Some(root.to_owned()),
+            mutation_permit: None, context_authorization: None,
+            anonymous: false, durable_provider_required: false,
+        };
+        let tools = [ToolDefinition {
+            r#type: "function".into(),
+            function: FunctionDefinition {
+                name: "edit_file".into(),
+                description: "edit an existing file".into(),
+                parameters: json!({"type":"object"}),
+            },
+        }];
+        let reply = transport.complete(&[], &tools, &RoundOptions::default()).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        reply.map(|r| {
+            assert_eq!(r.tool_calls.len(), 1, "{r:?}");
+            assert_eq!(r.tool_calls[0].function.name, "edit_file");
+            r.tool_calls.len()
+        })
     }
 
     #[tokio::test]

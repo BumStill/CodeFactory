@@ -6233,22 +6233,44 @@ mod restart_admission_tests {
         let respond = |run: String| MODEL_WAKE.scope(
             (session.to_owned(), "root".to_owned(), run), model_wait::clear_after_response(&db, session),
         );
-        respond("old".to_owned()).await.unwrap();
+        assert!(!respond("old".to_owned()).await.unwrap());
         assert!(model_wait::load(&db, session).await.unwrap().is_some(), "late response erased a newer wait");
         let state = || thin_state::load(&db, session);
         assert_eq!(state().await.unwrap().unwrap().state, thin_state::SessionState::WaitingWake);
         crate::register_session_executor(session, &control);
         let run = control.run_instance_id.clone();
         sqlx::query("UPDATE model_availability_waits SET updated_at=9999999999999").execute(&db).await.unwrap();
-        respond(run.clone()).await.unwrap();
+        assert!(!respond(run.clone()).await.unwrap());
         assert!(model_wait::load(&db, session).await.unwrap().is_some());
         sqlx::query("UPDATE model_availability_waits SET updated_at=1").execute(&db).await.unwrap();
         sqlx::query("CREATE TRIGGER reject_projection BEFORE UPDATE ON thin_session_state BEGIN SELECT RAISE(ABORT,'blocked'); END")
             .execute(&db).await.unwrap();
-        assert!(respond(run.clone()).await.is_err());
+        let request = || MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), run.clone()),
+            crate::agent::model_transport::tests::wake_tool_round(&db, session, "root"),
+        );
+        let error = request().await.expect_err("rolled-back wake returned an executable tool");
+        assert!(error.forbids_replay(), "{error}");
+        assert!(!error.message().contains("blocked"));
         assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        assert_eq!(state().await.unwrap().unwrap().state, thin_state::SessionState::WaitingWake);
         sqlx::query("DROP TRIGGER reject_projection").execute(&db).await.unwrap();
-        respond(run).await.unwrap();
+        assert_eq!(request().await.unwrap(), 1);
+        // Later tool rounds on the same executor have no wait left to retire.
+        assert_eq!(request().await.unwrap(), 1);
+        // Losing the objective revision between rounds invalidates the
+        // executor even if it successfully consumed its original wait.
+        sqlx::query("UPDATE objectives SET revision=revision+1").execute(&db).await.unwrap();
+        let stale = request().await.expect_err("obsolete objective returned an executable tool");
+        assert!(stale.forbids_replay());
+        sqlx::query("UPDATE objectives SET revision=revision-1").execute(&db).await.unwrap();
+        // A transient write-lock failure can clear before the final ownership
+        // check. A later round must be able to stop, despite having no timer.
+        let mut tx = crate::storage::db::begin_write(&db).await.unwrap();
+        assert!(model_wait::claim_wake_response(
+            &mut tx, session, "root", &run, Utc::now().timestamp_millis(),
+        ).await.unwrap(), "current later round cannot settle");
+        tx.rollback().await.unwrap();
         crate::unregister_session_executor(session, &control);
         assert!(model_wait::load(&db, session).await.unwrap().is_none());
         let active = state().await.unwrap().unwrap();
@@ -8165,15 +8187,40 @@ pub(crate) async fn resume_thin_running_session(
         .with_cancel(cancel_flag)
         .with_steer(interjections);
         let run = agent.run_for_chat(history);
-        match wake_owner {
+        let result = match wake_owner {
             Some(owner) => crate::agent::thin_restart::MODEL_WAKE.scope(owner, run).await,
             None => run.await,
+        };
+        match result {
+            Err(crate::agent::ChatRunError::Loop(codefactory_agent_loop::run::LoopError::Transport(e)))
+                if model_resume && e.message().strip_prefix(codefactory_agent_loop::transport::NO_REPLAY)
+                    == Some(crate::agent::model_transport::WAKE_TOOL_REJECTED) => Ok(None),
+            other => other.map(Some),
         }
     })
     .await;
 
     let mut settled_objective = match loop_result {
-        Ok(outcome) => Some(
+        Ok(None) => {
+            // Recheck ownership after rollback. A later wait or a user stop
+            // belongs to its own handler and must survive this stale reply.
+            let mut tx = crate::storage::db::begin_write(&db).await?;
+            if owns_restart(&session_id, &tracked_run_control)
+                && crate::agent::usage_windows::model_wait::claim_wake_response(
+                    &mut tx, &session_id, &root_turn_id, &tracked_run_control.run_instance_id,
+                    Utc::now().timestamp_millis(),
+                ).await?
+            {
+                crate::agent::thin_state::stop_interrupted_restart(
+                    &db, tx, &session_id, &root_turn_id,
+                    "未能保存模型恢复状态，已停止本轮执行，没有执行本次工具调用。",
+                ).await?;
+            } else {
+                tx.rollback().await?;
+            }
+            None
+        }
+        Ok(Some(outcome)) => Some(
             settle_chat_objective_from_outcome(
                 &db,
                 &app,
