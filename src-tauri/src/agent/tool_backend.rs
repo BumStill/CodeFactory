@@ -1691,6 +1691,10 @@ impl DesktopToolBackend {
         .await
         .map_err(dispatch_db_error)?;
         let receipt_wake = is_receipt_wake(session, root, &run, &call.function.name, args);
+        let build_in_wake = receipt_wake && call.function.name == "bash"
+            && matches!(kind, ToolKind::Verification)
+            && matches!(shell_replay_key(command).as_ref(),
+                "cargo build" | "cargo check" | "npm run build" | "pnpm build" | "yarn build");
         let prior = if can_resume || receipt_wake {
             let owners = super::thin_restart::receipt_owners(receipt_wake);
             // Match executor registration order, not the clock: the clock
@@ -1708,12 +1712,17 @@ impl DesktopToolBackend {
             // Within one message, journal row order distinguishes earlier
             // mutations from the current request and later pending siblings.
             // Prior executors still require the full ambiguity checks.
-            // Only the latest matching request can authorize replay. Repeated actions
-            // in that message are ambiguous, regardless of provider id ordering.
+            // Only a build in this live wake may have multiple real receipts
+            // in one batch (build, edit, rebuild). Use journal order for those
+            // builds. Multiple receipts from an earlier run remain ambiguous.
             // Apply the same identity check to failure and success. Filtering
             // ambiguous rows out in WHERE could authorize a second write.
-            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>, bool)>(
-                &format!("SELECT CASE WHEN COUNT(*) OVER (PARTITION BY m.id)=1
+            // A replay is not another execution. Prefer the actual receipt,
+            // but keep a lone replay as unknown if its original is missing.
+            sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>, Option<bool>)>(
+                &format!("SELECT CASE WHEN COUNT(*) FILTER (
+                            WHERE COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)=0
+                        ) OVER (PARTITION BY m.id, CASE WHEN ? AND old.rowid=current.rowid THEN t.rowid END)=1
                         AND json_extract(t.metadata,'$.write_owner.action') IN (?,?)
                         AND json_extract(t.metadata,'$.write_owner.cwd') IS ?
                         AND CASE WHEN json_valid(r.content) THEN
@@ -1724,7 +1733,13 @@ impl DesktopToolBackend {
                         THEN t.status END, r.content, t.result,
                         CASE WHEN json_type(t.metadata,'$.write_owner.replay_sha256') IS NOT NULL
                              THEN COALESCE(CAST(json_extract(t.metadata,'$.write_owner.replay_sha256') AS TEXT),'') END,
-                        EXISTS (SELECT 1 FROM messages later JOIN tool_calls change ON change.message_id=later.id
+                        (SELECT MIN(CASE WHEN old.rowid=current.rowid
+                                AND change.tool_name IN ('write_file','edit_file')
+                                AND change.status='done' AND change.error IS NULL
+                                AND json_extract(change.metadata,'$.write_owner.run')=current.run_instance_id
+                                AND json_type(change.metadata,'$.native_file.expected')='text'
+                              THEN 1 ELSE 0 END)
+                            FROM messages later JOIN tool_calls change ON change.message_id=later.id
                             WHERE later.session_id=m.session_id AND later.seq>=m.seq
                               AND (later.seq<request.seq OR (later.seq=request.seq AND change.rowid<pending.rowid))
                               AND (later.seq>m.seq OR change.rowid>t.rowid)
@@ -1763,8 +1778,8 @@ impl DesktopToolBackend {
                                 OR (actor.run_instance_id=current.run_instance_id AND actor.status='active'
                                     AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
-                 ORDER BY m.seq DESC LIMIT 1"))
-                .bind(&action).bind(&exact).bind(&cwd).bind(&message).bind(&trace)
+                 ORDER BY COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)<>0, m.seq DESC, t.rowid DESC LIMIT 1"))
+                .bind(build_in_wake).bind(&action).bind(&exact).bind(&cwd).bind(&message).bind(&trace)
                 .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
                 .bind(crate::trajectory::redacted_arguments(args))
                 .bind(crate::trajectory::redacted_arguments(&identity))
@@ -1773,7 +1788,7 @@ impl DesktopToolBackend {
             None
         };
         tx.commit().await.map_err(dispatch_db_error)?;
-        let Some((status, payload, stored, digest, intervening_write)) = prior else {
+        let Some((status, payload, stored, digest, only_current_edits)) = prior else {
             return Ok(dispatch);
         };
         // A known refusal is not a missing result. Never repeat that action
@@ -1798,7 +1813,13 @@ impl DesktopToolBackend {
             {
                 // A successful operation is not proof for a later workspace.
                 // Avoid both a stale success and a second external side effect.
-                if intervening_write || (matches!(call.function.name.as_str(), "write_file" | "edit_file")
+                // MIN is NULL for no intervening writes. Only a verified
+                // build first executed in this wake can run again after
+                // confirmed local edits. Never infer safety from a script name.
+                if build_in_wake && only_current_edits == Some(true) {
+                    return Ok(dispatch);
+                }
+                if only_current_edits.is_some() || (matches!(call.function.name.as_str(), "write_file" | "edit_file")
                     && !restart_files_current(&self.db, session, root, &run, &ctx.working_directory)
                         .await.map_err(dispatch_db_error)?) {
                     return Ok(MutationAdmission::Refused(mutation_refusal_result(
@@ -7528,6 +7549,26 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         check_wake_file_receipt("shell").await;
     }
 
+    #[tokio::test]
+    async fn dot048c_model_wake_can_rebuild_after_editing_new_input() {
+        check_wake_file_receipt("rebuild").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_same_batch_reuses_latest_rebuild() {
+        check_wake_file_receipt("batch-build").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_does_not_repeat_a_pre_wait_build() {
+        check_wake_file_receipt("prior-build").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_edit_does_not_reauthorize_an_opaque_script() {
+        check_wake_file_receipt("opaque").await;
+    }
+
     async fn check_wake_file_receipt(case: &str) {
         use crate::agent::{objective, persistence, thin_restart};
         use codefactory_agent_loop::journal::Persistence;
@@ -7616,12 +7657,23 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             }
         }
         let shell = append_once_args();
-        if matches!(case, "updated" | "shell") {
+        let build = serde_json::json!({"command":"npm run build"});
+        if matches!(case, "rebuild" | "prior-build" | "batch-build") {
+            std::fs::write(&path, "base").unwrap();
+            std::fs::write(dir.join("package.json"), r#"{"private":true,"scripts":{"build":"node build.js"}}"#).unwrap();
+            std::fs::write(dir.join("build.js"),
+                "const fs = require('node:fs'); fs.appendFileSync('builds', fs.readFileSync('note.txt') + '\\n');").unwrap();
+        }
+        if matches!(case, "updated" | "shell" | "prior-build") {
             let prior = crate::ChatRunControl::pending();
             crate::commands::chat::bind_thin_restart(&db, &prior, &session, "root", &target.id, target.revision)
                 .await.unwrap();
             crate::register_session_executor(&session, &prior);
-            let (name, args) = if case == "shell" { ("bash", &shell) } else { ("write_file", &write) };
+            let (name, args) = match case {
+                "shell" => ("bash", &shell),
+                "prior-build" => ("bash", &build),
+                _ => ("write_file", &write),
+            };
             let original = persistence::with_write_owner(Some(&prior.cancel),
                 invoke("before", name, args)).await;
             assert_eq!(original.status, ToolExecutionStatus::Done);
@@ -7637,6 +7689,63 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         crate::register_session_executor(&session, &current);
         let owner = (session.clone(), "root".into(), current.run_instance_id.clone());
         thin_restart::MODEL_WAKE.scope(owner, persistence::with_write_owner(Some(&current.cancel), async {
+            if case == "opaque" {
+                let python = if cfg!(windows) { "python" } else { "python3" };
+                let script = serde_json::json!({"command": format!("{python} -I -B build.py")});
+                std::fs::write(dir.join("build.py"),
+                    "with open('effects', 'a') as f:\n    f.write('hit')\n").unwrap();
+                assert_eq!(invoke("once", "bash", &script).await.status, ToolExecutionStatus::Done);
+                assert_eq!(invoke("unrelated", "write_file", &write).await.status, ToolExecutionStatus::Done);
+                let out = invoke("again", "bash", &script).await;
+                assert_eq!(out.metadata.unwrap()["code"], "tool_receipt_stale");
+                assert_eq!(std::fs::read_to_string(dir.join("effects")).unwrap(), "hit");
+                return;
+            }
+            if case == "batch-build" {
+                let calls = [
+                    call_with_args("build", "bash", &build),
+                    call_with_args("revise", "edit_file", &edit),
+                    call_with_args("again", "bash", &build),
+                    call_with_args("repeat", "bash", &build),
+                ];
+                let msg = journal.persist_message("assistant", "", None, None,
+                    Some(&calls), None, None, None, None).await.unwrap().unwrap();
+                for call in &calls {
+                    journal.record_tool_call_started(&msg, call).await.unwrap();
+                }
+                for call in &calls {
+                    journal.tool_execution_started_at_ms(call, 43).await.unwrap();
+                    let args = if call.id == "revise" { &edit } else { &build };
+                    let result = tools.dispatch_classified(call, args, &ctx).await.unwrap();
+                    assert_eq!(result.status, ToolExecutionStatus::Done, "{}: {result:?}", call.id);
+                    journal.record_tool_call_outcome(call, "done", Some(&result.content), None, 1).await.unwrap();
+                    if let Some(meta) = &result.metadata {
+                        journal.record_tool_call_metadata(call, meta).await.unwrap();
+                    }
+                    assert_eq!(result.metadata.is_some_and(|m| m["receipt_replayed"] == true), call.id == "repeat");
+                }
+                let builds = std::fs::read_to_string(dir.join("builds")).unwrap();
+                assert_eq!(builds.lines().collect::<Vec<_>>(), ["base", "base+ok"]);
+                return;
+            }
+            if matches!(case, "rebuild" | "prior-build") {
+                if case == "rebuild" {
+                    let first = invoke("build", "bash", &build).await;
+                    assert_eq!(first.status, ToolExecutionStatus::Done, "{first:?}");
+                }
+                assert_eq!(invoke("revise", "edit_file", &edit).await.status, ToolExecutionStatus::Done);
+                let out = invoke("rebuild", "bash", &build).await;
+                let builds = std::fs::read_to_string(dir.join("builds")).unwrap();
+                if case == "rebuild" {
+                    assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
+                    assert!(!out.metadata.is_some_and(|m| m["receipt_replayed"] == true));
+                    assert_eq!(builds.lines().collect::<Vec<_>>(), ["base", "base+ok"]);
+                } else {
+                    assert_eq!(out.metadata.unwrap()["code"], "tool_receipt_stale");
+                    assert_eq!(builds.trim(), "base");
+                }
+                return;
+            }
             if case == "shell" {
                 let effect = || std::fs::read_to_string(dir.join("effect.log")).unwrap();
                 assert_eq!(effect().trim(), "once");
@@ -7652,6 +7761,11 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         && out.metadata.is_some_and(|m| m["receipt_replayed"] == true);
                 }
                 assert_eq!((effect().trim(), replayed), ("once", [true, true]));
+                // Editing after the wake cannot authorize another pre-wait append.
+                assert_eq!(invoke("revise", "write_file", &write).await.status, ToolExecutionStatus::Done);
+                let blocked = invoke("after-edit", "bash", &shell).await;
+                assert_eq!(blocked.metadata.unwrap()["code"], "tool_receipt_stale");
+                assert_eq!(effect().trim(), "once");
                 return;
             }
             let (name, args) = if case == "missing" { ("write_file", &write) } else { ("edit_file", &edit) };
@@ -7755,6 +7869,19 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 assert_eq!(std::fs::read_to_string(&batch).unwrap(), "base+ok");
                 assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), call.id == "right");
             }
+            // The second call in the batch only replayed the first. It must
+            // not make the original result ambiguous for the next request.
+            let third = call_with_args("third", "edit_file", &args);
+            let msg = journal.persist_message("assistant", "", None, None,
+                Some(std::slice::from_ref(&third)), None, None, None, None).await.unwrap().unwrap();
+            journal.record_tool_call_started(&msg, &third).await.unwrap();
+            journal.tool_execution_started_at_ms(&third, 44).await.unwrap();
+            let out = tools.dispatch_classified(&third, &args, &ctx).await.unwrap();
+            assert_eq!(out.status, ToolExecutionStatus::Done, "third request: {out:?}");
+            assert_eq!(out.metadata.as_ref().unwrap()["receipt_replayed"], true);
+            assert_eq!(std::fs::read_to_string(&batch).unwrap(), "base+ok");
+            journal.record_tool_call_outcome(&third, "done", Some(&out.content), None, 1).await.unwrap();
+            journal.record_tool_call_metadata(&third, out.metadata.as_ref().unwrap()).await.unwrap();
 
             // The first write cannot prove success after another change,
             // even when the two writes arrived together.
