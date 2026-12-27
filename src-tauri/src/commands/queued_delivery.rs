@@ -669,16 +669,47 @@ pub async fn mark_queued_dispatch_message_delivered(
     finish_renderer_claim(&db, &session_id, &id, attempts, None).await
 }
 
+// Only a renderer that never reached send_message may give the claim back.
+// Match the attempt in the write itself, since a stop or a new owner can win.
+async fn fail_renderer_claim(
+    db: &SqlitePool,
+    session_id: &str,
+    id: &str,
+    attempts: i64,
+    reason: &str,
+    before_send: bool,
+) -> Result<QueuedDispatchMessage, AppError> {
+    if !before_send {
+        return finish_renderer_claim(db, session_id, id, attempts, Some(reason)).await;
+    }
+    let row = sqlx::query(
+        "UPDATE queued_dispatch_messages SET status='queued', updated_at=?
+         WHERE session_id=? AND id=? AND status='delivering' AND attempts=? AND attempts>0
+         RETURNING *",
+    )
+    .bind(now_ms())
+    .bind(session_id)
+    .bind(id)
+    .bind(attempts)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(|| AppError::Other("queued dispatch claim expired".into()))?;
+    Ok(row_to_message(&row, None))
+}
+
 #[command]
 pub async fn mark_queued_dispatch_message_failed(
     session_id: String,
     id: String,
     attempts: i64,
     reason: String,
+    before_send: Option<bool>,
     state: State<'_, AppState>,
 ) -> Result<QueuedDispatchMessage, AppError> {
     let db = state.db.read().await.clone();
-    finish_renderer_claim(&db, &session_id, &id, attempts, Some(&reason)).await
+    fail_renderer_claim(
+        &db, &session_id, &id, attempts, &reason, before_send.unwrap_or(false),
+    ).await
 }
 
 /// R4/T5: a session that ended keeps no invisible backlog.
@@ -802,6 +833,43 @@ mod tests {
                 delivered
             );
         }
+    }
+
+    #[tokio::test]
+    async fn dot048b_before_send_disconnect_requeues_only_the_current_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        let peer = temp_db(dir.path()).await;
+        let row = enqueue(&db, "s", "result", "pm-transition:job:done", None).await.unwrap();
+        let original = claim_next_for_renderer(&db, "s").await.unwrap().unwrap();
+        let release = || fail_renderer_claim(&db, "s", &row.id, original.attempts, "closed", true);
+        assert!(fail_renderer_claim(&db, "other", &row.id, 1, "closed", true).await.is_err());
+        assert!(fail_renderer_claim(&db, "s", &row.id, 0, "closed", true).await.is_err());
+        assert_eq!(release().await.unwrap().status, "queued");
+        let (a, b) = tokio::join!(claim_next_for_renderer(&db, "s"), claim_next_background(&peer, "s"));
+        let owners: Vec<_> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+        assert_eq!(owners.len(), 1);
+        assert_eq!(owners[0].root_turn_id, row.root_turn_id);
+        assert_eq!(owners[0].attempts, original.attempts + 1);
+        assert!(release().await.is_err());
+        assert_eq!(status_of(&peer, "s", &row.id).await.unwrap().unwrap().status, "delivering");
+        fail_pending(&peer, "s", "operator stop").await.unwrap();
+        assert!(fail_renderer_claim(&db, "s", &row.id, owners[0].attempts, "closed", true).await.is_err());
+        assert!(claim_next_background(&peer, "s").await.unwrap().is_none());
+        let stopped = status_of(&peer, "s", &row.id).await.unwrap().unwrap();
+        assert_eq!(stopped.status, "failed");
+        assert_eq!(stopped.failure_reason.as_deref(), Some("operator stop"));
+    }
+
+    #[tokio::test]
+    async fn dot048b_after_send_failure_is_not_retryable_even_with_the_same_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = temp_db(dir.path()).await;
+        enqueue(&db, "s", "result", "client", None).await.unwrap();
+        let row = claim_next_for_renderer(&db, "s").await.unwrap().unwrap();
+        let failed = fail_renderer_claim(&db, "s", &row.id, row.attempts, "closed", false).await.unwrap();
+        assert_eq!(failed.status, "failed");
+        assert!(claim_next_background(&db, "s").await.unwrap().is_none());
     }
 
     #[tokio::test]
