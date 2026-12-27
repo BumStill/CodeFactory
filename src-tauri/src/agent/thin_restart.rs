@@ -7,7 +7,7 @@
 //! `running`。这里补上两处扫描（启动 + 心跳）并用同一份续跑实现收口。
 //!
 //! 启动只接管已捕获的中断。心跳扫描要求超过宽限期且原进程已退出。
-//! 已有状态只接受 running。首轮尚未写状态时，必须能核对唯一回合、
+//! 已有状态只接受 running 或已清除真实模型等待的中断。首轮尚未写状态时，必须能核对唯一回合、
 //! 用户消息和对应的执行记录。扫描本身不创建或覆盖会话状态。
 
 use sqlx::SqlitePool;
@@ -18,11 +18,16 @@ pub(crate) use super::tool_backend::restart_files_current;
 /// 心跳判定「执行者已死」的宽限期：`running` 超过这么久还没有活执行者就续跑。
 pub(crate) const RUNNING_WITHOUT_EXECUTOR_GRACE_MS: i64 = 10 * 60 * 1_000;
 
+async fn ensure_interruptions(db: &SqlitePool) -> sqlx::Result<()> {
+    sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, process_instance TEXT NOT NULL)")
+        .execute(db).await?;
+    Ok(())
+}
+
 /// M189：在启动清理旧 transport 之前冻结真实中断身份。
 /// 只采集旧进程仍 active 的回合，不能把 completed 控制记录反推为中断。
 pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Result<()> {
-    sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, process_instance TEXT NOT NULL)")
-        .execute(db).await?;
+    ensure_interruptions(db).await?;
     // No inference from an old claim or the absence of model logs. Only a
     // committed, unconsumed preparation belonging to a dead active run can move.
     sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_preparations (
@@ -57,6 +62,25 @@ pub(crate) async fn capture_restart_interruptions(db: &SqlitePool) -> sqlx::Resu
                   AND created_process_instance=? AND status='active' AND cancel_requested_at IS NULL
                   AND settled_at IS NULL)")
             .bind(&session).bind(&root).bind(&owner).execute(&mut *tx).await?;
+        // A claimed restart can itself settle into a model wait. If a later
+        // executor of that same turn dies, retain the spent claim and bind
+        // only its uncertain outcome to the last owner, even across multiple
+        // interrupted wakeups. Never reopen the claim for dispatch.
+        sqlx::query(
+            "UPDATE thin_restart_preparations AS p
+             SET phase='uncertain', run_instance_id=dead.run_instance_id
+             FROM chat_run_controls prior JOIN chat_run_controls dead
+               ON dead.session_id=prior.session_id AND dead.root_turn_id=prior.root_turn_id
+              AND dead.objective_id=prior.objective_id AND dead.objective_revision>=prior.objective_revision
+              AND dead.rowid>prior.rowid
+             WHERE p.phase IN ('started','uncertain') AND p.run_instance_id=prior.run_instance_id
+               AND prior.status='completed' AND prior.settled_at IS NOT NULL AND prior.cancel_requested_at IS NULL
+               AND dead.session_id=? AND dead.root_turn_id=? AND dead.created_process_instance=?
+               AND dead.status='active' AND dead.cancel_requested_at IS NULL AND dead.settled_at IS NULL
+               AND NOT EXISTS (SELECT 1 FROM chat_run_controls newer
+                 WHERE newer.session_id=dead.session_id AND newer.rowid>dead.rowid)",
+        )
+        .bind(&session).bind(&root).bind(&owner).execute(&mut *tx).await?;
         // A pending approval is a live waiter only while its response channel
         // exists. Close the dead channel before restart admission, even when
         // its wall-clock TTL has not elapsed. Never carry approval forward.
@@ -109,7 +133,7 @@ pub(crate) async fn filter_restart_candidates(
     let full_schema: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='chat_run_controls'")
         .fetch_one(db).await?;
     if full_schema == 0 { return Ok(Vec::new()); }
-    sqlx::query("CREATE TABLE IF NOT EXISTS thin_restart_interruptions(root_turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, process_instance TEXT NOT NULL)").execute(db).await?;
+    ensure_interruptions(db).await?;
     let mut eligible = Vec::new();
     for session in rows {
         let owners = sqlx::query_scalar::<_, String>(
@@ -262,6 +286,7 @@ pub(crate) async fn running_without_executor(
     let has_controls: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='chat_run_controls'")
         .fetch_one(db).await?;
     if has_controls == 1 {
+        ensure_interruptions(db).await?;
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT session.id FROM sessions session
              WHERE session.delivery_mode='thin'
@@ -271,7 +296,13 @@ pub(crate) async fn running_without_executor(
                  WHERE turn.session_id=session.id AND turn.completed_at IS NULL
                    AND turn.terminal_reason IS NULL AND control.status<>'cancelled'
                    AND control.updated_at<=? AND turn.updated_at<=?
-                   AND ((state.state='running' AND state.updated_at<=?)
+                   AND ((state.updated_at<=? AND (state.state='running' OR (
+                       state.state='waiting_wake' AND state.wake_source='model-availability'
+                       AND state.question IS NULL AND state.failure_signature IS NULL
+                       AND turn.status='active'
+                       AND EXISTS (SELECT 1 FROM thin_restart_interruptions i
+                         WHERE i.session_id=turn.session_id AND i.root_turn_id=turn.root_turn_id)
+                       AND NOT EXISTS (SELECT 1 FROM model_availability_waits w WHERE w.session_id=turn.session_id))))
                      OR (state.session_id IS NULL AND turn.status IN ('active','running')
                        AND control.status='active' AND control.session_id=turn.session_id
                        AND control.objective_id=turn.objective_id

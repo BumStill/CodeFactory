@@ -5429,6 +5429,36 @@ pub(crate) async fn resume_context_objective(
     resume_chat_objective_inner(app, objective, mutation_permit, Some(authorization)).await
 }
 
+// Older builds cleared the model wait without clearing its projection.
+// Repair a captured active turn only inside the ownership transaction so a
+// failed admission, a stop or a newer turn rolls back the projection too.
+async fn repair_cleared_model_wait(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+    root: &str,
+    now: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE thin_session_state SET state='running', waiting_for=NULL, wake_source=NULL,
+             reason=NULL, updated_at=?
+         WHERE session_id=? AND state='waiting_wake' AND wake_source='model-availability'
+           AND question IS NULL AND failure_signature IS NULL
+           AND NOT EXISTS (SELECT 1 FROM model_availability_waits WHERE session_id=?)
+           AND EXISTS (SELECT 1 FROM chat_turn_state t
+               JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
+               WHERE t.session_id=? AND t.root_turn_id=? AND t.status='active'
+                 AND t.completed_at IS NULL AND t.terminal_reason IS NULL)",
+    )
+    .bind(now)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(root)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 // Do not expose a one-shot claim without the run that owns it. A crash or
 // failed INSERT before commit must leave the original interruption eligible.
 async fn claim_and_register_restart(
@@ -5443,6 +5473,7 @@ async fn claim_and_register_restart(
     else {
         return Ok(None);
     };
+    repair_cleared_model_wait(&mut tx, session, root, now).await?;
     if !register_restart_owner(&mut tx, session, root, (objective, revision), control, now).await? {
         tx.rollback().await?;
         return Ok(None);
@@ -5632,6 +5663,7 @@ async fn adopt_restart_preparation(
         return Ok(None);
     }
     let mut tx = crate::storage::db::begin_write(db).await?;
+    repair_cleared_model_wait(&mut tx, session, root, now).await?;
     // A supervisor may preserve uncommitted work while an interrupted run
     // is still bound to the preceding revision. Only an already exhausted
     // run can cross such revisions, and only to report the stop below.
@@ -6155,6 +6187,131 @@ mod restart_admission_tests {
             .await
             .unwrap();
         (db, job.id, job.revision)
+    }
+
+    async fn interrupted_model_wake(session: &str) -> (sqlx::SqlitePool, String, i64) {
+        use crate::agent::thin_state::{save, SessionState, ThinState};
+        let result = interrupted_session("sqlite::memory:", session).await;
+        let db = &result.0;
+        sqlx::query("UPDATE chat_turn_state SET status='active',recent_activity_kind='tool' WHERE root_turn_id='root'")
+            .execute(db).await.unwrap();
+        save(db, session, &ThinState {
+            state: SessionState::WaitingWake,
+            wake_source: Some("model-availability".into()),
+            waiting_for: Some("model".into()),
+            reason: Some("model".into()),
+            ..ThinState::running()
+        }).await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn dot048c_deferred_model_restart_is_visible_to_heartbeat_only_after_wait_is_gone() {
+        use crate::agent::thin_restart::running_without_executor;
+        let session = "deferred-restart";
+        let (db, _, _) = interrupted_model_wake(session).await;
+        let now = Utc::now().timestamp_millis() + 600_000;
+        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'busy',1)")
+            .bind(session).execute(&db).await.unwrap();
+        assert!(running_without_executor(&db, now, 0, |_| false).await.unwrap().is_empty());
+        sqlx::query("DELETE FROM model_availability_waits").execute(&db).await.unwrap();
+        assert!(running_without_executor(&db, now, 0, |_| true).await.unwrap().is_empty());
+        assert_eq!(running_without_executor(&db, now, 0, |_| false).await.unwrap(), [session]);
+        sqlx::query("DELETE FROM thin_restart_interruptions").execute(&db).await.unwrap();
+        assert!(running_without_executor(&db, now, 0, |_| false).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_response_retires_only_its_own_wait_and_projection() {
+        use crate::agent::{thin_restart::MODEL_WAKE, thin_state, usage_windows::model_wait};
+        let session = "response-wake";
+        let (db, job, rev) = interrupted_model_wake(session).await;
+        let control = crate::ChatRunControl::pending();
+        bind_thin_restart(&db, &control, session, "root", &job, rev).await.unwrap();
+        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'busy',1)")
+            .bind(session).execute(&db).await.unwrap();
+        let respond = |run: String| MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), run), model_wait::clear_after_response(&db, session),
+        );
+        assert!(!respond("old".to_owned()).await.unwrap());
+        assert!(model_wait::load(&db, session).await.unwrap().is_some(), "late response erased a newer wait");
+        let state = || thin_state::load(&db, session);
+        assert_eq!(state().await.unwrap().unwrap().state, thin_state::SessionState::WaitingWake);
+        crate::register_session_executor(session, &control);
+        let run = control.run_instance_id.clone();
+        sqlx::query("UPDATE model_availability_waits SET updated_at=9999999999999").execute(&db).await.unwrap();
+        assert!(!respond(run.clone()).await.unwrap());
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        sqlx::query("UPDATE model_availability_waits SET updated_at=1").execute(&db).await.unwrap();
+        sqlx::query("CREATE TRIGGER reject_projection BEFORE UPDATE ON thin_session_state BEGIN SELECT RAISE(ABORT,'blocked'); END")
+            .execute(&db).await.unwrap();
+        let request = || MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), run.clone()),
+            crate::agent::model_transport::tests::wake_tool_round(&db, session, "root"),
+        );
+        let error = request().await.expect_err("rolled-back wake returned an executable tool");
+        assert!(error.forbids_replay(), "{error}");
+        assert!(!error.message().contains("blocked"));
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        assert_eq!(state().await.unwrap().unwrap().state, thin_state::SessionState::WaitingWake);
+        sqlx::query("DROP TRIGGER reject_projection").execute(&db).await.unwrap();
+        assert_eq!(request().await.unwrap(), 1);
+        // Later tool rounds on the same executor have no wait left to retire.
+        assert_eq!(request().await.unwrap(), 1);
+        // Losing the objective revision between rounds invalidates the
+        // executor even if it successfully consumed its original wait.
+        sqlx::query("UPDATE objectives SET revision=revision+1").execute(&db).await.unwrap();
+        let stale = request().await.expect_err("obsolete objective returned an executable tool");
+        assert!(stale.forbids_replay());
+        sqlx::query("UPDATE objectives SET revision=revision-1").execute(&db).await.unwrap();
+        // A transient write-lock failure can clear before the final ownership
+        // check. A later round must be able to stop, despite having no timer.
+        let mut tx = crate::storage::db::begin_write(&db).await.unwrap();
+        assert!(model_wait::claim_wake_response(
+            &mut tx, session, "root", &run, Utc::now().timestamp_millis(),
+        ).await.unwrap(), "current later round cannot settle");
+        tx.rollback().await.unwrap();
+        crate::unregister_session_executor(session, &control);
+        assert!(model_wait::load(&db, session).await.unwrap().is_none());
+        let active = state().await.unwrap().unwrap();
+        assert_eq!(active.state, thin_state::SessionState::Running);
+        assert!(active.waiting_for.is_none() && active.wake_source.is_none() && active.reason.is_none());
+    }
+
+    // CF-DOT-048-C. The model responded, the tool finished, then the host died
+    // before the next response. Old builds deleted the wait but left its projection.
+    #[tokio::test]
+    async fn second_restart_after_model_wake_claims_only_the_interrupted_active_turn() {
+        let session = "second-restart";
+        let (db, objective, revision) = interrupted_model_wake(session).await;
+        let claim = || async {
+            claim_and_register_restart(&db, session, "root", (&objective, revision), &crate::ChatRunControl::pending())
+                .await.unwrap()
+        };
+        for (block, undo) in [
+            ("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES ('second-restart','busy',1)",
+             "DELETE FROM model_availability_waits"),
+            ("UPDATE thin_session_state SET wake_source='background-task'", "UPDATE thin_session_state SET wake_source='model-availability'"),
+            ("UPDATE chat_turn_state SET status='waiting'", "UPDATE chat_turn_state SET status='active'"),
+            ("UPDATE chat_turn_state SET terminal_reason='cancelled'", "UPDATE chat_turn_state SET terminal_reason=NULL"),
+            ("INSERT INTO chat_session_cancel_intents(session_id,status,requested_at,updated_at) VALUES ('second-restart','requested',2,2)",
+             "DELETE FROM chat_session_cancel_intents WHERE session_id='second-restart'"),
+            ("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('later','second-restart','user','new task',2)",
+             "DELETE FROM messages WHERE id='later'"),
+        ] {
+            sqlx::query(block).execute(&db).await.unwrap();
+            assert!(claim().await.is_none(), "{block}");
+            let saved = crate::agent::thin_state::load(&db, session).await.unwrap().unwrap();
+            assert_eq!(saved.state, crate::agent::thin_state::SessionState::WaitingWake);
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM thin_restart_claims WHERE root_turn_id='root'")
+                .fetch_one(&db).await.unwrap(), 0, "{block}");
+            sqlx::query(undo).execute(&db).await.unwrap();
+        }
+        assert!(claim().await.is_some(), "a cleared model wait cannot strand a captured active turn");
+        assert!(claim().await.is_none(), "never register a second owner");
+        let state = crate::agent::thin_state::load(&db, session).await.unwrap().unwrap();
+        assert_eq!(state.state, crate::agent::thin_state::SessionState::Running);
+        assert!(state.waiting_for.is_none() && state.wake_source.is_none() && state.reason.is_none());
     }
 
     #[tokio::test]
@@ -6830,7 +6987,7 @@ mod restart_admission_tests {
     #[tokio::test]
     async fn only_a_dead_preparation_may_transfer_once() {
         for case in [
-            "legacy", "stop", "newer", "answer", "revision", "sent", "spent", "wait", "system",
+            "legacy", "stop", "newer", "answer", "revision", "sent", "sent-stale", "woken", "woken-wait", "woken-again", "spent", "wait", "system",
         ] {
             let session = format!("handoff-{case}");
             let session = session.as_str();
@@ -6849,7 +7006,7 @@ mod restart_admission_tests {
             for round in 0..=usize::from(matches!(case, "spent" | "system")) {
                 let owner = Arc::new(crate::ChatRunControl::pending());
                 let (mut guard, key) = get(owner.clone()).await.unwrap().unwrap();
-                if matches!(case, "sent" | "wait") {
+                if matches!(case, "sent" | "sent-stale" | "woken" | "woken-again" | "woken-wait" | "wait") {
                     assert!(start_restart_dispatch(&db, session, &key, &owner)
                         .await
                         .unwrap());
@@ -6862,30 +7019,64 @@ mod restart_admission_tests {
                 }
                 clear_chat_running_if_current(&runs, session, &owner).await;
                 guard.disarm();
+                let owner = if matches!(case, "woken" | "woken-again" | "woken-wait") {
+                    // The original restart settled while waiting for the model.
+                    // Its later executor is the one that actually crashed.
+                    settle_chat_run_control(&db, &owner.run_instance_id).await.unwrap();
+                    let next = Arc::new(crate::ChatRunControl::pending());
+                    bind_thin_restart(&db, &next, session, "root", &job, rev).await.unwrap();
+                    next
+                } else {
+                    owner
+                };
                 // The cross-process test covers the real exit. Exercise each
                 // fence between death and adoption with an isolated database.
-                sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:fixture' WHERE run_instance_id=?")
-                    .bind(&owner.run_instance_id).execute(&db).await.unwrap();
-                crate::agent::thin_restart::capture_restart_interruptions(&db)
-                    .await
-                    .unwrap();
-                crate::agent::objective::ObjectiveStore::new(db.clone())
-                    .reconcile_stale_chat_run_controls(
-                        &crate::agent::objective::current_process_instance(),
-                    )
-                    .await
-                    .unwrap();
+                let interrupt = |owner: Arc<crate::ChatRunControl>| {
+                    let db = db.clone();
+                    async move {
+                        sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:fixture' WHERE run_instance_id=?")
+                            .bind(&owner.run_instance_id).execute(&db).await.unwrap();
+                        crate::agent::thin_restart::capture_restart_interruptions(&db)
+                            .await
+                            .unwrap();
+                        crate::agent::objective::ObjectiveStore::new(db.clone())
+                            .reconcile_stale_chat_run_controls(
+                                &crate::agent::objective::current_process_instance(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                };
+                if case == "woken-again" {
+                    sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',0,2)")
+                        .bind(session).execute(&db).await.unwrap();
+                }
+                interrupt(owner).await;
+                if case == "woken-again" {
+                    assert!(get(Arc::new(crate::ChatRunControl::pending()))
+                        .await.unwrap().is_none());
+                    let last = Arc::new(crate::ChatRunControl::pending());
+                    bind_thin_restart(&db, &last, session, "root", &job, rev).await.unwrap();
+                    crate::agent::usage_windows::model_wait::clear(&db, session)
+                        .await.unwrap();
+                    interrupt(last).await;
+                }
                 if matches!(case, "spent" | "system") && round == 0 {
                     continue;
                 }
                 match case {
+                    "sent-stale" => {
+                        sqlx::query("UPDATE chat_turn_state SET status='active'").execute(&db).await.unwrap();
+                        sqlx::query("UPDATE thin_session_state SET state='waiting_wake',wake_source='model-availability'")
+                            .execute(&db).await.unwrap();
+                    }
                     "system" => {
                         sqlx::query("UPDATE objectives SET status='waiting_system'")
                             .execute(&db)
                             .await
                             .unwrap();
                     }
-                    "wait" => {
+                    "wait" | "woken-wait" => {
                         sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',9999999999999,2)")
                             .bind(session).execute(&db).await.unwrap();
                     }
@@ -6929,10 +7120,10 @@ mod restart_admission_tests {
             .unwrap();
             assert_eq!(
                 counts,
-                (1, 0, i64::from(matches!(case, "spent" | "sent" | "system"))),
+                (1, 0, i64::from(matches!(case, "spent" | "sent" | "sent-stale" | "woken" | "woken-again" | "system"))),
                 "{case}"
             );
-            if matches!(case, "spent" | "sent" | "system") {
+            if matches!(case, "spent" | "sent" | "sent-stale" | "woken" | "woken-again" | "system") {
                 assert!(
                     matches!(crate::agent::turn_view::read(&db,session).await.unwrap(),
                     crate::agent::turn_view::TurnView::Ended {reason} if !reason.is_empty()),
@@ -7996,15 +8187,40 @@ pub(crate) async fn resume_thin_running_session(
         .with_cancel(cancel_flag)
         .with_steer(interjections);
         let run = agent.run_for_chat(history);
-        match wake_owner {
+        let result = match wake_owner {
             Some(owner) => crate::agent::thin_restart::MODEL_WAKE.scope(owner, run).await,
             None => run.await,
+        };
+        match result {
+            Err(crate::agent::ChatRunError::Loop(codefactory_agent_loop::run::LoopError::Transport(e)))
+                if model_resume && e.message().strip_prefix(codefactory_agent_loop::transport::NO_REPLAY)
+                    == Some(crate::agent::model_transport::WAKE_TOOL_REJECTED) => Ok(None),
+            other => other.map(Some),
         }
     })
     .await;
 
     let mut settled_objective = match loop_result {
-        Ok(outcome) => Some(
+        Ok(None) => {
+            // Recheck ownership after rollback. A later wait or a user stop
+            // belongs to its own handler and must survive this stale reply.
+            let mut tx = crate::storage::db::begin_write(&db).await?;
+            if owns_restart(&session_id, &tracked_run_control)
+                && crate::agent::usage_windows::model_wait::claim_wake_response(
+                    &mut tx, &session_id, &root_turn_id, &tracked_run_control.run_instance_id,
+                    Utc::now().timestamp_millis(),
+                ).await?
+            {
+                crate::agent::thin_state::stop_interrupted_restart(
+                    &db, tx, &session_id, &root_turn_id,
+                    "未能保存模型恢复状态，已停止本轮执行，没有执行本次工具调用。",
+                ).await?;
+            } else {
+                tx.rollback().await?;
+            }
+            None
+        }
+        Ok(Some(outcome)) => Some(
             settle_chat_objective_from_outcome(
                 &db,
                 &app,
