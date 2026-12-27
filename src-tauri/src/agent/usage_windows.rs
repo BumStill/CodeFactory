@@ -468,13 +468,12 @@ pub(crate) mod model_wait {
         Ok(())
     }
 
-    // 首个响应要兑现等待，后续响应没有等待。两者都必须仍属于同一执行者和
-    // 目标版本。工具执行前与失败收尾共用这项检查，全程持有写事务。
-    pub(crate) async fn claim_wake_response(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        session: &str, root: &str, run: &str, now: i64,
-    ) -> sqlx::Result<bool> {
-        let pending = sqlx::query_scalar::<_, bool>(
+    // None means that this executor no longer owns the response. A valid
+    // later round has no pending timer and returns Some(false).
+    async fn wake_wait_status(
+        conn: &mut sqlx::SqliteConnection, session: &str, root: &str, run: &str, now: i64,
+    ) -> sqlx::Result<Option<bool>> {
+        sqlx::query_scalar::<_, bool>(
             "SELECT w.session_id IS NOT NULL FROM chat_run_controls r
              JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
              JOIN objectives o ON o.id=t.objective_id
@@ -494,7 +493,29 @@ pub(crate) mod model_wait {
                  WHERE c.session_id=?1 AND c.status='requested')",
         )
         .bind(session).bind(now).bind(root).bind(run)
-        .fetch_optional(&mut **tx).await?;
+        .fetch_optional(conn).await
+    }
+
+    /// Errors and retries must respect the same owner as a successful reply
+    /// without consuming the timer or resetting the retry budget.
+    pub(crate) async fn wake_is_current(db: &SqlitePool, session: &str) -> sqlx::Result<bool> {
+        let Ok((owner, root, run)) = crate::agent::thin_restart::MODEL_WAKE.try_with(Clone::clone) else {
+            return Ok(false);
+        };
+        let mut conn = db.acquire().await?;
+        Ok(owner == session
+            && crate::session_executor_run(session).as_deref() == Some(run.as_str())
+            && wake_wait_status(&mut conn, session, &root, &run, chrono::Utc::now().timestamp_millis())
+                .await?.is_some())
+    }
+
+    // 首个响应要兑现等待，后续响应没有等待。两者都必须仍属于同一执行者和
+    // 目标版本。工具执行前与失败收尾共用这项检查，全程持有写事务。
+    pub(crate) async fn claim_wake_response(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        session: &str, root: &str, run: &str, now: i64,
+    ) -> sqlx::Result<bool> {
+        let pending = wake_wait_status(tx, session, root, run, now).await?;
         match pending {
             None => Ok(false),
             Some(false) => Ok(true),

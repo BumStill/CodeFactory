@@ -256,13 +256,16 @@ struct ResumeEvents {
     delegate: Arc<dyn EventSink>,
     visible: Arc<std::sync::Mutex<String>>,
     recovering: bool,
+    // No wake text is visible until the response is accepted. Do not count
+    // hidden fragments as a prefix that a retry must reproduce.
+    defer_wake_text: bool,
 }
 
 impl EventSink for ResumeEvents {
     fn emit(&self, event: StreamEvent) {
         match &event {
             StreamEvent::TextDelta { content } => {
-                if self.recovering { return; }
+                if self.recovering || self.defer_wake_text { return; }
                 self.visible.lock().unwrap().push_str(content);
             }
             StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallArgsDelta { .. }
@@ -610,7 +613,7 @@ fn provider_digest(parts: &[&[u8]]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
-pub(crate) const WAKE_TOOL_REJECTED: &str = "model wake tool admission rejected";
+pub(crate) const WAKE_RESPONSE_REJECTED: &str = "model wake response admission rejected";
 
 fn provider_transport_error(context: &str, error: impl std::fmt::Display) -> TransportError {
     TransportError::Fatal(format!("{context}: {error}"))
@@ -1219,6 +1222,26 @@ impl RoutedDesktopModelTransport {
             return Err(TransportError::Fatal("CF-DOT-001: invalid subscription route".into()));
         }
         Ok(())
+    }
+
+    fn reject_wake() -> TransportError {
+        TransportError::Fatal(format!(
+            "{}{}", super::dispatch_subscription_policy::NO_REPLAY, WAKE_RESPONSE_REJECTED,
+        ))
+    }
+
+    async fn check_wake_owner(&self) -> std::result::Result<(), TransportError> {
+        if !self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+            && super::usage_windows::model_wait::wake_is_current(&self.db, &self.session_id)
+                .await.unwrap_or_else(|error| {
+                    tracing::warn!("model wake ownership check failed: {error}");
+                    false
+                })
+        {
+            Ok(())
+        } else {
+            Err(Self::reject_wake())
+        }
     }
 
     async fn transport_for(
@@ -2565,6 +2588,8 @@ impl ModelTransport for RoutedDesktopModelTransport {
         let mut stream_interruption_retries = 0_usize;
         let mut recovering_route = None;
         let visible = Arc::new(std::sync::Mutex::new(String::new()));
+        let wake = super::thin_restart::MODEL_WAKE.try_with(|_| ()).is_ok();
+        let mut attempted = false;
         let is_thin = super::thin::is_thin(&self.db, &self.session_id).await;
         loop {
             let opts = downgraded_options.as_ref().unwrap_or(opts);
@@ -2578,6 +2603,10 @@ impl ModelTransport for RoutedDesktopModelTransport {
             } else {
                 self.route_state.admit_usage_window(self.cancel.as_deref(), super::usage_windows::session_ignores_windows(&self.session_id), Some(self.events.as_ref())).await
             };
+            if wake && (attempted || admission.is_err()) {
+                self.check_wake_owner().await?;
+            }
+            attempted = true;
             if is_thin && !pinned && !self.anonymous && self.mutation_permit.is_none()
                 && admission.as_ref().is_err_and(|s| super::failover::ModelUnavailable::parse(s).is_some())
                 && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst)
@@ -2739,14 +2768,21 @@ impl ModelTransport for RoutedDesktopModelTransport {
             }
             if resume {
                 transport.single_http_attempt = opts.tool_outcomes_so_far > 0 || recovering;
+            }
+            if resume || wake {
                 transport.events = Arc::new(ResumeEvents {
-                    delegate: transport.events.clone(), visible: visible.clone(), recovering,
+                    delegate: transport.events.clone(), visible: visible.clone(), recovering, defer_wake_text: wake,
                 });
             }
             if recovering && transport.is_cancelled() {
                 return Ok(ModelResponse::default());
             }
             let result = Box::pin(transport.complete(messages, tools, opts)).await;
+            // A late error or an incomplete stream must not schedule another
+            // request, overwrite a new wait, or end a newer revision.
+            if wake {
+                self.check_wake_owner().await?;
+            }
             if resume && !transport.is_cancelled() {
                 let after_tool = opts.tool_outcomes_so_far > 0;
                 // Only a completed tool qualifies. The attempt count also
@@ -2778,7 +2814,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                         Some("MODEL_OUTPUT_REPLAY"),
                     Ok(reply) if reply.text.trim().is_empty() && reply.tool_calls.is_empty() =>
                         Some("MODEL_OUTPUT_EMPTY"),
-                    Ok(reply) if recovering => {
+                    Ok(reply) if recovering && !wake => {
                         let prefix = visible.lock().unwrap();
                         if let Some(suffix) = reply.text.strip_prefix(prefix.as_str()) {
                             if !suffix.is_empty() {
@@ -2846,12 +2882,13 @@ impl ModelTransport for RoutedDesktopModelTransport {
                             tracing::warn!("model availability wait reset failed: {error}");
                             false
                         });
-                    if !ready && !response.tool_calls.is_empty()
-                        && super::thin_restart::MODEL_WAKE.try_with(|_| ()).is_ok()
-                    {
-                        return Err(TransportError::Fatal(format!(
-                            "{}{}", super::dispatch_subscription_policy::NO_REPLAY, WAKE_TOOL_REJECTED,
-                        )));
+                    if wake {
+                        if !ready || transport.is_cancelled() {
+                            return Err(Self::reject_wake());
+                        }
+                        if !response.text.is_empty() {
+                            self.events.emit(StreamEvent::TextDelta { content: response.text.clone() });
+                        }
                     }
                     if route.api_style == ApiStyle::Chatgpt {
                         if let Some(usage) = response.usage.as_ref() {
@@ -6794,20 +6831,44 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE session_id='m329'").fetch_one(&db).await.unwrap(), 1);
     }
 
-    pub(crate) async fn wake_tool_round(
-        pool: &SqlitePool, session: &str, root: &str,
+    pub(crate) enum WakeReply { Tool, Text, Truncated, Unavailable }
+
+    pub(crate) async fn wake_round(
+        pool: &SqlitePool, session: &str, root: &str, kind: WakeReply,
     ) -> std::result::Result<usize, TransportError> {
-        let body = r#"data: {"id":"wake","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"edit","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"fresh.txt\",\"old_string\":\"base\",\"new_string\":\"base+ok\"}"}}]},"finish_reason":null}]}
+        let text = !matches!(kind, WakeReply::Tool);
+        let body = if text {
+            r#"data: {"id":"wake","choices":[{"index":0,"delta":{"content":"after wake"},"finish_reason":null}]}
+
+data: {"id":"wake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#
+        } else {
+            r#"data: {"id":"wake","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"edit","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"fresh.txt\",\"old_string\":\"base\",\"new_string\":\"base+ok\"}"}}]},"finish_reason":null}]}
 
 data: {"id":"wake","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
 
 data: [DONE]
 
-"#;
-        let (url, hits) = serve_responses(vec![("200 OK", "text/event-stream", body)]);
+"#
+        };
+        let sink = Arc::new(super::super::events::CollectingEventSink::new());
+        let success = ("200 OK", "text/event-stream", body);
+        let responses = match kind {
+            WakeReply::Truncated => vec![(
+                "200 OK", "text/event-stream",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discard\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+            ), success],
+            WakeReply::Unavailable => vec![("402 Payment Required", "application/json", r#"{"error":{"code":"insufficient_quota"}}"#)],
+            _ => vec![success],
+        };
+        let expected = responses.len();
+        let (url, hits) = serve_responses(responses);
         let transport = RoutedDesktopModelTransport {
             http: test_client(),
-            events: Arc::new(super::super::events::CollectingEventSink::new()),
+            events: sink.clone(),
             session_id: session.to_owned(),
             route_state: ActiveRouteState::from_plan_with_health(
                 super::super::failover::RouteCandidatePlan::new(openai_candidate("synthetic", "model", url)),
@@ -6828,8 +6889,21 @@ data: [DONE]
             },
         }];
         let reply = transport.complete(&[], &tools, &RoundOptions::default()).await;
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), expected);
+        let visible: String = sink.events().into_iter().filter_map(|event| match event {
+            StreamEvent::TextDelta { content } => Some(content),
+            _ => None,
+        }).collect();
+        if reply.is_err() {
+            assert!(visible.is_empty(), "rejected wake leaked text: {visible}");
+        }
         reply.map(|r| {
+            if text {
+                assert_eq!(r.text, "after wake");
+                assert_eq!(visible, r.text);
+                assert!(r.tool_calls.is_empty());
+                return 0;
+            }
             assert_eq!(r.tool_calls.len(), 1, "{r:?}");
             assert_eq!(r.tool_calls[0].function.name, "edit_file");
             r.tool_calls.len()
