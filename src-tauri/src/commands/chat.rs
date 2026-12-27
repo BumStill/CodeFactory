@@ -5319,6 +5319,27 @@ async fn claim_and_register_restart(
     else {
         return Ok(None);
     };
+    // A successful response can clear the model wait before its tool finishes.
+    // Repair only a captured turn that actually resumed. If the owner, stop or
+    // newer-turn checks below fail, roll back the projection with the claim.
+    sqlx::query(
+        "UPDATE thin_session_state SET state='running', waiting_for=NULL, wake_source=NULL,
+             reason=NULL, updated_at=?
+         WHERE session_id=? AND state='waiting_wake' AND wake_source='model-availability'
+           AND question IS NULL AND failure_signature IS NULL
+           AND NOT EXISTS (SELECT 1 FROM model_availability_waits WHERE session_id=?)
+           AND EXISTS (SELECT 1 FROM chat_turn_state t
+               JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
+               WHERE t.session_id=? AND t.root_turn_id=? AND t.status='active'
+                 AND t.completed_at IS NULL AND t.terminal_reason IS NULL)",
+    )
+    .bind(now)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(root)
+    .execute(&mut *tx)
+    .await?;
     if !register_restart_owner(&mut tx, session, root, (objective, revision), control, now).await? {
         tx.rollback().await?;
         return Ok(None);
@@ -6031,6 +6052,52 @@ mod restart_admission_tests {
             .await
             .unwrap();
         (db, job.id, job.revision)
+    }
+
+    // CF-DOT-048-C. The model responded, the tool finished, then the host died
+    // before the next response. Old builds deleted the wait but left its projection.
+    #[tokio::test]
+    async fn second_restart_after_model_wake_claims_only_the_interrupted_active_turn() {
+        let session = "second-restart";
+        let (db, objective, revision) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query("UPDATE chat_turn_state SET status='active',recent_activity_kind='tool' WHERE root_turn_id='root'")
+            .execute(&db).await.unwrap();
+        let stale = crate::agent::thin_state::ThinState {
+            state: crate::agent::thin_state::SessionState::WaitingWake,
+            wake_source: Some("model-availability".into()),
+            waiting_for: Some("model".into()),
+            reason: Some("model".into()),
+            ..crate::agent::thin_state::ThinState::running()
+        };
+        crate::agent::thin_state::save(&db, session, &stale).await.unwrap();
+        let claim = || async {
+            claim_and_register_restart(&db, session, "root", (&objective, revision), &crate::ChatRunControl::pending())
+                .await.unwrap()
+        };
+        for (block, undo) in [
+            ("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES ('second-restart','busy',1)",
+             "DELETE FROM model_availability_waits"),
+            ("UPDATE thin_session_state SET wake_source='background-task'", "UPDATE thin_session_state SET wake_source='model-availability'"),
+            ("UPDATE chat_turn_state SET status='waiting'", "UPDATE chat_turn_state SET status='active'"),
+            ("UPDATE chat_turn_state SET terminal_reason='cancelled'", "UPDATE chat_turn_state SET terminal_reason=NULL"),
+            ("INSERT INTO chat_session_cancel_intents(session_id,status,requested_at,updated_at) VALUES ('second-restart','requested',2,2)",
+             "DELETE FROM chat_session_cancel_intents WHERE session_id='second-restart'"),
+            ("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('later','second-restart','user','new task',2)",
+             "DELETE FROM messages WHERE id='later'"),
+        ] {
+            sqlx::query(block).execute(&db).await.unwrap();
+            assert!(claim().await.is_none(), "{block}");
+            let saved = crate::agent::thin_state::load(&db, session).await.unwrap().unwrap();
+            assert_eq!(saved.state, crate::agent::thin_state::SessionState::WaitingWake);
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM thin_restart_claims WHERE root_turn_id='root'")
+                .fetch_one(&db).await.unwrap(), 0, "{block}");
+            sqlx::query(undo).execute(&db).await.unwrap();
+        }
+        assert!(claim().await.is_some(), "a cleared model wait cannot strand a captured active turn");
+        assert!(claim().await.is_none(), "never register a second owner");
+        let state = crate::agent::thin_state::load(&db, session).await.unwrap().unwrap();
+        assert_eq!(state.state, crate::agent::thin_state::SessionState::Running);
+        assert!(state.waiting_for.is_none() && state.wake_source.is_none() && state.reason.is_none());
     }
 
     #[tokio::test]
