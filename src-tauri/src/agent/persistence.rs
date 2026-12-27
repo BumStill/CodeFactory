@@ -658,6 +658,8 @@ impl Persistence for SqlitePersistence {
             let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE id=?)")
                 .bind(&local).fetch_one(&self.db).await.map_err(perr)?;
             // Fresh ids belong to a new user turn, independently of tool type.
+            // A later batch in this same execution can recycle a different id.
+            // Missing, malformed or foreign owners still exclude a fresh binding.
             // Reusing a completed action below still requires a file wake.
             let model_wake = super::thin_restart::is_model_wake(&session, root, &run);
             let fresh = if !used && admission { sqlx::query_scalar::<_, bool>(
@@ -691,7 +693,10 @@ impl Persistence for SqlitePersistence {
                            AND other.cancel_requested_at IS NULL AND other.rowid<c.rowid
                            AND other.objective_id IS c.objective_id AND other.objective_revision<=c.objective_revision
                            AND NOT EXISTS (SELECT 1 FROM messages step JOIN tool_calls tool ON tool.message_id=step.id
-                                          WHERE step.session_id=c.session_id AND step.seq>u.seq)),0))
+                                          WHERE step.session_id=c.session_id AND step.seq>u.seq
+                                            AND CASE WHEN json_valid(tool.metadata)
+                                                THEN json_extract(tool.metadata,'$.write_owner.run') IS NOT c.run_instance_id
+                                                ELSE 1 END)),0))
                      AND NOT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=c.root_turn_id)
                      AND NOT EXISTS(SELECT 1 FROM queued_dispatch_messages q WHERE q.session_id=c.session_id
                          AND q.root_turn_id=c.root_turn_id AND (q.client_message_id IS NULL
@@ -1263,7 +1268,7 @@ mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
-    async fn recycled_id_fixture(session: &str, unknown: bool) {
+    async fn recycled_id_fixture(session: &str, unknown: bool, multiple: bool) {
         use crate::agent::{objective, thin_state};
         let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
         crate::commands::queued_delivery::ensure_schema(&db).await.unwrap();
@@ -1346,11 +1351,30 @@ mod tests {
                     assert!(wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut [bind("bash")])).await.is_err());
                     sqlx::query("UPDATE chat_run_controls SET cancel_requested_at=NULL WHERE run_instance_id='paused'")
                         .execute(&db).await.unwrap();
-                    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('step',?,'assistant','',?)")
-                        .bind(session).bind(at + 1).execute(&db).await.unwrap();
-                    crate::trajectory::record_bound_start(&db, session, "step", "another-id", "read_file",
-                        &serde_json::json!({}), None).await.unwrap();
-                    assert!(wake.scope(owner, journal.bind_restart_tool_ids("second", &mut [bind("list_dir")])).await.is_err());
+                    if multiple {
+                        // The first call has been persisted by this executor. A
+                        // provider using a counter can now recycle the next id too.
+                        let mut calls = [bind("read_file")];
+                        wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut calls)).await.unwrap();
+                        let m = journal.persist_message("assistant","",None,None,Some(&calls),None,None,None,None).await.unwrap().unwrap();
+                        journal.record_tool_call_started(&m,&calls[0]).await.unwrap();
+                        journal.record_tool_call_outcome(&calls[0],"done",Some("current"),None,1).await.unwrap();
+                        let mut next = [ToolCall { id:"other".into(), ..bind("list_dir") }];
+                        let wire = wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut next))
+                            .await.expect("next recycled id after current wake executor persisted its own first tool");
+                        assert_ne!(calls[0].id, next[0].id);
+                        assert_eq!(wire.get(&next[0].id).map(String::as_str), Some("other"));
+                        assert!(wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut [bind("read_file")])).await.is_err());
+                        // Unknown ownership and a previous executor's action must
+                        // both block fresh allocation even for another provider id.
+                        for data in [None, Some("not-json"), Some("{}"), Some(r#"{"write_owner":{"run":"paused"}}"#)] {
+                            sqlx::query("UPDATE tool_calls SET metadata=? WHERE message_id=?")
+                                .bind(data).bind(&m).execute(&db).await.unwrap();
+                            let mut other = [ToolCall { id:"other".into(), ..bind("list_dir") }];
+                            assert!(wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut other)).await.is_err());
+                        }
+                        return;
+                    }
                     sqlx::query("DELETE FROM chat_run_controls WHERE run_instance_id='paused'")
                         .execute(&db).await.unwrap();
                 }
@@ -1384,18 +1408,23 @@ mod tests {
                 }
             }).await;
             crate::unregister_session_executor(session,&control);
-            if unknown { break; }
+            if unknown || multiple { break; }
         }
     }
 
     #[tokio::test]
     async fn complete_sibling_can_reuse_id_after_unknown_handoff() {
-        recycled_id_fixture("new-after-unknown",true).await;
+        recycled_id_fixture("new-after-unknown", true, false).await;
     }
 
     #[tokio::test]
     async fn restarted_second_turn_can_change_tools_after_reusing_an_id() {
-        recycled_id_fixture("restart-second",false).await;
+        recycled_id_fixture("restart-second", false, false).await;
+    }
+
+    #[tokio::test]
+    async fn model_wake_allows_sequential_ids_only_from_the_current_executor() {
+        recycled_id_fixture("wake-multiple", false, true).await;
     }
 
 
