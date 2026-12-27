@@ -6,10 +6,9 @@
 //! 再发一条消息」，阶段 2 R4 的心跳只扫 `waiting_wake`，于是行永久停在
 //! `running`。这里补上两处扫描（启动 + 心跳）并用同一份续跑实现收口。
 //!
-//! 选择条件是**权威表** `thin_session_state`，不是回合投影：
-//! - `state='running'`；
-//! - 启动与心跳均至少超过 [`RUNNING_WITHOUT_EXECUTOR_GRACE_MS`] 宽限；
-//! - 当前进程没有该会话的活执行者（`chat_cancels` 里的在跑回合）。
+//! 启动只接管已捕获的中断。心跳扫描要求超过宽限期且原进程已退出。
+//! 已有状态只接受 running。首轮尚未写状态时，必须能核对唯一回合、
+//! 用户消息和对应的执行记录。扫描本身不创建或覆盖会话状态。
 
 use sqlx::SqlitePool;
 use tauri::Manager;
@@ -208,11 +207,20 @@ pub(crate) async fn running_without_executor(
              WHERE session.delivery_mode='thin'
                AND EXISTS (SELECT 1 FROM chat_turn_state turn
                  JOIN chat_run_controls control ON control.root_turn_id=turn.root_turn_id
+                 LEFT JOIN thin_session_state state ON state.session_id=turn.session_id
                  WHERE turn.session_id=session.id AND turn.completed_at IS NULL
                    AND turn.terminal_reason IS NULL AND control.status<>'cancelled'
-                   AND control.updated_at<=? AND turn.updated_at<=?)
-               AND EXISTS (SELECT 1 FROM thin_session_state state
-                 WHERE state.session_id=session.id AND state.state='running' AND state.updated_at<=?)
+                   AND control.updated_at<=? AND turn.updated_at<=?
+                   AND ((state.state='running' AND state.updated_at<=?)
+                     OR (state.session_id IS NULL AND turn.status IN ('active','running')
+                       AND control.status='active' AND control.session_id=turn.session_id
+                       AND control.objective_id=turn.objective_id
+                       AND EXISTS (SELECT 1 FROM messages root WHERE root.id=turn.root_turn_id
+                         AND root.session_id=turn.session_id AND root.role='user')
+                       AND NOT EXISTS (SELECT 1 FROM chat_turn_state other
+                         WHERE other.session_id=turn.session_id AND other.root_turn_id<>turn.root_turn_id)
+                       AND NOT EXISTS (SELECT 1 FROM chat_run_controls other
+                         WHERE other.root_turn_id=turn.root_turn_id AND other.run_instance_id<>control.run_instance_id))))
                AND NOT EXISTS (SELECT 1 FROM messages message
                  WHERE message.session_id=session.id AND message.created_at>?)
                AND NOT EXISTS (SELECT 1 FROM chat_turn_state recent
