@@ -268,6 +268,43 @@ describe("CF-HDE-R0 · 带 session_id 的操作只作用于该会话", () => {
     expect(invokeMock).not.toHaveBeenCalledWith("update_session_permission_mode", expect.anything());
   });
 
+  it("048-B: idle dispatch racing a background owner must not leave an extra local send", async () => {
+    seed({ a: { streaming: false } });
+    const original = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === "send_message") {
+        const row = queuedDispatchCommand("claim_next_queued_dispatch_message", { sessionId: "A" }).value as { id: string };
+        queuedDispatchCommand("mark_queued_dispatch_message_delivered", { sessionId: "A", id: row.id });
+        throw new Error("CHAT_RUN_BUSY: run already owns this session");
+      }
+      return original(cmd, args);
+    });
+    const result = await dispatchSend({ sessionId: "A", message: "first", mode: "queue" });
+    expect(result.delivery.status).toBe("delivered");
+    expect(useChatStore.getState().runtime.A.queue).toEqual([]);
+    for (let i = 0; i < 5; i++) {
+      expect(await useChatStore.getState().enqueueMessage("A", "next")).toBe("queued");
+    }
+  });
+
+  it("048-B: reports the committed queue position when a background entry is not mirrored", async () => {
+    seed({
+      a: {
+        streaming: true,
+        messages: [
+          userMessage("a-root", "A 在跑"),
+          assistantMessage("a-assistant", "a-root", "", {
+            turnActivity: { objectiveStatus: "active", rootTurnId: "a-root" } as never,
+          }),
+        ],
+      },
+    });
+    queuedDispatchCommand("enqueue_queued_dispatch_message", { sessionId: "A", content: "existing" });
+    const receipt = await dispatchSend({ sessionId: "A", message: "next", mode: "queue" });
+    expect(receipt.delivery).toMatchObject({ status: "queued", queue_position: 2 });
+    expect(useChatStore.getState().runtime.B.queue).toEqual([]);
+  });
+
   it("待发队列按会话隔离：A 排队的那条不会被冲进 B", async () => {
     seed({
       a: {
