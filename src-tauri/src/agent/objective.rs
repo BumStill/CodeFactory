@@ -3704,7 +3704,26 @@ impl ObjectiveStore {
             now,
         )
         .await?;
+        // CF-DOT-027C-WIN-S: the retry delay can expire while cancel_chat
+        // reaps background processes. Fence the live run in the same commit,
+        // then signal that exact run before any further await. A late lookup
+        // by session could signal a subsequent turn instead.
+        let run: Option<String> = sqlx::query_scalar(
+            "UPDATE chat_run_controls
+             SET status='cancel_requested',
+                 cancel_requested_at=COALESCE(cancel_requested_at, ?), updated_at=?
+             WHERE session_id=? AND status IN ('active','cancel_requested')
+             RETURNING run_instance_id",
+        )
+        .bind(now)
+        .bind(now)
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         tx.commit().await?;
+        if let Some(run) = run {
+            crate::request_chat_run_stop(&run);
+        }
         Ok(())
     }
 
@@ -13957,6 +13976,111 @@ CREATE TABLE objectives (
             resumed.failure_code.as_deref(),
             Some("browser_pairing_restored")
         );
+    }
+
+    async fn stop_fixture() -> SqlitePool {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES
+             ('stop','fixture','.','test',1,1),('keep','fixture','.','test',1,1),
+             ('rollback','fixture','.','test',1,1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn session_stop_fences_model_retry_before_background_cleanup() {
+        let db = stop_fixture().await;
+        let store = ObjectiveStore::new(db.clone());
+        let active = crate::ChatRunControl::pending();
+        let other = crate::ChatRunControl::pending();
+        let finished = crate::ChatRunControl::pending();
+        for (control, session, status, settled) in [
+            (&active, "stop", "active", None),
+            (&other, "keep", "active", None),
+            (&finished, "stop", "completed", Some(2_i64)),
+        ] {
+            sqlx::query(
+                "INSERT INTO chat_run_controls
+                 (run_instance_id,session_id,status,created_process_instance,created_at,updated_at,settled_at)
+                 VALUES (?,?,?,'test',1,1,?)",
+            )
+            .bind(&control.run_instance_id)
+            .bind(session)
+            .bind(status)
+            .bind(settled)
+            .execute(&db)
+            .await
+            .unwrap();
+        }
+        // The retry delay can expire before background cleanup returns. Do not
+        // wait for a second cancellation write or the final session settlement.
+        store.request_chat_session_cancel("stop").await.unwrap();
+        assert!(active.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!crate::chat_run_stop_is_internal(&active.run_instance_id));
+        assert!(!other.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!finished.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        let row = || {
+            sqlx::query_as::<_, (String, i64)>(
+                "SELECT status,cancel_requested_at FROM chat_run_controls WHERE run_instance_id=?",
+            )
+            .bind(&active.run_instance_id)
+            .fetch_one(&db)
+        };
+        let first = row().await.unwrap();
+        assert_eq!(first.0, "cancel_requested");
+        store.request_chat_session_cancel("stop").await.unwrap();
+        assert_eq!(row().await.unwrap(), first);
+        store.consume_chat_session_cancel("stop").await.unwrap();
+        assert_eq!(row().await.unwrap().0, "cancelled");
+        let untouched: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chat_run_controls WHERE cancel_requested_at IS NULL
+             AND ((session_id='keep' AND status='active') OR (status='completed' AND settled_at=2))",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(untouched, 2);
+    }
+
+    #[tokio::test]
+    async fn session_stop_does_not_signal_if_commit_fails() {
+        let db = stop_fixture().await;
+        let control = crate::ChatRunControl::pending();
+        sqlx::query(
+            "INSERT INTO chat_run_controls
+             (run_instance_id,session_id,status,created_process_instance,created_at,updated_at)
+             VALUES (?,'rollback','active','test',1,1)",
+        )
+        .bind(&control.run_instance_id)
+        .execute(&db)
+        .await
+        .unwrap();
+        // Defer the violation until COMMIT, after all stop statements have run.
+        sqlx::raw_sql(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE late_failure (
+               missing TEXT REFERENCES chat_run_controls(run_instance_id) DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_stop AFTER INSERT ON chat_session_cancel_intents
+             BEGIN INSERT INTO late_failure VALUES ('not-a-run'); END;",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let result = ObjectiveStore::new(db.clone()).request_chat_session_cancel("rollback").await;
+        assert!(format!("{:#}", result.unwrap_err()).contains("FOREIGN KEY constraint failed"));
+        assert!(!control.cancel.load(std::sync::atomic::Ordering::SeqCst));
+        let unchanged: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chat_run_controls WHERE status='active'
+             AND cancel_requested_at IS NULL AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents)",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(unchanged, 1);
     }
 
     #[tokio::test]
