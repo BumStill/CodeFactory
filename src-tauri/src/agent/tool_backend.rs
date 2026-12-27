@@ -947,32 +947,44 @@ fn current_digest(path: &Path) -> Option<String> {
     Some(format!("sha256:{:x}", hash.finalize()))
 }
 
-// Only successful native writes by previous owners of this root are evidence.
+// Only successful native writes by admitted owners of this root are evidence.
 // An edit supersedes a write to the same file. A replay never supersedes either.
 // Inspect the original declaration because tool_calls.arguments is only a preview.
 pub(crate) async fn restart_files_current(
     db: &sqlx::SqlitePool, session: &str, root: &str, run: &str, cwd: &Path,
 ) -> sqlx::Result<bool> {
-    let rows = sqlx::query(
+    // Before restart only completed predecessors count. Inside an admitted
+    // model wake a later call can repeat the current executor's own edit.
+    // Match the same owners used to select that receipt in preflight.
+    let wake = super::thin_restart::is_model_wake(session, root, run);
+    let owners = if wake {
+        super::thin_restart::receipt_owners(true)
+    } else {
+        "chat_run_controls current JOIN chat_run_controls old
+           ON old.session_id=current.session_id AND old.root_turn_id=current.root_turn_id
+          AND old.objective_id=current.objective_id AND old.rowid<current.rowid
+          AND old.status='completed' AND old.settled_at IS NOT NULL"
+    };
+    let rows = sqlx::query(&format!(
         "SELECT t.tool_name, json_extract(t.metadata,'$.write_owner') AS owner,
                 json_extract(t.metadata,'$.native_file') AS proof,
                 json_extract(decl.value,'$.function.arguments') AS args
-         FROM chat_run_controls current
-         JOIN chat_run_controls old USING(session_id,root_turn_id,objective_id)
+         FROM {owners}
          JOIN messages m ON m.session_id=old.session_id AND m.role='assistant'
          JOIN tool_calls t ON t.message_id=m.id
          LEFT JOIN json_each(m.tool_calls) decl
            ON t.id=m.session_id||':'||json_extract(decl.value,'$.id')
               AND t.tool_name=json_extract(decl.value,'$.function.name')
          WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
-           AND old.rowid<current.rowid AND old.status='completed' AND old.settled_at IS NOT NULL
            AND t.status='done' AND t.tool_name IN ('write_file','edit_file')
            AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
            AND COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)=0
          ORDER BY m.seq DESC, decl.key DESC"
-    ).bind(session).bind(root).bind(run).fetch_all(db).await?;
+    )).bind(session).bind(root).bind(run).fetch_all(db).await?;
     if rows.is_empty() {
-        return Ok(true);
+        // A fresh restart may have no outputs. A wake replay must have
+        // an actual completed write, even if an earlier replay was recorded.
+        return Ok(!wake);
     }
     // Never hold the SQLite write lock or block the executor while reading files.
     let (session, root, cwd) = (session.to_owned(), root.to_owned(), cwd.to_owned());
@@ -7476,6 +7488,113 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
     }
 
     #[tokio::test]
+    async fn dot048c_wake_receipt_rejects_external_edit() {
+        check_wake_file_receipt("replaced").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_wake_receipt_rejects_missing_output() {
+        check_wake_file_receipt("missing").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_wake_receipt_accepts_latest_real_edit_across_runs() {
+        check_wake_file_receipt("updated").await;
+    }
+
+    async fn check_wake_file_receipt(case: &str) {
+        use crate::agent::{objective, persistence, thin_restart};
+        use codefactory_agent_loop::journal::Persistence;
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let path = dir.join("note.txt");
+        let session = format!("wake-file-{case}");
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES (?,'synthetic',?,'model',1,1,'thin')")
+            .bind(&session).bind(dir.to_str().unwrap()).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at)
+            VALUES ('root',?,'user','Update note',1)").bind(&session).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+            VALUES ('root',?,'running','running',1,1)").bind(&session).execute(&db).await.unwrap();
+        let target = objective::ObjectiveStore::new(db.clone()).ensure_chat_objective(
+            &session, "root", objective::ObjectiveKind::LocalMutation, "validated_change",
+        ).await.unwrap();
+        let mut tools = backend().await;
+        tools.db = db.clone();
+        let mut ctx = objective_ctx(dir);
+        ctx.session_id = Some(session.clone());
+        ctx.trajectory_session_id = ctx.session_id.clone();
+        ctx.root_turn_id = Some("root".into());
+        let journal = persistence::SqlitePersistence {
+            db: db.clone(), session_id: session.clone(), anonymous: false,
+        };
+        let write = serde_json::json!({"path":"note.txt","content":"base"});
+        let edit = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+ok"});
+        let invoke = async |id: &str, name: &str, args: &serde_json::Value| {
+            let call = call_with_args(id, name, args);
+            let msg = journal.persist_message("assistant", "", None, None,
+                Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+            journal.record_tool_call_started(&msg, &call).await.unwrap();
+            journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
+            let out = tools.dispatch_classified(&call, args, &ctx).await.unwrap();
+            if out.is_error {
+                journal.record_tool_call_outcome(&call, "error", None, Some(&out.content), 1).await.unwrap();
+            } else {
+                journal.record_tool_call_outcome(&call, "done", Some(&out.content), None, 1).await.unwrap();
+            }
+            journal.record_tool_call_metadata(&call, out.metadata.as_ref().unwrap()).await.unwrap();
+            out
+        };
+        if case == "updated" {
+            let prior = crate::ChatRunControl::pending();
+            crate::commands::chat::bind_thin_restart(&db, &prior, &session, "root", &target.id, target.revision)
+                .await.unwrap();
+            crate::register_session_executor(&session, &prior);
+            let original = persistence::with_write_owner(Some(&prior.cancel),
+                invoke("before", "write_file", &write)).await;
+            assert_eq!(original.status, ToolExecutionStatus::Done);
+            crate::unregister_session_executor(&session, &prior);
+            sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id=?")
+                .bind(&prior.run_instance_id).execute(&db).await.unwrap();
+        } else if case == "replaced" {
+            std::fs::write(&path, "base").unwrap();
+        }
+        let current = crate::ChatRunControl::pending();
+        crate::commands::chat::bind_thin_restart(&db, &current, &session, "root", &target.id, target.revision)
+            .await.unwrap();
+        crate::register_session_executor(&session, &current);
+        let owner = (session.clone(), "root".into(), current.run_instance_id.clone());
+        thin_restart::MODEL_WAKE.scope(owner, persistence::with_write_owner(Some(&current.cancel), async {
+            let (name, args) = if case == "missing" { ("write_file", &write) } else { ("edit_file", &edit) };
+            let actual = invoke("after", name, args).await;
+            assert_eq!(actual.status, ToolExecutionStatus::Done, "{actual:?}");
+            assert!(actual.metadata.unwrap()["native_file"]["expected"].is_string());
+            if case == "updated" {
+                let replay = invoke("same", name, args).await;
+                assert_eq!(replay.status, ToolExecutionStatus::Done, "latest edit not recognized: {replay:?}");
+                assert_eq!(replay.metadata.unwrap()["receipt_replayed"], true);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "base+ok");
+            }
+            if case == "missing" {
+                std::fs::remove_file(&path).unwrap();
+            } else {
+                std::fs::write(&path, "base").unwrap();
+            }
+            let stale = invoke("retry", name, args).await;
+            assert_eq!(stale.status, ToolExecutionStatus::Error, "stale receipt replayed: {stale:?}");
+            assert_eq!(stale.metadata.unwrap()["code"], "tool_receipt_stale");
+            if case == "missing" {
+                assert!(!path.exists());
+            } else {
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "base");
+            }
+        })).await;
+        crate::unregister_session_executor(&session, &current);
+        db.close().await;
+    }
+
+    #[tokio::test]
     async fn dot048c_model_wake_does_not_apply_the_same_edit_twice_after_resuming() {
         use crate::agent::{objective, persistence, thin_restart};
         use codefactory_agent_loop::journal::Persistence;
@@ -7525,6 +7644,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 assert_eq!(result.status, ToolExecutionStatus::Done, "{result:?}");
                 journal.record_tool_call_outcome(&call, "done", Some(&result.content), None, 1)
                     .await.unwrap();
+                journal.record_tool_call_metadata(&call, result.metadata.as_ref().unwrap()).await.unwrap();
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "base+ok", "unexpected edit at {id}");
                 assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), replay);
             }
@@ -7543,6 +7663,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 let result = tools.dispatch_classified(call, &args, &ctx).await.unwrap();
                 assert_eq!(result.status, ToolExecutionStatus::Done, "pending sibling: {result:?}");
                 journal.record_tool_call_outcome(call, "done", Some(&result.content), None, 1).await.unwrap();
+                journal.record_tool_call_metadata(call, result.metadata.as_ref().unwrap()).await.unwrap();
                 assert_eq!(std::fs::read_to_string(&batch).unwrap(), "base+ok");
                 assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), call.id == "right");
             }
@@ -7577,6 +7698,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                         } else {
                             assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
                             journal.record_tool_call_outcome(call, "done", Some(&out.content), None, 1).await.unwrap();
+                            journal.record_tool_call_metadata(call, out.metadata.as_ref().unwrap()).await.unwrap();
                         }
                         index += 1;
                     }
