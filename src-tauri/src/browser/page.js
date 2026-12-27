@@ -45,57 +45,77 @@
     return style.display !== "none" && style.visibility !== "hidden";
   }
 
-  /** The subtree that holds the page's actual content. */
-  function contentRoot() {
-    const candidates = ["article", "main", "[role='main']"];
-    for (const selector of candidates) {
-      const found = document.querySelector(selector);
-      if (found && found.textContent && found.textContent.trim().length > 200) return found;
+  // A search hit or a candidate root can sit inside a hidden ancestor
+  // even when the node itself has a visible computed style.
+  function readableBranch(el) {
+    for (let node = el; node; node = node.parentElement) {
+      if (node.matches(STRIP) || !visible(node)) return false;
     }
-    // No semantic container: pick the block with the most text, which beats
-    // dumping <body> on template-heavy pages.
+    return true;
+  }
+
+  /** Select the same visible roots for reading and search. */
+  function contentRoots() {
+    // Score visible text only. Share the count across nested candidates so a
+    // large page does not require rendering every subtree once per ancestor.
+    const sizes = new WeakMap();
+    function size(node) {
+      if (node.nodeType === 3) return node.nodeValue.trim().length;
+      if (node.nodeType !== 1) return 0;
+      if (sizes.has(node)) return sizes.get(node);
+      let count = 0;
+      if (visible(node) && !node.matches(STRIP)) {
+        for (const child of node.childNodes) count += size(child);
+      }
+      sizes.set(node, count);
+      return count;
+    }
+
+    // A selector list visits each element only once, in document order.
+    // Keep the existing preference for a long article. For short receipts
+    // retain disjoint sections without picking up a surrounding banner.
+    const roots = [];
+    for (const el of document.querySelectorAll("article,main,[role='main']")) {
+      if (!readableBranch(el) || !size(el)) continue;
+      if (el.matches("article") && size(el) > 200) return [el];
+      if (!roots.length || !roots[roots.length - 1].contains(el)) roots.push(el);
+    }
+    if (roots.length) return roots;
+
     let best = document.body;
     let bestScore = 0;
     for (const el of document.querySelectorAll("div,section")) {
-      if (!visible(el)) continue;
-      const text = (el.textContent || "").trim();
-      // Prefer dense blocks over wrappers that merely contain everything.
-      const score = text.length / (1 + el.querySelectorAll("div,section").length);
+      if (!readableBranch(el)) continue;
+      const score = size(el) / (1 + el.querySelectorAll("div,section").length);
       if (score > bestScore) {
         bestScore = score;
         best = el;
       }
     }
-    return best || document.body;
+    return [best];
   }
 
-  function inlineText(el) {
+  function inlineNode(node, plain) {
+    if (node.nodeType === 3) return node.nodeValue;
+    if (node.nodeType !== 1 || !visible(node) || node.matches(STRIP)) return "";
+    const tag = node.tagName.toLowerCase();
+    if (tag === "br") return "\n";
+    const link = tag === "a" && node.getAttribute("href");
+    const text = inlineText(node, plain || !!link || tag === "code");
+    if (plain) return text;
+    if (link) return text.trim() ? "[" + text.trim() + "](" + link + ")" : "";
+    if (tag === "code") return text.trim() ? "`" + text.trim() + "`" : "";
+    return text;
+  }
+
+  function inlineText(el, plain = false) {
     let out = "";
-    for (const node of el.childNodes) {
-      if (node.nodeType === 3) {
-        out += node.nodeValue;
-      } else if (node.nodeType === 1) {
-        if (!visible(node)) continue;
-        const tag = node.tagName.toLowerCase();
-        if (tag === "a" && node.getAttribute("href")) {
-          const label = (node.textContent || "").trim();
-          if (label) out += "[" + label + "](" + node.getAttribute("href") + ")";
-        } else if (tag === "code") {
-          const label = (node.textContent || "").trim();
-          if (label) out += "`" + label + "`";
-        } else if (tag === "br") {
-          out += "\n";
-        } else {
-          out += inlineText(node);
-        }
-      }
-    }
-    return out.replace(/[ \t ]+/g, " ");
+    for (const node of el.childNodes) out += inlineNode(node, plain);
+    return plain ? out : out.replace(/[ \t ]+/g, " ");
   }
 
   function toMarkdown(root) {
     const blocks = [];
-    const seen = new Set();
 
     function walk(el) {
       if (!visible(el)) return;
@@ -105,36 +125,49 @@
       if (/^h[1-6]$/.test(tag)) {
         const text = inlineText(el).trim();
         if (text) blocks.push("#".repeat(Number(tag[1])) + " " + text);
-        seen.add(el);
         return;
       }
       if (tag === "pre") {
-        const code = (el.textContent || "").replace(/\s+$/, "");
+        const code = inlineText(el, true).replace(/\s+$/, "");
         if (code.trim()) blocks.push("```\n" + code + "\n```");
-        seen.add(el);
         return;
       }
       if (tag === "li") {
         const text = inlineText(el).trim();
         if (text) blocks.push("- " + text);
-        seen.add(el);
         return;
       }
       if (tag === "blockquote") {
         const text = inlineText(el).trim();
         if (text) blocks.push("> " + text.replace(/\n/g, "\n> "));
-        seen.add(el);
         return;
       }
       if (tag === "p") {
         const text = inlineText(el).trim();
         if (text) blocks.push(text);
-        seen.add(el);
         return;
       }
-      for (const child of el.children) {
-        if (!seen.has(child)) walk(child);
+      // Direct text nodes and standalone links have no paragraph wrapper.
+      // Flush each run once at a block boundary, preserving the surrounding text.
+      let pending = "";
+      function flush() {
+        const text = pending.replace(/[ \t ]+/g, " ").trim();
+        if (text) blocks.push(text);
+        pending = "";
       }
+      for (const child of el.childNodes) {
+        if (child.nodeType === 3) {
+          pending += child.nodeValue;
+        } else if (child.nodeType === 1 && visible(child) && !child.matches(STRIP)) {
+          if (child.matches("a,abbr,b,br,code,em,i,mark,s,small,span,strong,sub,sup,time,u")) {
+            pending += inlineNode(child, false);
+          } else {
+            flush();
+            walk(child);
+          }
+        }
+      }
+      flush();
     }
 
     walk(root);
@@ -142,8 +175,7 @@
   }
 
   function readable() {
-    const root = contentRoot();
-    const full = toMarkdown(root);
+    const full = contentRoots().map(toMarkdown).filter(Boolean).join("\n\n");
     const truncated = full.length > MAX_CHARS;
     return {
       url: location.href,
@@ -163,25 +195,27 @@
     const cap = Math.max(1, Math.min(Number(limit) || 10, 50));
     if (!needle) return [];
 
-    const root = contentRoot();
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
     const hits = [];
-    let node;
-    while ((node = walker.nextNode()) && hits.length < cap) {
-      const text = node.nodeValue || "";
-      const at = text.toLowerCase().indexOf(needle);
-      if (at === -1) continue;
-      const holder = node.parentElement;
-      if (!holder || !visible(holder)) continue;
-      const from = Math.max(0, at - 80);
-      const to = Math.min(text.length, at + needle.length + 80);
-      hits.push({
-        ref: refFor(holder),
-        snippet:
-          (from > 0 ? "…" : "") +
-          text.slice(from, to).replace(/\s+/g, " ").trim() +
-          (to < text.length ? "…" : ""),
-      });
+    for (const root of contentRoots()) {
+      if (hits.length >= cap) break;
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+      let node;
+      while ((node = walker.nextNode()) && hits.length < cap) {
+        const text = node.nodeValue || "";
+        const at = text.toLowerCase().indexOf(needle);
+        if (at === -1) continue;
+        const holder = node.parentElement;
+        if (!holder || !readableBranch(holder)) continue;
+        const from = Math.max(0, at - 80);
+        const to = Math.min(text.length, at + needle.length + 80);
+        hits.push({
+          ref: refFor(holder),
+          snippet:
+            (from > 0 ? "…" : "") +
+            text.slice(from, to).replace(/\s+/g, " ").trim() +
+            (to < text.length ? "…" : ""),
+        });
+      }
     }
     return hits;
   }
