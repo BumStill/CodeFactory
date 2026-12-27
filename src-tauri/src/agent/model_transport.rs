@@ -5245,6 +5245,26 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn dot048c3_replay_of_script_does_not_repeat_its_effect() {
+        assert_append_once_after_stream_eof(ShellRetry::Script("python3 -I -B export.py")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_of_script_with_a_postcondition_does_not_repeat_its_effect() {
+        let command = "python3 -I -B export.py && test -s effects";
+        assert_append_once_after_stream_eof(ShellRetry::Script(command)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_a_test_name_in_an_export_argument_is_not_a_test_run() {
+        let command = "python3 -I -B export.py pytest";
+        assert_append_once_after_stream_eof(ShellRetry::Script(command)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn dot048c3_recovery_rereads_changed_file() {
         assert_append_once_after_stream_eof(ShellRetry::ReadAgain).await;
     }
@@ -5253,6 +5273,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     enum ShellRetry {
         Answer,
         Append(&'static str, u64),
+        Script(&'static str),
         ReadAgain,
     }
 
@@ -5285,7 +5306,15 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
             ("200 OK", "text/event-stream", Box::leak(frame.into_boxed_str()))
         }
 
-        let append = "echo hit >> effects && cat receipt";
+        let append = if let ShellRetry::Script(command) = retry {
+            std::fs::write(
+                dir.path().join("export.py"),
+                "with open('effects', 'a') as f: print('hit', file=f)\nprint(open('receipt').read())\n",
+            ).unwrap();
+            command
+        } else {
+            "echo hit >> effects && cat receipt"
+        };
         let mut responses = Vec::new();
         if matches!(retry, ShellRetry::ReadAgain) {
             std::fs::write(&path, "").unwrap();
@@ -5296,6 +5325,9 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         responses.push(("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"));
         match retry {
             ShellRetry::Answer => {}
+            ShellRetry::Script(_) => {
+                responses.push(bash("append-2", append, "confirm export", 10));
+            }
             ShellRetry::Append(description, timeout) => {
                 responses.push(bash("append-2", append, description, timeout));
             }
@@ -5333,7 +5365,7 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hit\n");
         assert_eq!(outcome.final_text, "ok");
         assert_eq!(hits.load(Ordering::SeqCst), expected);
-        if matches!(retry, ShellRetry::Append(..)) {
+        if matches!(retry, ShellRetry::Append(..) | ShellRetry::Script(_)) {
             assert!(sink.events().iter().any(|e| matches!(
                 e,
                 StreamEvent::TransportRetry { attempt: 2, .. }
