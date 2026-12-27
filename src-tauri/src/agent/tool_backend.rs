@@ -1578,6 +1578,8 @@ impl DesktopToolBackend {
             // the pending call whose action was bound above. Other calls
             // in this batch have no action until their own preflight. A
             // failed edit in the live run may be corrected and tried again.
+            // Within one message, journal row order distinguishes earlier
+            // mutations from the current request and later pending siblings.
             // Prior executors still require the full ambiguity checks.
             // Only the latest matching request can authorize replay. Repeated actions
             // in that message are ambiguous, regardless of provider id ordering.
@@ -1596,7 +1598,8 @@ impl DesktopToolBackend {
                         CASE WHEN json_type(t.metadata,'$.write_owner.replay_sha256') IS NOT NULL
                              THEN COALESCE(CAST(json_extract(t.metadata,'$.write_owner.replay_sha256') AS TEXT),'') END,
                         EXISTS (SELECT 1 FROM messages later JOIN tool_calls change ON change.message_id=later.id
-                            WHERE later.session_id=m.session_id AND later.seq>=m.seq AND later.seq<request.seq
+                            WHERE later.session_id=m.session_id AND later.seq>=m.seq
+                              AND (later.seq<request.seq OR (later.seq=request.seq AND change.rowid<pending.rowid))
                               AND (later.seq>m.seq OR change.rowid>t.rowid)
                               AND json_valid(change.metadata)
                               AND json_type(change.metadata,'$.write_owner.action')='text'
@@ -1607,11 +1610,12 @@ impl DesktopToolBackend {
                  FROM {owners}
                  JOIN messages m ON m.session_id=current.session_id AND m.role='assistant'
                  JOIN messages request ON request.id=? AND request.session_id=m.session_id
+                 JOIN tool_calls pending ON pending.message_id=request.id AND pending.id=?
                  JOIN tool_calls t ON t.message_id=m.id
                  LEFT JOIN messages r ON r.id=t.id||':result' AND r.session_id=m.session_id AND r.role='tool'
                  WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
                    AND t.tool_name=? AND json_valid(t.metadata)
-                   AND t.id<>? AND m.seq<=request.seq
+                   AND (m.seq<request.seq OR (m.seq=request.seq AND t.rowid<pending.rowid))
                    AND (old.rowid<>current.rowid OR (
                         json_type(t.metadata,'$.write_owner.action')='text' AND t.status<>'error'))
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
@@ -1633,8 +1637,8 @@ impl DesktopToolBackend {
                                     AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
                  ORDER BY m.seq DESC LIMIT 1"))
-                .bind(&action).bind(&exact).bind(&cwd).bind(&message)
-                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&trace).bind(&action).bind(&exact)
+                .bind(&action).bind(&exact).bind(&cwd).bind(&message).bind(&trace)
+                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
                 .bind(crate::trajectory::redacted_arguments(args))
                 .bind(crate::trajectory::redacted_arguments(&identity))
                 .fetch_optional(&mut *tx).await.map_err(dispatch_db_error)?
@@ -7440,6 +7444,42 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 journal.record_tool_call_outcome(call, "done", Some(&result.content), None, 1).await.unwrap();
                 assert_eq!(std::fs::read_to_string(&batch).unwrap(), "base+ok");
                 assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), call.id == "right");
+            }
+
+            // The first write cannot prove success after another change,
+            // even when the two writes arrived together.
+            for split in [false, true] {
+                let name = if split { "split.txt" } else { "one.txt" };
+                let mut requests = Vec::new();
+                for (index, text) in ["A", "B", "A"].into_iter().enumerate() {
+                    let args = serde_json::json!({"path":name,"content":text});
+                    let call = call_with_args(&format!("sequence_{split}_{index}"), "write_file", &args);
+                    requests.push((call, args));
+                }
+                let groups = if split { vec![&requests[..1], &requests[1..]] } else { vec![&requests[..]] };
+                let mut index = 0;
+                for group in groups {
+                    let calls: Vec<_> = group.iter().map(|(c, _)| c.clone()).collect();
+                    let msg = journal.persist_message("assistant", "", None, None,
+                        Some(&calls), None, None, None, None).await.unwrap().unwrap();
+                    for call in &calls {
+                        journal.record_tool_call_started(&msg, call).await.unwrap();
+                    }
+                    for (call, args) in group {
+                        journal.tool_execution_started_at_ms(call, 45).await.unwrap();
+                        let out = tools.dispatch_classified(call, args, &ctx).await.unwrap();
+                        if index == 2 {
+                            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "B");
+                            assert_eq!(out.status, ToolExecutionStatus::Error, "stale batch replay: {out:?}");
+                            assert_eq!(out.metadata.as_ref().unwrap()["code"], "tool_receipt_stale");
+                            journal.record_tool_call_outcome(call, "error", None, Some(&out.content), 1).await.unwrap();
+                        } else {
+                            assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
+                            journal.record_tool_call_outcome(call, "done", Some(&out.content), None, 1).await.unwrap();
+                        }
+                        index += 1;
+                    }
+                }
             }
 
             // A failed match has no result to replay after the file is corrected.
