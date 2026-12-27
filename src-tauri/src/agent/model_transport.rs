@@ -2839,7 +2839,7 @@ impl ModelTransport for RoutedDesktopModelTransport {
                         attempt.commit_response(&response).await?;
                     }
                     self.route_state.mark_current_success();
-                    if let Err(error) = super::usage_windows::model_wait::clear(&self.db, &self.session_id).await {
+                    if let Err(error) = super::usage_windows::model_wait::clear_after_response(&self.db, &self.session_id).await {
                         tracing::warn!("model availability wait reset failed: {error}");
                     }
                     if route.api_style == ApiStyle::Chatgpt {
