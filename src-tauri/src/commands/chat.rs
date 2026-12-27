@@ -3894,22 +3894,14 @@ async fn admit_turn_with_queue_claim(
     ).fetch_one(&mut *tx).await?;
     if fresh_user_message
         && (origin.is_user() || matches!(origin, crate::agent::objective::TurnOrigin::SystemWake))
-        && control_status == "active"
-        && !already_settled
+        && control_status != "cancel_requested"
         && has_thin_state == 1
     {
         // A successfully admitted system wake owns a real executor just like a
         // human turn. Keeping the projection at waiting_wake after admission
         // makes the durable message visible but leaves health/liveness convinced
         // that no turn started (M304b/R5).
-        // The first turn has no projection yet. Publish it atomically with the
-        // admission so liveness checks can see it even before the first reply.
-        sqlx::query(
-            "INSERT INTO thin_session_state(session_id, state, updated_at)
-             SELECT id, 'running', ? FROM sessions WHERE id=? AND delivery_mode='thin'
-             ON CONFLICT(session_id) DO UPDATE SET state='running', reason=NULL,
-                 waiting_for=NULL, wake_source=NULL, question=NULL, updated_at=excluded.updated_at",
-        )
+        sqlx::query("UPDATE thin_session_state SET state='running',reason=NULL,waiting_for=NULL,wake_source=NULL,question=NULL,updated_at=? WHERE session_id=?")
             .bind(now).bind(session_id).execute(&mut *tx).await?;
     }
     if origin.is_user() {
@@ -10540,7 +10532,26 @@ mod tests {
         assert!(heartbeat.candidates(&db, now, |_| false).await.unwrap().is_empty());
         assert!(heartbeat.candidates(&db, stale, |id| id == session).await.unwrap().is_empty());
         assert_eq!(heartbeat.candidates(&db, stale, |_| false).await.unwrap(), vec![session]);
-        assert_eq!(thin_state::load(&db, session).await.unwrap().unwrap().state, thin_state::SessionState::Running);
+        assert!(thin_state::load(&db, session).await.unwrap().is_none(), "a scan must not create a running projection");
+
+        // A missing projection alone cannot authorize recovery.
+        for (block, restore) in [
+            ("UPDATE chat_run_controls SET status='cancel_requested', cancel_requested_at=1",
+             "UPDATE chat_run_controls SET status='active', cancel_requested_at=NULL"),
+            ("UPDATE messages SET role='assistant' WHERE id='first-root'",
+             "UPDATE messages SET role='user' WHERE id='first-root'"),
+            ("UPDATE chat_turn_state SET status='waiting'",
+             "UPDATE chat_turn_state SET status='active'"),
+            ("INSERT INTO thin_session_state(session_id,state,updated_at) VALUES ('synthetic-first-turn','waiting_user',1)",
+             "DELETE FROM thin_session_state WHERE session_id='synthetic-first-turn'"),
+            ("INSERT INTO thin_session_state(session_id,state,updated_at) VALUES ('synthetic-first-turn','ended',1)",
+             "DELETE FROM thin_session_state WHERE session_id='synthetic-first-turn'"),
+        ] {
+            assert_eq!(sqlx::query(block).execute(&db).await.unwrap().rows_affected(), 1);
+            assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty(), "{block}");
+            sqlx::query(restore).execute(&db).await.unwrap();
+            assert_eq!(heartbeat.candidates(&db, stale, |_| false).await.unwrap(), vec![session]);
+        }
         sqlx::query("UPDATE chat_run_controls SET status='cancelled', settled_at=? WHERE root_turn_id=?")
             .bind(now).bind(&receipt.root_turn_id).execute(&db).await.unwrap();
         assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty());
