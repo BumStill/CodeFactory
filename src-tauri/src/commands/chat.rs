@@ -3894,14 +3894,22 @@ async fn admit_turn_with_queue_claim(
     ).fetch_one(&mut *tx).await?;
     if fresh_user_message
         && (origin.is_user() || matches!(origin, crate::agent::objective::TurnOrigin::SystemWake))
-        && control_status != "cancel_requested"
+        && control_status == "active"
+        && !already_settled
         && has_thin_state == 1
     {
         // A successfully admitted system wake owns a real executor just like a
         // human turn. Keeping the projection at waiting_wake after admission
         // makes the durable message visible but leaves health/liveness convinced
         // that no turn started (M304b/R5).
-        sqlx::query("UPDATE thin_session_state SET state='running',reason=NULL,waiting_for=NULL,wake_source=NULL,question=NULL,updated_at=? WHERE session_id=?")
+        // The first turn has no projection yet. Publish it atomically with the
+        // admission so liveness checks can see it even before the first reply.
+        sqlx::query(
+            "INSERT INTO thin_session_state(session_id, state, updated_at)
+             SELECT id, 'running', ? FROM sessions WHERE id=? AND delivery_mode='thin'
+             ON CONFLICT(session_id) DO UPDATE SET state='running', reason=NULL,
+                 waiting_for=NULL, wake_source=NULL, question=NULL, updated_at=excluded.updated_at",
+        )
             .bind(now).bind(session_id).execute(&mut *tx).await?;
     }
     if origin.is_user() {
@@ -10507,6 +10515,51 @@ mod tests {
         assert_eq!(status, "active");
         let tagged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_system_wake_roots WHERE root_turn_id=?").bind(&second.root_turn_id).fetch_one(&pool).await.unwrap();
         assert_eq!(tagged, 1);
+    }
+
+    #[tokio::test]
+    async fn dot048_first_turn_enters_liveness_scan_before_any_refresh() {
+        use crate::agent::{thin_restart::ResumeOrigin, thin_state};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-first-turn";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?, 'fixture', '/synthetic', 'model', 1, 1, 'thin')")
+            .bind(session).execute(&db).await.unwrap();
+        let receipt = admit_persisted_chat_turn(
+            &db, &crate::ChatRunControl::pending(), session, Some("first-root"), "first task",
+        ).await.unwrap();
+        assert!(!receipt.already_settled);
+        let now = crate::agent::turn_view::now();
+        let stale = now + 3_600_000;
+        let heartbeat = ResumeOrigin::Heartbeat;
+        // The original process still owns this turn, even without a local callback.
+        assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty());
+        sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:unknown-process-start'
+                     WHERE root_turn_id=? AND status='active'")
+            .bind(&receipt.root_turn_id).execute(&db).await.unwrap();
+        assert!(heartbeat.candidates(&db, now, |_| false).await.unwrap().is_empty());
+        assert!(heartbeat.candidates(&db, stale, |id| id == session).await.unwrap().is_empty());
+        assert_eq!(heartbeat.candidates(&db, stale, |_| false).await.unwrap(), vec![session]);
+        assert_eq!(thin_state::load(&db, session).await.unwrap().unwrap().state, thin_state::SessionState::Running);
+        sqlx::query("UPDATE chat_run_controls SET status='cancelled', settled_at=? WHERE root_turn_id=?")
+            .bind(now).bind(&receipt.root_turn_id).execute(&db).await.unwrap();
+        assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dot048_first_turn_does_not_create_a_thin_state_for_legacy() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-legacy-turn";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?, 'fixture', '/synthetic', 'model', 1, 1, 'legacy')")
+            .bind(session).execute(&db).await.unwrap();
+        admit_persisted_chat_turn(
+            &db, &crate::ChatRunControl::pending(), session, Some("legacy-root"), "legacy task",
+        ).await.unwrap();
+        let mode: String = sqlx::query_scalar("SELECT delivery_mode FROM sessions WHERE id=?")
+            .bind(session).fetch_one(&db).await.unwrap();
+        assert_eq!(mode, "legacy");
+        assert!(crate::agent::thin_state::load(&db, session).await.unwrap().is_none());
     }
 
     /// M206: a fresh human admission reopens any ended projection atomically.
