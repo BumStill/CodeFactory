@@ -84,6 +84,448 @@ async fn stage_chat_documents(
 
 const REVIEW_UNVERIFIED: &str = "复查目标不可验证，未改用主目录。";
 
+// CF-DOT-048-D. A path is not proof that the same project survived a restart.
+// Store opaque fingerprints with the original user turn. A new turn may reuse
+// the path, but a continuation must never replace an existing binding.
+pub(crate) mod turn_directory {
+    use super::{AppError, AppHandle, Digest, PathBuf, Sha256, Utc};
+    use crate::agent::TurnCapability;
+    use sqlx::SqlitePool;
+    use std::path::Path;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Turn<'a> {
+        pub session: &'a str,
+        pub root: &'a str,
+        pub objective: &'a str,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+    struct Binding {
+        objective: String,
+        source: String,
+        execution: String,
+    }
+
+    pub(super) const CONFLICT: &str = "无法确认原工作目录，已停止本轮执行";
+
+    fn conflict() -> AppError {
+        AppError::Other(CONFLICT.into())
+    }
+
+    fn identity(path: &Path) -> Result<String, AppError> {
+        use cap_fs_ext::MetadataExt;
+        let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            .map_err(|_| conflict())?;
+        // Use handle metadata on both platforms. Neither mtime nor directory
+        // contents are stable as tools write their outputs.
+        let meta = dir.dir_metadata().map_err(|_| conflict())?;
+        let mut hash = Sha256::new();
+        hash.update(meta.dev().to_le_bytes());
+        hash.update(meta.ino().to_le_bytes());
+        if let Some(birth) = meta
+            .created()
+            .ok()
+            .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            hash.update(birth.as_nanos().to_le_bytes());
+        }
+        hash.update(
+            path.canonicalize()
+                .map_err(|_| conflict())?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    async fn load(db: &SqlitePool, session: &str, root: &str) -> Result<Option<Binding>, AppError> {
+        let row = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT session_id,kind,content FROM gate_events WHERE id=?",
+        )
+        .bind(format!("turn-directory:{root}"))
+        .fetch_optional(db)
+        .await?;
+        let Some((owner, kind, data)) = row else {
+            return Ok(None);
+        };
+        if owner != session || kind != "turn_directory" {
+            return Err(conflict());
+        }
+        serde_json::from_str(&data)
+            .map(Some)
+            .map_err(|_| conflict())
+    }
+
+    impl Turn<'_> {
+        pub(super) async fn resolve_chat_execution_cwd<'a>(
+            self,
+            app: impl FnOnce() -> &'a AppHandle,
+            db: &SqlitePool,
+            path: &str,
+            capability: TurnCapability,
+            router_chat: bool,
+        ) -> Result<PathBuf, AppError> {
+            let source = identity(Path::new(path))?;
+            let previous = load(db, self.session, self.root).await?;
+            if let Some(old) = &previous {
+                if old.source != source || old.objective != self.objective {
+                    return Err(conflict());
+                }
+                // attach_existing may restore a branch or rebuild the checkout.
+                // Check the recorded target before allowing either operation.
+                let managed: Option<String> = sqlx::query_scalar(
+                    "SELECT worktree_path FROM execution_workspaces WHERE objective_id=? AND session_id=?",
+                ).bind(self.objective).bind(self.session).fetch_optional(db).await?;
+                if let Some(work) = managed {
+                    if router_chat || identity(Path::new(&work))? != old.execution {
+                        return Err(conflict());
+                    }
+                } else if old.execution != source
+                    || (!router_chat
+                        && capability != TurnCapability::ReviewOnly
+                        && crate::agent::execution_workspace::is_git_repository(Path::new(path)))
+                {
+                    return Err(conflict());
+                }
+            } else {
+                // A legacy turn with no tools may still be awaiting its first
+                // provider call. Never bind a replacement to earlier tool data.
+                let fresh: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM messages root
+                       WHERE root.id=? AND root.session_id=? AND root.role='user'
+                         AND NOT EXISTS(SELECT 1 FROM messages m JOIN tool_calls k ON k.message_id=m.id
+                           WHERE m.session_id=root.session_id AND m.rowid>root.rowid))",
+                ).bind(self.root).bind(self.session).fetch_one(db).await?;
+                if !fresh {
+                    return Err(conflict());
+                }
+            }
+            let cwd = if router_chat {
+                PathBuf::from(path)
+            } else {
+                super::resolve_chat_execution_cwd(
+                    app,
+                    db,
+                    self.objective,
+                    self.session,
+                    path,
+                    capability,
+                )
+                .await?
+            };
+            if identity(Path::new(path))? != source {
+                return Err(conflict());
+            }
+            let current = Binding {
+                objective: self.objective.to_owned(),
+                source,
+                execution: identity(&cwd)?,
+            };
+            if previous.is_none() {
+                sqlx::query(
+                    "INSERT INTO gate_events(id,session_id,kind,content,created_at)
+                     VALUES (?,?,'turn_directory',?,?) ON CONFLICT(id) DO NOTHING",
+                )
+                .bind(format!("turn-directory:{}", self.root))
+                .bind(self.session)
+                .bind(serde_json::to_string(&current)?)
+                .bind(Utc::now().timestamp_millis())
+                .execute(db)
+                .await?;
+            }
+            if load(db, self.session, self.root).await?.as_ref() != Some(&current) {
+                return Err(conflict());
+            }
+            Ok(cwd)
+        }
+    }
+
+    pub(crate) async fn check_tool(
+        db: &SqlitePool,
+        session: &str,
+        root: &str,
+        cwd: &Path,
+    ) -> Result<(), AppError> {
+        if let Some(binding) = load(db, session, root).await? {
+            if identity(cwd)? != binding.execution {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+
+        async fn fixture(db: &sqlx::SqlitePool, path: &Path) {
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','test',?,'test',1,1)")
+                .bind(path.to_str().unwrap()).execute(db).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('r','s','user','export',1)")
+                .execute(db).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn dot048d_reopen_never_writes_into_a_same_name_replacement() {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("project");
+            let moved = tmp.path().join("original");
+            fs::create_dir(&source).unwrap();
+            let url = format!("sqlite:{}", tmp.path().join("state.db").display());
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            fixture(&db, &source).await;
+            let turn = Turn {
+                session: "s",
+                root: "r",
+                objective: "obj",
+            };
+            let path = source.to_str().unwrap();
+            let run = |db| {
+                turn.resolve_chat_execution_cwd(
+                    || panic!("must reject a replacement before allocating a workspace"),
+                    db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false,
+                )
+            };
+            assert_eq!(run(&db).await.unwrap(), source);
+            fs::write(source.join("work.txt"), "unfinished").unwrap();
+            db.close().await;
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            assert!(run(&db).await.is_ok());
+            fs::rename(&source, &moved).unwrap();
+            assert!(run(&db).await.is_err());
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("work.txt"), "unfinished").unwrap();
+            assert!(run(&db).await.is_err());
+            assert!(check_tool(&db, "s", "r", &source).await.is_err());
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new','s','user','fresh',3)").execute(&db).await.unwrap();
+            let fresh = Turn {
+                root: "new",
+                ..turn
+            };
+            fresh
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false,
+                )
+                .await
+                .unwrap();
+            assert!(check_tool(&db, "s", "new", &source).await.is_ok());
+            fs::rename(&source, tmp.path().join("other")).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(tmp.path().join("other"), &source).unwrap();
+                assert!(run(&db).await.is_err());
+                fs::remove_file(&source).unwrap();
+            }
+            fs::rename(&moved, &source).unwrap();
+            assert!(run(&db).await.is_ok());
+            assert!(check_tool(&db, "s", "r", &source).await.is_ok());
+            assert!(check_tool(&db, "s", "new", &source).await.is_err());
+            assert!(check_tool(&db, "another", "r", &source).await.is_err());
+            let wrong = Turn {
+                objective: "other",
+                ..turn
+            };
+            assert!(wrong
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false
+                )
+                .await
+                .is_err());
+        }
+
+        #[tokio::test]
+        async fn dot048d_reject_replaced_git_checkout_before_auto_repair() {
+            use crate::agent::execution_workspace::{
+                allocate_or_attach, ExecutionWorkspaceRequest,
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("src");
+            let git = |cwd: &Path, args: &[&str]| {
+                let output = std::process::Command::new("git")
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .current_dir(cwd)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{:?}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["commit", "--allow-empty", "-m", "test"]);
+            let db = crate::storage::db::connect("sqlite::memory:")
+                .await
+                .unwrap();
+            fixture(&db, &repo).await;
+            sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at)
+                VALUES ('obj','local_mutation','s','r','active','continue','chat','validated_change',1,1)").execute(&db).await.unwrap();
+            let turn = Turn {
+                session: "s",
+                root: "r",
+                objective: "obj",
+            };
+            let ws = allocate_or_attach(
+                &db,
+                ExecutionWorkspaceRequest {
+                    objective_id: "obj".into(),
+                    session_id: Some("s".into()),
+                    source_cwd: repo.clone(),
+                    workspace_container: tmp.path().join("managed"),
+                    process_instance: crate::agent::objective::current_process_instance(),
+                },
+            )
+            .await
+            .unwrap();
+            let work = &ws.worktree_path;
+            let binding = Binding {
+                objective: "obj".into(),
+                source: identity(&repo).unwrap(),
+                execution: identity(work).unwrap(),
+            };
+            sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,created_at) VALUES ('turn-directory:r','s','turn_directory',?,1)")
+                .bind(serde_json::to_string(&binding).unwrap()).execute(&db).await.unwrap();
+            git(work, &["checkout", "-b", "other"]);
+            let original = tmp.path().join("moved");
+            fs::rename(work, &original).unwrap();
+            fs::create_dir(work).unwrap();
+            fs::copy(original.join(".git"), work.join(".git")).unwrap();
+            let resume = || {
+                turn.resolve_chat_execution_cwd(
+                    || panic!("unexpected reattachment"),
+                    &db,
+                    repo.to_str().unwrap(),
+                    TurnCapability::Implement,
+                    false,
+                )
+            };
+            assert!(resume().await.is_err());
+            assert_eq!(git(work, &["branch", "--show-current"]), "other");
+            fs::rename(work, tmp.path().join("alternate")).unwrap();
+            assert!(resume().await.is_err());
+            assert!(!work.exists());
+        }
+
+        #[tokio::test]
+        async fn dot048d_router_observation_can_resume_without_development_checkout() {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = crate::storage::db::connect("sqlite::memory:")
+                .await
+                .unwrap();
+            fixture(&db, tmp.path()).await;
+            sqlx::raw_sql("UPDATE sessions SET kind='project_pm' WHERE id='s';
+                INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at)
+                VALUES ('obj','informational','s','r','active','continue','chat','informational_answer',1,1)").execute(&db).await.unwrap();
+            let turn = Turn {
+                session: "s",
+                root: "r",
+                objective: "obj",
+            };
+            let run = || {
+                turn.resolve_chat_execution_cwd(
+                    || panic!("unexpected allocation"),
+                    &db,
+                    tmp.path().to_str().unwrap(),
+                    TurnCapability::Implement,
+                    true,
+                )
+            };
+            run().await.unwrap();
+            sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a','s','assistant','',2);
+                INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,result,created_at) VALUES ('k','a','pm_observe','{}','done','ok',2)").execute(&db).await.unwrap();
+            assert_eq!(run().await.unwrap(), tmp.path());
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_workspaces")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn dot048d_upgrade_cannot_adopt_a_directory_after_prior_tool_use() {
+            let source = tempfile::tempdir().unwrap();
+            let db = crate::storage::db::connect("sqlite::memory:")
+                .await
+                .unwrap();
+            fixture(&db, source.path()).await;
+            sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a','s','assistant','',2);
+                INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,result,created_at) VALUES ('k','a','read_file','{}','done','ok',2);
+                INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new','s','user','fresh',3)")
+                .execute(&db).await.unwrap();
+            let turn = Turn {
+                session: "s",
+                root: "r",
+                objective: "obj",
+            };
+            let path = source.path().to_str().unwrap();
+            assert!(turn
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false
+                )
+                .await
+                .is_err());
+            let fresh = Turn {
+                root: "new",
+                ..turn
+            };
+            assert!(fresh
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false
+                )
+                .await
+                .is_ok());
+            sqlx::query("UPDATE gate_events SET content='broken' WHERE kind='turn_directory'")
+                .execute(&db)
+                .await
+                .unwrap();
+            assert!(check_tool(&db, "s", "new", source.path()).await.is_err());
+            assert!(fresh
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false
+                )
+                .await
+                .is_err());
+        }
+    }
+}
+
 async fn resolve_chat_execution_cwd<'a>(
     app: impl FnOnce() -> &'a AppHandle,
     db: &sqlx::SqlitePool,
@@ -2632,6 +3074,9 @@ async fn settle_chat_objective_from_error(
 /// The text lands in the conversation/objective diagnostics, so it must not
 /// contain paths, error chains or internal codes.
 fn setup_failure_reason(error: &AppError) -> String {
+    if matches!(error, AppError::Other(reason) if reason == turn_directory::CONFLICT) {
+        return turn_directory::CONFLICT.to_owned();
+    }
     if matches!(error, AppError::Other(reason) if reason == REVIEW_UNVERIFIED) {
         return REVIEW_UNVERIFIED.to_owned();
     }
@@ -4308,13 +4753,10 @@ async fn send_message_with_origin(
     // a development checkout for the coordination turn itself.
     let router_chat = objective.kind == crate::agent::objective::ObjectiveKind::Informational
         && setup_or_recover!(super::pm_runtime::is_local_router(&db, &session_id).await);
-    let effective_cwd = if router_chat {
-        PathBuf::from(&session.cwd)
-    } else {
-        setup_or_recover!(resolve_chat_execution_cwd(
-            || &app, &db, &objective.id, &session_id, &session.cwd, contract.capability,
-        ).await)
-    };
+    let turn = turn_directory::Turn { session: &session_id, root: &root_turn_id, objective: &objective.id };
+    let effective_cwd = setup_or_recover!(turn.resolve_chat_execution_cwd(
+        || &app, &db, &session.cwd, contract.capability, router_chat,
+    ).await);
     // A placeholder can survive a crash between the first reply and its
     // background title request. Re-read the first real user message on every
     // later turn while the source is still placeholder so the next successful
@@ -7199,13 +7641,10 @@ pub(crate) async fn resume_thin_running_session(
     if !model_resume && !prepare_restart_dispatch(&db, &mut running_guard, &resume_key).await? {
         return Ok(());
     }
-    let effective_cwd = match resolve_chat_execution_cwd(
-        || &app,
-        &db,
-        &objective_id,
-        &session_id,
-        &session.cwd,
-        contract.capability,
+    let turn = turn_directory::Turn { session: &session_id, root: &root_turn_id, objective: &objective_id };
+    let effective_cwd = match turn.resolve_chat_execution_cwd(
+        || &app, &db, &session.cwd, contract.capability,
+        matches!(session.kind.as_str(), "project_pm" | "project_pm_archived"),
     )
     .await
     {
@@ -7800,13 +8239,10 @@ async fn resume_chat_objective_inner(
         .ok_or_else(|| AppError::Other("objective resume has no model route".into()))?
         .clone();
     let endpoint_for_error = primary_route.endpoint_name.clone();
-    let effective_cwd = match resolve_chat_execution_cwd(
-        || &app,
-        &db,
-        &objective.id,
-        &session_id,
-        &session.cwd,
-        capability,
+    let turn = turn_directory::Turn { session: &session_id, root: &root_turn_id, objective: &objective.id };
+    let effective_cwd = match turn.resolve_chat_execution_cwd(
+        || &app, &db, &session.cwd, capability,
+        matches!(session.kind.as_str(), "project_pm" | "project_pm_archived"),
     )
     .await
     {
