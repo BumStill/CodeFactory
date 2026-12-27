@@ -619,6 +619,12 @@ impl ModelUnavailable {
     }
 }
 
+// Older wait reasons also store bare status codes. A reset timestamp
+// containing the same three digits is not a payment failure.
+fn has_payment_status(reason: &str) -> bool {
+    reason.split(|c: char| !c.is_ascii_digit()).any(|digits| digits == "402")
+}
+
 /// Older versions persisted prose mixed with raw provider diagnostics. Only
 /// carry recognizable reasons forward; never show the raw response body.
 pub(crate) fn plain_model_wait(notice: &str) -> String {
@@ -630,7 +636,7 @@ pub(crate) fn plain_model_wait(notice: &str) -> String {
         let label = [("chatgpt", "ChatGPT"), ("deepseek", "DeepSeek"), ("openrouter", "OpenRouter"), ("openai", "OpenAI")]
             .into_iter().find(|(key, _)| lower.trim_start().starts_with(key)).map(|(_, label)| label);
         if let Some(label) = label {
-            let reason = if lower.contains("余额不足") || lower.contains("402") || lower.contains("insufficient balance") {
+            let reason = if lower.contains("余额不足") || has_payment_status(&lower) || lower.contains("insufficient balance") {
                 "余额不足，充值后自动继续"
             } else if lower.contains("今日预算") || lower.contains("daily_budget_exhausted") {
                 "今日预算已用完，可在设置中提高上限"
@@ -1169,7 +1175,7 @@ impl ActiveRouteState {
             let failure = inner.failures.iter().rev().find(|(endpoint, model, _)| endpoint == &route.endpoint_name && model == &route.model_id)
                 .map(|(_, _, reason)| reason.as_str()).unwrap_or(if index == inner.current_index { final_reason } else { "" });
             let normalized = failure.to_ascii_lowercase();
-            let (reason, at) = if normalized.contains("402") || normalized.contains("insufficient_balance") || normalized.contains("insufficient balance") {
+            let (reason, at) = if has_payment_status(&normalized) || normalized.contains("insufficient_balance") || normalized.contains("insufficient balance") {
                 ("余额不足，充值后自动继续", None)
             } else if normalized.contains("daily_budget_exhausted") {
                 ("今日预算已用完，可在设置中提高上限", failure_reset_ms(failure, "daily_budget_exhausted:").or_else(|| super::quota_cap::daily_spend::next_reset_ms(now)))
@@ -1989,6 +1995,32 @@ mod tests {
             legacy_inline_api_key: Some(format!("super-secret-inline-{name}")),
             supports_vision: true,
             api_style: ApiStyle::Openai,
+        }
+    }
+
+    #[test]
+    fn quota_reset_digits_are_not_payment_status() {
+        let state = ActiveRouteState::from_plan_with_health(
+            RouteCandidatePlan::new(route("chatgpt", "synthetic")),
+            EndpointHealthRegistry::new(std::time::Duration::from_secs(60)),
+        );
+        // Keep the exact digit sequence that broke a real scheduled wake,
+        // but make the deadline future independent of when the test runs.
+        let reset = (chrono::Utc::now().timestamp_millis() / 1_000_000 + 2) * 1_000_000 + 402_227;
+        for (marker, expected) in [
+            ("subscription_quota_cap", "订阅用量"),
+            ("daily_budget_exhausted", "今日预算"),
+        ] {
+            let reason = format!("{marker}:{}", serde_json::json!({"resets_at_ms": reset}));
+            let wait = ModelUnavailable::parse(&state.model_wait_error(&reason)).unwrap();
+            assert_eq!(wait.resume_at_ms, Some(reset + 250), "{marker}");
+            assert!(wait.notice.contains(expected));
+            assert!(plain_model_wait(&format!("ChatGPT {reason}")).contains(expected));
+        }
+        for reason in ["HTTP 402 Payment Required", "402", "insufficient_balance"] {
+            let wait = ModelUnavailable::parse(&state.model_wait_error(reason)).unwrap();
+            assert!(wait.resume_at_ms.is_none());
+            assert!(wait.notice.contains("余额不足"));
         }
     }
 
