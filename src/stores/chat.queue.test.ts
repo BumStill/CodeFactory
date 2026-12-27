@@ -214,6 +214,79 @@ describe("chat message queue (per-session)", () => {
     expect(queuedRows()[0].status).toBe("delivered");
   });
 
+  it.each([false, true])("048-B carries the original claim through listener failure=%s", async (fail) => {
+    await useChatStore.getState().enqueueMessage(SID, "after handoff");
+    const installed = invokeMock.getMockImplementation()!;
+    const held = { id: queuedRows()[0].id, attempts: 2 };
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      const result = await installed(command, args);
+      return command === "claim_next_queued_dispatch_message" && result
+        ? { ...result, attempts: held.attempts }
+        : result;
+    });
+    if (fail) streamMock.onStream.mockRejectedValueOnce(new Error("listener closed"));
+    resetStore();
+    await superviseQueuedDeliveryCycle();
+    if (fail) {
+      expect(useChatStore.getState().runtime[SID].streaming).toBe(false);
+      expect(useChatStore.getState().runtime[SID].messages).toEqual([]);
+      expect(invokeMock).toHaveBeenCalledWith("mark_queued_dispatch_message_failed",
+        expect.objectContaining({ sessionId: SID, ...held, reason: expect.stringContaining("listener closed") }));
+    } else {
+      expect(invokeMock).toHaveBeenCalledWith("send_message",
+        expect.objectContaining({ sessionId: SID, queueClaim: held, content: "after handoff" }));
+      expect(invokeMock).toHaveBeenCalledWith("mark_queued_dispatch_message_delivered",
+        { sessionId: SID, ...held });
+    }
+  });
+
+  it.each([
+    "queued dispatch claim expired",
+    "queued user message was already delivered",
+    "stopped worker dispatch",
+  ])("048-B avoids a phantom turn on %s", async (reason) => {
+    await useChatStore.getState().enqueueMessage(SID, "existing");
+    const id = queuedRows()[0].id;
+    const installed = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "send_message") throw new Error("CHAT_RUN_BUSY: " + reason);
+      if (command === "mark_queued_dispatch_message_delivered" && reason !== "queued user message was already delivered") {
+        throw new Error("queued dispatch claim expired");
+      }
+      return installed(command, args);
+    });
+    resetStore();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await superviseQueuedDeliveryCycle();
+      expect(q().map((row) => row.id)).toEqual(reason === "queued dispatch claim expired" ? [id] : []);
+      expect(useChatStore.getState().runtime[SID].streaming).toBe(false);
+      expect(useChatStore.getState().runtime[SID].messages).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("048-B keeps a committed message and a newer stream if a direct send loses the claim", async () => {
+    const saved = { id: "root", role: "user" as const, content: "saved", createdAt: 1 };
+    const next = { id: "next", role: "assistant" as const, content: "answering", createdAt: 2 };
+    const installed = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "send_message") {
+        seed({ messages: [saved, next], streaming: true });
+        useChatStore.setState({ _streamingMsgId: { [SID]: next.id } });
+        throw new Error("CHAT_RUN_BUSY: queued dispatch claim expired");
+      }
+      return installed(command, args);
+    });
+    await useChatStore.getState().sendMessage("saved", SID, "root");
+    const state = useChatStore.getState();
+    expect(state.runtime[SID].messages).toEqual([saved, next]);
+    expect(state._streamingMsgId[SID]).toBe(next.id);
+    expect(state.runtime[SID].streaming).toBe(true);
+    expect(q()).toEqual([]);
+  });
+
   it("M291: one supervision cycle starts an idle queued message", async () => {
     seed({ streaming: true });
     await useChatStore.getState().sendOrQueue("supervised message");

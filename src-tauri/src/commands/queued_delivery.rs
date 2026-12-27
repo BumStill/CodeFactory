@@ -512,31 +512,66 @@ pub async fn claim_next_queued_dispatch_message(
     claim_next(&db, &session_id).await
 }
 
+// A renderer can wake up after another consumer reclaimed this same row.
+// Its original attempt must still own any write, including a failed send.
+async fn finish_renderer_claim(
+    db: &SqlitePool,
+    session_id: &str,
+    id: &str,
+    attempts: i64,
+    failure: Option<&str>,
+) -> Result<QueuedDispatchMessage, AppError> {
+    let row = status_of(db, session_id, id).await?
+        .ok_or_else(|| AppError::Other(format!("queued message {id} does not exist")))?;
+    if row.status == "delivered" {
+        return Ok(row);
+    }
+    let expired = || AppError::Other("queued dispatch claim expired".into());
+    if row.status != "delivering" || attempts < 1 || attempts != row.attempts {
+        return Err(expired());
+    }
+    let Some(reason) = failure else {
+        // Admission persists delivery. An uncommitted turn may only give
+        // its own claim back, with a second check in the UPDATE.
+        release_claim(db, &row).await?;
+        return Err(AppError::Other("queued message has no committed turn; retrying delivery".into()));
+    };
+    let updated = sqlx::query(
+        "UPDATE queued_dispatch_messages SET status='failed', failure_reason=?, updated_at=?
+         WHERE session_id=? AND id=? AND status='delivering' AND attempts=? RETURNING *",
+    )
+    .bind(reason)
+    .bind(now_ms())
+    .bind(session_id)
+    .bind(id)
+    .bind(attempts)
+    .fetch_optional(db)
+    .await?
+    .ok_or_else(expired)?;
+    Ok(row_to_message(&updated, None))
+}
+
 #[command]
 pub async fn mark_queued_dispatch_message_delivered(
     session_id: String,
     id: String,
+    attempts: i64,
     state: State<'_, AppState>,
 ) -> Result<QueuedDispatchMessage, AppError> {
     let db = state.db.read().await.clone();
-    let row = status_of(&db, &session_id, &id).await?
-        .ok_or_else(|| AppError::Other(format!("queued message {id} does not exist")))?;
-    if row.status != "delivered" {
-        release_claim(&db, &row).await?;
-        return Err(AppError::Other("queued message has no committed turn; retrying delivery".into()));
-    }
-    Ok(row)
+    finish_renderer_claim(&db, &session_id, &id, attempts, None).await
 }
 
 #[command]
 pub async fn mark_queued_dispatch_message_failed(
     session_id: String,
     id: String,
+    attempts: i64,
     reason: String,
     state: State<'_, AppState>,
 ) -> Result<QueuedDispatchMessage, AppError> {
     let db = state.db.read().await.clone();
-    mark_failed(&db, &session_id, &id, &reason).await
+    finish_renderer_claim(&db, &session_id, &id, attempts, Some(&reason)).await
 }
 
 /// R4/T5: a session that ended keeps no invisible backlog.
@@ -582,6 +617,94 @@ mod tests {
             .connect(&format!("sqlite:{}?mode=rwc", path.display()))
             .await
             .unwrap()
+    }
+
+    async fn check_late_renderer_receipt(failed: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let renderer = temp_db(dir.path()).await;
+        let background = temp_db(dir.path()).await;
+        enqueue(&renderer, "s", "only once", "client", Some("root"))
+            .await
+            .unwrap();
+        let old = claim_next(&renderer, "s").await.unwrap().unwrap();
+        sqlx::query("UPDATE queued_dispatch_messages SET updated_at=? WHERE id=?")
+            .bind(now_ms() - DELIVERING_STALE_MS - 1)
+            .bind(&old.id)
+            .execute(&background)
+            .await
+            .unwrap();
+        let current = claim_next_background(&background, "s")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(old.id, current.id);
+        assert_eq!(current.attempts, old.attempts + 1);
+        let late = failed.then_some("old listener failed");
+        let receipt = finish_renderer_claim(&renderer, "s", &old.id, old.attempts, late).await;
+        let after = status_of(&background, "s", &current.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.status, "delivering",
+            "late callback changed the new claim"
+        );
+        assert_eq!(after, QueuedDispatchMessage { position: Some(1), ..current.clone() });
+        assert!(receipt.is_err());
+        assert!(claim_next_background(&background, "s")
+            .await
+            .unwrap()
+            .is_none());
+
+        if failed {
+            let failed = finish_renderer_claim(
+                &background,
+                "s",
+                &current.id,
+                current.attempts,
+                Some("current failure"),
+            )
+            .await
+            .unwrap();
+            assert_eq!(failed.status, "failed");
+            assert_eq!(failed.failure_reason.as_deref(), Some("current failure"));
+        } else {
+            // A missing commit may release its own attempt, never a successor.
+            assert!(
+                finish_renderer_claim(&background, "s", &current.id, current.attempts, None)
+                    .await
+                    .is_err()
+            );
+            let retry = claim_next_background(&background, "s")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(retry.attempts, current.attempts + 1);
+            let delivered = mark_delivered(&background, "s", &retry.id).await.unwrap();
+            assert_eq!(
+                finish_renderer_claim(&renderer, "s", &old.id, old.attempts, None)
+                    .await
+                    .unwrap(),
+                delivered
+            );
+            let _ =
+                finish_renderer_claim(&renderer, "s", &old.id, old.attempts, Some("late failure"))
+                    .await;
+            assert_eq!(
+                status_of(&renderer, "s", &old.id).await.unwrap().unwrap(),
+                delivered
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048b_stale_renderer_confirmation_preserves_new_claim() {
+        check_late_renderer_receipt(false).await;
+    }
+
+    #[tokio::test]
+    async fn dot048b_stale_renderer_failure_preserves_new_claim() {
+        check_late_renderer_receipt(true).await;
     }
 
     #[tokio::test]
