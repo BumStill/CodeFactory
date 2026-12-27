@@ -234,6 +234,22 @@ pub(crate) async fn record_terminal_tool_outcome(
     error: Option<&str>,
     duration_ms: i64,
 ) -> Result<(), AppError> {
+    record_terminal_tool_receipt(
+        pool, session_id, provider_tool_call_id, status, result, error, duration_ms, None,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_terminal_tool_receipt(
+    pool: &SqlitePool,
+    session_id: &str,
+    provider_tool_call_id: &str,
+    status: &str,
+    result: Option<&str>,
+    error: Option<&str>,
+    duration_ms: i64,
+    metadata: Option<&Value>,
+) -> Result<(), AppError> {
     if !matches!(
         status,
         "done" | "waiting" | "blocked" | "error" | "denied" | "cancelled"
@@ -306,6 +322,11 @@ pub(crate) async fn record_terminal_tool_outcome(
     .bind(Utc::now().timestamp_millis())
     .execute(&mut *transaction)
     .await?;
+    // A restart may consume a done result immediately. The proof of the
+    // original bytes and the replay marker must be visible at that same point.
+    if let Some(metadata) = metadata {
+        write_tool_metadata(&mut transaction, &trace_id, metadata).await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -317,6 +338,19 @@ pub(crate) async fn record_tool_call_metadata(
     metadata: &Value,
 ) -> Result<(), AppError> {
     let id = trace_record_id(session_id, provider_tool_call_id);
+    let mut transaction = crate::storage::db::begin_write(pool).await?;
+    check_tool_owner(&mut transaction, session_id, &id, ToolWrite::Receipt).await?;
+    write_tool_metadata(&mut transaction, &id, metadata).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+// The caller holds the write transaction and has checked the tool attempt.
+async fn write_tool_metadata(
+    transaction: &mut sqlx::SqliteConnection,
+    id: &str,
+    metadata: &Value,
+) -> Result<(), AppError> {
     let mut redacted = redact_json(metadata);
     if let Some(fields) = redacted.as_object_mut() {
         fields.remove("native_process_exit");
@@ -358,8 +392,6 @@ pub(crate) async fn record_tool_call_metadata(
         "trace_id": id, "code": exit["code"], "risk": exit["risk"], "duration_ms": exit["duration_ms"],
         "unreceipted_root": exit.get("unreceipted_root").and_then(Value::as_str)
     }).to_string());
-    let mut transaction = crate::storage::db::begin_write(pool).await?;
-    check_tool_owner(&mut transaction, session_id, &id, ToolWrite::Receipt).await?;
     // json_set on a scalar would silently discard the internal binding.
     let object_metadata = if compact_metadata.starts_with('{') { &compact_metadata[..] } else { "{}" };
     let updated = sqlx::query("UPDATE tool_calls SET metadata = CASE \
@@ -373,13 +405,13 @@ pub(crate) async fn record_tool_call_metadata(
         .bind(object_metadata)
         .bind(object_metadata)
         .bind(&compact_metadata)
-        .bind(&id)
+        .bind(id)
         .execute(&mut *transaction)
         .await?;
     if let Some(exit) = exit {
         sqlx::query("UPDATE tool_calls SET metadata=json_set(metadata,'$.native_process_exit',json(?))
             WHERE id=? AND tool_name='bash' AND status='error' AND duration_ms>=0")
-            .bind(exit).bind(&id).execute(&mut *transaction).await?;
+            .bind(exit).bind(id).execute(&mut *transaction).await?;
     }
     if updated.rows_affected() != 1 {
         return Err(AppError::Other(format!(
@@ -410,7 +442,6 @@ pub(crate) async fn record_tool_call_metadata(
             }
         }
     }
-    transaction.commit().await?;
     Ok(())
 }
 
