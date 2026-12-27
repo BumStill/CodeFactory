@@ -277,8 +277,6 @@ impl EventSink for ResumeEvents {
     }
 }
 
-const PERMISSION_DENIED: &str = "MODEL_OUTPUT_PROVIDER_ERROR: permission_denied";
-
 // Gate retries using structured codes only. Never propagate the provider's
 // free-form error payload into the transcript or an automatic retry notice.
 pub(super) fn stream_error(event: &serde_json::Value) -> crate::errors::AppError {
@@ -286,9 +284,8 @@ pub(super) fn stream_error(event: &serde_json::Value) -> crate::errors::AppError
     let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or("");
     let message = match code {
         "invalid_api_key" | "authentication_error" | "permission_error" | "unauthorized"
-            | "access_denied" | "401" | "403" =>
+            | "permission_denied" | "access_denied" | "401" | "403" =>
             "MODEL_OUTPUT_REJECTED: authentication",
-        "permission_denied" => PERMISSION_DENIED,
         "model_not_found" | "unsupported_model" | "model_not_supported" | "unknown_model" =>
             "MODEL_OUTPUT_REJECTED: model_not_found",
         "invalid_request_error" | "bad_request" | "insufficient_quota"
@@ -2735,18 +2732,14 @@ impl ModelTransport for RoutedDesktopModelTransport {
                 let after_tool = opts.tool_outcomes_so_far > 0;
                 // Only a completed tool qualifies. The attempt count also
                 // includes failed tools. Keep subscription recovery separate.
-                let followup = result.as_ref().err()
+                // check_status puts the real HTTP status before the colon.
+                // A gateway can quote an unrelated status in the body.
+                let status = result.as_ref().err()
                     .filter(|_| !opts.completed_tools.is_empty() && route.api_style != ApiStyle::Chatgpt
                         && !round_side_effect_started.load(Ordering::SeqCst)
                         && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst))
-                    .map(TransportError::message);
-                // check_status puts the real HTTP status before the colon.
-                // A gateway can quote an unrelated status in the body.
-                let status = followup.and_then(|message| message.split_once(": ").map(|(s, _)| s));
-                if matches!(status, Some("HTTP 401 Unauthorized" | "HTTP 403 Forbidden"))
-                    || followup == Some(PERMISSION_DENIED)
-                {
-                    let reason = status.filter(|s| s.starts_with("HTTP ")).unwrap_or(PERMISSION_DENIED);
+                    .and_then(|error| error.message().split_once(": ").map(|(status, _)| status));
+                if let Some(reason @ ("HTTP 401 Unauthorized" | "HTTP 403 Forbidden")) = status {
                     // A fresh 403 can still use the configured fallback. A
                     // recovery request is bound to its original route.
                     if !recovering && classify_provider_failure(reason).permits_endpoint_failover() {
@@ -5182,6 +5175,36 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         .await
         .unwrap();
         error.to_string()
+    }
+
+    #[tokio::test]
+    async fn permission_denied_before_first_tool_does_not_retry() {
+        for style in [ApiStyle::Openai, ApiStyle::Chatgpt, ApiStyle::Anthropic] {
+            let frame = ("200 OK", "text/event-stream",
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"permission_denied\",\"message\":\"private-detail\"}}\n\n");
+            let (url, hits, _) = serve_captured_responses(vec![frame]);
+            let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES ('denied','fixture','/synthetic','fixture','denied','fixed',1,1,'thin')")
+                .execute(&db).await.unwrap();
+            let mut transport = fixture_chatgpt_transport(db, "denied", "r", false);
+            if style != ApiStyle::Chatgpt {
+                let mut route = openai_candidate("denied", "fixture", url.clone());
+                route.api_style = style.clone();
+                transport.route_state = ActiveRouteState::from_plan_with_health(
+                    openai_test_plan(route, None),
+                    super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120)),
+                );
+            }
+            let events = Arc::new(super::super::events::CollectingEventSink::new());
+            transport.events = events.clone();
+            let error = LOCAL_RESPONSES.scope(url, transport.complete(
+                &[cm("user", "read")], &[], &RoundOptions::default(),
+            )).await.unwrap_err();
+            let retries = events.events().iter().filter(|e| matches!(e, StreamEvent::TransportRetry { .. })).count();
+            assert_eq!(retries, 0, "{style:?}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(error.message(), "MODEL_OUTPUT_REJECTED: authentication");
+        }
     }
 
     #[tokio::test]
