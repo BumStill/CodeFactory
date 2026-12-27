@@ -7959,6 +7959,9 @@ pub(crate) async fn resume_thin_running_session(
     let session_for_run = session_id.clone();
     let session_for_error = session_id.clone();
     let interjections_cleanup = interjections.clone();
+    let wake_owner = model_resume.then(|| (
+        session_id.clone(), root_turn_id.clone(), running_guard.control.run_instance_id.clone(),
+    ));
     let loop_result = supervise_chat_task(async move {
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
@@ -7990,7 +7993,11 @@ pub(crate) async fn resume_thin_running_session(
         .with_failover_plan(route_plan)
         .with_cancel(cancel_flag)
         .with_steer(interjections);
-        agent.run_for_chat(history).await
+        let run = agent.run_for_chat(history);
+        match wake_owner {
+            Some(owner) => crate::agent::thin_restart::MODEL_WAKE.scope(owner, run).await,
+            None => run.await,
+        }
     })
     .await;
 

@@ -1340,8 +1340,23 @@ pub(crate) async fn reconcile_orphan_turns(db: &SqlitePool) -> sqlx::Result<u64>
             || has_active_work(db, &session).await? { continue; }
         orphaned.push((root, revision));
     }
+    // A completed transport can leave a live model wait without an active
+    // executor. Recheck under the retirement lock and protect only its root.
+    let model_waits = has_table(db, "model_availability_waits").await?
+        && has_table(db, "thin_session_state").await?;
     let mut tx = db.begin().await?;
     for (root, revision) in orphaned {
+        if model_waits && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM chat_turn_state t
+               JOIN thin_session_state s ON s.session_id=t.session_id
+               JOIN model_availability_waits w ON w.session_id=t.session_id
+               WHERE t.root_turn_id=? AND t.revision=? AND t.status='waiting'
+                 AND t.recent_activity_kind='thin_waiting_wake'
+                 AND s.state='waiting_wake' AND s.wake_source='model-availability'
+                 AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=t.session_id AND n.rowid>t.rowid))"
+        ).bind(&root).bind(revision).fetch_one(&mut *tx).await? {
+            continue;
+        }
         let now = chrono::Utc::now().timestamp_millis();
         let result = sqlx::query("UPDATE chat_turn_state SET phase='settled',status='completed',revision=revision+1,terminal_reason='orphaned_by_restart',completed_at=?,updated_at=? WHERE root_turn_id=? AND revision=? AND completed_at IS NULL AND terminal_reason IS NULL")
             .bind(now).bind(now).bind(&root).bind(revision).execute(&mut *tx).await?;
@@ -4519,6 +4534,39 @@ mod m210_tests {
     }
 
     /// M210/R6：没有重启就不能把模型等待的回合写成孤儿。
+
+    #[tokio::test]
+    async fn dot048c_only_the_latest_turn_with_a_real_model_wait_survives_startup() {
+        let db = fixture().await;
+        let session = "wake-048c";
+        {
+            let control = crate::ChatRunControl::pending();
+            crate::register_session_executor(session, &control);
+        }
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?, 'test','/synthetic','model',1,1,'thin')")
+            .bind(session).execute(&db).await.unwrap();
+        for root in ["stale", "live"] {
+            sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,updated_at,started_at,recent_activity_kind)
+                VALUES (?,?,'waiting','waiting',2,1,'thin_waiting_wake')")
+                .bind(root).bind(session).execute(&db).await.unwrap();
+        }
+        crate::agent::thin_state::ensure(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_session_state(session_id,state,wake_source,updated_at)
+                     VALUES (?,'waiting_wake','model-availability',2)")
+            .bind(session).execute(&db).await.unwrap();
+        crate::agent::usage_windows::model_wait::record(&db, session, "m329: retry", Some(1)).await.unwrap();
+        assert_eq!(reconcile_orphan_turns(&db).await.unwrap(), 1);
+        let live: String = sqlx::query_scalar("SELECT root_turn_id FROM chat_turn_state WHERE completed_at IS NULL")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(live, "live");
+        // Retiring the stale sibling touched this session in the current
+        // process. Simulate the next startup before checking the negative case.
+        sqlx::query("UPDATE chat_turn_state SET updated_at=2 WHERE session_id=?")
+            .bind(session).execute(&db).await.unwrap();
+        crate::agent::usage_windows::model_wait::clear(&db, session).await.unwrap();
+        assert_eq!(reconcile_orphan_turns(&db).await.unwrap(), 1);
+    }
 
     /// M210/R6 反向：真正重启前遗留的回合仍然被清理（M200 语义不回退）。
     #[tokio::test]
