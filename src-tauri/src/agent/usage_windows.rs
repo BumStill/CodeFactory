@@ -526,11 +526,16 @@ pub(crate) mod model_wait {
 
     /// 模型可用性唤醒的第一轮响应可能只有工具调用。删除等待和恢复运行状态
     /// 必须在同一事务内完成，否则下一次中断会留下没有定时器的等待状态。
-    pub(crate) async fn clear_after_response(db: &SqlitePool, session: &str) -> sqlx::Result<bool> {
+    pub(crate) async fn clear_after_response(
+        db: &SqlitePool, session: &str, cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> sqlx::Result<bool> {
         let Ok((owner, root, run)) = crate::agent::thin_restart::MODEL_WAKE.try_with(Clone::clone) else {
             return clear(db, session).await.map(|_| true);
         };
-        if owner != session || crate::session_executor_run(session).as_deref() != Some(run.as_str()) {
+        let owns = || owner == session
+            && !cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            && crate::session_executor_run(session).as_deref() == Some(run.as_str());
+        if !owns() {
             return Ok(false);
         }
         let mut tx = crate::storage::db::begin_write(db).await?;
@@ -546,6 +551,12 @@ pub(crate) mod model_wait {
                 WHERE type='table' AND name='model_transient_retries')").fetch_one(&mut *tx).await? {
             sqlx::query("DELETE FROM model_transient_retries WHERE session_id=?")
                 .bind(session).execute(&mut *tx).await?;
+        }
+        // The executor may have been stopped or replaced while SQLite
+        // waited for the writer. Roll back both state changes together.
+        if !owns() {
+            tx.rollback().await?;
+            return Ok(false);
         }
         tx.commit().await?;
         Ok(true)

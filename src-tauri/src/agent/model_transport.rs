@@ -2554,6 +2554,50 @@ impl ModelTransport for RoutedDesktopModelTransport {
         tools: &[ToolDefinition],
         opts: &RoundOptions,
     ) -> std::result::Result<ModelResponse, TransportError> {
+        let wake = super::thin_restart::MODEL_WAKE.try_with(|_| ()).is_ok();
+        let result = self.complete_routed(messages, tools, opts, wake).await;
+        if wake {
+            // Cancellation can arrive while backing off. Neither an empty
+            // response nor the previous provider error belongs to that turn.
+            if self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(Self::reject_wake());
+            }
+            if let Err(error) = &result {
+                if !error.forbids_replay() && error.message().starts_with("MODEL_OUTPUT_") {
+                    // Only a terminal output failure consumes the original wait.
+                    self.finish_model_wait(true).await?;
+                } else {
+                    // Includes local failures before the provider call (route
+                    // validation, credentials, ledger) and during failover.
+                    self.check_wake_owner().await?;
+                }
+            }
+        }
+        result
+    }
+}
+
+impl RoutedDesktopModelTransport {
+    async fn finish_model_wait(&self, wake: bool) -> std::result::Result<(), TransportError> {
+        let ready = super::usage_windows::model_wait::clear_after_response(
+            &self.db, &self.session_id, self.cancel.as_deref(),
+        ).await.unwrap_or_else(|error| {
+            tracing::warn!("model availability wait reset failed: {error}");
+            false
+        });
+        if wake && (!ready || self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))) {
+            return Err(Self::reject_wake());
+        }
+        Ok(())
+    }
+
+    async fn complete_routed(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        opts: &RoundOptions,
+        wake: bool,
+    ) -> std::result::Result<ModelResponse, TransportError> {
         // The latches describe what was still uncommitted when the PREVIOUS
         // round ended. A tool result sitting at the end of the history this
         // round is built from is no longer that: the fallback would be handed
@@ -2588,8 +2632,6 @@ impl ModelTransport for RoutedDesktopModelTransport {
         let mut stream_interruption_retries = 0_usize;
         let mut recovering_route = None;
         let visible = Arc::new(std::sync::Mutex::new(String::new()));
-        let wake = super::thin_restart::MODEL_WAKE.try_with(|_| ()).is_ok();
-        let mut attempted = false;
         let is_thin = super::thin::is_thin(&self.db, &self.session_id).await;
         loop {
             let opts = downgraded_options.as_ref().unwrap_or(opts);
@@ -2603,10 +2645,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
             } else {
                 self.route_state.admit_usage_window(self.cancel.as_deref(), super::usage_windows::session_ignores_windows(&self.session_id), Some(self.events.as_ref())).await
             };
-            if wake && (attempted || admission.is_err()) {
+            if wake {
                 self.check_wake_owner().await?;
             }
-            attempted = true;
             if is_thin && !pinned && !self.anonymous && self.mutation_permit.is_none()
                 && admission.as_ref().is_err_and(|s| super::failover::ModelUnavailable::parse(s).is_some())
                 && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst)
@@ -2877,18 +2918,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
                         attempt.commit_response(&response).await?;
                     }
                     self.route_state.mark_current_success();
-                    let ready = super::usage_windows::model_wait::clear_after_response(&self.db, &self.session_id)
-                        .await.unwrap_or_else(|error| {
-                            tracing::warn!("model availability wait reset failed: {error}");
-                            false
-                        });
-                    if wake {
-                        if !ready || transport.is_cancelled() {
-                            return Err(Self::reject_wake());
-                        }
-                        if !response.text.is_empty() {
-                            self.events.emit(StreamEvent::TextDelta { content: response.text.clone() });
-                        }
+                    self.finish_model_wait(wake).await?;
+                    if wake && !response.text.is_empty() {
+                        self.events.emit(StreamEvent::TextDelta { content: response.text.clone() });
                     }
                     if route.api_style == ApiStyle::Chatgpt {
                         if let Some(usage) = response.usage.as_ref() {
@@ -6831,12 +6863,12 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE session_id='m329'").fetch_one(&db).await.unwrap(), 1);
     }
 
-    pub(crate) enum WakeReply { Tool, Text, Truncated, Unavailable }
+    pub(crate) enum WakeReply { Tool, Text, Truncated, Exhausted, MissingAuth, Obsolete, ObsoleteTool, CancelRetry }
 
     pub(crate) async fn wake_round(
         pool: &SqlitePool, session: &str, root: &str, kind: WakeReply,
     ) -> std::result::Result<usize, TransportError> {
-        let text = !matches!(kind, WakeReply::Tool);
+        let text = !matches!(kind, WakeReply::Tool | WakeReply::ObsoleteTool);
         let body = if text {
             r#"data: {"id":"wake","choices":[{"index":0,"delta":{"content":"after wake"},"finish_reason":null}]}
 
@@ -6854,26 +6886,55 @@ data: [DONE]
 
 "#
         };
-        let sink = Arc::new(super::super::events::CollectingEventSink::new());
+        #[derive(Default)]
+        struct WakeEvents {
+            events: super::super::events::CollectingEventSink,
+            cancel: Arc<AtomicBool>,
+            cancel_retry: bool,
+        }
+        impl EventSink for WakeEvents {
+            fn emit(&self, event: StreamEvent) {
+                if self.cancel_retry && matches!(event, StreamEvent::TransportRetry { .. }) {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                self.events.emit(event);
+            }
+
+            fn usage_recorded(&self, session_id: &str) {
+                self.events.usage_recorded(session_id);
+            }
+        }
+        let sink = Arc::new(WakeEvents {
+            cancel_retry: matches!(kind, WakeReply::CancelRetry),
+            ..Default::default()
+        });
         let success = ("200 OK", "text/event-stream", body);
+        let truncated = (
+            "200 OK", "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discard\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        );
         let responses = match kind {
-            WakeReply::Truncated => vec![(
-                "200 OK", "text/event-stream",
-                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discard\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
-            ), success],
-            WakeReply::Unavailable => vec![("402 Payment Required", "application/json", r#"{"error":{"code":"insufficient_quota"}}"#)],
+            WakeReply::Truncated => vec![truncated, success],
+            WakeReply::Exhausted => vec![truncated; 3],
+            WakeReply::MissingAuth | WakeReply::Obsolete | WakeReply::ObsoleteTool => vec![],
+            WakeReply::CancelRetry => vec![truncated],
             _ => vec![success],
         };
         let expected = responses.len();
         let (url, hits) = serve_responses(responses);
+        let mut route = openai_candidate("synthetic", "model", url);
+        if matches!(kind, WakeReply::MissingAuth) {
+            route.legacy_inline_api_key = None;
+            route.credential_ref = None;
+        }
         let transport = RoutedDesktopModelTransport {
             http: test_client(),
             events: sink.clone(),
             session_id: session.to_owned(),
             route_state: ActiveRouteState::from_plan_with_health(
-                super::super::failover::RouteCandidatePlan::new(openai_candidate("synthetic", "model", url)),
+                super::super::failover::RouteCandidatePlan::new(route),
                 super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120))),
-            cancel: None,
+            cancel: Some(sink.cancel.clone()),
             turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
             turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
             db: pool.clone(), root_turn_id: Some(root.to_owned()),
@@ -6890,7 +6951,7 @@ data: [DONE]
         }];
         let reply = transport.complete(&[], &tools, &RoundOptions::default()).await;
         assert_eq!(hits.load(Ordering::SeqCst), expected);
-        let visible: String = sink.events().into_iter().filter_map(|event| match event {
+        let visible: String = sink.events.events().into_iter().filter_map(|event| match event {
             StreamEvent::TextDelta { content } => Some(content),
             _ => None,
         }).collect();
