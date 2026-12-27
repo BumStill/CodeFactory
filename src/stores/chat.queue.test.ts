@@ -24,17 +24,19 @@ import { reduceChatStreamEvent } from "./chatEvents";
 const streamMock = vi.hoisted(() => ({
   handler: undefined as ((event: unknown) => void) | undefined,
   onStream: vi.fn(),
+  onSessionUpdated: vi.fn(async () => () => {}),
 }));
 const invokeMock = vi.hoisted(() => vi.fn());
 import {
   installQueuedDispatch,
+  queuedDispatchCommand,
   resetQueuedDispatch,
   queuedRows,
 } from "../lib/queuedDispatchTestBackend";
 vi.mock("../lib/tauri", () => ({
   invoke: invokeMock,
   onStream: streamMock.onStream,
-  onSessionUpdated: vi.fn(async () => () => {}),
+  onSessionUpdated: streamMock.onSessionUpdated,
   sendMessageAnonymous: vi.fn(async () => {}),
 }));
 
@@ -214,15 +216,41 @@ describe("chat message queue (per-session)", () => {
     expect(queuedRows()[0].status).toBe("delivered");
   });
 
+  it.each(["onStream", "onSessionUpdated"] as const)(
+    "048-B retries the same unsent row after %s rejects before invocation",
+    async (listener) => {
+      await useChatStore.getState().enqueueMessage(SID, "result-ready");
+      const { id, rootTurnId } = queuedRows()[0];
+      streamMock[listener].mockRejectedValueOnce(new Error("listener unavailable"));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await superviseQueuedDeliveryCycle();
+        expect(invokeMock).not.toHaveBeenCalledWith("send_message", expect.anything());
+        expect(invokeMock).toHaveBeenCalledWith("mark_queued_dispatch_message_failed",
+          expect.objectContaining({ sessionId: SID, id, attempts: 1, beforeSend: true }));
+        expect(queuedRows()[0]).toMatchObject({ id, status: "queued", attempts: 1, failureReason: null });
+        expect(q().map((m) => m.id)).toEqual([id]);
+        expect(useChatStore.getState().runtime[SID]).toMatchObject({ streaming: false, messages: [] });
+        resetStore();
+        await superviseQueuedDeliveryCycle();
+        await superviseQueuedDeliveryCycle();
+        const sends = invokeMock.mock.calls.filter(([command]) => command === "send_message");
+        expect(sends).toHaveLength(1);
+        expect(sends[0][1]).toMatchObject({ rootTurnId, content: "result-ready", queueClaim: { id, attempts: 2 } });
+        expect(queuedRows()[0]).toMatchObject({ status: "delivered", attempts: 2 });
+        expect(q()).toEqual([]);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
   it.each([false, true])("048-B carries the original claim through listener failure=%s", async (fail) => {
     await useChatStore.getState().enqueueMessage(SID, "after handoff");
-    const installed = invokeMock.getMockImplementation()!;
     const held = { id: queuedRows()[0].id, attempts: 2 };
-    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
-      const result = await installed(command, args);
-      return command === "claim_next_queued_dispatch_message" && result
-        ? { ...result, attempts: held.attempts }
-        : result;
+    queuedDispatchCommand("claim_next_queued_dispatch_message", { sessionId: SID });
+    queuedDispatchCommand("mark_queued_dispatch_message_failed", {
+      sessionId: SID, id: held.id, attempts: 1, beforeSend: true,
     });
     if (fail) streamMock.onStream.mockRejectedValueOnce(new Error("listener closed"));
     resetStore();
@@ -232,6 +260,7 @@ describe("chat message queue (per-session)", () => {
       expect(useChatStore.getState().runtime[SID].messages).toEqual([]);
       expect(invokeMock).toHaveBeenCalledWith("mark_queued_dispatch_message_failed",
         expect.objectContaining({ sessionId: SID, ...held, reason: expect.stringContaining("listener closed") }));
+      expect(queuedRows()[0]).toMatchObject({ ...held, status: "queued" });
     } else {
       expect(invokeMock).toHaveBeenCalledWith("send_message",
         expect.objectContaining({ sessionId: SID, queueClaim: held, content: "after handoff" }));
