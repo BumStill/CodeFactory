@@ -1575,7 +1575,10 @@ impl DesktopToolBackend {
             // keeps a legacy shell entry in the unknown set if a truncated
             // argument preview no longer allows either command to be compared.
             // The active wake owner may also own a completed edit. Exclude
-            // the pending call whose action was bound above.
+            // the pending call whose action was bound above. Other calls
+            // in this batch have no action until their own preflight. A
+            // failed edit in the live run may be corrected and tried again.
+            // Prior executors still require the full ambiguity checks.
             // Only the latest matching request can authorize replay. Repeated actions
             // in that message are ambiguous, regardless of provider id ordering.
             // Apply the same identity check to failure and success. Filtering
@@ -1609,6 +1612,8 @@ impl DesktopToolBackend {
                  WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
                    AND t.tool_name=? AND json_valid(t.metadata)
                    AND t.id<>? AND m.seq<=request.seq
+                   AND (old.rowid<>current.rowid OR (
+                        json_type(t.metadata,'$.write_owner.action')='text' AND t.status<>'error'))
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
                    AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?)
                         OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND (
@@ -7417,6 +7422,46 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                     .await.unwrap();
                 assert_eq!(std::fs::read_to_string(&path).unwrap(), "base+ok", "unexpected edit at {id}");
                 assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), replay);
+            }
+            // All siblings are pending before the first tool starts.
+            let batch = dir.join("batch.txt");
+            std::fs::write(&batch, "base").unwrap();
+            let args = serde_json::json!({"path":"batch.txt","old_string":"base","new_string":"base+ok"});
+            let calls = ["left", "right"].map(|id| call_with_args(id, "edit_file", &args));
+            let msg = journal.persist_message("assistant", "", None, None,
+                Some(&calls), None, None, None, None).await.unwrap().unwrap();
+            for call in &calls {
+                journal.record_tool_call_started(&msg, call).await.unwrap();
+            }
+            for call in &calls {
+                journal.tool_execution_started_at_ms(call, 43).await.unwrap();
+                let result = tools.dispatch_classified(call, &args, &ctx).await.unwrap();
+                assert_eq!(result.status, ToolExecutionStatus::Done, "pending sibling: {result:?}");
+                journal.record_tool_call_outcome(call, "done", Some(&result.content), None, 1).await.unwrap();
+                assert_eq!(std::fs::read_to_string(&batch).unwrap(), "base+ok");
+                assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), call.id == "right");
+            }
+
+            // A failed match has no result to replay after the file is corrected.
+            let repair = dir.join("repair.txt");
+            let args = serde_json::json!({"path":"repair.txt","old_string":"base","new_string":"base+ok"});
+            for (id, content) in [("missing", "seed"), ("corrected", "base")] {
+                std::fs::write(&repair, content).unwrap();
+                let call = call_with_args(id, "edit_file", &args);
+                let msg = journal.persist_message("assistant", "", None, None,
+                    Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+                journal.record_tool_call_started(&msg, &call).await.unwrap();
+                journal.tool_execution_started_at_ms(&call, 44).await.unwrap();
+                let result = tools.dispatch_classified(&call, &args, &ctx).await.unwrap();
+                if id == "missing" {
+                    assert!(result.is_error);
+                    assert_eq!(std::fs::read_to_string(&repair).unwrap(), "seed");
+                    journal.record_tool_call_outcome(&call, "error", None, Some(&result.content), 1).await.unwrap();
+                } else {
+                    assert_eq!(result.status, ToolExecutionStatus::Done, "corrected retry: {result:?}");
+                    assert_eq!(std::fs::read_to_string(&repair).unwrap(), "base+ok");
+                    journal.record_tool_call_outcome(&call, "done", Some(&result.content), None, 1).await.unwrap();
+                }
             }
         })).await;
         crate::unregister_session_executor(SESSION, &control);
