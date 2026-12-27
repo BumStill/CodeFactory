@@ -804,17 +804,40 @@ pub(super) fn same_bash_write(
         return false;
     }
     let (_, kind) = desktop_command_and_kind(name, completed);
-    // Completion kinds describe evidence, not side effects. Even a verification
-    // can run an export before checking its output. Only allow a fresh command
-    // when it needs no mutation receipt and is explicitly read-only.
     native_requires_mutation_receipt(name, completed, &kind)
-        || !bash_read_only_segments(command, |segment| {
-            // A runner name in an argument (e.g. export.py pytest) is not a
-            // test invocation. Do not let a check mask a redirected write.
-            !contains_active(segment, &['>', '<', '&'])
-                && (segment.split_whitespace().next() == Some("test")
-                    || codefactory_agent_core::starts_project_test_command(segment))
-        })
+        || bash_needs_replay_guard(command)
+}
+
+// Completion kinds describe evidence, not side effects. A verification can
+// run an export before a check. Stream and process retries must agree on
+// which commands can be repeated without consulting a previous result.
+fn bash_needs_replay_guard(command: &str) -> bool {
+    !bash_read_only_segments(command, |segment| {
+        // A runner name in an argument (e.g. export.py pytest) is not a
+        // test invocation. Do not let a check mask a redirected write.
+        !contains_active(segment, &['>', '<', '&'])
+            && (segment.split_whitespace().next() == Some("test")
+                || codefactory_agent_core::starts_project_test_command(segment))
+    })
+}
+
+fn bash_needs_restart_guard(name: &str, args: &serde_json::Value, kind: &ToolKind) -> bool {
+    let Some(command) = bash_action_command(name, args) else {
+        return false;
+    };
+    // A following check can mask the script in the overall classification.
+    // Inspect executable segments, not strings inside an argument. A plain
+    // health query or test run should still observe the current state.
+    let runs_script = match kind {
+        ToolKind::RuntimeProbe => true,
+        ToolKind::Verification | ToolKind::FunctionalProbe { .. } => {
+            codefactory_agent_core::command_executable_segments(command).iter().any(|segment| {
+                matches!(codefactory_agent_core::classify_command(segment, 0), ToolKind::RuntimeProbe)
+            })
+        }
+        _ => false,
+    };
+    runs_script && bash_needs_replay_guard(command)
 }
 
 pub(super) fn thin_write_action(
@@ -3027,6 +3050,20 @@ impl ToolBackend for DesktopToolBackend {
         let admission = if requires_receipt {
             self.mutation_preflight(call, args, ctx, &command, kind.clone(), is_mcp_tool)
                 .await?
+        } else if bash_needs_restart_guard(&call.function.name, args, &kind)
+            && ctx.session_id.is_some()
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND delivery_mode='thin')",
+            )
+            .bind(ctx.session_id.as_deref())
+            .fetch_one(&self.db)
+            .await
+            .map_err(dispatch_db_error)?
+        {
+            // A script can be a runtime probe and still write. Bind its
+            // identity before execution without changing approval or making
+            // legacy probes require an Objective receipt.
+            self.thin_mutation_preflight(call, args, ctx, &command, kind.clone()).await?
         } else {
             MutationAdmission::Unbound
         };
@@ -3898,6 +3935,28 @@ mod tests {
         let (_, kind) = desktop_command_and_kind("bash", &args);
         assert!(matches!(kind, ToolKind::FunctionalProbe { .. }));
         assert!(same_bash_write("bash", &args, &replay));
+    }
+
+    #[test]
+    fn dot048c_restart_checks_scripts_without_caching_live_queries() {
+        for (command, guard) in [
+            ("python3 -I -B collect.py", true),
+            ("node export.js", true),
+            ("./submit", true),
+            ("python3 export.py && cargo test", true),
+            ("python3 export.py && curl -fsS http://localhost/health", true),
+            ("redis-cli -h 127.0.0.1 GET jobs", false),
+            ("curl -fsS http://localhost/health", false),
+            ("gh run view 123", false),
+            ("python3 -m pytest tests", false),
+            ("cargo test", false),
+            ("cat result", false),
+        ] {
+            let args = serde_json::json!({"command": command});
+            let (_, kind) = desktop_command_and_kind("bash", &args);
+            assert_eq!(bash_needs_restart_guard("bash", &args, &kind), guard, "{command} {kind:?}");
+            assert!(!bash_needs_restart_guard("read_file", &args, &kind));
+        }
     }
 
     #[test]
@@ -7213,7 +7272,15 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let journal = persistence::SqlitePersistence {
                 db: db.clone(), session_id: SESSION.into(), anonymous: false,
             };
-            let mut args = append_once_args();
+            let append_args = || {
+                if dir.ends_with("script") {
+                    let python = if cfg!(windows) { "python" } else { "python3" };
+                    serde_json::json!({"command": format!("{python} -I -B collect.py effect.log")})
+                } else {
+                    append_once_args()
+                }
+            };
+            let mut args = append_args();
             if id == "after" {
                 args["timeout_sec"] = serde_json::json!(60);
                 // Provider extensions are ignored by the native bash argument parser.
@@ -7450,7 +7517,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                                          WHERE id='thin-replay-fixture:before'")
                                 .execute(db).await.unwrap();
                         } else if matches!(case, "legacy-preview" | "failed-legacy") {
-                            let mut earlier = append_once_args();
+                            let mut earlier = append_args();
                             earlier["description"] = serde_json::json!("x".repeat(8100));
                             let preview = crate::trajectory::redacted_arguments(&earlier);
                             assert!(preview.contains("truncated_preview"));
@@ -7458,7 +7525,7 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                                          WHERE id='thin-replay-fixture:before'")
                                 .bind(preview).execute(db).await.unwrap();
                         }
-                        let mut args = append_once_args();
+                        let mut args = append_args();
                         args["command"] = serde_json::Value::String(
                             args["command"].as_str().unwrap().replace("effect.log", command));
                         if matches!(case, "description" | "legacy") {
@@ -7528,6 +7595,10 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let dir = std::path::PathBuf::from(path);
             let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
             std::fs::create_dir(&dir).unwrap();
+            if dir.ends_with("script") {
+                std::fs::write(dir.join("collect.py"),
+                    "import sys\nwith open(sys.argv[1], 'a') as f:\n    print('once', file=f)\n").unwrap();
+            }
             let db = crate::storage::db::connect(&url).await.unwrap();
             sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
                 VALUES (?,'synthetic',?,'model',1,1,'thin')")
@@ -7542,12 +7613,14 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             return;
         }
 
-        for (interrupt, steered, later_writer) in [
-            (true, false, false), (false, false, false), (false, true, false), (true, true, false),
-            (false, true, true), (true, true, true),
+        for (fixture, interrupt, steered, later_writer) in [
+            ("script", false, false, false), ("script", true, false, false),
+            ("shell", true, false, false), ("shell", false, false, false),
+            ("shell", false, true, false), ("shell", true, true, false),
+            ("shell", false, true, true), ("shell", true, true, true),
         ] {
             let temp = tempfile::tempdir().unwrap();
-            let dir = temp.path().join("isolated");
+            let dir = temp.path().join(fixture);
             let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
             let count = || std::fs::read_to_string(dir.join("effect.log")).unwrap().lines().count();
             let mut child = std::process::Command::new(std::env::current_exe().unwrap()).no_window();
