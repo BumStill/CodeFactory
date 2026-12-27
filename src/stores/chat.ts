@@ -18,6 +18,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { turnPlanFromEvent } from "../lib/chatPlan";
 import {
   type QueueClaim,
+  QueuedListenerUnavailable,
   drainQueuedSends,
   enqueueDurableQueuedSend,
   tauriQueuedSendPort,
@@ -701,6 +702,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
     const isAnon = target.kind === "anonymous";
 
+    const listenerFailed = (error: unknown): never => {
+      if (!queueClaim) throw error;
+      throw new QueuedListenerUnavailable(error instanceof Error ? error.message : String(error));
+    };
     // Re-subscribe THIS session's listeners (tear down any stale ones first).
     get()._unlisten[id]?.();
     get()._unlistenSessionUpdated[id]?.();
@@ -713,7 +718,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           activeModel: s.activeSession?.id === session.id ? session.model_id : s.activeModel,
           sessions: s.sessions.map((existing) => (existing.id === session.id ? session : existing)),
         }));
-      });
+      }).catch(listenerFailed);
       set((s) => ({
         _unlistenSessionUpdated: { ...s._unlistenSessionUpdated, [id]: unlistenSessionUpdated },
       }));
@@ -796,7 +801,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       handleStreamEvent(event, id, get()._streamingMsgId[id] ?? assistantMsgId, set, get);
     }).catch((error) => {
       if (queueClaim) discardPendingSend();
-      throw error;
+      return listenerFailed(error);
     });
     set((s) => ({ _unlisten: { ...s._unlisten, [id]: unlisten } }));
 

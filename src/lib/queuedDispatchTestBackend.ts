@@ -101,6 +101,13 @@ export function queuedDispatchCommand(
     }
     case "mark_queued_dispatch_message_failed": {
       const row = rows.find((item) => item.id === id && item.sessionId === sessionId);
+      if (args.beforeSend === true) {
+        if (!row || row.status !== "delivering" || row.attempts !== args.attempts) {
+          throw new Error("queued dispatch claim expired");
+        }
+        row.status = "queued";
+        return { handled: true, value: withPosition(row) };
+      }
       if (row) {
         row.status = "failed";
         row.failureReason = String(args.reason ?? "");

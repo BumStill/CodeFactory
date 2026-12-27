@@ -45,7 +45,7 @@ export interface QueuedSendPort {
   listHistory?(sessionId?: string): Promise<QueuedSendRecord[]>;
   claimNext(sessionId: string): Promise<QueuedSendRecord | null>;
   markDelivered(sessionId: string, id: string, attempts: number): Promise<void>;
-  markFailed(sessionId: string, id: string, reason: string, attempts: number): Promise<void>;
+  markFailed(sessionId: string, id: string, reason: string, attempts: number, beforeSend?: boolean): Promise<void>;
   status(sessionId: string, id: string): Promise<QueuedSendRecord | null>;
   sessionsWithPending(): Promise<string[]>;
   failPending(sessionId: string, reason: string): Promise<QueuedSendRecord[]>;
@@ -72,8 +72,10 @@ export const tauriQueuedSendPort: QueuedSendPort = {
     invoke<QueuedSendRecord | null>("claim_next_queued_dispatch_message", { sessionId }),
   markDelivered: (sessionId, id, attempts) =>
     invoke("mark_queued_dispatch_message_delivered", { sessionId, id, attempts }).then(() => undefined),
-  markFailed: (sessionId, id, reason, attempts) =>
-    invoke("mark_queued_dispatch_message_failed", { sessionId, id, reason, attempts }).then(() => undefined),
+  markFailed: (sessionId, id, reason, attempts, beforeSend) =>
+    invoke("mark_queued_dispatch_message_failed", {
+      sessionId, id, reason, attempts, ...(beforeSend && { beforeSend }),
+    }).then(() => undefined),
   status: (sessionId, id) =>
     invoke<QueuedSendRecord | null>("dispatch_message_status", { sessionId, messageId: id }),
   sessionsWithPending: () =>
@@ -115,6 +117,9 @@ export async function enqueueDurableQueuedSend(
   }
 }
 
+/** Only thrown during listener setup, before invoking send_message. */
+export class QueuedListenerUnavailable extends Error {}
+
 export interface DrainResult {
   delivered: QueuedSendRecord[];
   failed: { record: QueuedSendRecord; reason: string } | null;
@@ -146,6 +151,11 @@ export async function drainQueuedSends(
     } catch (error) {
       const raw = error instanceof Error ? error.message : String(error);
       const reason = `${options.failReasonPrefix ?? "queued message was not delivered"}: ${raw}`;
+      if (error instanceof QueuedListenerUnavailable) {
+        await port.markFailed(sessionId, record.id, reason, record.attempts, true);
+        // Keep the mirror and let the next scan claim the original row.
+        throw error;
+      }
       await port.markFailed(sessionId, record.id, reason, record.attempts);
       return { delivered, failed: { record, reason }, empty: false };
     }
