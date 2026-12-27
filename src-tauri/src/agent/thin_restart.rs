@@ -174,6 +174,9 @@ pub(super) fn receipt_owners(file_wake: bool) -> &'static str {
           AND old.cancel_requested_at IS NULL
           AND current.status='active' AND current.settled_at IS NULL AND current.cancel_requested_at IS NULL"
     } else {
+        // The interrupted process may itself have resumed a model wait.
+        // A settled owner of the same turn can therefore precede that
+        // process. Anchor both sides to the captured owner, never to time.
         "thin_restart_claims claim
          JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
          JOIN chat_run_controls old USING(session_id,root_turn_id)
@@ -187,8 +190,13 @@ pub(super) fn receipt_owners(file_wake: bool) -> &'static str {
                AND EXISTS (SELECT 1 FROM chat_run_controls original
                    WHERE original.session_id=claim.session_id AND original.root_turn_id=claim.root_turn_id
                      AND original.objective_id=current.objective_id
-                     AND original.created_process_instance=i.process_instance AND original.rowid<old.rowid
-                     AND original.status='completed' AND original.settled_at IS NOT NULL)))
+                     AND original.created_process_instance=i.process_instance
+                     AND original.status='completed' AND original.settled_at IS NOT NULL
+                     AND (original.rowid<old.rowid OR (
+                          old.rowid<original.rowid AND original.rowid<current.rowid
+                          AND old.objective_revision<=original.objective_revision
+                          AND original.objective_revision<=current.objective_revision
+                          AND old.cancel_requested_at IS NULL AND original.cancel_requested_at IS NULL)))))
           AND old.status='completed' AND old.settled_at IS NOT NULL"
     }
 }

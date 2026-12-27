@@ -7502,6 +7502,11 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         check_wake_file_receipt("updated").await;
     }
 
+    #[tokio::test]
+    async fn dot048c_restart_rejects_edit_before_interrupted_model_wake() {
+        check_wake_file_receipt("prior-edit").await;
+    }
+
     async fn check_wake_file_receipt(case: &str) {
         use crate::agent::{objective, persistence, thin_restart};
         use codefactory_agent_loop::journal::Persistence;
@@ -7546,6 +7551,47 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             journal.record_tool_call_metadata(&call, out.metadata.as_ref().unwrap()).await.unwrap();
             out
         };
+        if case == "prior-edit" {
+            std::fs::write(&path, "base").unwrap();
+            let a = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+A"});
+            let b = serde_json::json!({"path":"note.txt","old_string":"base+A","new_string":"base+A+B"});
+            for (id, args) in [("first-edit", &a), ("wake-edit", &b), ("new-id", &a)] {
+                let run = crate::ChatRunControl::pending();
+                crate::commands::chat::bind_thin_restart(&db, &run, &session, "root", &target.id, target.revision)
+                    .await.unwrap();
+                crate::register_session_executor(&session, &run);
+                let call = persistence::with_write_owner(Some(&run.cancel), invoke(id, "edit_file", args));
+                let out = if id == "wake-edit" {
+                    thin_restart::MODEL_WAKE.scope((session.clone(), "root".into(), run.run_instance_id.clone()), call).await
+                } else {
+                    call.await
+                };
+                crate::unregister_session_executor(&session, &run);
+                if id == "new-id" {
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), "base+A+B", "repeated the first edit");
+                    assert_eq!(out.status, ToolExecutionStatus::Error);
+                    assert_eq!(out.metadata.unwrap()["code"], "tool_receipt_stale");
+                    return;
+                }
+                assert_eq!(out.status, ToolExecutionStatus::Done, "{out:?}");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), args["new_string"].as_str().unwrap());
+                if id == "first-edit" {
+                    sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2,
+                        created_process_instance='2147483646:first' WHERE run_instance_id=?")
+                        .bind(&run.run_instance_id).execute(&db).await.unwrap();
+                } else {
+                    // Only B was interrupted. A's settled edit still belongs to this root.
+                    sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483645:wake' WHERE run_instance_id=?")
+                        .bind(&run.run_instance_id).execute(&db).await.unwrap();
+                    thin_restart::capture_restart_interruptions(&db).await.unwrap();
+                    assert_eq!(objective::ObjectiveStore::new(db.clone())
+                        .reconcile_stale_chat_run_controls(&objective::current_process_instance()).await.unwrap(), 1);
+                    assert_eq!(sqlx::query_scalar::<_, String>("SELECT process_instance FROM thin_restart_interruptions WHERE root_turn_id='root'")
+                        .fetch_one(&db).await.unwrap(), "2147483645:wake");
+                    assert!(thin_restart::claim_restart(&db, &session, "root").await.unwrap().is_some());
+                }
+            }
+        }
         if case == "updated" {
             let prior = crate::ChatRunControl::pending();
             crate::commands::chat::bind_thin_restart(&db, &prior, &session, "root", &target.id, target.revision)
