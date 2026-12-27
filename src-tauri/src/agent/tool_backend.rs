@@ -3063,12 +3063,14 @@ impl ToolBackend for DesktopToolBackend {
                 .await?
         } else if bash_needs_restart_guard(&call.function.name, args, &kind)
             && ctx.session_id.is_some()
-            // A failed lookup must not turn a replay into a fresh execution.
+            // Anonymous chat has a routing ID but no session row. Only a
+            // successful lookup may rule out a durable thin session.
             && sqlx::query_scalar::<_, bool>("SELECT delivery_mode='thin' FROM sessions WHERE id=?")
                 .bind(ctx.session_id.as_deref())
-                .fetch_one(&self.db)
+                .fetch_optional(&self.db)
                 .await
                 .map_err(dispatch_db_error)?
+                .unwrap_or(false)
         {
             // A script can be a runtime probe and still write. Bind its
             // identity before execution without changing approval or making
@@ -3946,6 +3948,25 @@ mod tests {
         let (_, kind) = desktop_command_and_kind("bash", &args);
         assert!(matches!(kind, ToolKind::FunctionalProbe { .. }));
         assert!(same_bash_write("bash", &args, &replay));
+    }
+
+    #[tokio::test]
+    async fn dot048c_anonymous_routing_id_without_session_row_can_run_script() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("collect.py"), "print('anonymous-ok')").unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let args = serde_json::json!({"command": format!("{python} -I -B collect.py")});
+        let call = call_with_args("anonymous-probe", "bash", &args);
+        // Anonymous chat uses a routing ID and has no durable session or journal.
+        let mut ctx = objective_ctx(dir.path());
+        ctx.session_id = Some("anonymous-routing-id".into());
+        ctx.trajectory_session_id = ctx.session_id.clone();
+        let out = backend.dispatch_classified(&call, &args, &ctx).await.unwrap();
+        assert_eq!(out.status, ToolExecutionStatus::Done);
+        assert!(out.content.contains("anonymous-ok"));
+        assert!(!sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)")
+            .bind(ctx.session_id.as_deref()).fetch_one(&backend.db).await.unwrap());
     }
 
     #[tokio::test]
