@@ -2650,6 +2650,17 @@ async fn project_chat_objective(
     root_turn_id: &str,
     objective: &crate::agent::objective::ObjectiveSnapshot,
 ) -> Result<(), AppError> {
+    if let Some(event) = persist_chat_objective_projection(db, root_turn_id, objective).await? {
+        app.emit(event_name, event).ok();
+    }
+    Ok(())
+}
+
+async fn persist_chat_objective_projection(
+    db: &sqlx::SqlitePool,
+    root_turn_id: &str,
+    objective: &crate::agent::objective::ObjectiveSnapshot,
+) -> Result<Option<StreamEvent>, AppError> {
     let now = Utc::now().timestamp_millis();
     let ChatTurnProjection {
         mut phase,
@@ -2678,6 +2689,9 @@ async fn project_chat_objective(
         .or(objective.request_key.as_deref())
         .or(objective.decision_key.as_deref());
     let completed_at = terminal_reason.is_some().then_some(now);
+    // A stopped thin turn keeps its Objective active for subsequent requests.
+    // Check both durable records in the UPDATE so a late projection cannot
+    // erase this turn's completion or emit a new running event for it.
     let revision: Option<i64> = sqlx::query_scalar(
         "UPDATE chat_turn_state SET revision=revision+1, phase=?, status=?,
            recent_activity_kind=?, recent_activity_label=?, waiting_reason=?,
@@ -2688,6 +2702,14 @@ async fn project_chat_objective(
          WHERE root_turn_id=? AND objective_id=?
            AND terminal_revision IS NULL
            AND (completed_at IS NULL OR terminal_reason IS NOT 'tool_result_unknown')
+           AND NOT (
+             ?='thin_running' AND completed_at IS NOT NULL AND recent_activity_kind IS 'thin_ended'
+             AND EXISTS (
+               SELECT 1 FROM thin_session_state stopped
+               WHERE stopped.session_id=chat_turn_state.session_id AND stopped.state='ended'
+                 AND stopped.failure_signature='round_stopped' AND stopped.reason=chat_turn_state.terminal_reason
+             )
+           )
            AND EXISTS (
              SELECT 1 FROM objectives current
              WHERE current.id=? AND current.revision=? AND current.status=?
@@ -2705,6 +2727,7 @@ async fn project_chat_objective(
     .bind(objective.revision)
     .bind(root_turn_id)
     .bind(&objective.id)
+    .bind(activity_kind)
     .bind(&objective.id)
     .bind(objective.revision)
     .bind(objective.status.as_str())
@@ -2743,29 +2766,24 @@ async fn project_chat_objective(
             objective_status = %objective.status.as_str(),
             "ignored stale Chat projection after Objective advanced"
         );
-        return Ok(());
+        return Ok(None);
     };
-    app.emit(
-        event_name,
-        StreamEvent::TurnActivityUpdated {
-            root_turn_id: root_turn_id.to_string(),
-            revision,
-            phase: phase.into(),
-            status: objective.status.as_str().into(),
-            recent_activity_kind: activity_kind.into(),
-            recent_activity_label: activity_label.into(),
-            waiting_reason: waiting_reason.map(str::to_string),
-            updated_at: now,
-            terminal_reason: terminal_reason.map(str::to_string),
-            objective_id: Some(objective.id.clone()),
-            objective_status: Some(objective.status.as_str().into()),
-            recovery_owner: objective.recovery_owner.clone(),
-            next_observation_at: objective.next_observation_at,
-            last_progress_at: objective.last_progress_at,
-        },
-    )
-    .ok();
-    Ok(())
+    Ok(Some(StreamEvent::TurnActivityUpdated {
+        root_turn_id: root_turn_id.to_string(),
+        revision,
+        phase: phase.into(),
+        status: objective.status.as_str().into(),
+        recent_activity_kind: activity_kind.into(),
+        recent_activity_label: activity_label.into(),
+        waiting_reason: waiting_reason.map(str::to_string),
+        updated_at: now,
+        terminal_reason: terminal_reason.map(str::to_string),
+        objective_id: Some(objective.id.clone()),
+        objective_status: Some(objective.status.as_str().into()),
+        recovery_owner: objective.recovery_owner.clone(),
+        next_observation_at: objective.next_observation_at,
+        last_progress_at: objective.last_progress_at,
+    }))
 }
 
 async fn settle_chat_objective_from_outcome(
@@ -9766,6 +9784,63 @@ mod tests {
         assert!(state.reason.as_deref().unwrap().starts_with("cancelled"));
     }
 
+
+    #[tokio::test]
+    async fn dot048c_projection_keeps_a_stopped_turn_and_allows_new_work() {
+        use crate::agent::{thin_derive, thin_state};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-projection";
+        let root = "old-root";
+        crate::commands::session::materialize_session_and_first_message(
+            &db, session, "project", "/synthetic", "chatgpt", "fixture", "fixed", root,
+            "export", 1,
+        ).await.unwrap();
+        let run = crate::ChatRunControl::pending();
+        let turn = admit_persisted_chat_turn_with_origin(
+            &db, &run, session, Some(root), "export", crate::agent::objective::TurnOrigin::User,
+        ).await.unwrap();
+        assert!(crate::agent::thin::is_thin(&db, session).await);
+        let active = &turn.objective;
+        let event = persist_chat_objective_projection(&db, root, active).await.unwrap();
+        assert!(matches!(event, Some(StreamEvent::TurnActivityUpdated { ref phase, .. }) if phase == "working"));
+        let stopped = thin_derive::unfinished_session_state(&db, session, "uncommitted fixture").await.unwrap();
+        assert_eq!(stopped.failure_signature.as_deref(), Some("round_stopped"));
+        thin_state::save(&db, session, &stopped).await.unwrap();
+        thin_state::project_turn(&db, root, &stopped).await.unwrap();
+        thin_state::close_objective(&db, &active.id, &stopped).await.unwrap();
+        let snapshot = || sqlx::query_as::<_, (i64, String, String, Option<i64>, Option<String>)>(
+            "SELECT revision, status, recent_activity_kind, completed_at, terminal_reason
+             FROM chat_turn_state WHERE root_turn_id='old-root'",
+        ).fetch_one(&db);
+        let before = snapshot().await.unwrap();
+        assert_eq!(before.1, "finalizing");
+        assert_eq!(before.2, "thin_ended");
+        assert!(before.3.is_some());
+        assert_eq!(before.4.as_deref(), Some("uncommitted fixture"));
+        for _ in 0..2 {
+            let event = persist_chat_objective_projection(&db, root, active).await.unwrap();
+            assert_eq!(snapshot().await.unwrap(), before, "active objective erased completed turn");
+            assert!(event.is_none(), "stale running event");
+        }
+        settle_chat_run_control(&db, &run.run_instance_id).await.unwrap();
+        let fresh = crate::ChatRunControl::pending();
+        let next = admit_persisted_chat_turn(
+            &db, &fresh, session, None, "start another task",
+        ).await.unwrap();
+        assert_ne!(next.root_turn_id, root);
+        let event = persist_chat_objective_projection(&db, &next.root_turn_id, &next.objective).await.unwrap();
+        assert!(matches!(event, Some(StreamEvent::TurnActivityUpdated { ref phase, .. }) if phase == "working"));
+        // A real new request may retire the old Objective, without changing
+        // the time at which the old turn stopped or bringing that row back.
+        let retired = snapshot().await.unwrap();
+        assert!(retired.0 > before.0);
+        assert_eq!(retired.1, "completed");
+        assert_eq!(retired.2, "superseded");
+        assert_eq!(retired.3, before.3);
+        assert_eq!(retired.4.as_deref(), Some("superseded_by_user_reprompt"));
+        assert!(persist_chat_objective_projection(&db, root, active).await.unwrap().is_none());
+        assert_eq!(snapshot().await.unwrap(), retired);
+    }
 
     #[tokio::test]
     async fn thin_settlement_ignores_legacy_timer_and_ends() {
