@@ -10509,6 +10509,70 @@ mod tests {
         assert_eq!(tagged, 1);
     }
 
+    #[tokio::test]
+    async fn dot048_first_turn_enters_liveness_scan_before_any_refresh() {
+        use crate::agent::{thin_restart::ResumeOrigin, thin_state};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-first-turn";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?, 'fixture', '/synthetic', 'model', 1, 1, 'thin')")
+            .bind(session).execute(&db).await.unwrap();
+        let receipt = admit_persisted_chat_turn(
+            &db, &crate::ChatRunControl::pending(), session, Some("first-root"), "first task",
+        ).await.unwrap();
+        assert!(!receipt.already_settled);
+        let now = crate::agent::turn_view::now();
+        let stale = now + 3_600_000;
+        let heartbeat = ResumeOrigin::Heartbeat;
+        // The original process still owns this turn, even without a local callback.
+        assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty());
+        sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:unknown-process-start'
+                     WHERE root_turn_id=? AND status='active'")
+            .bind(&receipt.root_turn_id).execute(&db).await.unwrap();
+        assert!(heartbeat.candidates(&db, now, |_| false).await.unwrap().is_empty());
+        assert!(heartbeat.candidates(&db, stale, |id| id == session).await.unwrap().is_empty());
+        assert_eq!(heartbeat.candidates(&db, stale, |_| false).await.unwrap(), vec![session]);
+        assert!(thin_state::load(&db, session).await.unwrap().is_none(), "a scan must not create a running projection");
+
+        // A missing projection alone cannot authorize recovery.
+        for (block, restore) in [
+            ("UPDATE chat_run_controls SET status='cancel_requested', cancel_requested_at=1",
+             "UPDATE chat_run_controls SET status='active', cancel_requested_at=NULL"),
+            ("UPDATE messages SET role='assistant' WHERE id='first-root'",
+             "UPDATE messages SET role='user' WHERE id='first-root'"),
+            ("UPDATE chat_turn_state SET status='waiting'",
+             "UPDATE chat_turn_state SET status='active'"),
+            ("INSERT INTO thin_session_state(session_id,state,updated_at) VALUES ('synthetic-first-turn','waiting_user',1)",
+             "DELETE FROM thin_session_state WHERE session_id='synthetic-first-turn'"),
+            ("INSERT INTO thin_session_state(session_id,state,updated_at) VALUES ('synthetic-first-turn','ended',1)",
+             "DELETE FROM thin_session_state WHERE session_id='synthetic-first-turn'"),
+        ] {
+            assert_eq!(sqlx::query(block).execute(&db).await.unwrap().rows_affected(), 1);
+            assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty(), "{block}");
+            sqlx::query(restore).execute(&db).await.unwrap();
+            assert_eq!(heartbeat.candidates(&db, stale, |_| false).await.unwrap(), vec![session]);
+        }
+        sqlx::query("UPDATE chat_run_controls SET status='cancelled', settled_at=? WHERE root_turn_id=?")
+            .bind(now).bind(&receipt.root_turn_id).execute(&db).await.unwrap();
+        assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dot048_first_turn_does_not_create_a_thin_state_for_legacy() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-legacy-turn";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?, 'fixture', '/synthetic', 'model', 1, 1, 'legacy')")
+            .bind(session).execute(&db).await.unwrap();
+        admit_persisted_chat_turn(
+            &db, &crate::ChatRunControl::pending(), session, Some("legacy-root"), "legacy task",
+        ).await.unwrap();
+        let mode: String = sqlx::query_scalar("SELECT delivery_mode FROM sessions WHERE id=?")
+            .bind(session).fetch_one(&db).await.unwrap();
+        assert_eq!(mode, "legacy");
+        assert!(crate::agent::thin_state::load(&db, session).await.unwrap().is_none());
+    }
+
     /// M206: a fresh human admission reopens any ended projection atomically.
     #[tokio::test]
     async fn m206_ended_session_admission_reopens_and_records_exact_started_root() {
