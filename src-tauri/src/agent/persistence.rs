@@ -657,7 +657,9 @@ impl Persistence for SqlitePersistence {
             let local = crate::trajectory::trace_record_id(&session, &scoped);
             let used: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tool_calls WHERE id=?)")
                 .bind(&local).fetch_one(&self.db).await.map_err(perr)?;
-            let file_wake = super::thin_restart::is_file_wake(&session, root, &run, &call.function.name);
+            // Fresh ids belong to a new user turn, independently of tool type.
+            // Reusing a completed action below still requires a file wake.
+            let model_wake = super::thin_restart::is_model_wake(&session, root, &run);
             let fresh = if !used && admission { sqlx::query_scalar::<_, bool>(
                 "SELECT answer.id IS NOT NULL FROM chat_run_controls c
                    JOIN chat_turn_state fresh USING(session_id,root_turn_id,objective_id)
@@ -694,7 +696,7 @@ impl Persistence for SqlitePersistence {
                      AND NOT EXISTS(SELECT 1 FROM queued_dispatch_messages q WHERE q.session_id=c.session_id
                          AND q.root_turn_id=c.root_turn_id AND (q.client_message_id IS NULL
                          OR q.client_message_id GLOB 'pm-*' OR q.client_message_id GLOB 'local-store-retry:*'))",
-            ).bind(&trace).bind(&session).bind(root).bind(&run).bind(super::objective::current_process_instance()).bind(file_wake)
+            ).bind(&trace).bind(&session).bind(root).bind(&run).bind(super::objective::current_process_instance()).bind(model_wake)
                 .fetch_optional(&self.db).await.map_err(perr)? } else { None };
             if let Some(has_answer) = fresh {
                 // A technical handoff is not a final answer. Never reopen its
@@ -708,6 +710,7 @@ impl Persistence for SqlitePersistence {
             }
             // Never dispatch an old action just because the model recycled
             // its id. An unrelated tool needs evidence it is new to this turn.
+            let file_wake = super::thin_restart::is_file_wake(&session, root, &run, &call.function.name);
             if !restart && !file_wake { return Err(perr("tool call already recorded")); }
             let owners = super::thin_restart::receipt_owners(file_wake);
             let args = serde_json::from_str(&call.function.arguments).map_err(perr)?;
@@ -1324,14 +1327,30 @@ mod tests {
             crate::register_session_executor(session,&control);
             with_write_owner(Some(&control.cancel), async {
                 if !unknown && !restart {
-                    assert!(journal.bind_restart_tool_ids("second", &mut [bind("write_file")]).await.is_err());
-                    let mut calls = [bind("write_file")];
+                    for name in ["read_file", "list_dir", "grep", "bash", "write_file", "edit_file"] {
+                        assert!(journal.bind_restart_tool_ids("second", &mut [bind(name)]).await.is_err());
+                        let mut calls = [bind(name)];
+                        let owner = (session.to_owned(), "second".to_owned(), control.run_instance_id.clone());
+                        let wire = crate::agent::thin_restart::MODEL_WAKE
+                            .scope(owner, journal.bind_restart_tool_ids("second", &mut calls))
+                            .await.unwrap_or_else(|e| panic!("fresh user first {name} after model wake: {e:?}"));
+                        assert_ne!(calls[0].id, "zero");
+                        assert_eq!(wire.get(&calls[0].id).map(String::as_str), Some("zero"));
+                    }
                     let owner = (session.to_owned(), "second".to_owned(), control.run_instance_id.clone());
-                    let wire = crate::agent::thin_restart::MODEL_WAKE
-                        .scope(owner, journal.bind_restart_tool_ids("second", &mut calls))
-                        .await.expect("a new user waiting before their first tool still has a fresh root");
-                    assert_ne!(calls[0].id, "zero");
-                    assert_eq!(wire.get(&calls[0].id).map(String::as_str), Some("zero"));
+                    let wrong = (session.to_owned(), "second".to_owned(), "another-run".to_owned());
+                    let wake = &crate::agent::thin_restart::MODEL_WAKE;
+                    assert!(wake.scope(wrong, journal.bind_restart_tool_ids("second", &mut [bind("read_file")])).await.is_err());
+                    sqlx::query("UPDATE chat_run_controls SET cancel_requested_at=5 WHERE run_instance_id='paused'")
+                        .execute(&db).await.unwrap();
+                    assert!(wake.scope(owner.clone(), journal.bind_restart_tool_ids("second", &mut [bind("bash")])).await.is_err());
+                    sqlx::query("UPDATE chat_run_controls SET cancel_requested_at=NULL WHERE run_instance_id='paused'")
+                        .execute(&db).await.unwrap();
+                    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('step',?,'assistant','',?)")
+                        .bind(session).bind(at + 1).execute(&db).await.unwrap();
+                    crate::trajectory::record_bound_start(&db, session, "step", "another-id", "read_file",
+                        &serde_json::json!({}), None).await.unwrap();
+                    assert!(wake.scope(owner, journal.bind_restart_tool_ids("second", &mut [bind("list_dir")])).await.is_err());
                     sqlx::query("DELETE FROM chat_run_controls WHERE run_instance_id='paused'")
                         .execute(&db).await.unwrap();
                 }

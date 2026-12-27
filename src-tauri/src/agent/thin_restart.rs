@@ -148,9 +148,12 @@ tokio::task_local! {
     pub(crate) static MODEL_WAKE: (String, String, String);
 }
 
+pub(super) fn is_model_wake(session: &str, root: &str, run: &str) -> bool {
+    MODEL_WAKE.try_with(|(s, t, r)| s == session && t == root && r == run).unwrap_or(false)
+}
+
 pub(super) fn is_file_wake(session: &str, root: &str, run: &str, name: &str) -> bool {
-    matches!(name, "write_file" | "edit_file")
-        && MODEL_WAKE.try_with(|(s, t, r)| s == session && t == root && r == run).unwrap_or(false)
+    matches!(name, "write_file" | "edit_file") && is_model_wake(session, root, run)
 }
 
 // The collision check and actual dispatch must see exactly the same owners.
