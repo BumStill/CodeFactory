@@ -913,10 +913,25 @@ pub(super) fn is_receipt_wake(
 
 pub(super) fn thin_write_action(
     session: &str, root: &str, name: &str, args: &serde_json::Value,
-) -> (String, serde_json::Value, String) {
+) -> (String, serde_json::Value, String, Option<String>) {
     // Match the exact pre-upgrade key as well as the separator-insensitive
     // key. A timeout or description is not part of the executed command.
     let digest = |v: &serde_json::Value| opaque_digest(&[session, root, name, &canonical_json(v)]);
+    // Both PPTX parsers default an absent/null output to the source. Keep
+    // all three pre-upgrade digests, without resolving or folding paths.
+    if matches!(name, "edit_pptx" | "format_pptx") && args["path"].is_string()
+        && (args["out_path"].is_null() || args["out_path"] == args["path"])
+    {
+        let mut form = args.clone();
+        form["out_path"] = args["path"].clone();
+        let explicit = digest(&form);
+        form["out_path"] = serde_json::Value::Null;
+        let null = digest(&form);
+        if let Some(map) = form.as_object_mut() {
+            map.remove("out_path");
+        }
+        return (digest(&form), form, explicit, Some(null));
+    }
     // The single-edit parser defaults replace_all to false. Older
     // receipts can carry either spelling. Never merge a true replacement,
     // a batch or a change to the actual edit.
@@ -930,11 +945,11 @@ pub(super) fn thin_write_action(
         }
         let mut explicit = implicit.clone();
         explicit["replace_all"] = false.into();
-        return (digest(&implicit), implicit, digest(&explicit));
+        return (digest(&implicit), implicit, digest(&explicit), None);
     }
     let Some(command) = bash_action_command(name, args) else {
         let action = digest(args);
-        return (action.clone(), args.clone(), action);
+        return (action.clone(), args.clone(), action, None);
     };
     let identity = serde_json::json!({ "command": command });
     let exact = digest(&identity);
@@ -942,7 +957,7 @@ pub(super) fn thin_write_action(
         std::borrow::Cow::Borrowed(_) => exact.clone(),
         key => digest(&serde_json::json!({ "command": key })),
     };
-    (action, identity, exact)
+    (action, identity, exact, None)
 }
 
 fn current_digest(path: &Path) -> Option<String> {
@@ -968,6 +983,37 @@ fn current_digest(path: &Path) -> Option<String> {
         return None;
     }
     Some(format!("sha256:{:x}", hash.finalize()))
+}
+
+// Reuse the same lease inventory as the native browser tool. Match only
+// its verified first line, never a handle mentioned in untrusted page data.
+// Some(false) permits normal admission of a new handle, not a page action.
+fn browser_handle_live(
+    owner: &str, action: &str, content: &str, leases: &[crate::tools::browser_session::BrowserSessionView],
+) -> Option<bool> {
+    let header = content.lines().next()?;
+    let (id, kind) = match action {
+        "open" => (header.strip_prefix("Managed browser session: ")?, "managed"),
+        "attach" => (
+            header.strip_prefix("Attached user Chrome session: ")?
+                .strip_suffix(". Closing this session only detaches CodeFactory.")?,
+            "attached_chrome",
+        ),
+        _ => return None,
+    };
+    let prefix: String = owner.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
+    let suffix = id.strip_prefix(&format!("codefactory-{prefix}-"))?;
+    if uuid::Uuid::parse_str(suffix).ok()?.to_string() != suffix {
+        return None;
+    }
+    let Some(lease) = leases.iter().find(|x| x.session_id == id) else {
+        return Some(false);
+    };
+    if lease.owner_session_id.as_deref() != Some(owner) || lease.task_id.is_some() || lease.kind != kind {
+        return None;
+    }
+    if lease.expired { return Some(false); }
+    (lease.status == "active").then_some(true)
 }
 
 fn office_output(name: &str, args: &serde_json::Value) -> Option<String> {
@@ -1666,7 +1712,7 @@ impl DesktopToolBackend {
                 dispatch
             });
         };
-        let (action, identity, exact) = thin_write_action(session, root, &call.function.name, args);
+        let (action, identity, exact, legacy_null) = thin_write_action(session, root, &call.function.name, args);
         let cwd = bytes_digest(ctx.working_directory.as_os_str().as_encoded_bytes());
         let mut tx = crate::storage::db::begin_write(&self.db)
             .await
@@ -1741,7 +1787,7 @@ impl DesktopToolBackend {
                 &format!("SELECT CASE WHEN COUNT(*) FILTER (
                             WHERE COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)=0
                         ) OVER (PARTITION BY m.id, CASE WHEN ? AND old.rowid=current.rowid THEN t.rowid END)=1
-                        AND json_extract(t.metadata,'$.write_owner.action') IN (?,?)
+                        AND json_extract(t.metadata,'$.write_owner.action') IN (?,?,?)
                         AND json_extract(t.metadata,'$.write_owner.cwd') IS ?
                         AND CASE WHEN json_valid(r.content) THEN
                             json_extract(r.content,'$.status')=t.status
@@ -1787,7 +1833,7 @@ impl DesktopToolBackend {
                    AND (old.rowid<>current.rowid OR (
                         json_type(t.metadata,'$.write_owner.action')='text' AND t.status<>'error'))
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
-                   AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?)
+                   AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?,?)
                         OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND (
                             t.arguments=? OR (t.tool_name='bash' AND COALESCE(
                                 CASE WHEN json_valid(t.arguments) THEN json_extract(t.arguments,'$.command') END
@@ -1805,9 +1851,9 @@ impl DesktopToolBackend {
                                     AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
                  ORDER BY COALESCE(json_extract(t.metadata,'$.receipt_replayed'),0)<>0, m.seq DESC, t.rowid DESC LIMIT 1"))
-                .bind(build_in_wake).bind(&action).bind(&exact).bind(&cwd)
+                .bind(build_in_wake).bind(&action).bind(&exact).bind(&legacy_null).bind(&cwd)
                 .bind(build_in_wake).bind(&message).bind(&trace)
-                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
+                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact).bind(&legacy_null)
                 .bind(crate::trajectory::redacted_arguments(args))
                 .bind(crate::trajectory::redacted_arguments(&identity))
                 .fetch_optional(&mut *tx).await.map_err(dispatch_db_error)?
@@ -1872,6 +1918,22 @@ impl DesktopToolBackend {
                         command, kind, "tool_receipt_stale",
                         "操作完成后还有新的变更，旧结果无法证明当前状态。请重新检查工作区，勿重复提交或发布。".into(),
                     )));
+                }
+                // A durable success for opening a browser is not a durable
+                // handle. The previous run closes its leases at settlement.
+                // Never apply this exception to actions on a page.
+                if call.function.name == "browser_session" {
+                    if let Some(action @ ("open" | "attach")) = args["action"].as_str() {
+                        let leases = tokio::task::spawn_blocking(crate::tools::browser_session::list_managed_sessions)
+                            .await.ok();
+                        match leases.as_deref().and_then(|rows| browser_handle_live(session, action, &content, rows)) {
+                            Some(true) => {}
+                            Some(false) => return Ok(dispatch),
+                            None => return Ok(MutationAdmission::Waiting(waiting_result(
+                                command, kind, "tool_result_unknown",
+                            ))),
+                        }
+                    }
                 }
                 let mut result = replay_result(command, kind, None);
                 result.content = content;
@@ -7609,6 +7671,32 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         check_wake_file_receipt("prior-edit").await;
     }
 
+    #[test]
+    fn dot048c_browser_receipt_checks_live_owner_and_native_heading() {
+        let owner = "synthetic-048-lease";
+        let id = format!("codefactory-synthetic048lease-{}", uuid::Uuid::new_v4());
+        let heading = format!("Attached user Chrome session: {id}. Closing this session only detaches CodeFactory.\n");
+        let mut leases = [crate::tools::browser_session::BrowserSessionView {
+            session_id: id.clone(), task_id: None, owner_session_id: Some(owner.into()),
+            kind: "attached_chrome".into(), status: "active".into(), expired: false,
+            updated_at_unix_secs: 0, pane_url: None, current_host: None, page_title: None,
+        }];
+        assert_eq!(browser_handle_live(owner, "attach", &heading, &leases), Some(true));
+        assert_eq!(browser_handle_live(owner, "open", &format!("Managed browser session: {id}\n"), &leases), None);
+        assert_eq!(browser_handle_live(owner, "click", &heading, &leases), None);
+        assert_eq!(browser_handle_live(owner, "attach", &format!("page body\n{heading}"), &leases), None);
+        leases[0].expired = true;
+        assert_eq!(browser_handle_live(owner, "attach", &heading, &leases), Some(false));
+        leases[0].owner_session_id = Some("another-owner".into());
+        assert_eq!(browser_handle_live(owner, "attach", &heading, &leases), None);
+    }
+
+    #[tokio::test]
+    async fn dot048c_wake_reacquires_reclaimed_browser_handles_only() {
+        check_wake_file_receipt("open").await;
+        check_wake_file_receipt("attach").await;
+    }
+
     #[tokio::test]
     async fn dot048c_native_wake_guards_actions_but_keeps_observations_live() {
         let args = serde_json::json!({});
@@ -7635,6 +7723,29 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
     #[tokio::test]
     async fn dot048c_native_wake_does_not_append_a_slide_paragraph_twice() {
         check_wake_file_receipt("pptx").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_native_wake_preserves_pptx_legacy_output_forms() {
+        for case in ["pptx-explicit", "pptx-null", "pptx-format", "pptx-format-explicit", "pptx-format-null"] {
+            check_wake_file_receipt(case).await;
+        }
+    }
+
+    #[test]
+    fn dot048c_native_wake_keeps_distinct_pptx_output_paths() {
+        for name in ["edit_pptx", "format_pptx"] {
+            let mut args = serde_json::json!({"path":"slides.pptx"});
+            let keys = |v: &serde_json::Value| thin_write_action("s", "root", name, v);
+            let original = keys(&args);
+            for path in ["./slides.pptx", "Slides.pptx", "", "copy.pptx"] {
+                args["out_path"] = path.into();
+                let other = keys(&args);
+                assert_ne!(other.0, original.0);
+                assert_eq!(other.0, other.2);
+                assert!(other.3.is_none());
+            }
+        }
     }
 
     #[tokio::test]
@@ -7704,6 +7815,46 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         let journal = persistence::SqlitePersistence {
             db: db.clone(), session_id: session.clone(), anonymous: false,
         };
+        if matches!(case, "open" | "attach") {
+            // Preflight only: simulate the durable result of an already
+            // reclaimed session. Never connect to a user's browser here.
+            let args = serde_json::json!({"action":case});
+            let owner: String = session.chars().filter(char::is_ascii_alphanumeric).take(20).collect();
+            let handle = format!("codefactory-{owner}-{}", uuid::Uuid::new_v4());
+            let content = if case == "open" {
+                format!("Managed browser session: {handle}\n")
+            } else {
+                format!("Attached user Chrome session: {handle}. Closing this session only detaches CodeFactory.\n")
+            };
+            for id in ["first", "after"] {
+                let run = crate::ChatRunControl::pending();
+                crate::commands::chat::bind_thin_restart(&db, &run, &session, "root", &target.id, target.revision)
+                    .await.unwrap();
+                crate::register_session_executor(&session, &run);
+                let request = persistence::with_write_owner(Some(&run.cancel), async {
+                    let call = call_with_args(id, "browser_session", &args);
+                    let msg = journal.persist_message("assistant", "", None, None,
+                        Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+                    journal.record_tool_call_started(&msg, &call).await.unwrap();
+                    journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
+                    let (command, kind) = tools.classify(&call, &args);
+                    let admission = tools.thin_mutation_preflight(&call, &args, &ctx, &command, kind).await.unwrap();
+                    assert!(matches!(admission, MutationAdmission::Dispatch { .. }), "{case} {id}: dead lease replayed");
+                    if id == "first" {
+                        journal.record_tool_call_outcome(&call, "done", Some(&content), None, 1).await.unwrap();
+                    }
+                });
+                if id == "after" {
+                    thin_restart::MODEL_WAKE.scope((session.clone(), "root".into(), run.run_instance_id.clone()), request).await;
+                } else {
+                    request.await;
+                }
+                crate::unregister_session_executor(&session, &run);
+                sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id=?")
+                    .bind(&run.run_instance_id).execute(&db).await.unwrap();
+            }
+            return;
+        }
         let write = serde_json::json!({"path":"note.txt","content":"base"});
         let edit = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+ok"});
         let invoke = async |id: &str, name: &str, args: &serde_json::Value| {
@@ -7773,20 +7924,27 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 "const fs = require('node:fs'); fs.appendFileSync('builds', fs.readFileSync('note.txt') + '\\n');").unwrap();
         }
         let docx = serde_json::json!({"path":"report.docx","blocks":[{"kind":"paragraph","text":"initial"}]});
-        let insert = serde_json::json!({"path":"slides.pptx","edits":[
-            {"op":"insert_after","slide":1,"frame":1,"para":0,"texts":["extra"]}]});
-        if matches!(case, "updated" | "shell" | "prior-build" | "docx" | "pptx") {
+        let pptx = case.starts_with("pptx");
+        let (pptx_tool, mut slide) = if case.starts_with("pptx-format") {
+            ("format_pptx", serde_json::json!({"path":"slides.pptx","rules":[{"scope":"all","bold":true}]}))
+        } else {
+            ("edit_pptx", serde_json::json!({"path":"slides.pptx","edits":[
+                {"op":"insert_after","slide":1,"frame":1,"para":0,"texts":["extra"]}]}))
+        };
+        if case.ends_with("-explicit") { slide["out_path"] = "slides.pptx".into(); }
+        if case.ends_with("-null") { slide["out_path"] = serde_json::Value::Null; }
+        if pptx || matches!(case, "updated" | "shell" | "prior-build" | "docx") {
             let prior = crate::ChatRunControl::pending();
             crate::commands::chat::bind_thin_restart(&db, &prior, &session, "root", &target.id, target.revision)
                 .await.unwrap();
             crate::register_session_executor(&session, &prior);
             let (name, args) = match case {
-                "pptx" => {
+                _ if pptx => {
                     let deck = serde_json::json!({"path":"slides.pptx","slides":[{"title":"Title","bullets":["first"]}]});
                     let setup = persistence::with_write_owner(Some(&prior.cancel),
                         invoke("setup", "write_pptx", &deck)).await;
                     assert_eq!(setup.status, ToolExecutionStatus::Done, "{setup:?}");
-                    ("edit_pptx", &insert)
+                    (pptx_tool, &slide)
                 }
                 "docx" => ("write_docx", &docx),
                 "shell" => ("bash", &shell),
@@ -7796,6 +7954,12 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let original = persistence::with_write_owner(Some(&prior.cancel),
                 invoke("before", name, args)).await;
             assert_eq!(original.status, ToolExecutionStatus::Done);
+            if pptx && slide.get("out_path").is_some() {
+                // The previous version stored the raw argument digest, including explicit null.
+                let old = opaque_digest(&[&session, "root", name, &canonical_json(args)]);
+                assert_eq!(sqlx::query("UPDATE tool_calls SET metadata=json_set(metadata,'$.write_owner.action',?) WHERE id=?")
+                    .bind(old).bind(format!("{session}:before")).execute(&db).await.unwrap().rows_affected(), 1);
+            }
             crate::unregister_session_executor(&session, &prior);
             sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id=?")
                 .bind(&prior.run_instance_id).execute(&db).await.unwrap();
@@ -7808,18 +7972,39 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         crate::register_session_executor(&session, &current);
         let owner = (session.clone(), "root".into(), current.run_instance_id.clone());
         thin_restart::MODEL_WAKE.scope(owner, persistence::with_write_owner(Some(&current.cancel), async {
-            if case == "pptx" {
+            if pptx {
                 let path = dir.join("slides.pptx");
                 let before = std::fs::read(&path).unwrap();
-                let replay = invoke("new-id", "edit_pptx", &insert).await;
-                assert!(std::fs::read(&path).unwrap() == before, "duplicate insertion");
-                assert_eq!(replay.status, ToolExecutionStatus::Done, "{replay:?}");
-                assert_eq!(replay.metadata.unwrap()["receipt_replayed"], true);
-                let mut recycled = [call_with_args("before", "edit_pptx", &insert)];
-                journal.bind_restart_tool_ids("root", &mut recycled).await.unwrap();
-                assert_ne!(recycled[0].id, "before");
-                let again = invoke(&recycled[0].id, "edit_pptx", &insert).await;
-                assert_eq!(again.metadata.unwrap()["receipt_replayed"], true);
+                let insertions = |bytes: &[u8]| {
+                    use std::io::Read;
+                    let mut deck = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+                    let mut xml = String::new();
+                    deck.by_name("ppt/slides/slide1.xml").unwrap().read_to_string(&mut xml).unwrap();
+                    xml.matches(">extra<").count()
+                };
+                if pptx_tool == "edit_pptx" { assert_eq!(insertions(&before), 1); }
+                for (id, output) in [("new-id", None), ("explicit", Some("slides.pptx".into())),
+                                     ("null", Some(serde_json::Value::Null))] {
+                    let mut args = slide.clone();
+                    args.as_object_mut().unwrap().remove("out_path");
+                    if let Some(value) = output { args["out_path"] = value; }
+                    let replay = invoke(id, pptx_tool, &args).await;
+                    assert!(std::fs::read(&path).unwrap() == before, "duplicate insertion {case} -> {id}");
+                    assert_eq!(replay.status, ToolExecutionStatus::Done, "{replay:?}");
+                    assert_eq!(replay.metadata.unwrap()["receipt_replayed"], true, "{case} -> {id}");
+                    let mut recycled = [call_with_args("before", pptx_tool, &args)];
+                    journal.bind_restart_tool_ids("root", &mut recycled).await.unwrap();
+                    assert_ne!(recycled[0].id, "before");
+                    let again = invoke(&recycled[0].id, pptx_tool, &args).await;
+                    assert_eq!(again.metadata.unwrap()["receipt_replayed"], true);
+                    assert!(std::fs::read(&path).unwrap() == before);
+                }
+                slide["out_path"] = "copy.pptx".into();
+                let copy = invoke("copy", pptx_tool, &slide).await;
+                assert_eq!(copy.status, ToolExecutionStatus::Done, "{copy:?}");
+                let copied = std::fs::read(dir.join("copy.pptx")).unwrap();
+                assert!(copied.starts_with(b"PK"));
+                if pptx_tool == "edit_pptx" { assert_eq!(insertions(&copied), 2); }
                 assert!(std::fs::read(&path).unwrap() == before);
                 return;
             }
