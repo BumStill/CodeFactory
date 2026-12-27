@@ -1574,6 +1574,8 @@ impl DesktopToolBackend {
             // action; they can never authorize a successful replay. COALESCE
             // keeps a legacy shell entry in the unknown set if a truncated
             // argument preview no longer allows either command to be compared.
+            // The active wake owner may also own a completed edit. Exclude
+            // the pending call whose action was bound above.
             // Only the latest matching request can authorize replay. Repeated actions
             // in that message are ambiguous, regardless of provider id ordering.
             // Apply the same identity check to failure and success. Filtering
@@ -1606,6 +1608,7 @@ impl DesktopToolBackend {
                  LEFT JOIN messages r ON r.id=t.id||':result' AND r.session_id=m.session_id AND r.role='tool'
                  WHERE current.session_id=? AND current.root_turn_id=? AND current.run_instance_id=?
                    AND t.tool_name=? AND json_valid(t.metadata)
+                   AND t.id<>? AND m.seq<=request.seq
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
                    AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?)
                         OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND (
@@ -1626,7 +1629,7 @@ impl DesktopToolBackend {
                               AND actor.cancel_requested_at IS NULL))
                  ORDER BY m.seq DESC LIMIT 1"))
                 .bind(&action).bind(&exact).bind(&cwd).bind(&message)
-                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
+                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&trace).bind(&action).bind(&exact)
                 .bind(crate::trajectory::redacted_arguments(args))
                 .bind(crate::trajectory::redacted_arguments(&identity))
                 .fetch_optional(&mut *tx).await.map_err(dispatch_db_error)?
@@ -7360,6 +7363,64 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 .unwrap();
         assert_eq!(status, "waiting");
         assert_eq!(error, None);
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_wake_does_not_apply_the_same_edit_twice_after_resuming() {
+        use crate::agent::{objective, persistence, thin_restart};
+        use codefactory_agent_loop::journal::Persistence;
+        const SESSION: &str = "wake-edit-request";
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let url = format!("sqlite:{}?mode=rwc", dir.join("synthetic.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES (?,'synthetic',?,'model',1,1,'thin')")
+            .bind(SESSION).bind(dir.to_str().unwrap()).execute(&db).await.unwrap();
+        sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at)
+              VALUES ('first','wake-edit-request','user','Append once, then report.',1);
+            INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+              VALUES ('first','wake-edit-request','running','running',1,1);")
+            .execute(&db).await.unwrap();
+        let target = objective::ObjectiveStore::new(db.clone()).ensure_chat_objective(
+            SESSION, "first", objective::ObjectiveKind::LocalMutation, "validated_change",
+        ).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        assert!(crate::commands::chat::bind_thin_restart(
+            &db, &control, SESSION, "first", &target.id, target.revision,
+        ).await.unwrap().is_none());
+        let mut tools = backend().await;
+        tools.db = db.clone();
+        let mut ctx = objective_ctx(dir);
+        ctx.session_id = Some(SESSION.into());
+        ctx.trajectory_session_id = ctx.session_id.clone();
+        ctx.root_turn_id = Some("first".into());
+        let journal = persistence::SqlitePersistence {
+            db: db.clone(), session_id: SESSION.into(), anonymous: false,
+        };
+        let path = dir.join("note.txt");
+        std::fs::write(&path, "base").unwrap();
+        crate::register_session_executor(SESSION, &control);
+        let owner = (SESSION.into(), "first".into(), control.run_instance_id.clone());
+        thin_restart::MODEL_WAKE.scope(owner, persistence::with_write_owner(Some(&control.cancel), async {
+            for (id, replay) in [("once", false), ("retry", true)] {
+                let mut args = serde_json::json!({"path":"note.txt","old_string":"base","new_string":"base+ok"});
+                if replay { args["replace_all"] = false.into(); }
+                let call = call_with_args(id, "edit_file", &args);
+                let msg = journal.persist_message("assistant", "", None, None,
+                    Some(std::slice::from_ref(&call)), None, None, None, None).await.unwrap().unwrap();
+                journal.record_tool_call_started(&msg, &call).await.unwrap();
+                journal.tool_execution_started_at_ms(&call, 42).await.unwrap();
+                let result = tools.dispatch_classified(&call, &args, &ctx).await.unwrap();
+                assert_eq!(result.status, ToolExecutionStatus::Done, "{result:?}");
+                journal.record_tool_call_outcome(&call, "done", Some(&result.content), None, 1)
+                    .await.unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "base+ok", "unexpected edit at {id}");
+                assert_eq!(result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true), replay);
+            }
+        })).await;
+        crate::unregister_session_executor(SESSION, &control);
+        db.close().await;
     }
 
     #[tokio::test]

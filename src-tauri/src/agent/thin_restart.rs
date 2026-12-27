@@ -161,11 +161,15 @@ pub(super) fn is_file_wake(session: &str, root: &str, run: &str, name: &str) -> 
 // the caller, which also verifies the attempted action and journal owner.
 pub(super) fn receipt_owners(file_wake: bool) -> &'static str {
     if file_wake {
+        // A second batch after wake can repeat an edit completed by this
+        // same executor. Keep the same turn boundary and ignore cancelled runs.
         "chat_run_controls current JOIN chat_run_controls old
            ON old.session_id=current.session_id AND old.root_turn_id=current.root_turn_id
           AND old.objective_id=current.objective_id AND old.objective_revision<=current.objective_revision
-          AND old.rowid<current.rowid AND old.run_instance_id<>current.run_instance_id
-          AND old.status='completed' AND old.settled_at IS NOT NULL AND old.cancel_requested_at IS NULL
+          AND (old.rowid=current.rowid OR
+               (old.rowid<current.rowid AND old.run_instance_id<>current.run_instance_id
+                AND old.status='completed' AND old.settled_at IS NOT NULL))
+          AND old.cancel_requested_at IS NULL
           AND current.status='active' AND current.settled_at IS NULL AND current.cancel_requested_at IS NULL"
     } else {
         "thin_restart_claims claim
