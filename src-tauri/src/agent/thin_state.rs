@@ -611,6 +611,37 @@ pub fn outcome_settles_final(finished: bool, blocked: bool, final_text: &str) ->
     finished || (blocked && !final_text.trim().is_empty())
 }
 
+// Both a live dispatch and a restart may discover the same unknown write.
+// Keep the turn and its failure projection in one ownership transaction.
+pub(crate) async fn stop_unknown_tool(
+    db: &SqlitePool,
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    root_turn_id: &str,
+) -> sqlx::Result<ThinState> {
+    let reason = super::failure_summary::plain_failure_reason(Some("provider_reconciliation_unsafe"));
+    let changed = sqlx::query(
+        "UPDATE chat_turn_state SET revision=revision+1, phase='finalizing',status='finalizing',
+           recent_activity_kind='thin_ended',recent_activity_label=?,waiting_reason=NULL,
+           updated_at=?,completed_at=?
+         WHERE root_turn_id=? AND session_id=? AND status='waiting'
+           AND terminal_reason='tool_result_unknown' AND completed_at IS NULL
+           AND terminal_revision IS NULL
+           AND NOT EXISTS (SELECT 1 FROM chat_turn_state newer
+               WHERE newer.session_id=chat_turn_state.session_id AND newer.rowid>chat_turn_state.rowid)
+           AND NOT EXISTS (SELECT 1 FROM thin_session_state s
+               WHERE s.session_id=chat_turn_state.session_id AND s.state='ended' AND s.reason LIKE 'cancelled%')",
+    ).bind(&reason).bind(now()).bind(now()).bind(root_turn_id).bind(session_id)
+        .execute(&mut *tx).await?.rows_affected();
+    if changed != 1 { return Err(sqlx::Error::RowNotFound); }
+    persist_technical_handoff(&mut tx, session_id, "round_stopped", 0, &reason).await?;
+    tx.commit().await?;
+    super::turn_view::changed(session_id);
+    crate::commands::pm_runtime::worker_transition(db, session_id, "failed", Some(&reason))
+        .await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    Ok(ThinState::stopped(&reason, "本会话记录"))
+}
+
 /// 阶段 2 P0/R1：最终回答只在这一处结算。
 ///
 /// `stop_label` 只用于技术失败签名，调用方不得再自行判断「finished 才算最终」。
@@ -649,28 +680,8 @@ pub async fn settle_outcome(
             // An interrupted native mutation has no external observer. Keep its
             // evidence, close this turn and never schedule the write as a retry.
             ensure(db).await?;
-            let reason = super::failure_summary::plain_failure_reason(Some("provider_reconciliation_unsafe"));
-            let mut tx = crate::storage::db::begin_write(db).await?;
-            let changed = sqlx::query(
-                "UPDATE chat_turn_state SET revision=revision+1, phase='finalizing',status='finalizing',
-                   recent_activity_kind='thin_ended',recent_activity_label=?,waiting_reason=NULL,
-                   updated_at=?,completed_at=?
-                 WHERE root_turn_id=? AND session_id=? AND status='waiting'
-                   AND terminal_reason='tool_result_unknown' AND completed_at IS NULL
-                   AND terminal_revision IS NULL
-                   AND NOT EXISTS (SELECT 1 FROM chat_turn_state newer
-                       WHERE newer.session_id=chat_turn_state.session_id AND newer.rowid>chat_turn_state.rowid)
-                   AND NOT EXISTS (SELECT 1 FROM thin_session_state s
-                       WHERE s.session_id=chat_turn_state.session_id AND s.state='ended' AND s.reason LIKE 'cancelled%')",
-            ).bind(&reason).bind(now()).bind(now()).bind(root_turn_id).bind(session_id)
-                .execute(&mut *tx).await?.rows_affected();
-            if changed != 1 { return Err(sqlx::Error::RowNotFound); }
-            persist_technical_handoff(&mut tx, session_id, "round_stopped", 0, &reason).await?;
-            tx.commit().await?;
-            super::turn_view::changed(session_id);
-            crate::commands::pm_runtime::worker_transition(db, session_id, "failed", Some(&reason))
-                .await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-            return Ok(ThinState::stopped(&reason, "本会话记录"));
+            let tx = crate::storage::db::begin_write(db).await?;
+            return stop_unknown_tool(db, tx, session_id, root_turn_id).await;
         }
         if wait_code.as_deref() == Some("permission_timed_out") {
             // Live expiry is normally resolved inside the gateway. A returned timeout

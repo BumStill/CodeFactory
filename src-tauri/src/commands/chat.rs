@@ -5153,6 +5153,41 @@ async fn start_restart_dispatch(
         tx.rollback().await?;
         return Ok(false);
     }
+    // A script may have written before its result reached SQLite. Do not
+    // let a model guess success or vary the command to repeat that write.
+    // Restrict this decision to the captured owner of this interrupted root.
+    let unknown: Option<String> = sqlx::query_scalar(
+        "UPDATE chat_turn_state AS turn SET status='waiting', terminal_reason='tool_result_unknown'
+         WHERE session_id=? AND completed_at IS NULL AND terminal_reason IS NULL
+           AND EXISTS (
+               SELECT 1 FROM thin_restart_claims c
+               JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
+               JOIN chat_run_controls old USING(session_id,root_turn_id)
+               JOIN messages m ON m.session_id=c.session_id AND m.role='assistant'
+               JOIN tool_calls t ON t.message_id=m.id
+               WHERE c.claim_key=? AND c.session_id=turn.session_id AND c.root_turn_id=turn.root_turn_id
+                 AND old.created_process_instance=i.process_instance AND old.objective_id=turn.objective_id
+                 AND old.status='completed' AND old.settled_at IS NOT NULL
+                 AND t.tool_name='bash' AND t.status='error' AND t.error=?
+                 AND (t.result IS NULL OR trim(t.result)='')
+                 AND json_valid(t.metadata) AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
+                 AND json_type(t.metadata,'$.write_owner.action')='text'
+                 AND json_type(t.metadata,'$.execution_started_at_ms')='integer')
+         RETURNING root_turn_id",
+    )
+    .bind(session)
+    .bind(key)
+    .bind(crate::agent::thin_restart::INTERRUPTED_TOOL_NOTE)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(root) = unknown {
+        if !owns_restart(session, control) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        crate::agent::thin_state::stop_unknown_tool(db, tx, session, &root).await?;
+        return Ok(false);
+    }
     tx.commit().await?;
     Ok(owns_restart(session, control))
 }
@@ -6231,6 +6266,60 @@ mod restart_admission_tests {
                     crate::agent::turn_view::TurnView::Ended {reason} if !reason.is_empty()),
                     "{case}"
                 );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048c_unconfirmed_script_stops_before_resume_can_claim_success_or_write_again() {
+        for (case, recorded, stop) in [
+            ("current", "old", true),
+            ("unrelated", "other", false),
+            ("read", "old", false),
+            ("confirmed", "old", false),
+        ] {
+            let session = &format!("script-interruption-{case}");
+            let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            sqlx::query("UPDATE chat_run_controls SET objective_id=?,objective_revision=? WHERE run_instance_id='old'")
+                .bind(&job).bind(rev).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a',?,'assistant','',2)")
+                .bind(session).execute(&db).await.unwrap();
+            let mut metadata = serde_json::json!({
+                "execution_started_at_ms": 2, "write_owner": {"run": recorded, "attempt":"1"}
+            });
+            if case != "read" {
+                metadata["write_owner"]["action"] = "script".into();
+                metadata["write_owner"]["cwd"] = "workspace".into();
+            }
+            sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,metadata,created_at)
+                         VALUES ('call','a','bash','{}','pending',?,2)")
+                .bind(metadata.to_string()).execute(&db).await.unwrap();
+            if case == "confirmed" {
+                sqlx::query("UPDATE tool_calls SET status='done',result='output' WHERE id='call'")
+                    .execute(&db).await.unwrap();
+            }
+            crate::agent::thin_restart::reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap();
+            let runs = crate::ChatCancelMap::default();
+            let owner = Arc::new(crate::ChatRunControl::pending());
+            let (mut guard, key) = admit_thin_resume(
+                &db, &runs, &AtomicBool::new(false), session, "root", Some((&job, rev)), owner.clone(),
+            ).await.unwrap().unwrap();
+            guard.attach_durable_db(db.clone());
+            let admitted = prepare_restart_dispatch(&db, &mut guard, &key).await.unwrap();
+            if admitted {
+                release_rejected_restart(&db, &mut guard).await.unwrap();
+            }
+            assert_eq!(admitted, !stop, "unexpected model dispatch for {case}");
+            if stop {
+                let stopped: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM chat_turn_state t JOIN thin_session_state s USING(session_id)
+                     WHERE t.root_turn_id='root' AND t.completed_at IS NOT NULL AND s.state='ended'
+                       AND t.terminal_reason='tool_result_unknown' AND t.visible_final_message_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM chat_run_controls WHERE status='active')
+                       AND NOT EXISTS (SELECT 1 FROM messages WHERE content LIKE '%已自动继续%'))",
+                ).fetch_one(&db).await.unwrap();
+                assert!(stopped);
+                assert_eq!(crate::session_executor_alive(session), Some(false));
             }
         }
     }

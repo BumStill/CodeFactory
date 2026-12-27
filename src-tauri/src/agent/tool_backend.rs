@@ -769,7 +769,7 @@ fn bash_is_explicit_read_only(command: &str) -> bool {
     bash_read_only_segments(command, codefactory_agent_core::is_project_test_command)
 }
 
-fn bash_read_only_segments(command: &str, is_check: fn(&str) -> bool) -> bool {
+fn bash_read_only_segments(command: &str, is_check: impl Fn(&str) -> bool) -> bool {
     if contains_command_substitution(command) {
         return false;
     }
@@ -790,6 +790,21 @@ fn bash_action_command<'a>(name: &str, args: &'a serde_json::Value) -> Option<&'
     if name == "bash" { args.get("command")?.as_str() } else { None }
 }
 
+// Only fold separators in simple argument lists. Quoting, escapes,
+// expansion, redirection, comments and line breaks retain byte identity.
+// Never rewrite what is dispatched, displayed or saved in the journal.
+fn shell_replay_key(command: &str) -> std::borrow::Cow<'_, str> {
+    if (command.contains("  ") || command.contains('\t')
+        || command.starts_with(' ') || command.ends_with(' '))
+        && command.bytes().all(|c| c.is_ascii_alphanumeric()
+            || matches!(c, b' ' | b'\t' | b'.' | b'/' | b'_' | b'-' | b'&'))
+    {
+        command.split_ascii_whitespace().collect::<Vec<_>>().join(" ").into()
+    } else {
+        command.into()
+    }
+}
+
 /// A fresh read may observe intervening changes. Guard writes and opaque
 /// scripts only when the stream retries the same command.
 pub(super) fn same_bash_write(
@@ -800,7 +815,7 @@ pub(super) fn same_bash_write(
     let Some(command) = bash_action_command(name, completed) else {
         return false;
     };
-    if bash_action_command(name, retry) != Some(command) {
+    if !bash_action_command(name, retry).is_some_and(|next| shell_replay_key(next) == shell_replay_key(command)) {
         return false;
     }
     let (_, kind) = desktop_command_and_kind(name, completed);
@@ -812,12 +827,25 @@ pub(super) fn same_bash_write(
 // run an export before a check. Stream and process retries must agree on
 // which commands can be repeated without consulting a previous result.
 fn bash_needs_replay_guard(command: &str) -> bool {
+    bash_replay_guard(command, false)
+}
+
+fn bash_replay_guard(command: &str, allow_live_queries: bool) -> bool {
+    // Process substitutions run a nested command even under a read-only
+    // outer verb. Do this before the segmenter's read-only short circuit.
+    let mut chars = shell_active_chars(command).peekable();
+    while let Some((ch, active)) = chars.next() {
+        if active && matches!(ch, '<' | '>') && chars.peek() == Some(&('(', true)) {
+            return true;
+        }
+    }
     !bash_read_only_segments(command, |segment| {
         // A runner name in an argument (e.g. export.py pytest) is not a
         // test invocation. Do not let a check mask a redirected write.
         !contains_active(segment, &['>', '<', '&'])
             && (segment.split_whitespace().next() == Some("test")
-                || codefactory_agent_core::starts_project_test_command(segment))
+                || codefactory_agent_core::starts_project_test_command(segment)
+                || (allow_live_queries && literal_live_query(segment)))
     })
 }
 
@@ -828,10 +856,23 @@ fn literal_live_query(segment: &str) -> bool {
     match words.as_slice() {
         ["redis-cli", "GET", _] | ["redis-cli", "-h", "127.0.0.1" | "localhost", "GET", _] => true,
         ["curl", flags @ .., url] => {
-            (url.starts_with("http://") || url.starts_with("https://"))
-                && flags.iter().all(|flag| flag.strip_prefix('-').is_some_and(|opts| {
+            let mut flags = flags.iter();
+            while let Some(&flag) = flags.next() {
+                if flag == "--max-time" {
+                    if !flags.next().and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n > 0) {
+                        return false;
+                    }
+                } else if !flag.strip_prefix('-').is_some_and(|opts| {
                     !opts.is_empty() && opts.chars().all(|c| "fsSLI".contains(c))
-                }))
+                }) {
+                    return false;
+                }
+            }
+            let url = ['\'', '"'].into_iter().find_map(|q| {
+                url.strip_prefix(q)?.strip_suffix(q)
+            }).unwrap_or(url);
+            (url.starts_with("http://") || url.starts_with("https://"))
+                && !url.contains(['\'', '"', '$', '`', '\\'])
         }
         _ => false,
     }
@@ -844,25 +885,26 @@ fn bash_needs_restart_guard(name: &str, args: &serde_json::Value, kind: &ToolKin
     // A final check can mask an opaque script or a write in an earlier
     // segment. Require positive evidence for *every* segment, just as for
     // a stream retry. Keep plain live queries fresh across process exits.
-    bash_needs_replay_guard(command)
-        && !(matches!(kind, ToolKind::FunctionalProbe { .. })
-            && bash_read_only_segments(command, |segment| {
-                !contains_active(segment, &['>', '<', '&']) && literal_live_query(segment)
-            }))
+    bash_replay_guard(command, matches!(kind, ToolKind::FunctionalProbe { .. }))
 }
 
 pub(super) fn thin_write_action(
     session: &str, root: &str, name: &str, args: &serde_json::Value,
-) -> (String, serde_json::Value) {
-    // Use exactly the shell command parsed by tools::bash. A changed
-    // timeout, summary or ignored provider field is not a new operation.
-    // The effective directory, owner and user turn are checked separately.
-    let identity = match bash_action_command(name, args) {
-        Some(command) => serde_json::json!({ "command": command }),
-        _ => args.clone(),
+) -> (String, serde_json::Value, String) {
+    // Match the exact pre-upgrade key as well as the separator-insensitive
+    // key. A timeout or description is not part of the executed command.
+    let digest = |v: &serde_json::Value| opaque_digest(&[session, root, name, &canonical_json(v)]);
+    let Some(command) = bash_action_command(name, args) else {
+        let action = digest(args);
+        return (action.clone(), args.clone(), action);
     };
-    let action = opaque_digest(&[session, root, name, &canonical_json(&identity)]);
-    (action, identity)
+    let identity = serde_json::json!({ "command": command });
+    let exact = digest(&identity);
+    let action = match shell_replay_key(command) {
+        std::borrow::Cow::Borrowed(_) => exact.clone(),
+        key => digest(&serde_json::json!({ "command": key })),
+    };
+    (action, identity, exact)
 }
 
 /// Completion evidence and durable side-effect admission answer different
@@ -1464,7 +1506,7 @@ impl DesktopToolBackend {
                 dispatch
             });
         };
-        let (action, identity) = thin_write_action(session, root, &call.function.name, args);
+        let (action, identity, exact) = thin_write_action(session, root, &call.function.name, args);
         let cwd = bytes_digest(ctx.working_directory.as_os_str().as_encoded_bytes());
         let mut tx = crate::storage::db::begin_write(&self.db)
             .await
@@ -1521,7 +1563,7 @@ impl DesktopToolBackend {
             // ambiguous rows out in WHERE could authorize a second write.
             sqlx::query_as::<_, (Option<String>, Option<String>, Option<String>, Option<String>, bool)>(
                 "SELECT CASE WHEN COUNT(*) OVER (PARTITION BY m.id)=1
-                        AND json_extract(t.metadata,'$.write_owner.action') IS ?
+                        AND json_extract(t.metadata,'$.write_owner.action') IN (?,?)
                         AND json_extract(t.metadata,'$.write_owner.cwd') IS ?
                         AND CASE WHEN json_valid(r.content) THEN
                             json_extract(r.content,'$.status')=t.status
@@ -1563,7 +1605,7 @@ impl DesktopToolBackend {
                    AND old.status='completed' AND old.settled_at IS NOT NULL
                    AND t.tool_name=? AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
-                   AND (json_extract(t.metadata,'$.write_owner.action')=?
+                   AND (json_extract(t.metadata,'$.write_owner.action') IN (?,?)
                         OR (json_extract(t.metadata,'$.write_owner.action') IS NULL AND (
                             t.arguments=? OR (t.tool_name='bash' AND COALESCE(
                                 CASE WHEN json_valid(t.arguments) THEN json_extract(t.arguments,'$.command') END
@@ -1581,8 +1623,8 @@ impl DesktopToolBackend {
                                     AND actor.settled_at IS NULL))
                               AND actor.cancel_requested_at IS NULL))
                  ORDER BY m.seq DESC LIMIT 1")
-                .bind(&action).bind(&cwd).bind(&message)
-                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action)
+                .bind(&action).bind(&exact).bind(&cwd).bind(&message)
+                .bind(session).bind(root).bind(&run).bind(&call.function.name).bind(&action).bind(&exact)
                 .bind(crate::trajectory::redacted_arguments(args))
                 .bind(crate::trajectory::redacted_arguments(&identity))
                 .fetch_optional(&mut *tx).await.map_err(dispatch_db_error)?
@@ -3984,6 +4026,60 @@ mod tests {
         let outcome = backend.dispatch_classified(&call, &args, &objective_ctx(dir.path())).await;
         assert!(!dir.path().join("effect.log").exists(), "mode lookup failure must stop dispatch");
         assert!(matches!(outcome, Err(DispatchFailure::Fatal(e)) if e.message.contains("delivery_mode")));
+    }
+
+    #[test]
+    fn dot048c_process_substitution_is_execution_even_in_a_read_pipeline() {
+        for cmd in ["cat <(bash export.sh) && test -s effects", "cat <(python3 collect.py)"] {
+            let args = serde_json::json!({"command":cmd});
+            let (_, kind) = desktop_command_and_kind("bash", &args);
+            assert!(bash_needs_restart_guard("bash", &args, &kind), "{cmd}");
+            assert!(same_bash_write("bash", &args, &args));
+        }
+        for cmd in ["cat result", "grep '<(script)' log", r#"grep "<(script)" log"#] {
+            assert!(!bash_needs_replay_guard(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn dot048c_timed_health_read_stays_live_after_restart() {
+        for (cmd, guard) in [
+            ("curl --max-time 2 http://127.0.0.1:8080/health", false),
+            ("curl -fsS --max-time 3 http://localhost/health", false),
+            (r#"curl -fsS --max-time 2 "http://127.0.0.1:8080/health""#, false),
+            ("curl -fsS 'https://localhost/health'", false),
+            ("curl -fsS 'http://localhost/health' -o out", true),
+            ("curl -fsS 'http://localhost/health' && bash export.sh", true),
+            ("curl --max-time 2 -o out http://localhost/health", true),
+            ("curl --max-time 2 http://localhost/health && bash export.sh", true),
+            ("cat <(bash export.sh) && curl -fsS http://localhost/health", true),
+            ("curl --max-time -o http://localhost/health", true),
+            ("curl --max-time 2 -X POST http://localhost/health", true),
+        ] {
+            let args = serde_json::json!({"command":cmd});
+            let (_, kind) = desktop_command_and_kind("bash", &args);
+            assert_eq!(bash_needs_restart_guard("bash", &args, &kind), guard, "{cmd} {kind:?}");
+        }
+    }
+
+    #[test]
+    fn dot048c_shell_retry_uses_only_unambiguous_argument_separators() {
+        let args = |cmd: &str| serde_json::json!({"command":cmd});
+        let action = |cmd: &str| thin_write_action("s", "root", "bash", &args(cmd)).0;
+        for (before, after, same) in [
+            ("python3 -I -B collect.py && test -s effects", "python3  -I -B collect.py && test -s effects", true),
+            ("bash export.sh", "bash\texport.sh", true),
+            ("bash export.sh", " bash export.sh ", true),
+            ("bash export.sh", "bash other.sh", false),
+            ("echo 'a  b' >> log", "echo 'a b' >> log", false),
+            (r#"echo "a  b" >> log"#, r#"echo "a b" >> log"#, false),
+            ("cat <<EOF\na  b\nEOF", "cat <<EOF\na b\nEOF", false),
+            (r"bash a\  b", r"bash a\ b", false),
+            ("bash a\nb", "bash a b", false),
+        ] {
+            assert_eq!(action(before) == action(after), same, "{before:?}");
+            assert_eq!(same_bash_write("bash", &args(before), &args(after)), same, "{before:?}");
+        }
     }
 
     #[test]

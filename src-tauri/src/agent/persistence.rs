@@ -703,12 +703,12 @@ impl Persistence for SqlitePersistence {
             // its id. An unrelated tool needs evidence it is new to this turn.
             if !restart { return Err(perr("tool call already recorded")); }
             let args = serde_json::from_str(&call.function.arguments).map_err(perr)?;
-            let (action, _) = super::tool_backend::thin_write_action(
+            let (action, _, exact) = super::tool_backend::thin_write_action(
                 &session, root, &call.function.name, &args,
             );
             let binding: Option<i64> = sqlx::query_scalar(
                 "SELECT CASE
-                   WHEN t.tool_name=?1 AND json_extract(t.metadata,'$.write_owner.action')=?2 THEN 1
+                   WHEN t.tool_name=?1 AND json_extract(t.metadata,'$.write_owner.action') IN (?2,?7) THEN 1
                    WHEN t.tool_name<>?1 AND t.status='done' AND t.result IS NOT NULL AND t.error IS NULL
                      AND EXISTS(SELECT 1 FROM messages r WHERE r.id=t.id||':result'
                          AND r.session_id=m.session_id AND r.role='tool'
@@ -740,7 +740,7 @@ impl Persistence for SqlitePersistence {
                    AND t.id=?6 AND m.seq>u.seq AND json_valid(t.metadata)
                    AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id",
             ).bind(&call.function.name).bind(action).bind(&session).bind(root).bind(&run)
-                .bind(if used { &local } else { &trace }).fetch_optional(&self.db).await.map_err(perr)?;
+                .bind(if used { &local } else { &trace }).bind(exact).fetch_optional(&self.db).await.map_err(perr)?;
             call.id = match binding {
                 Some(1) => format!("call_{}", Uuid::new_v4().simple()),
                 Some(2) if !used => scoped,
