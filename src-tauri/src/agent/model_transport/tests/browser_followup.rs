@@ -2,10 +2,10 @@
 //! CF-DOT-027C-WIN: real thin loop, routed HTTP transport and SQLite.
 //! Only the provider responses and the browser action are synthetic.
 use super::super::RoutedDesktopModelTransport;
-use super::{cm, openai_candidate, serve_captured_responses, test_client, OPENAI_OK};
+use super::{cm, openai_candidate, openai_test_plan, serve_captured_responses, test_client, OPENAI_OK};
 use crate::agent::{
     context_policy::DesktopContextPolicy,
-    failover::{ActiveRouteState, EndpointHealthRegistry, RouteCandidatePlan},
+    failover::{ActiveRouteState, EndpointHealthRegistry},
     permission_gateway::DesktopPermissionGateway,
     persistence::SqlitePersistence,
 };
@@ -311,12 +311,10 @@ async fn check_case(name: &str, stream: Vec<Response>, expected: StopReason) {
     // Use the app-independent desktop services directly. The Windows test
     // executable must not pull in Tauri's AppHandle through AgentLoop (#166).
     let route = openai_candidate("synthetic-endpoint", "synthetic-model", url.clone());
-    let mut plan = RouteCandidatePlan::new(route);
-    if matches!(name, "fallback" | "auth-recovery" | "auth-401") {
-        plan.push_fallback(openai_candidate("secondary", "fallback-model", url.clone()));
-    }
+    let fallback = matches!(name, "fallback" | "auth-recovery" | "auth-401")
+        .then(|| openai_candidate("secondary", "fallback-model", url.clone()));
     let route_state = ActiveRouteState::from_plan_with_health(
-        plan,
+        openai_test_plan(route, fallback),
         EndpointHealthRegistry::new(Duration::from_secs(120)),
     );
     let settings = Arc::new(tokio::sync::RwLock::new(Default::default()));

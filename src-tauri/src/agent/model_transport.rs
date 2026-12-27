@@ -4172,6 +4172,16 @@ pub(crate) mod tests {
         }
     }
 
+    fn openai_test_plan(primary: RouteCandidate, fallback: Option<RouteCandidate>)
+        -> super::super::failover::RouteCandidatePlan
+    {
+        let mut plan = super::super::failover::RouteCandidatePlan::new(primary);
+        if let Some(route) = fallback {
+            plan.push_fallback(route);
+        }
+        plan
+    }
+
     fn test_client() -> Client {
         // Local fixtures must never leak through a developer or CI machine's
         // ambient HTTP proxy. A proxy-generated 502 would otherwise look like
