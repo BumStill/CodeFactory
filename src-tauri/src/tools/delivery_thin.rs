@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Thin delivery: no durable identities, receipts, event stream, or CI wait.
+//! Thin delivery. Only the exact PR may be observed after local polling ends.
 use serde_json::{json, Value};
 use std::path::Path;
 use crate::agent::delivery;
@@ -379,7 +379,7 @@ fn scenario_candidate(snapshot: &Value, mode: Option<&str>) -> Result<String, St
         commands.git(&["push", "--set-upstream", "origin", &format!("HEAD:{remote_ref}")])?;
         log.step("push", "pushed");
     } else { log.step("push", "unchanged"); }
-    let listed = log.gh(commands, &["pr", "list", "--head", &branch, "--state", "all", "--json", "number,url,title,body,state,headRefOid,isCrossRepository"])?;
+    let listed = log.gh(commands, &["pr", "list", "--head", &branch, "--state", "all", "--json", "number,url,title,body,state,headRefOid,isCrossRepository,baseRefName"])?;
     let prs: Vec<Value> = serde_json::from_str(&listed).map_err(|e| e.to_string())?;
     let existing = prs.iter().find(|pr| pr["state"] == "OPEN")
         .or_else(|| prs.iter().find(|pr| pr["state"] == "MERGED" && pr["headRefOid"].as_str() == Some(sha.as_str())));
@@ -390,6 +390,19 @@ fn scenario_candidate(snapshot: &Value, mode: Option<&str>) -> Result<String, St
     if let Some(pr) = existing.filter(|pr| pr["state"] == "MERGED") {
         log.pr_number = pr["number"].as_u64();
         log.step("pr", "already merged");
+        // A merge alone is neither a green check suite nor a published release.
+        // Reuse this PR without creating, editing or arming it again.
+        if matches!(ceiling, DeliveryCeiling::ThroughCiGreen | DeliveryCeiling::ThroughRelease) {
+            let number = pr["number"].as_u64().ok_or("PR number missing")?;
+            let raw = log.gh(commands, &["pr", "view", &number.to_string(), "--json", RECOVERY_FIELDS])?;
+            let ci: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            if ci["state"] != "MERGED" || pr["isCrossRepository"] != false {
+                return Err("PR identity or merge state changed".into());
+            }
+            return Ok(json!({"state":"waiting","pr_url":pr["url"],"pr_number":number,
+                "effective_ceiling":ceiling.label(),"branch":branch,"commit_sha":sha,
+                "base_branch":pr["baseRefName"],"ci":ci}));
+        }
         return Ok(json!({"state":"delivered", "pr_url":pr["url"], "pr_number":pr["number"], "branch":branch, "commit_sha":sha}));
     }
     let mut recovered = None;
@@ -454,7 +467,7 @@ fn scenario_candidate(snapshot: &Value, mode: Option<&str>) -> Result<String, St
     } else {
         match log.gh(commands, &["pr", "create", "--head", &branch, "--title", &title, "--body", &body]) {
             Ok(_) => {
-                let raw = log.gh(commands, &["pr", "view", &branch, "--json", "number,url"])?;
+                let raw = log.gh(commands, &["pr", "view", &branch, "--json", "number,url,baseRefName"])?;
                 log.step("pr", "created");
                 serde_json::from_str(&raw).map_err(|e| e.to_string())?
             }
@@ -519,7 +532,7 @@ fn scenario_candidate(snapshot: &Value, mode: Option<&str>) -> Result<String, St
     let ci: Value = if recovered.is_some() {
         pr.clone()
     } else {
-        let raw = scoped(log, &["pr", "view", &number_arg, "--json", "state,statusCheckRollup"])?;
+        let raw = scoped(log, &["pr", "view", &number_arg, "--json", RECOVERY_FIELDS])?;
         serde_json::from_str(&raw).map_err(|e| e.to_string())?
     };
     log.step("ci", "observed once");
@@ -529,7 +542,7 @@ fn scenario_candidate(snapshot: &Value, mode: Option<&str>) -> Result<String, St
         .map(|_| format!("按本会话授权继续交付至 {}，不在较低的请求 ceiling 停止。", ceiling.label()));
     let mut outcome = json!({"state":"waiting", "pr_url":pr["url"], "pr_number":number,
         "effective_ceiling":ceiling.label(), "ceiling_note":ceiling_note,
-        "branch":branch,"commit_sha":sha,"ci":ci,
+        "branch":branch,"commit_sha":sha,"base_branch":pr["baseRefName"],"ci":ci,
         "next_action":format!("PR #{number} 已提交；交付结果仍未确定。请在当前回合查验，GitHub 查询间隔不少于 180 秒；若到达等待上限，报告最后确认的状态，不承诺自动开启新回合。")});
     if recovered.is_some() { outcome["recovered"] = json!(true); }
     Ok(outcome)
@@ -626,7 +639,7 @@ fn thin_eof_readback_requires_unique_identity() {
     }
 }
 
-pub(super) async fn execute(args: &Value, commit_title: Option<&str>, ctx: &ExecCtx, ceiling: DeliveryCeiling, excludes: &[String]) -> crate::errors::Result<ToolOutput> {
+pub(super) async fn execute(args: &Value, commit_title: Option<&str>, ctx: &ExecCtx, ceiling: DeliveryCeiling, excludes: &[String], grant: Option<String>) -> crate::errors::Result<ToolOutput> {
     let mut log = Log::default();
     let mut effective_args = args.clone();
     if let (Some(db), Some(session)) = (&ctx.db, &ctx.session_id) {
@@ -634,9 +647,19 @@ pub(super) async fn execute(args: &Value, commit_title: Option<&str>, ctx: &Exec
             .bind(session).fetch_one(db).await?;
         effective_args = session_release_args(args, &urgency);
     }
+    if !poll_grant_matches(ctx, grant.as_deref()).await {
+        return Ok(ToolOutput::err("交付归属已变化，原 PR 记录未覆盖。"));
+    }
     let result = run_guarded(&mut Local(&ctx.cwd), &effective_args, commit_title, ceiling, excludes, &mut log);
     if let (Some(db), Some(session), Some(number)) = (&ctx.db, &ctx.session_id, log.pr_number) {
         let mut tx = crate::storage::db::begin_write(db).await?;
+        if let Some(owner) = grant.as_deref() {
+            let active:Option<String>=sqlx::query_scalar(&format!("{OWNER}{AUTHORIZED}{ACTIVE_OWNER}"))
+                .bind(session).bind(ctx.root_turn_id.as_deref()).fetch_optional(&mut *tx).await?;
+            if active.as_deref()!=Some(owner) {
+                return Ok(ToolOutput::err("交付归属已变化，原 PR 记录未覆盖。"));
+            }
+        }
         sqlx::query("CREATE TABLE IF NOT EXISTS thin_delivery_heads(session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL)")
             .execute(&mut *tx).await?;
         sqlx::query("INSERT INTO thin_delivery_refs (session_id,branch,pr_number,ceiling) VALUES (?,?,?,?) ON CONFLICT(session_id) DO UPDATE SET branch=excluded.branch,pr_number=excluded.pr_number,ceiling=excluded.ceiling")
@@ -656,25 +679,35 @@ pub(super) async fn execute(args: &Value, commit_title: Option<&str>, ctx: &Exec
             delivery::github_api_budget::record_rate_limit(snapshot);
         }
     }
-    let result = wait_for_delivery_result(result, ctx, ceiling).await;
+    let mut result = wait_for_delivery_result(result, ctx, ceiling, grant.as_deref()).await;
+    if let Ok(v) = &mut result {
+        if v["local_observation_exhausted"] == true {
+            if let Some(id) = register_observation(ctx, grant.as_deref(), ceiling, v).await {
+                return Ok(observation_wait(&id));
+            }
+            v["state"] = json!("blocked");
+        }
+    }
     let now = chrono::Utc::now().timestamp();
     finish_result(result, ctx, json!({"delivery_mode":"thin","gh_calls":log.gh_calls,"steps":log.steps}), now, crate::util::github_cli::delivery_resume_at(now)).await
 }
 
+include!("thin_observation.rs");
+
 const DELIVERY_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(180);
 
-async fn wait_for_delivery_result(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling) -> Result<Value, String> {
-    wait_for_delivery_result_with(result, ctx, ceiling, |cwd, pr| async move {
+async fn wait_for_delivery_result(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling, grant: Option<&str>) -> Result<Value, String> {
+    wait_for_delivery_result_with(result, ctx, ceiling, grant, |cwd, pr| async move {
         tokio::task::spawn_blocking(move || {
             crate::util::github_cli::admit("thin_delivery_poll", false)?;
             delivery::bounded_delivery_output(delivery::dev_command_in("gh", &cwd)
                 .current_dir(&cwd)
-                .args(["pr", "view", &pr, "--json", if pr.starts_with("https://") { RECOVERY_FIELDS } else { "state,statusCheckRollup,mergeable,labels" }]))
+                .args(["pr", "view", &pr, "--json", RECOVERY_FIELDS]))
         }).await.map_err(|error| error.to_string())?
     }, DELIVERY_POLL_INTERVAL).await
 }
 
-async fn wait_for_delivery_result_with<F, Fut>(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling, mut observe: F, interval: std::time::Duration) -> Result<Value, String>
+async fn wait_for_delivery_result_with<F, Fut>(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling, grant: Option<&str>, mut observe: F, interval: std::time::Duration) -> Result<Value, String>
 where
     F: FnMut(std::path::PathBuf, String) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
@@ -690,21 +723,66 @@ where
         value["next_action"] = json!("本轮授权只到打开 PR；未承诺检查通过或合并。");
         return Ok(value);
     }
+    // Compare the first response with the local delivery as well. Later
+    // observations alone cannot detect a PR that had already moved.
+    if let Some(sha) = value["commit_sha"].as_str() {
+        let first = &value["ci"];
+        if sha.len()!=40 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || first["headRefOid"] != sha || first["headRefName"] != value["branch"]
+            || first["number"] != number || first["url"] != value["pr_url"]
+            || first["isCrossRepository"] != false || first["isDraft"] != false
+            || !first["baseRefName"].as_str().is_some_and(|b|!b.is_empty())
+            || (value["base_branch"].is_string() && first["baseRefName"] != value["base_branch"])
+        {
+            value["state"] = json!("blocked");
+            value["observation_error"] = json!("PR identity changed before first observation");
+            value["next_action"] = json!("PR 与本次交付的提交不一致，无法确认交付。");
+            return Ok(value);
+        }
+    }
     let recovered = value["recovered"] == true;
     let number_arg = if recovered {
         value["pr_url"].as_str().ok_or("missing recovered PR URL")?.to_owned()
     } else { number.to_string() };
+    let original_epoch = poll_session_epoch(ctx).await?;
+    let current = || async {
+        match grant {
+            Some(_) => poll_grant_matches(ctx, grant).await,
+            None => poll_session_epoch(ctx).await.is_ok_and(|epoch| epoch == original_epoch),
+        }
+    };
     for attempt in 0..=5 {
+        if attempt == 0 && !current().await {
+            value["observation_error"] = json!("PR observation grant changed");
+            break;
+        }
         let facts = &value["ci"];
         let checks = facts["statusCheckRollup"].as_array();
-        let ci_green = checks.is_some_and(|checks| !checks.is_empty() && checks.iter().all(|check| {
-            matches!(check["conclusion"].as_str().or_else(|| check["state"].as_str()), Some("SUCCESS" | "NEUTRAL" | "SKIPPED"))
-        }));
+        // Optional checks may be skipped or neutral, but cannot by themselves
+        // establish that any check succeeded for this candidate.
+        let ci_green = checks.is_some_and(|checks| {
+            let mut passed = false;
+            for check in checks {
+                match check["conclusion"].as_str().or_else(|| check["state"].as_str()) {
+                    Some("SUCCESS") => passed = true,
+                    Some("NEUTRAL" | "SKIPPED") => {}
+                    _ => return false,
+                }
+            }
+            passed
+        });
         let ci_failed = checks.is_some_and(|checks| checks.iter().any(|check| {
             matches!(check["conclusion"].as_str().or_else(|| check["state"].as_str()), Some("FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"))
         }));
         let merge_ceiling = ceiling.rank() >= DeliveryCeiling::ThroughMerge.rank();
-        if (ceiling != DeliveryCeiling::ThroughRelease && facts["state"] == "MERGED") || (!merge_ceiling && ci_green) {
+        if ceiling == DeliveryCeiling::ThroughRelease && facts["state"] == "MERGED" {
+            value["state"] = json!("blocked");
+            value["next_action"] = json!("PR 已合并，尚未核实正式发布。请核对原发布记录，不要重复提交。");
+            return Ok(value);
+        }
+        if (ceiling == DeliveryCeiling::ThroughMerge && facts["state"] == "MERGED")
+            || (ceiling == DeliveryCeiling::ThroughCiGreen && ci_green
+                && matches!(facts["state"].as_str(), Some("OPEN" | "MERGED"))) {
             value["state"] = json!("delivered");
             value["next_action"] = if merge_ceiling { json!("已确认 PR 合并；请在本回合核对授权边界并收尾。") } else { json!("本回合已确认 CI 全绿。") };
             return Ok(value);
@@ -723,9 +801,18 @@ where
             }
         }
         tokio::time::sleep(interval).await;
-        match observe(ctx.cwd.clone(), number_arg.clone()).await {
+        if !current().await {
+            value["observation_error"] = json!("PR observation grant changed");
+            break;
+        }
+        let reply = observe(ctx.cwd.clone(), number_arg.clone()).await;
+        if !current().await {
+            value["observation_error"] = json!("PR observation grant changed");
+            break;
+        }
+        match reply {
             Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(facts) if recovered && !same_recovered_identity(&value["ci"], &facts) => {
+                Ok(facts) if (recovered || value["commit_sha"].is_string()) && !same_recovered_identity(&value["ci"], &facts) => {
                     value["observation_error"] = json!("PR identity or queue protection changed");
                     break;
                 }
@@ -735,7 +822,14 @@ where
             Err(error) => { value["observation_error"] = json!(error); break; }
         }
     }
-    value["state"] = json!("blocked");
+    if value["ci"]["state"] == "OPEN" && value["ci"]["headRefOid"].as_str().is_some_and(|s| s.len()==40)
+        && (value["observation_error"].is_null() || value["observation_error"].as_str().is_some_and(|error| {
+            crate::util::github_cli::is_local_deferral(error) || (grant.is_some()
+                && ceiling == DeliveryCeiling::ThroughMerge
+                && (delivery::remote_error_is_rate_limited(error) || delivery::retryable_pr_read(error)))
+        })) {
+        value["local_observation_exhausted"] = json!(true);
+    } else { value["state"] = json!("blocked"); }
     value["next_action"] = json!(format!("本回合已停止等待 PR #{number}；最后确认的状态见 ci，未确认达到交付目标。GitHub 仍负责已入队的工作；需要再次处理时，应先重新查验该 PR，而不是新建 PR。"));
     Ok(value)
 }
@@ -923,7 +1017,7 @@ mod tests {
                 assert_eq!((f.armed,f.dispatched),(merge,merge));
                 assert_eq!(f.calls, if merge {vec!["list","create","view","list","view","edit","run"]} else {vec!["list","create","view","list","view"]});
                 let ctx = ExecCtx::new(".".into(),None);
-                let final_value = wait_for_delivery_result_with(Ok(v),&ctx,ceiling,|_,pr| {
+                let final_value = wait_for_delivery_result_with(Ok(v),&ctx,ceiling,None,|_,pr| {
                     assert_eq!(pr,"https://github.com/a/r/pull/9");
                     std::future::ready(Ok(json!({"state":"CLOSED","headRefOid":"a".repeat(40)}).to_string()))
                 },std::time::Duration::ZERO).await.unwrap();
@@ -1029,7 +1123,8 @@ mod tests {
                     if self.config == "?" { return Err("unreadable".into()); }
                     self.config.into()
                 }
-                "rev-parse" if self.fault.is_some() => "a".repeat(40),
+                "rev-parse" if self.fault.is_some() || self.merged => "a".repeat(40),
+                "ls-remote" if self.pushed && self.merged => format!("{}\trefs/heads/feature", "a".repeat(40)),
                 "remote" => "git@github.com:a/r.git".into(),
                 "symbolic-ref" if self.fault.is_some() => "origin/trunk".into(),
                 "branch" => "feature".into(), "rev-parse" => "abc123".into(),
@@ -1088,7 +1183,7 @@ mod tests {
             let number = self.number.unwrap_or(42);
             let pr = json!({"number":number,"isCrossRepository":self.scenario_fault == "fork","url":format!("https://github.com/a/r/pull/{number}"),
                 "title":self.pr_title.clone().unwrap_or_else(|| "fix: thin".to_string()),
-                "body":self.edited_body.as_deref().unwrap_or("synthetic"),"state":if self.merged {"MERGED"} else {"OPEN"},"headRefOid":"abc123"});
+                "body":self.edited_body.as_deref().unwrap_or("synthetic"),"state":if self.merged {"MERGED"} else {"OPEN"},"headRefOid":if self.merged { "a".repeat(40) } else { "abc123".into() }});
             if a.contains(&"number,url,body,state,headRefOid") {
                 let mut seen = pr.clone();
                 match (self.scenario_fault,self.body_writes) {
@@ -1120,8 +1215,21 @@ mod tests {
                     Ok(String::new())
                 },
                 "run" => { self.dispatched = true; Ok(String::new()) },
+                "view" if self.merged && a.contains(&RECOVERY_FIELDS) => {
+                    let mut view = pr.clone();
+                    view["headRefName"] = json!("feature");
+                    view["baseRefName"] = json!("main");
+                    view["isDraft"] = json!(false);
+                    view["labels"] = json!([]);
+                    view["statusCheckRollup"] = json!([{"conclusion":"SUCCESS"}]);
+                    Ok(view.to_string())
+                },
                 "view" if a.contains(&"labels") => Ok(json!({"labels":if self.armed {vec![json!({"name":"merge-queue: armed"})]} else {vec![]}}).to_string()),
-                "view" if a.contains(&"number,url") => Ok(pr.to_string()),
+                "view" if a.contains(&"number,url,baseRefName") => {
+                    let mut view=pr.clone();
+                    view["baseRefName"]=json!("main");
+                    Ok(view.to_string())
+                },
                 "view" => Ok(json!({"state":"OPEN","statusCheckRollup":[{"status":"IN_PROGRESS"}]}).to_string()),
                 "merge" => {self.merges+=1; Err("must never merge".into())},
                 _ => Err(format!("unexpected {a:?}")),
@@ -1200,13 +1308,50 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(1));
         assert_eq!((forge.pushes,forge.creates,forge.merges), (0,0,0));
     }
+    // Observation only: preserve the reason for the trusted caller to decide
+    // whether it can schedule. This is not evidence of a scheduled retry.
+    #[tokio::test]
+    async fn pending_exact_pr_exhaustion_is_distinct_from_remote_block() {
+        let ctx = ExecCtx::new(".".into(), None);
+        let facts = json!({"number":42,"url":"https://github.com/a/r/pull/42",
+            "state":"OPEN","headRefOid":"a".repeat(40),"headRefName":"topic",
+            "headRepository":{"nameWithOwner":"a/r"},"isCrossRepository":false,
+            "baseRefName":"main","labels":[{"name":"merge-queue: armed"}],
+            "statusCheckRollup":[{"status":"IN_PROGRESS"}]});
+        let pending = json!({"state":"waiting","pr_number":42,"pr_url":facts["url"],
+            "effective_ceiling":"through_merge","ci":facts});
+        let mut calls = 0;
+        let unauthorized = wait_for_delivery_result_with(Ok(pending.clone()), &ctx, DeliveryCeiling::ThroughMerge, None, |_, _| {
+            std::future::ready(Err("HTTP 401: Bad credentials".into()))
+        }, std::time::Duration::ZERO).await.unwrap();
+        assert_eq!(unauthorized["state"], "blocked");
+        assert_eq!(unauthorized["observation_error"], "HTTP 401: Bad credentials");
+        let mut outcomes = Vec::new();
+        for error in ["GitHub CLI hourly budget exhausted", "GitHub CLI background budget exhausted"] {
+            let observed = wait_for_delivery_result_with(Ok(pending.clone()), &ctx, DeliveryCeiling::ThroughMerge, None, |_, _| {
+                std::future::ready(Err(error.into()))
+            }, std::time::Duration::ZERO).await.unwrap();
+            assert_eq!(observed["ci"], facts);
+            outcomes.push((error, observed["state"].clone()));
+        }
+        let result = wait_for_delivery_result_with(Ok(pending), &ctx, DeliveryCeiling::ThroughMerge, None, |_, pr| {
+            assert_eq!(pr, "42");
+            calls += 1;
+            std::future::ready(Ok(facts.to_string()))
+        }, std::time::Duration::ZERO).await.unwrap();
+        assert_eq!(calls, 5);
+        assert_eq!(result["ci"], facts);
+        outcomes.push(("five observations", result["state"].clone()));
+        assert!(outcomes.iter().all(|(_, state)| state == "waiting"), "observation layer only: {outcomes:?}");
+    }
+
     #[tokio::test]
     async fn m326_same_turn_ci_stops_on_failure_and_times_out_without_claiming_success() {
         let ctx = ExecCtx::new(std::path::PathBuf::from("."), None);
         let pending = json!({"state":"waiting","pr_number":42,"ci":{"state":"OPEN"}});
         for (check, expected, calls) in [("FAILURE", "blocked", 1), ("SUCCESS", "delivered", 1), ("PENDING", "blocked", 5)] {
             let mut observed = 0;
-            let result = wait_for_delivery_result_with(Ok(pending.clone()), &ctx, DeliveryCeiling::ThroughCiGreen, |_, pr| {
+            let result = wait_for_delivery_result_with(Ok(pending.clone()), &ctx, DeliveryCeiling::ThroughCiGreen, None, |_, pr| {
                 observed += 1;
                 assert_eq!(pr, "42");
                 std::future::ready(Ok(json!({"state":"OPEN","statusCheckRollup":[{"state":check}]}).to_string()))
@@ -1228,6 +1373,25 @@ mod tests {
         assert!(next.contains("180 秒"), "{next}");
         assert!(result.get("system_watch").is_none());
         assert!(result.get("session_state").is_none());
+    }
+    #[tokio::test]
+    async fn merged_same_head_is_not_ci_or_release_evidence() {
+        for (goal, expected) in [(DeliveryCeiling::ThroughCiGreen, "delivered"), (DeliveryCeiling::ThroughRelease, "blocked")] {
+            let mut forge = Forge { pushed:true, pr:true, merged:true, fail_label:true, ..Default::default() };
+            let pending = run(&mut forge, &json!({"title":"fix: thin","body":"synthetic"}), goal, &[], &mut Log::default()).unwrap();
+            assert_eq!(pending["state"], "waiting");
+            assert_eq!(pending["ci"]["state"], "MERGED");
+            assert_eq!(forge.calls, ["list", "view"]);
+            assert_eq!((forge.pushes, forge.creates, forge.merges, forge.armed, forge.dispatched), (0,0,0,false,false));
+            for outcome in ["SUCCESS", "FAILURE", "CANCELLED"] {
+                let mut result = pending.clone();
+                result["ci"]["statusCheckRollup"][0]["conclusion"] = json!(outcome);
+                let observed = wait_for_delivery_result_with(Ok(result), &ExecCtx::new(".".into(), None),
+                    goal, None, |_, _| async {panic!("terminal evidence already available")},
+                    std::time::Duration::ZERO).await.unwrap();
+                assert_eq!(observed["state"], if outcome == "SUCCESS" { expected } else { "blocked" });
+            }
+        }
     }
     #[test]
     fn merged_same_head_is_delivered_without_new_pr_or_label() {
