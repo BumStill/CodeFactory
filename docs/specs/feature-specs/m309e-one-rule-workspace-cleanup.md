@@ -6,7 +6,7 @@ M309、b、c、d 四轮都在给「为什么不能删」加分类和特例，这
 
 ## 新规则（替换现有分类）
 - 会话不在运行（无活会话/已 ended）且工作区 24 小时无更新 → **一律归档后删除**：
-  1. 归档 = `git bundle`（工作区分支相对 origin/main 的全部提交，没有就跳过）+ 未忽略文件的 tar（含未提交改动），写到 `<app data>/workspace-archive/<日期>/<工作区 id>.{bundle,tar.zst}`，并写一行索引（工作区 id、分支、PR 号、原因、大小）。
+  1. 归档 = `git bundle`（工作区分支相对 origin/main 的全部提交，没有就跳过）+ 未忽略文件的 tar（含未提交改动），写到 `<app data>/workspace-archive/<日期>/<工作区 id>` 对应的 `.bundle` 和 tar 文件。macOS 用系统 tar 内置的 gzip 写 `.tar.gz`，旧 `.tar.zst` 仍按原规则到期清理，其他平台继续写 `.tar.zst`。归档后写一行索引（工作区 id、分支、PR 号、原因、大小）。
   2. 校验归档可读（bundle verify、tar 列表）后删除目录、删除本地分支、记录 closed。
   3. 归档保留 30 天后自动删除（索引行保留）。
 - 正在构建（build_in_use 心跳有效）的跳过本轮，不进 incident。
