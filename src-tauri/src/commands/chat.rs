@@ -2489,6 +2489,24 @@ impl ChatFailure {
     fn directory_conflict(&self) -> bool {
         self.dispatch && self.text == turn_directory::CONFLICT
     }
+
+    // Only an atomically stopped turn is settled. Preparing an upload or
+    // rolling back a failed claim can surface the same error without a stop.
+    async fn committed_steer_stop(
+        &self,
+        db: &sqlx::SqlitePool,
+        turn: turn_directory::Turn<'_>,
+    ) -> sqlx::Result<bool> {
+        if self.text != attachment_staging::UNVERIFIED {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=? AND session_id=?
+             AND objective_id=? AND completed_at IS NOT NULL AND terminal_reason=?)",
+        )
+        .bind(turn.root).bind(turn.session).bind(turn.objective).bind(&self.text)
+        .fetch_one(db).await
+    }
 }
 impl std::ops::Deref for ChatFailure {
     type Target = str;
@@ -3046,6 +3064,17 @@ fn chat_failure_code_for_error(error_text: &str) -> &'static str {
     }
 }
 
+// A stopped steer ends this turn, not its still-active objective. Carry
+// that distinction through run cancellation before choosing the event status.
+fn chat_run_status(objective: &crate::agent::objective::ObjectiveSnapshot, steer_stopped: bool) -> &'static str {
+    use crate::agent::objective::ObjectiveStatus;
+    if steer_stopped && matches!(objective.status, ObjectiveStatus::Active | ObjectiveStatus::WaitingSystem) {
+        "failed_setup"
+    } else {
+        chat_settlement_status(objective)
+    }
+}
+
 async fn settle_chat_objective_from_error(
     db: &sqlx::SqlitePool,
     app: &AppHandle,
@@ -3056,7 +3085,7 @@ async fn settle_chat_objective_from_error(
     auth_expired: bool,
     failure: &ChatFailure,
     mutation_permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
-) -> Result<crate::agent::objective::ObjectiveSnapshot, AppError> {
+) -> Result<(crate::agent::objective::ObjectiveSnapshot, bool), AppError> {
     let error_text = failure.text.as_str();
     use crate::agent::objective::{DecisionRouter, RecoveryDomain, RouteSignal};
     let store = crate::agent::objective::ObjectiveStore::new(db.clone());
@@ -3067,25 +3096,19 @@ async fn settle_chat_objective_from_error(
         .ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")))?;
     if current.status.is_terminal() {
         project_chat_objective(db, app, event_name, root_turn_id, &current).await?;
-        return Ok(current);
+        return Ok((current, false));
     }
     // R5: three identical real failures end a thin task with a human reason;
     // no model is a wait for the model's own recovery, not a failure.
     if let Some(session) = current.session_id.as_deref() {
         if crate::agent::thin::is_thin(db, session).await {
-            // An unavailable steer already committed its original message,
-            // queue acknowledgement and stop together. Never reopen it as
-            // a transient agent failure.
-            if error_text == attachment_staging::UNVERIFIED && sqlx::query_scalar::<_, bool>(
-                "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=? AND session_id=?
-                 AND objective_id=? AND completed_at IS NOT NULL AND terminal_reason=?)"
-            ).bind(root_turn_id).bind(session).bind(objective_id).bind(error_text).fetch_one(db).await? {
-                return Ok(current);
+            let turn = turn_directory::Turn { session, root: root_turn_id, objective: objective_id };
+            if failure.committed_steer_stop(db, turn).await? {
+                return Ok((current, true));
             }
             if failure.directory_conflict() {
-                turn_directory::Turn { session, root: root_turn_id, objective: objective_id }
-                    .stop_dispatch(db).await?;
-                return Ok(current);
+                turn.stop_dispatch(db).await?;
+                return Ok((current, false));
             }
             let thin = crate::agent::thin_state::settle_classified_error(db, session, root_turn_id, error_text, !failure.dispatch)
                 .await.map_err(|error| AppError::Other(error.to_string()))?;
@@ -3094,7 +3117,7 @@ async fn settle_chat_objective_from_error(
             if thin.wake_source.as_deref() != Some("model-availability") {
                 project_chat_objective(db, app, event_name, root_turn_id, &current).await?;
             }
-            return Ok(current);
+            return Ok((current, false));
         }
     }
     if error_text.contains("PROVIDER_DURABLE_IDENTITY_SUPERSEDED") {
@@ -3120,7 +3143,7 @@ async fn settle_chat_objective_from_error(
             .or(current.root_turn_id.as_deref())
             .unwrap_or(root_turn_id);
         project_chat_objective(db, app, event_name, live_root, &current).await?;
-        return Ok(current);
+        return Ok((current, false));
     }
     if current.revision != expected_revision {
         return Err(AppError::Other(format!(
@@ -3256,7 +3279,7 @@ async fn settle_chat_objective_from_error(
         }
     }
     project_chat_objective(db, app, event_name, root_turn_id, &revised).await?;
-    Ok(revised)
+    Ok((revised, false))
 }
 
 /// M151 R10: turn a setup failure into one sentence the user can act on.
@@ -5255,6 +5278,7 @@ async fn send_message_with_origin(
                 }
             }
         }
+        let mut steer_stopped = false;
         let mut settled_objective = match loop_result {
             Ok(outcome) => {
                 match settle_chat_objective_from_outcome(
@@ -5310,7 +5334,10 @@ async fn send_message_with_origin(
                 )
                 .await
                 {
-                    Ok(settled) => Some(settled),
+                    Ok((settled, stopped)) => {
+                        steer_stopped = stopped;
+                        Some(settled)
+                    }
                     Err(error) => {
                         tracing::error!("failed to persist chat objective recovery: {error}");
                         match recover_chat_settlement_failure(
@@ -5379,7 +5406,7 @@ async fn send_message_with_origin(
                 &tracked_run_control,
                 Some(&root_turn_for_error),
                 Some(&settled.id),
-                chat_settlement_status(settled),
+                chat_run_status(settled, steer_stopped),
             );
         }
         if let Some((title_route, title_user_message, assistant_summary)) = deferred_title_job {
@@ -8271,6 +8298,7 @@ pub(crate) async fn resume_thin_running_session(
     })
     .await;
 
+    let mut steer_stopped = false;
     let mut settled_objective = match loop_result {
         Ok(None) => {
             // Recheck ownership after rollback. A later wait or a user stop
@@ -8308,8 +8336,16 @@ pub(crate) async fn resume_thin_running_session(
             turn.stop_dispatch(&db).await?;
             None
         }
+        // A rejected steer also stops a resumed turn. Keep the committed
+        // result and let the normal run-control cleanup emit TurnSettled.
+        Err(failure) if failure.committed_steer_stop(&db, turn).await? => {
+            steer_stopped = true;
+            let current = crate::agent::objective::ObjectiveStore::new(db.clone())
+                .get(&objective_id).await.map_err(|error| AppError::Other(error.to_string()))?;
+            Some(current.ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")))?)
+        }
         Err(error_text) if crate::agent::failover::ModelUnavailable::parse(&error_text).is_some() => Some(
-            settle_chat_objective_from_error(&db, &app, &event_name, &objective_id, objective_revision, &root_turn_id, false, &error_text, None).await?,
+            settle_chat_objective_from_error(&db, &app, &event_name, &objective_id, objective_revision, &root_turn_id, false, &error_text, None).await?.0,
         ),
         Err(error_text) => {
             tracing::error!("thin restart agent loop error: {error_text}");
@@ -8372,7 +8408,7 @@ pub(crate) async fn resume_thin_running_session(
             &tracked_run_control,
             Some(&root_turn_id),
             Some(&settled.id),
-            chat_settlement_status(settled),
+            chat_run_status(settled, steer_stopped),
         );
     }
     crate::commands::interjections::drain_for_session(&interjections_cleanup, &session_for_error)
@@ -8890,6 +8926,7 @@ async fn resume_chat_objective_inner(
     })
     .await;
 
+    let mut steer_stopped = false;
     let mut settled_objective = match loop_result {
         Ok(outcome) => Some(
             settle_chat_objective_from_outcome(
@@ -8909,7 +8946,7 @@ async fn resume_chat_objective_inner(
             // did not, so half of every `agent_loop_error` left no trace at all.
             tracing::error!("Agent loop error: {error_text}");
             let auth_expired = is_chatgpt_auth_expired(&endpoint_for_error, &error_text);
-            let settled = settle_chat_objective_from_error(
+            let (settled, stopped) = settle_chat_objective_from_error(
                 &db,
                 &app,
                 &event_name,
@@ -8921,6 +8958,7 @@ async fn resume_chat_objective_inner(
                 Some(&mutation_permit),
             )
             .await?;
+            steer_stopped = stopped;
             if auth_expired {
                 app.emit(
                     &event_name,
@@ -8953,7 +8991,7 @@ async fn resume_chat_objective_inner(
             &tracked_run_control,
             Some(&root_turn_id),
             Some(&settled.id),
-            chat_settlement_status(settled),
+            chat_run_status(settled, steer_stopped),
         );
     }
     let reclaimed = crate::tools::browser_session::close_for_session(&session_id).await;
@@ -14114,6 +14152,50 @@ mod tests {
                 candidate.endpoint_name
             );
         }
+    }
+
+    #[test]
+    fn dot010r_stopped_steer_ends_the_turn_without_overriding_cancellation_or_permission() {
+        use crate::agent::objective::{DecisionType, ObjectiveStatus};
+        for status in [ObjectiveStatus::Active, ObjectiveStatus::WaitingSystem] {
+            let current = projection_objective(status, DecisionType::Waiting, None);
+            assert_eq!(chat_run_status(&current, true), "failed_setup");
+            assert_eq!(chat_run_status(&current, false), "waiting_system");
+        }
+        let cancelled = projection_objective(ObjectiveStatus::Cancelled, DecisionType::Cancelled, None);
+        assert_eq!(chat_run_status(&cancelled, true), "cancelled");
+        let waiting = projection_objective(ObjectiveStatus::WaitingAuthorization, DecisionType::Waiting, None);
+        assert_eq!(chat_run_status(&waiting, true), "waiting_user");
+    }
+
+    #[tokio::test]
+    async fn dot010r_resumed_steer_stop_requires_the_committed_turn() {
+        let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE chat_turn_state(root_turn_id,session_id,objective_id,completed_at,terminal_reason)")
+            .execute(&db).await.unwrap();
+        let turn = turn_directory::Turn { session: "s", root: "r", objective: "o" };
+        let error = ChatFailure { text: attachment_staging::UNVERIFIED.into(), dispatch: false };
+        let stop = "INSERT INTO chat_turn_state VALUES ('r','s','o',1,?)";
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(stop).bind(&error.text).execute(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert!(!error.committed_steer_stop(&db, turn).await.unwrap());
+        sqlx::query(stop).bind(&error.text).execute(&db).await.unwrap();
+        for other in [
+            turn_directory::Turn { root: "previous", ..turn },
+            turn_directory::Turn { session: "other", ..turn },
+            turn_directory::Turn { objective: "other", ..turn },
+        ] {
+            assert!(!error.committed_steer_stop(&db, other).await.unwrap());
+        }
+        for _ in 0..2 {
+            assert!(error.committed_steer_stop(&db, turn).await.unwrap());
+        }
+        sqlx::query("UPDATE chat_turn_state SET terminal_reason='cancelled'").execute(&db).await.unwrap();
+        assert!(!error.committed_steer_stop(&db, turn).await.unwrap());
+        sqlx::query("UPDATE chat_turn_state SET terminal_reason=?,completed_at=NULL")
+            .bind(&error.text).execute(&db).await.unwrap();
+        assert!(!error.committed_steer_stop(&db, turn).await.unwrap());
     }
 
     #[test]
