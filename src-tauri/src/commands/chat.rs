@@ -2739,12 +2739,19 @@ pub(crate) async fn persist_chat_objective_projection(
         if crate::agent::thin::is_thin(db, session).await {
             use crate::agent::objective::ObjectiveStatus;
             if objective.status == ObjectiveStatus::WaitingSystem {
-                if let Some((revision, label, reason, updated_at)) =
-                    persisted_pr_wait(db, root_turn_id, &objective.id, objective.revision).await?
-                {
+                let parked = persisted_pr_wait(db, root_turn_id, &objective.id, objective.revision).await?;
+                let (kind, wait) = if parked.is_none() && objective.root_turn_id.as_deref() == Some(root_turn_id) {
+                    // The observer still needs the loop's pre-park marker to close a revoked wait.
+                    ("tool_recovery_waiting", crate::tools::delivery::PrObservationChange::deferred_pr_wait(
+                        db, session, root_turn_id, &objective.id, objective.revision,
+                    ).await?)
+                } else {
+                    ("thin_waiting_wake", parked)
+                };
+                if let Some((revision, label, reason, updated_at)) = wait {
                     return Ok(Some(StreamEvent::TurnActivityUpdated {
                         root_turn_id: root_turn_id.into(), revision, phase: "waiting".into(),
-                        status: "waiting".into(), recent_activity_kind: "thin_waiting_wake".into(),
+                        status: "waiting".into(), recent_activity_kind: kind.into(),
                         recent_activity_label: label, waiting_reason: Some(reason), updated_at,
                         terminal_reason: Some("thin_pr_observation".into()),
                         objective_id: Some(objective.id.clone()), objective_status: Some(objective.status.as_str().into()),

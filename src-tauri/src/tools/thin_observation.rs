@@ -580,6 +580,35 @@ pub(crate) async fn park_pr_observation(
 }
 
 impl PrObservationChange {
+    // A wakeable legacy task can defer a revoked registration's local closeout.
+    // Preserve the original loop marker without parking it or reviving a grant.
+    pub(crate) async fn deferred_pr_wait(
+        db: &sqlx::SqlitePool,
+        session: &str,
+        root: &str,
+        objective: &str,
+        revision: i64,
+    ) -> sqlx::Result<Option<(i64, String, String, i64)>> {
+        if !has_observations(db, Some(session)).await? {
+            return Ok(None);
+        }
+        sqlx::query_as(&format!(
+            "SELECT t.revision,coalesce(t.recent_activity_label,'外部状态尚未确认，系统正在只读对账'),
+                    coalesce(t.waiting_reason,'等待安全观察器确认副作用状态'),t.updated_at
+             FROM delivery_runs r JOIN objectives o ON o.id=r.objective_id
+             JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id AND t.session_id=r.session_id
+               AND t.objective_id=r.objective_id
+             WHERE r.session_id=? AND r.root_turn_id=? AND r.objective_id=? AND o.revision=?
+               AND o.status='waiting_system' AND r.stage='pr_open' AND t.status='waiting'
+               AND t.terminal_reason='thin_pr_observation' AND t.recent_activity_kind='tool_recovery_waiting'
+               AND t.completed_at IS NULL AND t.terminal_revision IS NULL AND t.visible_final_message_id IS NULL
+               AND {} AND NOT ({}) LIMIT 1",
+            observation_owner(false), observation_valid()
+        ))
+        .bind(session).bind(root).bind(objective).bind(revision)
+        .fetch_optional(db).await
+    }
+
     pub(crate) async fn record_in_tx(
         &mut self,
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -1059,6 +1088,12 @@ async fn observation_restart_live_revoked_before_park() {
 
 #[cfg(test)]
 #[tokio::test]
+async fn observation_restart_revoked_waiting_objective_survives_wakeable_task() {
+    run_restart_case("thin", "revoked_wakeable").await;
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn observation_restart_live_fenced_before_park() {
     run_restart_case("thin", "live_fenced").await;
 }
@@ -1327,6 +1362,16 @@ async fn run_restart_case(mode: &str, case: &str) {
         .ensure_chat_objective("s", "turn", ObjectiveKind::Delivery, "merged")
         .await
         .unwrap();
+    if case == "revoked_wakeable" {
+        // An original delivery objective can still be waiting_system during thin recovery.
+        sqlx::query("UPDATE objectives SET status='waiting_system',decision_type='waiting' WHERE id=?")
+            .bind(&created.id).execute(&db).await.unwrap();
+        crate::agent::background_tasks::ensure_schema(&db).await.unwrap();
+        sqlx::query("INSERT INTO background_tasks
+            (id,session_id,root_turn_id,command,cwd,source,status,output_path,created_at,timeout_sec,wake_state)
+            VALUES('legacy','s','turn','synthetic','.','agent_decided','running','out',1,60,'pending')")
+            .execute(&db).await.unwrap();
+    }
     let identity =
         delivery::capture_delivery_identity(&delivery::resolve_repo(root, None).unwrap()).unwrap();
     sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('w',?,'s',?,?,?,?,?,'topic','main',?,?,'active',1,1)").bind(&created.id).bind(&identity.repo_identity).bind(root.to_str()).bind(root.to_str()).bind(root.to_str()).bind(&identity.worktree_identity).bind(&sha).bind(&sha).execute(&db).await.unwrap();
@@ -1554,9 +1599,9 @@ async fn run_restart_case(mode: &str, case: &str) {
     };
     if matches!(
         case,
-        "live_revoked" | "live_fenced" | "fenced_before_marker"
+        "live_revoked" | "live_fenced" | "fenced_before_marker" | "revoked_wakeable"
     ) {
-        if case == "live_revoked" {
+        if matches!(case, "live_revoked" | "revoked_wakeable") {
             sqlx::raw_sql("UPDATE sessions SET delivery_authorized=0; UPDATE sessions SET delivery_authorized=1")
                 .execute(&db).await.unwrap();
         } else {
@@ -1568,8 +1613,55 @@ async fn run_restart_case(mode: &str, case: &str) {
         assert!(!poll_grant_matches(&ctx, grant.as_deref()).await);
         assert_eq!(
             capture_observation_grant(&ctx).await.is_some(),
-            case == "live_revoked"
+            matches!(case, "live_revoked" | "revoked_wakeable")
         );
+    }
+    if case == "revoked_wakeable" {
+        use crate::commands::chat::{apply_chat_objective_outcome, persist_chat_objective_projection};
+        let waiting = apply_chat_objective_outcome(
+            &db, &created.id, created.revision, "turn", &outcome, None,
+        ).await.unwrap();
+        assert_eq!(waiting.status, crate::agent::objective::ObjectiveStatus::WaitingSystem);
+        let before = pr_wait_for_display(&db, "s").await.unwrap().unwrap();
+        assert_eq!(before.0, 42);
+        for (session, root, id, revision) in [
+            ("other", "turn", waiting.id.as_str(), waiting.revision),
+            ("s", "other", waiting.id.as_str(), waiting.revision),
+            ("s", "turn", "other", waiting.revision),
+            ("s", "turn", waiting.id.as_str(), waiting.revision + 1),
+        ] {
+            assert!(PrObservationChange::deferred_pr_wait(&db, session, root, id, revision)
+                .await.unwrap().is_none());
+        }
+        let mut projections = Vec::new();
+        for _ in 0..2 {
+            let event = persist_chat_objective_projection(&db, "turn", &waiting).await.unwrap();
+            projections.push(matches!(event, Some(crate::openrouter::types::StreamEvent::TurnActivityUpdated {
+                status, terminal_reason: Some(code), recent_activity_kind, ..
+            }) if status == "waiting" && code == "thin_pr_observation" && recent_activity_kind == "tool_recovery_waiting"));
+        }
+        let after = pr_wait_for_display(&db, "s").await.unwrap();
+        sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id='run'")
+            .execute(&db).await.unwrap();
+        let due = sqlx::query_scalar::<_,i64>("SELECT MAX(lease_expires_at) FROM delivery_runs")
+            .fetch_one(&db).await.unwrap();
+        let observe = || observe_due_with(&db, true, || due, |_, _| async { panic!("revoked grant polled GitHub") });
+        observe().await.unwrap();
+        assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM messages WHERE role='assistant'")
+            .fetch_one(&db).await.unwrap(), 0);
+        sqlx::query("UPDATE background_tasks SET status='completed',wake_state='none' WHERE id='legacy'")
+            .execute(&db).await.unwrap();
+        observe().await.unwrap();
+        observe().await.unwrap();
+        let summary: (String, i64, i64) = sqlx::query_as(
+            "SELECT r.status, (SELECT COUNT(*) FROM messages WHERE role='assistant'),
+             (SELECT COUNT(*) FROM delivery_run_events WHERE run_id=r.id AND event_kind='thin_pr_settled')
+             FROM delivery_runs r WHERE session_id='s'"
+        ).fetch_one(&db).await.unwrap();
+        assert_eq!((projections, after, summary), (vec![true, true], Some(before), ("failed".into(), 1, 1)));
+        assert_page_turn(&db, "failed").await;
+        db.close().await;
+        return;
     }
     if !lost_host && matches!(case, "live_revoked" | "live_fenced") {
         let closed = crate::commands::chat::apply_chat_objective_outcome(
