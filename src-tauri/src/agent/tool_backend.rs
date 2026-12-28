@@ -220,6 +220,11 @@ async fn prepare_file_observation(
             ));
         }
     };
+    let Some(resolved) = pin_file_target(&resolved) else {
+        return FileObservationAdmission::Refused(format!(
+            "`{tool_name}` 无法确认 `{requested}` 的实际位置，未执行。请先核对路径。"
+        ));
+    };
     let relative = match resolved
         .strip_prefix(&workspace)
         .ok()
@@ -285,6 +290,7 @@ async fn prepare_file_observation(
     FileObservationAdmission::Plan(FileObservationPlan {
         safe_locator_json: serde_json::json!({
             "workspace_relative_path": relative,
+            "workspace_digest": bytes_digest(workspace.as_os_str().as_encoded_bytes()),
         })
         .to_string(),
         precondition_digest,
@@ -345,6 +351,56 @@ fn edit_file_expected(
     } else {
         Ok(original.replacen(old_string, new_string, 1).into_bytes())
     }
+}
+
+// resolve_writable checks existing parents but returns the lexical path for a
+// new file. Pin the same physical parent before and after that first write.
+fn pin_file_target(path: &Path) -> Option<std::path::PathBuf> {
+    let ancestor = path.ancestors().find(|part| part.exists())?;
+    let mut target = ancestor.canonicalize().ok()?;
+    if ancestor != path {
+        target.push(path.strip_prefix(ancestor).ok()?);
+    }
+    Some(target)
+}
+
+fn bound_file_target(
+    cwd: &Path,
+    args: &serde_json::Value,
+    locator: &str,
+) -> Result<std::path::PathBuf, ObservationState> {
+    use ObservationState::StillUnknown;
+    let workspace = cwd.canonicalize().map_err(|_| StillUnknown)?;
+    let requested = args["path"].as_str().ok_or(StillUnknown)?;
+    let resolved = crate::tools::workspace_path::resolve_writable(&workspace, requested)
+        .map_err(|_| StillUnknown)?;
+    let target = pin_file_target(&resolved).ok_or(StillUnknown)?;
+    let locator: serde_json::Value = serde_json::from_str(locator).map_err(|_| StillUnknown)?;
+    let relative = Path::new(locator["workspace_relative_path"].as_str().ok_or(StillUnknown)?);
+    if !has_safe_relative_components(relative) {
+        return Err(StillUnknown);
+    }
+    // Earlier receipts only stored the relative name. New ones also pin the
+    // canonical workspace without storing an absolute path.
+    if locator.get("workspace_digest").is_some_and(|digest| {
+        digest != &bytes_digest(workspace.as_os_str().as_encoded_bytes())
+    }) || target.strip_prefix(&workspace).ok() != Some(relative) {
+        return Err(ObservationState::Conflict);
+    }
+    Ok(target)
+}
+
+// An edit's old text is normally gone by the time it is replayed.
+async fn file_output_matches(cwd: &Path, args: &serde_json::Value, locator: &str, expected: &str) -> bool {
+    let Ok(target) = bound_file_target(cwd, args, locator) else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || current_digest(&target))
+        .await
+        .ok()
+        .flatten()
+        .as_deref()
+        == Some(expected)
 }
 
 async fn observe_file_contract(
@@ -909,6 +965,195 @@ pub(super) fn is_receipt_wake(
     name != "view_image" && !matches!(kind, ToolKind::ReadOnly)
         && native_requires_mutation_receipt(name, args, &kind)
         && crate::tools::all_definitions().iter().any(|d| d.function.name == name)
+}
+
+// Keep the sequence of replacements and every non-default value. The executor
+// accepts empty single-edit fields alongside a real batch. For older receipts
+// look up both schema spellings of the whole batch, never a subset of its ops.
+fn batch_edit_keys(
+    args: &serde_json::Value,
+    keys: &impl Fn(&serde_json::Value) -> (String, String),
+) -> Vec<(String, String)> {
+    let mut variants = Vec::new();
+    let mut form = args.clone();
+    for defaults in [Some(false), Some(true), None] {
+        form["edits"] = args["edits"].clone();
+        if let Some(explicit) = defaults {
+            for op in form["edits"].as_array_mut().into_iter().flatten() {
+                if op["replace_all"] != true {
+                    if explicit {
+                        op["replace_all"] = false.into();
+                    } else if let Some(map) = op.as_object_mut() {
+                        map.remove("replace_all");
+                    }
+                }
+            }
+        }
+        for placeholder in [None, Some(serde_json::json!("")), Some(serde_json::Value::Null)] {
+            for field in ["old_string", "new_string"] {
+                if let Some(value) = &placeholder {
+                    form[field] = value.clone();
+                } else if let Some(map) = form.as_object_mut() {
+                    map.remove(field);
+                }
+            }
+            if args["replace_all"] != true {
+                if let Some(map) = form.as_object_mut() {
+                    map.remove("replace_all");
+                }
+                variants.push(keys(&form));
+                form["replace_all"] = false.into();
+            }
+            variants.push(keys(&form));
+        }
+    }
+    variants
+}
+
+// Match the exact action and supported historical spellings. Strict
+// providers can fill in unused empty fields or an explicit default.
+async fn mutation_identity(
+    db: &mut sqlx::SqliteConnection,
+    objective: &str,
+    binding: &str,
+    generation: i64,
+    cwd: &Path,
+    name: &str,
+    args: &serde_json::Value,
+    native: bool,
+) -> Result<(String, String), sqlx::Error> {
+    let cwd = cwd.to_string_lossy();
+    let generation = generation.to_string();
+    let keys = |value: &serde_json::Value| {
+        let action = opaque_digest(&[name, &canonical_json(value), &cwd, binding, &generation]);
+        let key = opaque_digest(&[objective, &action, binding, &generation]);
+        (action, key)
+    };
+    let original = keys(args);
+    if !native || name != "edit_file" || crate::tools::edit::plan_from_args(args).is_err() {
+        return Ok(original);
+    }
+    let (fallback, variants) = if args["edits"].as_array().is_some_and(|batch| !batch.is_empty()) {
+        // New batches use a stable default spelling even for a mixture of
+        // explicit and implicit defaults on individual operations.
+        let mut variants = batch_edit_keys(args, &keys);
+        let canonical = variants[0].clone();
+        variants.push(original);
+        (canonical, variants)
+    } else {
+        let mut form = args.clone();
+        let mut variants = Vec::with_capacity(6);
+        let replace_all = args["replace_all"] == true;
+        for placeholder in [None, Some(serde_json::json!([])), Some(serde_json::Value::Null)] {
+            if let Some(value) = placeholder {
+                form["edits"] = value;
+            } else if let Some(map) = form.as_object_mut() {
+                map.remove("edits");
+            }
+            form["replace_all"] = replace_all.into();
+            variants.push(keys(&form));
+            if !replace_all {
+                if let Some(map) = form.as_object_mut() {
+                    map.remove("replace_all");
+                }
+                variants.push(keys(&form));
+            }
+        }
+        (original, variants)
+    };
+    let existing = sqlx::query_as::<_, (String, String)>(
+        "SELECT action_fingerprint, idempotency_key FROM side_effect_receipts
+         WHERE objective_id=? AND binding_id=? AND (action_fingerprint, idempotency_key) IN
+           (SELECT json_extract(value,'$[0]'), json_extract(value,'$[1]') FROM json_each(?))
+         ORDER BY observed_at DESC, id DESC LIMIT 1",
+    )
+    .bind(objective)
+    .bind(binding)
+    .bind(serde_json::json!(variants).to_string())
+    .fetch_optional(&mut *db)
+    .await?;
+    if existing.is_none() && args["edits"].as_array().is_some_and(|ops| ops.len() > 1) {
+        // An older provider could mix explicit and implicit defaults in one
+        // batch. Recover that spelling from the linked call instead of trying
+        // 2^N combinations. Never trust an incomplete or redacted preview:
+        // both original hashes must match the receipt before comparing edits.
+        let old = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT r.action_fingerprint, r.idempotency_key,
+                    COALESCE(json_extract(decl.value,'$.function.arguments'), t.arguments)
+             FROM side_effect_receipts r
+             JOIN side_effect_observation_contracts c ON c.receipt_id=r.id
+             JOIN tool_recovery_call_links l ON l.receipt_id=r.id
+             JOIN tool_calls t ON t.id=l.tool_call_id AND t.action_signature=r.action_fingerprint
+             JOIN messages m ON m.id=t.message_id
+             LEFT JOIN json_each(CASE WHEN json_valid(m.tool_calls) THEN m.tool_calls END) decl
+                ON t.id=m.session_id||':'||json_extract(decl.value,'$.id')
+               AND t.tool_name=json_extract(decl.value,'$.function.name')
+             WHERE r.objective_id=? AND r.binding_id=? AND t.tool_name='edit_file'
+               AND json_extract(c.safe_locator_json,'$.workspace_digest') IS NULL
+             ORDER BY r.observed_at DESC, r.id DESC",
+        )
+        .bind(objective)
+        .bind(binding)
+        .fetch_all(&mut *db)
+        .await?;
+        for (action, key, raw) in old {
+            let Ok(prior) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+            let stored = (action, key);
+            if prior["edits"].as_array().map(Vec::len) == args["edits"].as_array().map(Vec::len)
+                && keys(&prior) == stored && crate::tools::edit::plan_from_args(&prior).is_ok()
+                && batch_edit_keys(&prior, &keys)[0] == fallback
+            {
+                return Ok(stored);
+            }
+        }
+    }
+    Ok(existing.unwrap_or(fallback))
+}
+
+// Only defer the argument verdict when this exact bound edit has evidence
+// of its output in the live workspace. Permission and dispatch checks still run.
+async fn applied_edit(
+    db: &sqlx::SqlitePool,
+    ctx: &ToolCtx,
+    args: &serde_json::Value,
+) -> Option<bool> {
+    let (query, resource) = if let Some(task) = ctx.task_id.as_deref() {
+        ("SELECT b.objective_id, b.id, b.resource_generation
+          FROM objective_bindings b JOIN task_runs t ON t.objective_id=b.objective_id
+          WHERE b.domain='task' AND b.resource_kind='task_run' AND b.resource_id=t.id AND t.id=?
+          ORDER BY b.resource_generation DESC LIMIT 1", task)
+    } else {
+        ("SELECT b.objective_id, b.id, b.resource_generation
+          FROM objective_bindings b JOIN chat_turn_state t ON t.objective_id=b.objective_id
+          WHERE b.domain='chat' AND b.resource_kind='chat_root_turn'
+            AND b.resource_id=t.root_turn_id AND t.root_turn_id=?
+          ORDER BY b.resource_generation DESC LIMIT 1", ctx.root_turn_id.as_deref()?)
+    };
+    let (objective, binding, generation) = sqlx::query_as::<_, (String, String, i64)>(query)
+        .bind(resource)
+        .fetch_optional(db)
+        .await.ok()??;
+    let mut conn = db.acquire().await.ok()?;
+    let (action, key) = mutation_identity(
+        &mut conn, &objective, &binding, generation, &ctx.working_directory, "edit_file", args, true,
+    ).await.ok()?;
+    let (locator, expected) = sqlx::query_as::<_, (String, String)>(
+        "SELECT c.safe_locator_json, c.expected_postcondition_digest
+         FROM side_effect_receipts r JOIN side_effect_observation_contracts c
+           ON c.receipt_id=r.id AND c.binding_id=r.binding_id AND c.objective_id=r.objective_id
+             AND c.action_fingerprint=r.action_fingerprint
+         WHERE r.objective_id=? AND r.binding_id=? AND r.action_fingerprint=? AND r.idempotency_key=?
+           AND r.status IN ('started','unknown','committed','reconciled')
+           AND c.operation_domain='tool_file' AND c.observer_kind='file_content_sha256_v1'",
+    )
+    .bind(objective)
+    .bind(binding)
+    .bind(action)
+    .bind(key)
+    .fetch_optional(&mut *conn)
+    .await.ok()??;
+    drop(conn);
+    Some(file_output_matches(&ctx.working_directory, args, &locator, &expected).await)
 }
 
 pub(super) fn thin_write_action(
@@ -2159,16 +2404,12 @@ impl DesktopToolBackend {
         })?;
         let binding_id: String = binding.get("id");
         let resource_generation: i64 = binding.get("resource_generation");
-        let canonical_args = canonical_json(args);
-        let cwd = ctx.working_directory.to_string_lossy();
-        let generation = resource_generation.to_string();
-        let action_fingerprint = opaque_digest(&[
-            &call.function.name,
-            &canonical_args,
-            cwd.as_ref(),
-            &binding_id,
-            &generation,
-        ]);
+        let (action_fingerprint, idempotency_key) = mutation_identity(
+            &mut tx, &objective_id, &binding_id, resource_generation,
+            &ctx.working_directory, &call.function.name, args, !is_mcp_tool,
+        )
+        .await
+        .map_err(dispatch_db_error)?;
 
         let trajectory_session_id = ctx
             .trajectory_session_id
@@ -2317,8 +2558,6 @@ impl DesktopToolBackend {
         // Provider call ids change across forced reprompts and process resume.
         // Durable idempotency is the Objective-bound action itself, not one
         // transport response's ephemeral identifier.
-        let idempotency_key =
-            opaque_digest(&[&objective_id, &action_fingerprint, &binding_id, &generation]);
         if let Some(existing) = sqlx::query(
             "SELECT id, status, summary_json FROM side_effect_receipts
              WHERE objective_id=? AND action_fingerprint=? AND idempotency_key=?
@@ -2364,6 +2603,45 @@ impl DesktopToolBackend {
                 }.into());
             }
             if matches!(status.as_str(), "committed" | "reconciled") {
+                if !is_mcp_tool && matches!(call.function.name.as_str(), "write_file" | "edit_file") {
+                    // The supervisor uses conflict for any change since dispatch,
+                    // including a completed write. Recheck using the actual tool cwd.
+                    let replan = status == "reconciled"
+                        && existing.get::<Option<String>, _>("summary_json")
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .is_some_and(|s| s["recovery"] == "replan_current_state");
+                    let proof = sqlx::query_as::<_, (String, String)>(
+                        "SELECT safe_locator_json, expected_postcondition_digest
+                         FROM side_effect_observation_contracts
+                         WHERE receipt_id=? AND objective_id=? AND binding_id=? AND action_fingerprint=?
+                           AND operation_domain='tool_file' AND observer_kind='file_content_sha256_v1'
+                           AND ((state='applied' AND observed_digest=expected_postcondition_digest)
+                             OR (state='conflict' AND ?))",
+                    )
+                    .bind(&existing_receipt_id)
+                    .bind(&objective_id)
+                    .bind(&binding_id)
+                    .bind(&action_fingerprint)
+                    .bind(replan)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(dispatch_db_error)?;
+                    let matches = match proof {
+                        Some((locator, expected)) => {
+                            file_output_matches(&ctx.working_directory, args, &locator, &expected).await
+                        }
+                        None => false,
+                    };
+                    if !matches {
+                        // Keep the original receipt and the retry link. Never reopen a
+                        // committed write, even when its precondition is true again.
+                        tx.commit().await.map_err(dispatch_db_error)?;
+                        return Ok(MutationAdmission::Refused(mutation_refusal_result(
+                            command, kind, "tool_receipt_stale",
+                            "无法核实当前文件仍是上次写入的结果，已拒绝本次写入。请先读取当前文件再决定下一步。".into(),
+                        )));
+                    }
+                }
                 // A settled receipt is authority over a *repeat of an external
                 // effect*, and for a file-scoped effect it records the state
                 // that effect left behind. It is never authority over a local
@@ -2555,9 +2833,14 @@ impl DesktopToolBackend {
                 if let Some(contract) = sqlx::query(
                     "SELECT safe_locator_json, precondition_digest,
                             expected_postcondition_digest, last_dispatch_epoch
-                     FROM side_effect_observation_contracts WHERE receipt_id=?",
+                     FROM side_effect_observation_contracts WHERE receipt_id=?
+                       AND objective_id=? AND binding_id=? AND action_fingerprint=?
+                       AND operation_domain='tool_file' AND observer_kind='file_content_sha256_v1'",
                 )
                 .bind(&existing_receipt_id)
+                .bind(&objective_id)
+                .bind(&binding_id)
+                .bind(&action_fingerprint)
                 .fetch_optional(&mut *tx)
                 .await
                 .map_err(|error| ToolError {
@@ -2567,13 +2850,19 @@ impl DesktopToolBackend {
                     let precondition_digest: String = contract.get("precondition_digest");
                     let expected_postcondition_digest: String =
                         contract.get("expected_postcondition_digest");
-                    let observation = observe_file_contract(
-                        &ctx.working_directory,
-                        &safe_locator_json,
-                        &precondition_digest,
-                        &expected_postcondition_digest,
-                    )
-                    .await;
+                    let observation = if let Err(state) = bound_file_target(
+                        &ctx.working_directory, args, &safe_locator_json,
+                    ) {
+                        FileObservation { state, observed_digest: None }
+                    } else {
+                        observe_file_contract(
+                            &ctx.working_directory,
+                            &safe_locator_json,
+                            &precondition_digest,
+                            &expected_postcondition_digest,
+                        )
+                        .await
+                    };
                     let now = chrono::Utc::now().timestamp_millis();
                     sqlx::query(
                         "UPDATE side_effect_observation_contracts
@@ -3614,7 +3903,14 @@ impl ToolBackend for DesktopToolBackend {
         }
         match prepare_file_observation(&call.function.name, args, &ctx.working_directory).await {
             // R1: an argument verdict is settled before permission exists.
-            FileObservationAdmission::Refused(reason) => return Some(reason),
+            FileObservationAdmission::Refused(reason) => {
+                if !is_mcp_tool && call.function.name == "edit_file"
+                    && applied_edit(&self.db, ctx, args).await == Some(true)
+                {
+                    return None;
+                }
+                return Some(reason);
+            }
             FileObservationAdmission::Plan(_) => return None,
             FileObservationAdmission::NotApplicable => {}
         }
@@ -3760,6 +4056,7 @@ mod tests {
                  session_id TEXT NOT NULL,
                  role TEXT NOT NULL,
                  content TEXT NOT NULL,
+                 tool_calls TEXT,
                  created_at INTEGER NOT NULL
              );
              CREATE TABLE task_runs (
@@ -7218,6 +7515,311 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
     }
 
     #[tokio::test]
+    async fn dot048c4_reuses_a_legacy_mixed_batch_after_upgrade() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = objective_ctx(dir.path());
+        let file = dir.path().join("batch.txt");
+        std::fs::write(&file, "A B").unwrap();
+        let original = serde_json::json!({
+            "path":"batch.txt", "edits":[
+                {"old_string":"A","new_string":"A!","replace_all":false},
+                {"old_string":"B","new_string":"B?"}
+            ]
+        });
+        let first = call_with_args("old-batch", "edit_file", &original);
+        register_tool_call(&backend, &first, &original).await;
+        assert!(!backend.execute(&first, &original, &ctx).await.unwrap().is_error);
+        // Before upgrade the stored fingerprint was over the unmodified arguments.
+        let action = opaque_digest(&[
+            "edit_file", &canonical_json(&original), &dir.path().to_string_lossy(), TEST_BINDING_ID, "1",
+        ]);
+        let key = opaque_digest(&[TEST_OBJECTIVE_ID, &action, TEST_BINDING_ID, "1"]);
+        let receipt = opaque_digest(&["side_effect_receipt", &key]);
+        sqlx::query("INSERT INTO side_effect_receipts
+                     (id, objective_id, binding_id, revision, action_fingerprint, idempotency_key,
+                      status, summary_json, created_at, observed_at)
+                     SELECT ?, objective_id, binding_id, revision, ?, ?, status, summary_json,
+                            created_at, observed_at FROM side_effect_receipts")
+            .bind(&receipt).bind(&action).bind(key).execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE side_effect_observation_contracts SET receipt_id=?, action_fingerprint=?,
+                     safe_locator_json=json_remove(safe_locator_json, '$.workspace_digest')")
+            .bind(&receipt).bind(&action).execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE tool_recovery_call_links SET receipt_id=?")
+            .bind(&receipt).execute(&backend.db).await.unwrap();
+        sqlx::query("DELETE FROM side_effect_receipts WHERE id<>?")
+            .bind(&receipt).execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE tool_calls SET action_signature=?")
+            .bind(action).execute(&backend.db).await.unwrap();
+        let declarations = serde_json::json!([{
+            "id": "old-batch",
+            "function": {"name":"edit_file", "arguments":original.to_string()}
+        }]);
+        sqlx::query("UPDATE messages SET tool_calls=? WHERE id='assistant-message'")
+            .bind(declarations.to_string()).execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE tool_calls SET arguments='{}'")
+            .execute(&backend.db).await.unwrap();
+        let mut retry = original;
+        retry["edits"][0].as_object_mut().unwrap().remove("replace_all");
+        let call = call_with_args("new-batch", "edit_file", &retry);
+        register_tool_call(&backend, &call, &retry).await;
+        let out = backend.execute(&call, &retry, &ctx).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "A! B?");
+        assert_eq!(out.metadata.unwrap()["receipt_replayed"], true);
+    }
+
+    #[tokio::test]
+    async fn dot048c4_batch_placeholders_do_not_repeat_or_merge_different_edits() {
+        for explicit_first in [false, true] {
+            let backend = objective_backend(false).await;
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = objective_ctx(dir.path());
+            let file = dir.path().join("batch.txt");
+            std::fs::write(&file, "seed").unwrap();
+            for (id, explicit, replacement, expected) in [
+                ("initial", explicit_first, "seed!", "seed!"),
+                ("retry", !explicit_first, "seed!", "seed!"),
+                ("different", false, "seed?", "seed?!"),
+            ] {
+                let mut args = serde_json::json!({
+                    "path":"batch.txt", "edits":[{"old_string":"seed","new_string":replacement}]
+                });
+                if explicit {
+                    args["replace_all"] = false.into();
+                    args["old_string"] = "".into();
+                    args["new_string"] = "".into();
+                    args["edits"][0]["replace_all"] = false.into();
+                }
+                let call = call_with_args(id, "edit_file", &args);
+                assert!(backend.admission_denial(&call, &args, &ctx).await.is_none());
+                register_tool_call(&backend, &call, &args).await;
+                let out = backend.execute(&call, &args, &ctx).await.unwrap();
+                assert!(!out.is_error, "{}", out.content);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+                if id == "retry" {
+                    assert_eq!(out.metadata.unwrap()["receipt_replayed"], true);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048c4_applied_edit_reaches_replay_after_admission() {
+        check_repeat_edit("after", false, 0, 0).await;
+    }
+
+    #[tokio::test]
+    async fn dot048c4_explicit_default_does_not_repeat_an_append() {
+        for explicit_first in [false, true] {
+            check_repeat_edit("seed!", explicit_first, 0, 0).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048c4_single_edit_with_empty_batch_is_still_one_edit() {
+        for (first, second) in [(1, 1), (1, 0), (0, 1), (2, 0), (0, 2)] {
+            check_repeat_edit("seed!", false, first, second).await;
+            check_repeat_edit("seed!", true, first, second).await;
+        }
+    }
+
+    async fn check_repeat_edit(replacement: &str, explicit_first: bool, first: u8, second: u8) {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = objective_ctx(dir.path());
+        let file = dir.path().join("state.txt");
+        std::fs::write(&file, "seed").unwrap();
+        for (id, explicit) in [("first", explicit_first), ("second", !explicit_first)] {
+            let mut args = serde_json::json!({"path":"state.txt", "old_string":"seed", "new_string":replacement});
+            if explicit {
+                args["replace_all"] = false.into();
+            }
+            match if id == "first" { first } else { second } {
+                1 => args["edits"] = serde_json::json!([]),
+                2 => args["edits"] = serde_json::Value::Null,
+                _ => {}
+            }
+            let call = call_with_args(id, "edit_file", &args);
+            let denial = backend.admission_denial(&call, &args, &ctx).await;
+            assert!(denial.is_none(), "{id}: {denial:?}");
+            register_tool_call(&backend, &call, &args).await;
+            let result = backend.execute(&call, &args, &ctx).await.unwrap();
+            assert!(!result.is_error, "{}", result.content);
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), replacement);
+            if id == "first" {
+                let stored: String = sqlx::query_scalar("SELECT action_fingerprint FROM side_effect_receipts")
+                    .fetch_one(&backend.db).await.unwrap();
+                let original = opaque_digest(&[
+                    "edit_file", &canonical_json(&args), &dir.path().to_string_lossy(), TEST_BINDING_ID, "1",
+                ]);
+                assert_eq!(stored, original);
+            } else {
+                assert_eq!(result.metadata.unwrap()["receipt_replayed"], true);
+            }
+        }
+        let signatures: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT action_signature) FROM tool_calls")
+            .fetch_one(&backend.db).await.unwrap();
+        assert_eq!(signatures, 1);
+        if replacement == "after" {
+            let changed = serde_json::json!({"path":"state.txt", "old_string":"seed", "new_string":"different"});
+            let call = call_with_args("different", "edit_file", &changed);
+            assert!(backend.admission_denial(&call, &changed, &ctx).await.is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c4_changed_workspace_cannot_borrow_same_bytes() {
+        use std::os::unix::fs::symlink;
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let link = dir.path().join("current");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        symlink(&a, &link).unwrap();
+        let args = serde_json::json!({"path":"state.txt", "content":"after"});
+        let ctx = objective_ctx(&link);
+        let first = call_with_args("original", "write_file", &args);
+        register_tool_call(&backend, &first, &args).await;
+        assert!(!backend.execute(&first, &args, &ctx).await.unwrap().is_error);
+        std::fs::remove_file(&link).unwrap();
+        symlink(&b, &link).unwrap();
+        std::fs::write(b.join("state.txt"), "after").unwrap();
+        let retry = call_with_args("retry", "write_file", &args);
+        register_tool_call(&backend, &retry, &args).await;
+        let out = backend.execute(&retry, &args, &ctx).await.unwrap();
+        assert!(out.is_error, "{}", out.content);
+        assert_eq!(out.metadata.unwrap()["code"], "tool_receipt_stale");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c4_settled_new_file_tracks_its_original_directory() {
+        check_objective_file_alias(false).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c4_pending_file_rejects_a_retargeted_directory() {
+        check_objective_file_alias(true).await;
+    }
+
+    #[cfg(unix)]
+    async fn check_objective_file_alias(pending: bool) {
+        use std::os::unix::fs::symlink;
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        let link = dir.path().join("current");
+        std::fs::create_dir(&a).unwrap();
+        std::fs::create_dir(&b).unwrap();
+        symlink(&a, &link).unwrap();
+        let args = serde_json::json!({"path":"current/state.txt", "content":"after"});
+        let mut ctx = objective_ctx(dir.path());
+        if pending {
+            std::fs::write(a.join("state.txt"), "before").unwrap();
+            prime_file_receipt_without_dispatch(&backend, &ctx, "old", "write_file", &args).await;
+            std::fs::write(a.join("state.txt"), "after").unwrap();
+            claim_file_recovery(&backend, 2).await;
+            ctx.mutation_permit = Some(current_permit(2));
+        } else {
+            let call = call_with_args("old", "write_file", &args);
+            register_tool_call(&backend, &call, &args).await;
+            let out = backend.execute(&call, &args, &ctx).await.unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            let same = call_with_args("same-target", "write_file", &args);
+            register_tool_call(&backend, &same, &args).await;
+            let out = backend.execute(&same, &args, &ctx).await.unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(out.metadata.unwrap()["receipt_replayed"], true);
+        }
+        std::fs::remove_file(&link).unwrap();
+        symlink(&b, &link).unwrap();
+        let next = call_with_args("new-target", "write_file", &args);
+        register_tool_call(&backend, &next, &args).await;
+        let out = backend.execute(&next, &args, &ctx).await.unwrap();
+        assert_ne!(out.status, ToolExecutionStatus::Done, "{}", out.content);
+        let code = if pending { "tool_observation_conflict" } else { "tool_receipt_stale" };
+        assert_eq!(out.metadata.unwrap()["code"], code);
+        assert!(!b.join("state.txt").exists());
+        assert_eq!(std::fs::read(a.join("state.txt")).unwrap(), b"after");
+    }
+
+    #[tokio::test]
+    async fn dot048c4_objective_file_receipt_requires_current_contents() {
+        for tool in ["write_file", "edit_file"] {
+            for change in ["unchanged", "external", "deleted", "reverted", "missing-proof", "reconciled", "drift", "legacy"] {
+                let backend = objective_backend(false).await;
+                let dir = tempfile::tempdir().unwrap();
+                let file = dir.path().join("state.txt");
+                std::fs::write(&file, "before").unwrap();
+                let args = if tool == "write_file" {
+                    serde_json::json!({"path":"state.txt", "content":"after"})
+                } else {
+                    serde_json::json!({"path":"state.txt", "old_string":"before", "new_string":"after"})
+                };
+                let ctx = objective_ctx(dir.path());
+                let first = call_with_args("original-write", tool, &args);
+                register_tool_call(&backend, &first, &args).await;
+                let out = backend.execute(&first, &args, &ctx).await.unwrap();
+                assert!(!out.is_error, "{tool}: {}", out.content);
+                assert_eq!(std::fs::read(&file).unwrap(), b"after");
+                match change {
+                    "legacy" => {
+                        sqlx::query("UPDATE side_effect_observation_contracts
+                                     SET safe_locator_json=json_remove(safe_locator_json, '$.workspace_digest')")
+                            .execute(&backend.db).await.unwrap();
+                    }
+                    "reconciled" | "drift" => {
+                        sqlx::query("UPDATE side_effect_receipts SET status='reconciled', summary_json=?")
+                            .bind(serde_json::json!({"status":"done","recovery":"replan_current_state"}).to_string())
+                            .execute(&backend.db).await.unwrap();
+                        sqlx::query("UPDATE side_effect_observation_contracts SET state='conflict', observed_digest=NULL")
+                            .execute(&backend.db).await.unwrap();
+                        if change == "drift" {
+                            std::fs::write(&file, "other").unwrap();
+                        }
+                    }
+                    "external" => std::fs::write(&file, "other").unwrap(),
+                    "deleted" => std::fs::remove_file(&file).unwrap(),
+                    "reverted" => std::fs::write(&file, "before").unwrap(),
+                    "missing-proof" => {
+                        let deleted = sqlx::query("DELETE FROM side_effect_observation_contracts")
+                            .execute(&backend.db).await.unwrap();
+                        assert_eq!(deleted.rows_affected(), 1);
+                    }
+                    _ => {}
+                }
+                let before = std::fs::read(&file).ok();
+                let retry = call_with_args("new-provider-id", tool, &args);
+                register_tool_call(&backend, &retry, &args).await;
+                let out = backend.execute(&retry, &args, &ctx).await.unwrap();
+                assert_eq!(std::fs::read(&file).ok(), before, "{tool} {change}");
+                let valid = matches!(change, "unchanged" | "reconciled" | "legacy");
+                assert_eq!(out.is_error, !valid, "{tool} {change}: {}", out.content);
+                let meta = out.metadata.unwrap();
+                if valid {
+                    assert_eq!(meta["receipt_replayed"], true);
+                } else {
+                    assert_eq!(meta["code"], "tool_receipt_stale");
+                    assert_ne!(meta["receipt_replayed"], true);
+                    assert!(out.content.contains("已拒绝本次写入"));
+                    assert!(!out.content.contains("未重复执行"));
+                    assert!(!out.content.contains("持久化回执确认完成"));
+                }
+                let evidence: (i64, i64) = sqlx::query_as(
+                    "SELECT (SELECT COUNT(*) FROM side_effect_receipts WHERE status IN ('committed','reconciled')),
+                            (SELECT COUNT(*) FROM tool_recovery_call_links)"
+                ).fetch_one(&backend.db).await.unwrap();
+                assert_eq!(evidence, (1, 2));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn restarted_edit_observer_reconciles_applied_without_replaying() {
         let backend = objective_backend(false).await;
         let dir = tempfile::tempdir().unwrap();
@@ -7323,7 +7925,10 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         .unwrap();
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&locator).unwrap(),
-            serde_json::json!({"workspace_relative_path": "nested/state.txt"})
+            serde_json::json!({
+                "workspace_relative_path": "nested/state.txt",
+                "workspace_digest": bytes_digest(dir.path().canonicalize().unwrap().as_os_str().as_encoded_bytes()),
+            })
         );
         let workspace_path = dir.path().to_string_lossy().into_owned();
         for persisted in [&locator, &before_digest, &expected_digest] {
