@@ -967,9 +967,51 @@ pub(super) fn is_receipt_wake(
         && crate::tools::all_definitions().iter().any(|d| d.function.name == name)
 }
 
-// Preserve the original action on first dispatch and read pre-upgrade keys.
-// Strict providers can fill in an unused empty batch or an explicit default.
-// Only single edits with identical effective fields share their receipt.
+// Keep the sequence of replacements and every non-default value. The executor
+// accepts empty single-edit fields alongside a real batch. For older receipts
+// look up both schema spellings of the whole batch, never a subset of its ops.
+fn batch_edit_keys(
+    args: &serde_json::Value,
+    keys: &impl Fn(&serde_json::Value) -> (String, String),
+) -> Vec<(String, String)> {
+    let mut variants = Vec::new();
+    let mut form = args.clone();
+    for defaults in [Some(false), Some(true), None] {
+        form["edits"] = args["edits"].clone();
+        if let Some(explicit) = defaults {
+            for op in form["edits"].as_array_mut().into_iter().flatten() {
+                if op["replace_all"] != true {
+                    if explicit {
+                        op["replace_all"] = false.into();
+                    } else if let Some(map) = op.as_object_mut() {
+                        map.remove("replace_all");
+                    }
+                }
+            }
+        }
+        for placeholder in [None, Some(serde_json::json!("")), Some(serde_json::Value::Null)] {
+            for field in ["old_string", "new_string"] {
+                if let Some(value) = &placeholder {
+                    form[field] = value.clone();
+                } else if let Some(map) = form.as_object_mut() {
+                    map.remove(field);
+                }
+            }
+            if args["replace_all"] != true {
+                if let Some(map) = form.as_object_mut() {
+                    map.remove("replace_all");
+                }
+                variants.push(keys(&form));
+                form["replace_all"] = false.into();
+            }
+            variants.push(keys(&form));
+        }
+    }
+    variants
+}
+
+// Match the exact action and supported historical spellings. Strict
+// providers can fill in unused empty fields or an explicit default.
 async fn mutation_identity(
     db: &mut sqlx::SqliteConnection,
     objective: &str,
@@ -988,30 +1030,37 @@ async fn mutation_identity(
         (action, key)
     };
     let original = keys(args);
-    if !native || name != "edit_file" || !args["old_string"].is_string()
-        || !args["new_string"].is_string() || crate::tools::edit::plan_from_args(args).is_err()
-        || args["edits"].as_array().is_some_and(|batch| !batch.is_empty())
-    {
+    if !native || name != "edit_file" || crate::tools::edit::plan_from_args(args).is_err() {
         return Ok(original);
     }
-    let mut form = args.clone();
-    let mut variants = Vec::with_capacity(6);
-    let replace_all = args["replace_all"] == true;
-    for placeholder in [None, Some(serde_json::json!([])), Some(serde_json::Value::Null)] {
-        if let Some(value) = placeholder {
-            form["edits"] = value;
-        } else if let Some(map) = form.as_object_mut() {
-            map.remove("edits");
-        }
-        form["replace_all"] = replace_all.into();
-        variants.push(keys(&form));
-        if !replace_all {
-            if let Some(map) = form.as_object_mut() {
-                map.remove("replace_all");
+    let (fallback, variants) = if args["edits"].as_array().is_some_and(|batch| !batch.is_empty()) {
+        // New batches use a stable default spelling even for a mixture of
+        // explicit and implicit defaults on individual operations.
+        let mut variants = batch_edit_keys(args, &keys);
+        let canonical = variants[0].clone();
+        variants.push(original);
+        (canonical, variants)
+    } else {
+        let mut form = args.clone();
+        let mut variants = Vec::with_capacity(6);
+        let replace_all = args["replace_all"] == true;
+        for placeholder in [None, Some(serde_json::json!([])), Some(serde_json::Value::Null)] {
+            if let Some(value) = placeholder {
+                form["edits"] = value;
+            } else if let Some(map) = form.as_object_mut() {
+                map.remove("edits");
             }
+            form["replace_all"] = replace_all.into();
             variants.push(keys(&form));
+            if !replace_all {
+                if let Some(map) = form.as_object_mut() {
+                    map.remove("replace_all");
+                }
+                variants.push(keys(&form));
+            }
         }
-    }
+        (original, variants)
+    };
     let existing = sqlx::query_as::<_, (String, String)>(
         "SELECT action_fingerprint, idempotency_key FROM side_effect_receipts
          WHERE objective_id=? AND binding_id=? AND (action_fingerprint, idempotency_key) IN
@@ -1023,7 +1072,7 @@ async fn mutation_identity(
     .bind(serde_json::json!(variants).to_string())
     .fetch_optional(db)
     .await?;
-    Ok(existing.unwrap_or(original))
+    Ok(existing.unwrap_or(fallback))
 }
 
 // Only defer the argument verdict when this exact bound edit has evidence
@@ -7413,6 +7462,41 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             .await
             .unwrap();
         assert_eq!(receipts, 0);
+    }
+
+    #[tokio::test]
+    async fn dot048c4_batch_placeholders_do_not_repeat_or_merge_different_edits() {
+        for explicit_first in [false, true] {
+            let backend = objective_backend(false).await;
+            let dir = tempfile::tempdir().unwrap();
+            let ctx = objective_ctx(dir.path());
+            let file = dir.path().join("batch.txt");
+            std::fs::write(&file, "seed").unwrap();
+            for (id, explicit, replacement, expected) in [
+                ("initial", explicit_first, "seed!", "seed!"),
+                ("retry", !explicit_first, "seed!", "seed!"),
+                ("different", false, "seed?", "seed?!"),
+            ] {
+                let mut args = serde_json::json!({
+                    "path":"batch.txt", "edits":[{"old_string":"seed","new_string":replacement}]
+                });
+                if explicit {
+                    args["replace_all"] = false.into();
+                    args["old_string"] = "".into();
+                    args["new_string"] = "".into();
+                    args["edits"][0]["replace_all"] = false.into();
+                }
+                let call = call_with_args(id, "edit_file", &args);
+                assert!(backend.admission_denial(&call, &args, &ctx).await.is_none());
+                register_tool_call(&backend, &call, &args).await;
+                let out = backend.execute(&call, &args, &ctx).await.unwrap();
+                assert!(!out.is_error, "{}", out.content);
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);
+                if id == "retry" {
+                    assert_eq!(out.metadata.unwrap()["receipt_replayed"], true);
+                }
+            }
+        }
     }
 
     #[tokio::test]
