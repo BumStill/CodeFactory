@@ -5133,21 +5133,32 @@ mod tests {
 
     #[tokio::test]
     async fn source_compatibility_diagnoses_redirected_exit_in_live_loop() {
-        run_redirected_test_log_fixture(false).await;
+        run_redirected_test_log_fixture(None).await;
     }
 
     #[tokio::test]
     async fn verified_plan_notes_preserve_exactly_one_failed_test_log_read() {
-        run_redirected_test_log_fixture(true).await;
+        run_redirected_test_log_fixture(Some("annotate")).await;
     }
 
-    async fn run_redirected_test_log_fixture(with_notes: bool) {
+    #[tokio::test]
+    async fn native_plan_progress_preserves_exactly_one_failed_test_log_read() {
+        run_redirected_test_log_fixture(Some("progress")).await;
+    }
+
+    async fn run_redirected_test_log_fixture(plan_call: Option<&str>) {
         use crate::tool::ToolExecutionStatus;
         use serde_json::json;
 
         // A workspace redirect is classified as a mutation before dispatch.
         // Keep the native classifier and the loop's real admission order.
-        const CHECK: &str = "cargo test migration > migration.log 2>&1";
+        const CARGO: &str = "cargo test migration > migration.log 2>&1";
+        const MAKE: &str = "make test > migration.log 2>&1";
+        let check = if plan_call == Some("progress") {
+            MAKE
+        } else {
+            CARGO
+        };
         struct Migration(CountingTools);
         #[async_trait::async_trait]
         impl ToolBackend for Migration {
@@ -5167,17 +5178,21 @@ mod tests {
                 ctx: &ToolCtx,
             ) -> Result<ToolInvocationResult, ToolError> {
                 let mut result = self.0.execute(tc, args, ctx).await?;
-                if result.command == CHECK {
+                if matches!(result.command.as_str(), CARGO | MAKE) {
                     assert_eq!(result.kind, ToolKind::Mutation);
                     result.status = ToolExecutionStatus::Error;
                     result.is_error = true;
-                    result.return_code = Some(101);
-                    result.metadata = Some(json!({"native_process_exit":{"code":101}}));
+                    let code = if result.command == MAKE { 2 } else { 101 };
+                    result.return_code = Some(code);
+                    result.metadata = Some(json!({"native_process_exit":{"code":code}}));
                 }
                 if tc.function.name == "read_file" {
                     // Command text alone omits the limit; the 201-line call must not pass.
                     assert_eq!(tc.id, "diagnose");
                     assert_eq!(args["limit"], 80);
+                }
+                if matches!(tc.id.as_str(), "progress" | "next-progress") {
+                    result.metadata = Some(json!({"plan_change": "progress"}));
                 }
                 if tc.id == "saved-again" {
                     result.metadata = Some(json!({"plan_change": "unchanged"}));
@@ -5200,7 +5215,7 @@ mod tests {
                 vec![call("edit", "edit_file", json!({"path":"src/input.rs"}))],
                 0,
             ),
-            response("", vec![call("test", "bash", json!({"command":CHECK}))], 1),
+            response("", vec![call("test", "bash", json!({"command":check}))], 1),
         ];
         let mut reads = vec![
             call("unbounded", "read_file", json!({"path":"migration.log"})),
@@ -5212,11 +5227,12 @@ mod tests {
             call("repeat", "bash", json!({"command":"tail -n 80 migration.log"})),
             call("build", "bash", json!({"command":"cargo build"})),
         ];
-        if with_notes {
+        if let Some(id) = plan_call {
+            let after = if id == "progress" { "next-progress" } else { "saved-again" };
             rounds.extend([
-                response("", vec![note("annotate")], 2),
+                response("", vec![note(id)], 2),
                 response("", reads, 3),
-                response("", vec![note("saved-again")], 4),
+                response("", vec![note(after)], 4),
                 response("", blocked, 5),
                 response("done", vec![], 6),
             ]);
@@ -5234,12 +5250,12 @@ mod tests {
         let mut input = inputs();
         input.completion_instruction = "source compatibility".into();
         let mut cfg = config();
-        cfg.max_iterations = if with_notes { 10 } else { 6 };
+        cfg.max_iterations = if plan_call.is_some() { 10 } else { 6 };
         let result = run_agent_loop(input, cfg, svc).await.unwrap();
-        if with_notes {
+        if plan_call.is_some() {
             assert_eq!(
                 tools.0.executed(),
-                ["edit_file src/input.rs", CHECK, "update_plan", "read_file migration.log", "update_plan"]
+                ["edit_file src/input.rs", check, "update_plan", "read_file migration.log", "update_plan"]
             );
             let evidence = &result.completion_evidence;
             assert_eq!(evidence.outcome_count, 5);
@@ -5249,7 +5265,7 @@ mod tests {
         } else {
             assert_eq!(
                 tools.0.executed(),
-                ["edit_file src/input.rs", CHECK, "read_file migration.log"]
+                ["edit_file src/input.rs", check, "read_file migration.log"]
             );
         }
         assert!(!result.completion_evidence.completed);
