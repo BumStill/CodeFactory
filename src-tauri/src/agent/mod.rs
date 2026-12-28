@@ -1671,7 +1671,7 @@ impl AgentLoop {
                         queue,
                         session_id: self.session_id.clone(),
                         delivery_authorized,
-                        db: Some(steer_db.clone()),
+                        db: (!self.anonymous).then_some(steer_db),
                     })
                 }
                 None => std::sync::Arc::new(codefactory_agent_loop::services::NoSteering),

@@ -1148,15 +1148,25 @@ pub async fn run_agent_loop(
             // Same boundary, same discipline as cancellation above: the user's
             // correction reaches the model before its next request, and no
             // in-flight tool call is ever interrupted to deliver it.
-            for steer_text in steer.drain().await {
-                if let Some(next_capability) = steer.capability_override(&steer_text) {
-                    // β (2026-09-28): a mid-run sentence may not widen a turn
-                    // that a STRUCTURED source made review-only. Since the gate
-                    // is now reachable only from such a source, `ReviewOnly`
-                    // means "cannot be raised by wording".
-                    if turn_capability == TurnCapability::ReviewOnly {
-                        continue;
-                    }
+            for input in steer.pending().await? {
+                let steer_text = input.content;
+                // A fixed read-only ceiling suppresses escalation, not the
+                // user's correction. No state changes until the claim wins.
+                let next = steer
+                    .capability_override(&steer_text)
+                    .filter(|_| turn_capability != TurnCapability::ReviewOnly);
+                let message_id = persistence
+                    .persist_steer(
+                        root_turn_id.as_deref(),
+                        next.unwrap_or(turn_capability),
+                        &steer_text,
+                        input.queue_id.as_deref(),
+                    )
+                    .await?;
+                if input.queue_id.is_some() && message_id.is_none() {
+                    continue;
+                }
+                if let Some(next_capability) = next {
                     if next_capability != turn_capability {
                         structural_denial_seen = false;
                     }
@@ -1179,19 +1189,6 @@ pub async fn run_agent_loop(
                     )
                     .await?;
                 }
-                let message_id = persistence
-                    .persist_message(
-                        "user",
-                        &steer_text,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    )
-                    .await?;
                 messages.push(crate::types::ChatMessage {
                     role: "user".into(),
                     content: crate::types::MessageContent::Text(steer_text.clone()),
@@ -1566,6 +1563,38 @@ pub async fn run_agent_loop(
                 });
             }
 
+            // A replayed provider id must not select the old journal entry
+            // for new writes. Tools, events and durable history use local ids.
+            let mut tool_calls = tool_calls;
+            let wire_ids = match root_turn_id.as_deref() {
+                // These calls will only be denied. Keep the denial distinct
+                // from any previous execution, even if the provider reuses an id.
+                _ if summary_only_round && !tool_calls.is_empty() => {
+                    let mut seen = std::collections::HashSet::new();
+                    if tool_calls
+                        .iter()
+                        .any(|tc| tc.id.trim().is_empty() || !seen.insert(tc.id.as_str()))
+                    {
+                        return Err(PersistError {
+                            message: "invalid tool batch identity".into(),
+                        }
+                        .into());
+                    }
+                    tool_calls
+                        .iter_mut()
+                        .enumerate()
+                        .map(|(index, tc)| {
+                            let local = format!("call_summary_{usage_run_id}_{iteration}_{index}");
+                            let wire = std::mem::replace(&mut tc.id, local.clone());
+                            (local, wire)
+                        })
+                        .collect()
+                }
+                Some(root) if !tool_calls.is_empty() && !summary_only_round && task_id.is_none() =>
+                    persistence.bind_restart_tool_ids(root, &mut tool_calls).await?,
+                _ => Default::default(),
+            };
+
             // Persist assistant turn — include tool_calls AND reasoning_content
             // so history reconstructs faithfully. Reasoning replay is required
             // by DeepSeek's reasoner family.
@@ -1604,7 +1633,7 @@ pub async fn run_agent_loop(
             if summary_only_round && !tool_calls.is_empty() {
                 let content = "最终总结阶段不会执行新的工具调用；请直接使用已有验证结果完成总结。";
                 let mut cancelled_results = Vec::with_capacity(tool_calls.len());
-                for tc in &tool_calls {
+                for tc in &mut tool_calls {
                     persistence
                         .record_tool_call_outcome(tc, "denied", None, Some(content), 0)
                         .await?;
@@ -1615,6 +1644,10 @@ pub async fn run_agent_loop(
                         status: "denied".into(),
                         metadata: None,
                     });
+                    // Restore both halves of the pair only for the summary retry.
+                    if let Some(id) = wire_ids.get(&tc.id) {
+                        tc.id.clone_from(id);
+                    }
                     cancelled_results.push(crate::types::ChatMessage {
                         role: "tool".into(),
                         content: crate::types::MessageContent::Text(content.into()),
@@ -2722,14 +2755,14 @@ pub async fn run_agent_loop(
                             delivery_failure_signature = Some(action.signature.clone());
                         }
                         delivery_recovery_action = Some(action);
-                    } else if tc.function.name != "deliver_changes"
-                        && output.metadata.as_ref().is_some_and(|metadata| {
-                            metadata
-                                .get("system_owned")
-                                .and_then(serde_json::Value::as_bool)
-                                == Some(true)
-                        })
-                    {
+                    } else if output.metadata.as_ref().is_some_and(|metadata| {
+                        // Ordinary delivery blockers have their own summary. An
+                        // unverified prior effect must stop the entire batch.
+                        metadata.get("system_owned").and_then(serde_json::Value::as_bool) == Some(true)
+                            && (tc.function.name != "deliver_changes"
+                                || metadata.get("code").and_then(serde_json::Value::as_str)
+                                    == Some("tool_result_unknown"))
+                    }) {
                         system_owned_tool_wait_reason = Some(
                             output
                                 .metadata
@@ -2758,7 +2791,7 @@ pub async fn run_agent_loop(
                     }
                 }
                 persistence
-                    .record_tool_call_outcome(
+                    .record_tool_call_receipt(
                         tc,
                         match output.status {
                             crate::tool::ToolExecutionStatus::Done => "done",
@@ -2771,11 +2804,9 @@ pub async fn run_agent_loop(
                         matches!(output.status, crate::tool::ToolExecutionStatus::Error)
                             .then_some(output.content.as_str()),
                         duration_ms,
+                        output.metadata.as_ref(),
                     )
                     .await?;
-                if let Some(metadata) = output.metadata.as_ref() {
-                    persistence.record_tool_call_metadata(tc, metadata).await?;
-                }
 
                 // b6: the backend may report where the shell ended up (the
                 // sidecar's Harbor container tracks `cd`). Absolute paths only —
@@ -2907,7 +2938,11 @@ pub async fn run_agent_loop(
                 }
 
                 if output.status == crate::tool::ToolExecutionStatus::Done && !output.is_error {
-                    completed_tools.remember(tc, &args);
+                    // A subsequent stream retry sees the provider id, not the local journal key.
+                    let wire_call = wire_ids.get(&tc.id).map(|id| ToolCall {
+                        id: id.clone(), ..tc.clone()
+                    });
+                    completed_tools.remember(wire_call.as_ref().unwrap_or(tc), &args);
                 }
                 result_messages.push(crate::types::ChatMessage {
                     role: "tool".into(),
@@ -2999,6 +3034,24 @@ pub async fn run_agent_loop(
                                 text.push_str("\n\n");
                                 text.push_str(&hint);
                             }
+                        }
+                    }
+                }
+            }
+            // Keep the provider's own call/result pair on the next request.
+            // Only restore this batch, never earlier messages with the same id.
+            if !wire_ids.is_empty() {
+                if let Some(calls) = messages.last_mut().and_then(|m| m.tool_calls.as_mut()) {
+                    for call in calls {
+                        if let Some(id) = wire_ids.get(&call.id) {
+                            call.id.clone_from(id);
+                        }
+                    }
+                }
+                for result in &mut result_messages {
+                    if let Some(key) = result.tool_call_id.as_mut() {
+                        if let Some(id) = wire_ids.get(key) {
+                            key.clone_from(id);
                         }
                     }
                 }
@@ -3791,6 +3844,9 @@ mod tests {
 
     #[derive(Default)]
     struct RecordingPersistence {
+        restart_ids: Option<(&'static str, &'static str)>,
+        unique_declarations: Option<Mutex<BTreeSet<String>>>,
+        denied_ids: Mutex<Vec<String>>,
         pending_checks: Mutex<BTreeSet<String>>,
         messages: Mutex<Vec<(String, String, Option<String>)>>,
         notices: Mutex<Vec<(String, String)>>,
@@ -3804,6 +3860,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Persistence for RecordingPersistence {
+        async fn bind_restart_tool_ids(
+            &self, _: &str, calls: &mut [ToolCall],
+        ) -> PersistResult<std::collections::HashMap<String, String>> {
+            let mut ids = std::collections::HashMap::new();
+            if let Some((wire, local)) = self.restart_ids {
+                for call in calls.iter_mut().filter(|c| c.id == wire) {
+                    call.id = local.into();
+                    ids.insert(local.into(), wire.into());
+                }
+            }
+            Ok(ids)
+        }
+
         async fn pending_project_tests(
             &self, _: Option<&str>, _: Option<&crate::tool::MutationPermit>,
             change: crate::journal::ProjectTestChange<'_>,
@@ -3851,18 +3920,42 @@ mod tests {
             Ok(1)
         }
 
+        async fn persist_steer(
+            &self,
+            _: Option<&str>,
+            _: TurnCapability,
+            content: &str,
+            queue_id: Option<&str>,
+        ) -> PersistResult<Option<String>> {
+            if let Some(id) = queue_id {
+                assert_eq!(id, "claimed-by-scheduler");
+                return Ok(None);
+            }
+            self.persist_message("user", content, None, None, None, None, None, None, None)
+                .await
+        }
+
         async fn persist_message(
             &self,
             role: &str,
             content: &str,
             _input_tokens: Option<i64>,
             _output_tokens: Option<i64>,
-            _tool_calls: Option<&[ToolCall]>,
+            tool_calls: Option<&[ToolCall]>,
             _reasoning_content: Option<&str>,
             _endpoint_id: Option<&str>,
             _model_id: Option<&str>,
             usage_request_id: Option<&str>,
         ) -> PersistResult<Option<String>> {
+            if let (Some(seen), Some(calls)) = (&self.unique_declarations, tool_calls) {
+                let mut seen = seen.lock().unwrap();
+                if calls.iter().any(|tc| seen.contains(&tc.id)) {
+                    return Err(PersistError {
+                        message: "tool call already recorded".into(),
+                    });
+                }
+                seen.extend(calls.iter().map(|tc| tc.id.clone()));
+            }
             let id = format!("m{}", self.messages.lock().expect("messages").len());
             self.messages.lock().expect("messages").push((
                 role.into(),
@@ -3918,12 +4011,15 @@ mod tests {
 
         async fn record_tool_call_outcome(
             &self,
-            _tool_call: &ToolCall,
-            _status: &str,
+            tool_call: &ToolCall,
+            status: &str,
             _result: Option<&str>,
             _error: Option<&str>,
             _duration_ms: u64,
         ) -> PersistResult<()> {
+            if status == "denied" {
+                self.denied_ids.lock().unwrap().push(tool_call.id.clone());
+            }
             Ok(())
         }
 
@@ -4014,6 +4110,33 @@ mod tests {
                 assert!(result.unwrap_err().to_string().contains(failure), "preserve the recovery path");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn restarted_call_uses_local_events_but_provider_id_for_stream_recovery() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![call("call_0", "browser_session", serde_json::json!({"action":"open"}))], 0),
+            response("Example Domain", vec![], 1),
+        ]));
+        let journal = Arc::new(RecordingPersistence {
+            restart_ids: Some(("call_0", "local-retry")), ..Default::default()
+        });
+        let events = Arc::new(CollectingEventSink::new());
+        let mut svc = services(transport.clone(), journal, events.clone());
+        svc.tools = Arc::new(ThinBrowserTools);
+        let mut cfg = config();
+        cfg.max_iterations = 6;
+        run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        assert!(events.events().iter().any(|e| matches!(e,
+            StreamEvent::ToolResult { tool_call_id, status, .. } if tool_call_id == "local-retry" && status == "done")));
+        let requests = transport.requests();
+        let sent = &requests[1];
+        let assistant = sent.iter().find_map(|m| m.tool_calls.as_ref()).unwrap();
+        assert_eq!(assistant[0].id, "call_0");
+        assert!(sent.iter().any(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_0")));
+        let completed = transport.completed.lock().unwrap();
+        let replay = call("call_0", "browser_session", serde_json::json!({"action":"open","timeout_sec":60}));
+        assert!(completed[1].contains(&replay), "stream recovery must recognize the provider id");
     }
 
     #[tokio::test]
@@ -4355,6 +4478,7 @@ mod tests {
     #[derive(Default)]
     struct SystemOwnedWaitingTools {
         calls: AtomicUsize,
+        registered_pr_wait: bool,
     }
 
     #[async_trait::async_trait]
@@ -4380,16 +4504,17 @@ mod tests {
                 stdout: String::new(),
                 stderr: String::new(),
                 error: None,
-                metadata: Some(serde_json::json!({
-                    "code": if call.function.name == "deliver_changes" {
-                        "thin_pr_observation"
-                    } else {
-                        "external_state_uncertain"
-                    },
+                metadata: Some(if call.function.name == "deliver_changes" && !self.registered_pr_wait {
+                    serde_json::json!({
+                        "code": "tool_result_unknown", "recoverable": false,
+                        "system_owned": true, "next_action": "inspect_preserved_work"
+                    })
+                } else { serde_json::json!({
+                    "code": if call.function.name == "deliver_changes" { "thin_pr_observation" } else { "external_state_uncertain" },
                     "recoverable": true,
                     "system_owned": true,
                     "next_action": "observe_only_reconcile",
-                })),
+                }) }),
                 next_working_directory: None,
                 duration_ms: 1,
             })
@@ -6529,14 +6654,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::services::SteerInbox for ScriptedSteer {
-        async fn drain(&self) -> Vec<String> {
+        async fn pending(
+            &self,
+        ) -> crate::journal::PersistResult<Vec<crate::services::PendingSteer>> {
             let mut drains = self.drains.lock().expect("drains");
             *drains += 1;
-            if *drains == self.deliver_on_drain {
-                vec![self.message.clone()]
+            Ok(if *drains == self.deliver_on_drain {
+                vec![crate::services::PendingSteer {
+                    queue_id: None,
+                    content: self.message.clone(),
+                }]
             } else {
                 Vec::new()
-            }
+            })
         }
 
         fn capability_override(&self, content: &str) -> Option<TurnCapability> {
@@ -6551,14 +6681,20 @@ mod tests {
 
     #[async_trait::async_trait]
     impl crate::services::SteerInbox for OrderedSteers {
-        async fn drain(&self) -> Vec<String> {
+        async fn pending(
+            &self,
+        ) -> crate::journal::PersistResult<Vec<crate::services::PendingSteer>> {
             let mut drains = self.drains.lock().expect("drains");
             *drains += 1;
-            self.schedule
+            Ok(self
+                .schedule
                 .iter()
                 .filter(|(at, _)| *at == *drains)
-                .map(|(_, message)| message.clone())
-                .collect()
+                .map(|(_, message)| crate::services::PendingSteer {
+                    queue_id: None,
+                    content: message.clone(),
+                })
+                .collect())
         }
 
         fn capability_override(&self, _content: &str) -> Option<TurnCapability> {
@@ -6698,11 +6834,34 @@ mod tests {
         let mut cfg = config();
         cfg.turn_capability = TurnCapability::ReviewOnly;
         cfg.max_iterations = 4;
-        let mut svc = services(transport, persistence, events.clone());
+        let mut svc = services(transport.clone(), persistence.clone(), events.clone());
         svc.steer = steer;
 
         run_agent_loop(inputs(), cfg, svc).await.expect("loop runs");
 
+        assert!(
+            transport.requests()[1].iter().any(|message| {
+                message.role == "user"
+                    && matches!(&message.content, MessageContent::Text(text) if text == "继续执行")
+            }),
+            "a fixed read-only ceiling must not discard the instruction"
+        );
+        assert!(persistence
+            .messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(role, text, _)| { role == "user" && text == "继续执行" }));
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| matches!(event,
+                    StreamEvent::SteerApplied { content, .. } if content == "继续执行"
+                ))
+                .count(),
+            1
+        );
         assert!(
             events.events().iter().any(|event| matches!(
                 event,
@@ -7003,7 +7162,7 @@ mod tests {
         ]));
         let journal = Arc::new(RecordingPersistence::default());
         let events = Arc::new(CollectingEventSink::new());
-        let tools = Arc::new(SystemOwnedWaitingTools::default());
+        let tools = Arc::new(SystemOwnedWaitingTools { registered_pr_wait: true, ..Default::default() });
         let mut svc = services(transport.clone(), journal, events.clone());
         svc.tools = tools.clone();
 
@@ -7022,6 +7181,33 @@ mod tests {
             } if status == "waiting" && recent_activity_kind == "tool_recovery_waiting"
                 && reason == "thin_pr_observation"
         )));
+    }
+
+    #[tokio::test]
+    async fn unknown_delivery_receipt_stops_the_batch_before_any_later_tool() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![
+                call("release", "deliver_changes", serde_json::json!({})),
+                call("later", "scripted", serde_json::json!({})),
+            ], 0),
+            response("unexpected follow-up", vec![], 0),
+        ]));
+        let events = Arc::new(CollectingEventSink::new());
+        let tools = Arc::new(SystemOwnedWaitingTools::default());
+        let mut svc = services(transport.clone(), Arc::new(RecordingPersistence::default()), events.clone());
+        svc.tools = tools.clone();
+        let mut cfg = config();
+        cfg.turn_capability = TurnCapability::Deliver;
+        let result = run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 1, "ran a later tool after an unknown delivery");
+        assert_eq!(result.stop_reason, StopReason::PlatformIncident);
+        assert_eq!(transport.requests().len(), 1);
+        assert!(events.events().iter().any(|event| matches!(event,
+            StreamEvent::TurnActivityUpdated { terminal_reason: Some(code), status, .. }
+            if code == "tool_result_unknown" && status == "waiting")));
+        assert!(events.events().iter().any(|event| matches!(event,
+            StreamEvent::ToolResult { tool_call_id, status, .. }
+            if tool_call_id == "later" && status == "cancelled")));
     }
 
     #[tokio::test]
@@ -7178,6 +7364,48 @@ mod tests {
             }),
             "the correction must be in the next request, got {second_request:?}",
         );
+    }
+
+    #[tokio::test]
+    async fn losing_a_durable_steer_does_not_change_intent_or_send_a_second_copy() {
+        struct StaleSnapshot;
+        #[async_trait::async_trait]
+        impl crate::services::SteerInbox for StaleSnapshot {
+            async fn pending(&self) -> PersistResult<Vec<crate::services::PendingSteer>> {
+                Ok(vec![crate::services::PendingSteer {
+                    queue_id: Some("claimed-by-scheduler".into()),
+                    content: "仅分析".into(),
+                }])
+            }
+
+            fn capability_override(&self, _: &str) -> Option<TurnCapability> {
+                Some(TurnCapability::ReviewOnly)
+            }
+        }
+
+        let transport = Arc::new(ScriptedTransport::new(vec![response("完成", vec![], 0)]));
+        let persistence = Arc::new(RecordingPersistence::default());
+        let events = Arc::new(CollectingEventSink::new());
+        let mut svc = services(transport.clone(), persistence.clone(), events.clone());
+        svc.steer = Arc::new(StaleSnapshot);
+        let mut cfg = config();
+        cfg.turn_capability = TurnCapability::Implement;
+        run_agent_loop(inputs(), cfg, svc).await.expect("loop runs");
+
+        assert_eq!(transport.requests().len(), 1);
+        assert!(!transport.requests()[0]
+            .iter()
+            .any(|msg| matches!(&msg.content, MessageContent::Text(text) if text == "仅分析")));
+        assert!(!events
+            .events()
+            .iter()
+            .any(|e| matches!(e, StreamEvent::SteerApplied { .. })));
+        assert!(!persistence
+            .activities
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|activity| activity.recent_activity_kind == "intent_changed"));
     }
 
     #[tokio::test]
@@ -7426,9 +7654,8 @@ mod tests {
             text.contains("completion gate rejected") || text.contains("completion_evidence_incomplete")));
     }
 
-    #[tokio::test]
-    async fn autonomous_final_summary_never_executes_returned_tool_calls() {
-        let transport = Arc::new(ScriptedTransport::new(vec![
+    fn summary_transport(ids: &[&str]) -> Arc<ScriptedTransport> {
+        Arc::new(ScriptedTransport::new(vec![
             response(
                 "",
                 vec![call(
@@ -7449,16 +7676,49 @@ mod tests {
             ),
             response(
                 "",
-                vec![call(
-                    "verify-from-summary",
-                    "bash",
-                    serde_json::json!({"command": "cargo test -p codefactory-agent-loop"}),
-                )],
+                ids.iter()
+                    .map(|id| {
+                        call(
+                            id,
+                            "bash",
+                            serde_json::json!({"command": "cargo test -p codefactory-agent-loop"}),
+                        )
+                    })
+                    .collect(),
                 2,
             ),
             response("修复完成，相关测试已通过。", vec![], 3),
-        ]));
-        let persistence = Arc::new(RecordingPersistence::default());
+        ]))
+    }
+
+    #[tokio::test]
+    async fn final_summary_rejects_invalid_ids_before_recording_a_denial() {
+        for ids in [&["same", "same"][..], &[""], &["  "]] {
+            let journal = Arc::new(RecordingPersistence::default());
+            let mut svc = services(
+                summary_transport(ids),
+                journal.clone(),
+                Arc::new(CollectingEventSink::new()),
+            );
+            svc.tools = Arc::new(CountingTools::default());
+            let mut cfg = config();
+            cfg.finalization = FinalizationPolicy::BlockOnIncomplete;
+            cfg.max_iterations = 8;
+            let outcome = run_agent_loop(inputs(), cfg, svc).await;
+            assert!(matches!(outcome, Err(LoopError::Persist(_))), "{ids:?}");
+            assert_eq!(journal.tool_call_count.load(Ordering::SeqCst), 2);
+            assert!(journal.denied_ids.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn autonomous_final_summary_never_executes_returned_tool_calls() {
+        let ids = ["verify-1", "verify-from-summary"];
+        let transport = summary_transport(&ids);
+        let persistence = Arc::new(RecordingPersistence {
+            unique_declarations: Some(Mutex::default()),
+            ..Default::default()
+        });
         let events = Arc::new(CollectingEventSink::new());
         let tools = Arc::new(CountingTools::default());
         let mut cfg = config();
@@ -7495,6 +7755,29 @@ mod tests {
             vec![1, 1, 0, 0],
             "a protocol-violating summary gets at most one tools-disabled summary retry",
         );
+        let denied = persistence.denied_ids.lock().unwrap();
+        let declared = persistence
+            .unique_declarations
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        assert_eq!(declared.len(), 4);
+        assert_eq!(denied.len(), 2);
+        assert_ne!(denied[0], denied[1]);
+        assert!(denied
+            .iter()
+            .all(|id| declared.contains(id) && !ids.contains(&id.as_str())));
+        let requests = transport.requests();
+        let retry = &requests[3];
+        let pair = retry
+            .windows(3)
+            .find(|m| m[0].tool_calls.as_ref().is_some_and(|c| c.len() == 2))
+            .unwrap();
+        for (i, tc) in pair[0].tool_calls.as_ref().unwrap().iter().enumerate() {
+            assert_eq!(tc.id, ids[i]);
+            assert_eq!(pair[i + 1].tool_call_id.as_deref(), Some(ids[i]));
+        }
     }
 
     #[tokio::test]

@@ -245,6 +245,8 @@
     { "pattern": "src/pages/Workspace/usePmTasks.ts", "scenario_id": "UI-005" },
     { "pattern": "src/pages/Workspace/usePmTasks.ts", "scenario_id": "UI-006" },
     { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "CXD-002" },
-    { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "HLT-001" }
+    { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "HLT-001" },
+    { "pattern": "src-tauri/src/browser/page.js", "scenario_id": "RTE-001" },
+    { "pattern": "src-tauri/src/browser/page.js", "scenario_id": "RTE-002" }
   ]
 }

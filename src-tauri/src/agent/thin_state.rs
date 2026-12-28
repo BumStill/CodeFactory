@@ -190,12 +190,28 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     let stopped: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_session_state WHERE session_id=? AND state='ended' AND reason LIKE 'cancelled%'")
         .bind(session_id).fetch_one(&mut *tx).await?;
     if stopped > 0 { return Ok(()); }
-    write_state_in_tx(&mut tx, session_id, state).await?;
+    write_state(&mut tx, session_id, state).await?;
     tx.commit().await?;
-    state_changed(db, session_id, state).await
+    notify_state(db, session_id, state).await
 }
 
-async fn write_state_in_tx(
+// Called under the same write lock that verified the abandoned execution,
+// the original root and all wake/stop fences. Never close only half the turn.
+pub(crate) async fn stop_interrupted_restart(
+    db: &SqlitePool,
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    root: &str,
+    reason: &str,
+) -> sqlx::Result<()> {
+    let state = ThinState::stopped(reason, "本会话记录");
+    write_state(&mut tx, session_id, &state).await?;
+    write_turn(&mut *tx, root, &state).await?;
+    tx.commit().await?;
+    notify_state(db, session_id, &state).await
+}
+
+async fn write_state(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     session_id: &str,
     state: &ThinState,
@@ -230,7 +246,7 @@ async fn write_state_in_tx(
     Ok(result.rows_affected())
 }
 
-async fn state_changed(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx::Result<()> {
+async fn notify_state(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx::Result<()> {
     super::turn_view::changed(session_id);
     if state.state == SessionState::Ended {
         crate::commands::pm_runtime::worker_transition(
@@ -257,9 +273,18 @@ pub(crate) async fn apply_pr_observation(
     ensure(db).await?;
     let mut tx = crate::storage::db::begin_write(db).await?;
     change.record_in_tx(&mut tx, change.revision).await?;
+    // record_in_tx can turn a new wait into a revoked grant. Under the same
+    // lock, defer either terminal outcome while an older worker can wake us.
+    // The observer keeps its durable result and retries local settlement only.
+    if change.phase != crate::tools::delivery::PrObservationPhase::Waiting
+        && has_wakeable_task(&mut tx, &change.objective_id).await?
+    {
+        tx.rollback().await?;
+        return Ok(crate::tools::delivery::PrObservationPhase::Waiting);
+    }
     let state = project_pr_observation_in_tx(&mut tx, &change).await?;
     tx.commit().await?;
-    if let Err(error) = state_changed(db, &change.session_id, &state).await {
+    if let Err(error) = notify_state(db, &change.session_id, &state).await {
         tracing::warn!("failed to report PR observation to project manager: {error}");
     }
     Ok(change.phase)
@@ -301,7 +326,7 @@ async fn project_pr_observation_in_tx(
         },
     };
     state.updated_at = change.at;
-    anyhow::ensure!(write_state_in_tx(tx, &change.session_id, &state).await? == 1, "thin state was stopped");
+    anyhow::ensure!(write_state(tx, &change.session_id, &state).await? == 1, "thin state was stopped");
     write_turn(&mut **tx, &change.root_turn_id, &state).await?;
     let projected = if waiting {
         sqlx::query(
@@ -691,6 +716,37 @@ pub fn outcome_settles_final(finished: bool, blocked: bool, final_text: &str) ->
     finished || (blocked && !final_text.trim().is_empty())
 }
 
+// Both a live dispatch and a restart may discover the same unknown write.
+// Keep the turn and its failure projection in one ownership transaction.
+pub(crate) async fn stop_unknown_tool(
+    db: &SqlitePool,
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    session_id: &str,
+    root_turn_id: &str,
+) -> sqlx::Result<ThinState> {
+    let reason = super::failure_summary::plain_failure_reason(Some("provider_reconciliation_unsafe"));
+    let changed = sqlx::query(
+        "UPDATE chat_turn_state SET revision=revision+1, phase='finalizing',status='finalizing',
+           recent_activity_kind='thin_ended',recent_activity_label=?,waiting_reason=NULL,
+           updated_at=?,completed_at=?
+         WHERE root_turn_id=? AND session_id=? AND status='waiting'
+           AND terminal_reason='tool_result_unknown' AND completed_at IS NULL
+           AND terminal_revision IS NULL
+           AND NOT EXISTS (SELECT 1 FROM chat_turn_state newer
+               WHERE newer.session_id=chat_turn_state.session_id AND newer.rowid>chat_turn_state.rowid)
+           AND NOT EXISTS (SELECT 1 FROM thin_session_state s
+               WHERE s.session_id=chat_turn_state.session_id AND s.state='ended' AND s.reason LIKE 'cancelled%')",
+    ).bind(&reason).bind(now()).bind(now()).bind(root_turn_id).bind(session_id)
+        .execute(&mut *tx).await?.rows_affected();
+    if changed != 1 { return Err(sqlx::Error::RowNotFound); }
+    persist_technical_handoff(&mut tx, session_id, "round_stopped", 0, &reason).await?;
+    tx.commit().await?;
+    super::turn_view::changed(session_id);
+    crate::commands::pm_runtime::worker_transition(db, session_id, "failed", Some(&reason))
+        .await.map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    Ok(ThinState::stopped(&reason, "本会话记录"))
+}
+
 /// 阶段 2 P0/R1：最终回答只在这一处结算。
 ///
 /// `stop_label` 只用于技术失败签名，调用方不得再自行判断「finished 才算最终」。
@@ -720,19 +776,26 @@ pub async fn settle_outcome(
     // not a real technical failure. Use the persisted typed turn fact, never
     // model prose or the broad PlatformIncident label alone.
     if !finished && stop_label == "PlatformIncident" {
-        let permission_wait: Option<String> = sqlx::query_scalar(
+        let wait_code: Option<String> = sqlx::query_scalar(
             "SELECT terminal_reason FROM chat_turn_state WHERE root_turn_id=?
              AND session_id=? AND status='waiting'
-             AND terminal_reason IN ('permission_channel_closed','permission_timed_out')",
+             AND terminal_reason IN ('permission_channel_closed','permission_timed_out','tool_result_unknown')",
         ).bind(root_turn_id).bind(session_id).fetch_optional(db).await?;
-        if permission_wait.as_deref() == Some("permission_timed_out") {
+        if wait_code.as_deref() == Some("tool_result_unknown") {
+            // An interrupted native mutation has no external observer. Keep its
+            // evidence, close this turn and never schedule the write as a retry.
+            ensure(db).await?;
+            let tx = crate::storage::db::begin_write(db).await?;
+            return stop_unknown_tool(db, tx, session_id, root_turn_id).await;
+        }
+        if wait_code.as_deref() == Some("permission_timed_out") {
             // Live expiry is normally resolved inside the gateway. A returned timeout
             // means it could not establish a new approval for the original operation.
             let state = end_with_reason(db, session_id, "需要授权的操作未执行：无法重新发起审批。请在本会话重新请求该操作。").await?;
             project_turn(db, root_turn_id, &state).await?;
             return Ok(state);
         }
-        if permission_wait.is_some() {
+        if wait_code.is_some() {
             // M332: a dead approval transport is not a denial. Preserve the
             // typed wait on the original root so startup can recover it once
             // the owning process has exited; do not complete the objective.
@@ -980,27 +1043,37 @@ pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinSt
     if state.state != SessionState::Ended || state.failure_signature.as_deref() == Some("round_stopped") {
         return Ok(());
     }
+    if has_wakeable_task(&mut *db.acquire().await?, objective_id).await? {
+        return Ok(());
+    }
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    close_in_tx(&mut tx, objective_id, state).await?;
+    tx.commit().await
+}
+
+async fn has_wakeable_task(
+    conn: &mut sqlx::SqliteConnection,
+    objective_id: &str,
+) -> sqlx::Result<bool> {
     // M304/R3：回合结束不等于后台等待结束。仍有可唤醒后台任务时，objective
     // 保持 active，由启动对账或任务收据继续；不得借 legacy_orphan 静默吞掉工作。
     let has_background_tasks: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='background_tasks'",
-    ).fetch_one(db).await?;
+    ).fetch_one(&mut *conn).await?;
     if has_background_tasks > 0 {
         let has_objective_binding: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pragma_table_info('chat_turn_state') WHERE name='objective_id'",
-        ).fetch_one(db).await?;
+        ).fetch_one(&mut *conn).await?;
         if has_objective_binding > 0 {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM background_tasks task
                   JOIN chat_turn_state turn ON turn.session_id=task.session_id
                  WHERE turn.objective_id=? AND task.status='running' AND task.wake_state<>'none'",
-            ).bind(objective_id).fetch_one(db).await?;
-            if waiting > 0 { return Ok(()); }
+            ).bind(objective_id).fetch_one(&mut *conn).await?;
+            return Ok(waiting > 0);
         }
     }
-    let mut tx = crate::storage::db::begin_write(db).await?;
-    close_in_tx(&mut tx, objective_id, state).await?;
-    tx.commit().await
+    Ok(false)
 }
 
 async fn close_in_tx(tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, objective_id: &str, state: &ThinState) -> sqlx::Result<()> {

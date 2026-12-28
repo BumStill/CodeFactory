@@ -964,6 +964,12 @@ async fn observation_restart_replaces_stale_monitor_after_binding() {
 }
 
 #[cfg(test)]
+#[tokio::test]
+async fn observation_restart_preserves_wakeable_task() {
+    run_restart_case("thin", "wakeable").await;
+}
+
+#[cfg(test)]
 async fn verify_interrupted_host(case: &str) {
     use crate::util::no_window::NoWindow;
     const CHILD: &str = "CF_030W_PR_REGISTRATION_CHILD";
@@ -1576,10 +1582,11 @@ async fn run_restart_case(mode: &str, case: &str) {
         )
         .await
         .unwrap();
+        assert_pr_turn_settlement(&db, &closed, "failed").await;
         if case == "live_revoked" {
             assert_page_turn(&db, "failed").await;
         } else {
-            let event = crate::commands::chat::chat_objective_event(&db, "turn", &closed)
+            let event = crate::commands::chat::persist_chat_objective_projection(&db, "turn", &closed)
                 .await
                 .unwrap()
                 .unwrap();
@@ -1987,6 +1994,26 @@ async fn check_restarted_case(
         _=>"SELECT 1",
     };
     sqlx::raw_sql(change).execute(&db).await.unwrap();
+    if case == "wakeable" {
+        // A previous release could leave a live process with a pending wake.
+        crate::agent::background_tasks::ensure_schema(&db).await.unwrap();
+        sqlx::query("INSERT INTO background_tasks
+            (id,session_id,root_turn_id,command,cwd,source,status,output_path,created_at,timeout_sec,wake_state)
+            VALUES('legacy','s','turn','synthetic','.','agent_decided','running','out',1,60,'pending')")
+            .execute(&db).await.unwrap();
+        observe_due_with(&db, false, || due + 1, |_, _| async {
+            panic!("a persisted merge must not be polled again")
+        }).await.unwrap();
+        let held: (String, i64, i64) = sqlx::query_as(
+            "SELECT t.status,
+               (SELECT count(*) FROM messages WHERE session_id='s' AND role='assistant'),
+               (SELECT count(*) FROM delivery_run_events WHERE event_kind='thin_pr_settled')
+             FROM chat_turn_state t WHERE t.root_turn_id='turn'",
+        ).fetch_one(&db).await.unwrap();
+        assert_eq!(held, ("waiting".into(), 0, 0), "do not retire a live wait");
+        sqlx::query("UPDATE background_tasks SET status='completed', wake_state='none' WHERE id='legacy'")
+            .execute(&db).await.unwrap();
+    }
     if case == "rollback" {
         observe_due_with(
             &db,
@@ -2052,6 +2079,7 @@ async fn check_restarted_case(
     if !matches!(
         case,
         "current"
+            | "wakeable"
             | "rollback"
             | "failure"
             | "replace"
@@ -2114,8 +2142,44 @@ async fn check_restarted_case(
     } else {
         "已合并"
     }));
+    if matches!(case, "failure" | "current") {
+        let closed = ObjectiveStore::new(db.clone()).get(id).await.unwrap().unwrap();
+        assert_pr_turn_settlement(&db, &closed, expected).await;
+        // The message prefix alone must not settle a different delivery run.
+        let moved = sqlx::query("UPDATE delivery_runs SET root_turn_id='other' WHERE session_id='s'")
+            .execute(&db).await.unwrap();
+        assert_eq!(moved.rows_affected(), 1);
+        assert_eq!(crate::commands::chat::committed_chat_settlement_status(
+            &db, "s", "turn", &closed,
+        ).await, "waiting_system");
+    }
     assert!(!text.contains("observe:"));
     db.close().await;
+}
+
+#[cfg(test)]
+async fn assert_pr_turn_settlement(
+    db: &sqlx::SqlitePool,
+    closed: &crate::agent::objective::ObjectiveSnapshot,
+    expected: &str,
+) {
+    use crate::commands::chat;
+    let event = chat::persist_chat_objective_projection(db, "turn", closed).await.unwrap().unwrap();
+    let crate::openrouter::types::StreamEvent::TurnActivityUpdated { status, .. } = event else {
+        panic!("missing PR activity");
+    };
+    assert_eq!(status, expected);
+    let terminal = if expected == "failed" { "system_incident" } else { "completed" };
+    use chat::committed_chat_settlement_status as settlement;
+    assert_eq!(settlement(db, "s", "turn", closed).await, terminal, "PR closeout must settle the same turn");
+    assert_eq!(settlement(db, "other", "turn", closed).await, "waiting_system");
+    assert_eq!(settlement(db, "s", "other", closed).await, "waiting_system");
+    let mut stale = closed.clone();
+    stale.revision -= 1;
+    assert_eq!(settlement(db, "s", "turn", &stale).await, "waiting_system");
+    let mut foreign = closed.clone();
+    foreign.id.push_str("-other");
+    assert_eq!(settlement(db, "s", "turn", &foreign).await, "waiting_system");
 }
 
 #[cfg(test)]
