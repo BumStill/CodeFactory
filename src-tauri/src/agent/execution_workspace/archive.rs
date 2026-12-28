@@ -551,7 +551,31 @@ pub(super) async fn sweep(
         0 => String::new(),
         _ => "AND session_id IS NULL".into(),
     };
-    let candidate_scope = format!("state IN ('active','cleanup_pending','incident','delivering','allocating') AND COALESCE(lease_expires_at,0)<=? {live_guard}
+    // A legacy turn can be waiting for recovery without a thin projection.
+    // Match the current remediation (including future wakes and expired claims)
+    // on any owner of this directory. Old databases may predate recovery.
+    let has_recovery: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')
+            AND (SELECT COUNT(*) FROM pragma_table_info('objectives')
+                 WHERE name IN ('id','session_id','status','remediation_id'))=4
+            AND (SELECT COUNT(*) FROM pragma_table_info('objective_remediations')
+                 WHERE name IN ('id','objective_id','status'))=3",
+    )
+    .fetch_one(pool)
+    .await?;
+    let recovery_guard = if has_recovery {
+        "AND NOT EXISTS (
+            SELECT 1 FROM execution_workspaces other
+            JOIN sessions s ON s.id=other.session_id
+            JOIN objectives o ON o.id=other.objective_id AND o.session_id=s.id
+            JOIN objective_remediations r ON r.id=o.remediation_id AND r.objective_id=o.id
+            WHERE other.worktree_path=execution_workspaces.worktree_path
+              AND o.status='waiting_system' AND r.status IN ('queued','waiting','claimed')
+        )"
+    } else {
+        ""
+    };
+    let candidate_scope = format!("state IN ('active','cleanup_pending','incident','delivering','allocating') AND COALESCE(lease_expires_at,0)<=? {live_guard} {recovery_guard}
         AND NOT EXISTS (SELECT 1 FROM execution_workspaces other WHERE other.id<>execution_workspaces.id AND other.worktree_path=execution_workspaces.worktree_path AND other.state<>'closed' AND COALESCE(other.lease_expires_at,0)>?)");
     let cutoff = now.timestamp_millis() - STALE_MS;
     let pr_column = if sqlx::query_scalar::<_, i64>(

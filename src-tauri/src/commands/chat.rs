@@ -515,6 +515,263 @@ pub(crate) mod turn_directory {
                 .is_err());
         }
 
+        fn git(cwd: &Path, args: &[&str]) -> String {
+            use crate::util::no_window::NoWindow;
+            let output = std::process::Command::new("git")
+                .no_window()
+                .args([
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{:?}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        }
+
+        #[tokio::test]
+        async fn dot045d_keep_workspace_until_recovery_settles() {
+            for mode in ["thin", "current", "replaced", "cancelled", "superseded"] {
+                Box::pin(archive_resume_case(mode)).await;
+            }
+        }
+
+        async fn archive_resume_case(mode: &str) {
+            use crate::agent::execution_workspace::{
+                allocate_or_attach, run_cleanup_pass, ExecutionWorkspaceRequest,
+            };
+            use crate::agent::objective::{
+                DecisionRouter, ObjectiveKind, ObjectiveStore, RecoveryDomain, RouteSignal,
+            };
+            use crate::agent::{failover::ModelUnavailable, thin_state};
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("src");
+            fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["commit", "--allow-empty", "-m", "test"]);
+            let url = format!(
+                "sqlite://{}?mode=rwc",
+                tmp.path().join("synthetic.db").display()
+            );
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            fixture(&db, &repo).await;
+
+            sqlx::query("UPDATE sessions SET delivery_mode=? WHERE id='s'")
+                .bind(if mode == "thin" { "thin" } else { "legacy" })
+                .execute(&db)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at) VALUES ('r','s','working','working',1,1)")
+                .execute(&db).await.unwrap();
+            let store = ObjectiveStore::new(db.clone());
+            let original = store
+                .ensure_chat_objective("s", "r", ObjectiveKind::LocalMutation, "validated_change")
+                .await
+                .unwrap();
+            let ws = allocate_or_attach(
+                &db,
+                ExecutionWorkspaceRequest {
+                    objective_id: original.id.clone(),
+                    session_id: Some("s".into()),
+                    source_cwd: repo.clone(),
+                    workspace_container: tmp.path().join("managed"),
+                    process_instance: crate::agent::objective::current_process_instance(),
+                },
+            )
+            .await
+            .unwrap();
+            let work = &ws.worktree_path;
+            let binding = Binding {
+                objective: original.id.clone(),
+                source: identity(&repo).unwrap(),
+                execution: identity(work).unwrap(),
+            };
+            sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,created_at) VALUES ('turn-directory:r','s','turn_directory',?,1)")
+                .bind(serde_json::to_string(&binding).unwrap()).execute(&db).await.unwrap();
+
+            fs::write(work.join("local.txt"), "unpublished").unwrap();
+            git(work, &["add", "local.txt"]);
+            git(work, &["commit", "-m", "local only"]);
+            let head = git(work, &["rev-parse", "HEAD"]);
+            fs::write(work.join("draft.txt"), "unsaved").unwrap();
+            let now = Utc::now().timestamp_millis();
+            if mode == "thin" {
+                let reason = ModelUnavailable {
+                    resume_at_ms: Some(now + 600_000),
+                    notice: "m329:fixture".into(),
+                }
+                .encode();
+                let wait = thin_state::settle_error(&db, "s", "r", &reason)
+                    .await
+                    .unwrap();
+                assert_eq!(wait.state, thin_state::SessionState::WaitingWake);
+            } else {
+                let waiting = DecisionRouter::route(
+                    &original,
+                    RouteSignal::TechnicalFailure {
+                        domain: RecoveryDomain::Chat,
+                        failure_code: "provider_timeout".into(),
+                        failure_signature: "provider_timeout:archive".into(),
+                        next_observation_at: now - 1,
+                        resume_cursor: Some("r".into()),
+                    },
+                )
+                .unwrap();
+                store
+                    .apply_decision(original.revision, waiting)
+                    .await
+                    .unwrap();
+            }
+            sqlx::query(
+                "UPDATE execution_workspaces SET updated_at=?,lease_expires_at=? WHERE id=?",
+            )
+            .bind(now - 25 * 3_600_000)
+            .bind(now - 24 * 3_600_000)
+            .bind(&ws.id)
+            .execute(&db)
+            .await
+            .unwrap();
+
+            let managed = tmp.path().join("managed");
+            let cleanup = || run_cleanup_pass(&db, &managed, "archive-test");
+            if mode == "superseded" {
+                // An old retry is not sufficient once the objective no longer points to it.
+                sqlx::query("UPDATE objectives SET remediation_id=NULL WHERE id=?")
+                    .bind(&original.id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                assert_eq!(cleanup().await.unwrap().closed, 1);
+                assert!(!work.exists());
+                return;
+            }
+            if mode == "cancelled" {
+                store
+                    .cancel_chat_exact("s", "r", &original.id)
+                    .await
+                    .unwrap();
+                assert_eq!(cleanup().await.unwrap().closed, 0);
+                assert!(work.exists());
+                sqlx::query("UPDATE execution_workspaces SET updated_at=? WHERE id=?")
+                    .bind(now - 25 * 3_600_000)
+                    .bind(&ws.id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                let outcome = cleanup().await.unwrap();
+                assert_eq!(outcome.closed, 1);
+                assert!(!work.exists());
+                assert!(
+                    !git(&repo, &["branch", "--list", &ws.branch_name]).contains(&ws.branch_name)
+                );
+                return;
+            }
+            let outcome = cleanup().await.unwrap();
+            assert_eq!((outcome.scanned, outcome.closed), (0, 0), "{mode}");
+            assert!(work.exists());
+            if mode == "thin" {
+                return;
+            }
+            // A wake in the future must survive until it can actually be claimed.
+            for status in ["queued", "waiting"] {
+                let updated = sqlx::query(
+                    "UPDATE objective_remediations SET status=?, next_observation_at=? WHERE objective_id=?",
+                )
+                .bind(status)
+                .bind(now + 3_600_000)
+                .bind(&original.id)
+                .execute(&db)
+                .await
+                .unwrap();
+                assert_eq!(updated.rows_affected(), 1);
+                assert_eq!(cleanup().await.unwrap().scanned, 0);
+            }
+            sqlx::query("UPDATE objective_remediations SET next_observation_at=? WHERE objective_id=?")
+                .bind(now - 1)
+                .bind(&original.id)
+                .execute(&db)
+                .await
+                .unwrap();
+            db.close().await;
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            let store = ObjectiveStore::new(db.clone());
+            let claim = store
+                .claim_due_remediations("original", 1, 60000)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
+            let permit = codefactory_agent_loop::tool::MutationPermit {
+                objective_id: claim.objective.id.clone(),
+                remediation_id: claim.remediation_id.clone(),
+                owner: "original".into(),
+                claim_epoch: claim.claim_epoch,
+                binding_id: claim.binding_id.clone(),
+                resource_generation: claim.resource_generation,
+            };
+            assert_eq!(permit.objective_id, original.id);
+            assert!(permit.binding_id.is_some());
+            assert!(store.claim_is_current(&permit).await.unwrap());
+            if mode == "replaced" {
+                for table in ["objective_remediations", "objectives"] {
+                    sqlx::query(&format!(
+                        "UPDATE {table} SET lease_expires_at=1 WHERE lease_owner='original'"
+                    ))
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                }
+                let successor = store
+                    .claim_due_remediations("successor", 1, 60000)
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                assert!(successor.claim_epoch > claim.claim_epoch);
+                assert!(!store.claim_is_current(&permit).await.unwrap());
+            }
+
+            let outcome = run_cleanup_pass(&db, &managed, "after-claim")
+                .await
+                .unwrap();
+            assert_eq!((outcome.scanned, outcome.closed), (0, 0));
+            // Directory retention is distinct from permission to resume.
+            if mode == "replaced" {
+                assert!(!store.claim_is_current(&permit).await.unwrap());
+                assert!(work.exists());
+                return;
+            }
+            assert!(store.claim_is_current(&permit).await.unwrap());
+            let resumed = crate::agent::execution_workspace::attach_existing(
+                &db,
+                &original.id,
+                &crate::agent::objective::current_process_instance(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(&resumed.worktree_path, work);
+            assert_eq!(resumed.id, ws.id);
+            assert_eq!(git(work, &["rev-parse", "HEAD"]), head);
+            assert_eq!(
+                fs::read_to_string(work.join("draft.txt")).unwrap(),
+                "unsaved"
+            );
+            check_tool(&db, "s", "r", work).await.unwrap();
+            assert!(check_tool(&db, "s", "r", &repo).await.is_err());
+            assert!(!repo.join("draft.txt").exists());
+        }
+
         #[tokio::test]
         async fn dot048d_reject_replaced_git_checkout_before_auto_repair() {
             use crate::agent::execution_workspace::{
@@ -522,29 +779,6 @@ pub(crate) mod turn_directory {
             };
             let tmp = tempfile::tempdir().unwrap();
             let repo = tmp.path().join("src");
-            let git = |cwd: &Path, args: &[&str]| {
-                use crate::util::no_window::NoWindow;
-                let output = std::process::Command::new("git")
-                    .no_window()
-                    .args([
-                        "-c",
-                        "user.name=Test",
-                        "-c",
-                        "user.email=test@example.com",
-                        "-c",
-                        "commit.gpgsign=false",
-                    ])
-                    .args(args)
-                    .current_dir(cwd)
-                    .output()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{:?}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-                String::from_utf8(output.stdout).unwrap().trim().to_owned()
-            };
             fs::create_dir(&repo).unwrap();
             git(&repo, &["init", "-b", "main"]);
             git(&repo, &["commit", "--allow-empty", "-m", "test"]);
