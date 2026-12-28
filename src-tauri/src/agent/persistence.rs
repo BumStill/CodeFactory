@@ -841,7 +841,7 @@ impl Persistence for SqlitePersistence {
         queue_id: Option<&str>,
         workspace: Option<&std::path::Path>,
     ) -> PersistResult<SteerResult> {
-        use crate::commands::chat::attachment_staging::{self, SteerBatch};
+        use crate::commands::chat::attachment_staging::{self, PublishedSteer, SteerBatch};
         if self.anonymous {
             return Ok(SteerResult::Continue { message_id: None, model_text: None });
         }
@@ -859,10 +859,10 @@ impl Persistence for SqlitePersistence {
         let id = Uuid::new_v4().to_string();
         // Prepare before taking the writer. The winning claim, message,
         // capability marker and document receipt commit together below.
-        let documents = match (workspace, binding, queue_id) {
+        let prepared = match (workspace, binding, queue_id) {
             (Some(cwd), Some((root, run)), Some(queue))
                 if capability != super::TurnCapability::ReviewOnly
-                    && attachment_staging::has_document_records(content) => {
+                    || !attachment_staging::has_document_records(content) => {
                 SteerBatch::prepare(&self.db, session, root, run, queue, content, cwd)
                     .await.map_err(|_| perr(attachment_staging::UNVERIFIED))?
             }
@@ -900,7 +900,7 @@ impl Persistence for SqlitePersistence {
         .map_err(perr)?;
         // Legacy plain text can be unbound. Any staged document, in either
         // mode, must carry the original live executor and its capability.
-        if mode != "legacy" || documents.is_some() {
+        if mode != "legacy" || prepared.is_some() {
             let (root, run) = binding.ok_or_else(|| perr("steer requires a bound executor"))?;
             let kind = match capability {
                 super::TurnCapability::ReviewOnly => "applied_steer_review",
@@ -922,9 +922,9 @@ impl Persistence for SqlitePersistence {
                 return Err(perr("steer owner changed"));
             }
         }
-        let staged = if let Some(batch) = documents {
+        let staged = if let Some(batch) = prepared {
             let result = batch.publish(&mut tx, &id).await.map_err(|_| perr(attachment_staging::UNVERIFIED))?;
-            if result.is_none() {
+            if let PublishedSteer::Failed = result {
                 // The original instruction is in the transcript. A later
                 // root must never retry this queue item against a new file.
                 let root = root_turn_id.ok_or_else(|| perr("missing steer root"))?;
@@ -961,7 +961,7 @@ impl Persistence for SqlitePersistence {
                     error: perr(attachment_staging::UNVERIFIED),
                 });
             }
-            result
+            if let PublishedSteer::Document(temp, model) = result { Some((temp, model)) } else { None }
         } else {
             None
         };
@@ -1824,6 +1824,89 @@ mod tests {
             sqlx::query("DELETE FROM gate_events WHERE kind='applied_steer_local'").execute(&p.db).await.unwrap();
             assert!(resume().await.is_err());
         }).await;
+    }
+
+    async fn mixed_document_steers(thin: bool, review: bool) {
+        use crate::agent::TurnCapability::{Implement, ReviewOnly};
+        use crate::commands::interjections::{persist_steer, SessionSteerInbox};
+        use codefactory_agent_loop::services::SteerInbox;
+        let tmp = tempfile::tempdir().unwrap();
+        let (p, owner, objective, work, _) = legacy_git_steer(tmp.path()).await;
+        if thin {
+            sqlx::query("UPDATE sessions SET delivery_mode='thin' WHERE id='s'").execute(&p.db).await.unwrap();
+            crate::agent::thin_state::ensure(&p.db).await.unwrap();
+            crate::agent::usage_windows::model_wait::ensure(&p.db).await.unwrap();
+        }
+        let src = tmp.path().join("src");
+        let input = src.join(".codefactory/attachments/extra file.txt");
+        std::fs::write(&input, "first").unwrap();
+        let inbox = SessionSteerInbox {
+            session_id: "s".into(), queue: Default::default(),
+            delivery_authorized: false, db: Some(p.db.clone()),
+        };
+        let text = if review { "只分析，不要修改任何文件。" } else { "继续" };
+        persist_steer(&p.db, "s", "two", text, Some("client-two")).await.unwrap();
+        OWNER.scope(owner, async {
+            let mut submitted = Vec::new();
+            for item in inbox.pending().await.unwrap() {
+                let cap = inbox.capability_override(&item.content).unwrap_or(Implement);
+                let result = p.persist_steer_for_model(Some("turn"), cap, &item.content,
+                    item.queue_id.as_deref(), Some(&work)).await.unwrap();
+                let SteerResult::Continue { message_id: Some(_), model_text } = result
+                    else { panic!("not committed") };
+                submitted.push((cap, model_text));
+            }
+            assert_eq!(submitted.len(), 2);
+            assert_eq!(submitted[0].0, Implement);
+            assert_eq!(submitted[1].0, if review { ReviewOnly } else { Implement });
+            let model = submitted[0].1.as_ref().unwrap();
+            let target = work.join(model.split_once(" — 本地路径: ").unwrap().1);
+            assert_eq!(std::fs::read(&target).unwrap(), b"first");
+            std::fs::write(&input, "later").unwrap();
+            sqlx::raw_sql(
+                "UPDATE chat_run_controls SET status='completed',settled_at=3 WHERE run_instance_id='r';
+                 INSERT INTO chat_run_controls(run_instance_id,session_id,status,created_process_instance,
+                     created_at,updated_at,root_turn_id,objective_id,objective_revision)
+                 SELECT 'next',session_id,'active',created_process_instance,4,4,root_turn_id,objective_id,objective_revision
+                 FROM chat_run_controls WHERE run_instance_id='r';"
+            ).execute(&p.db).await.unwrap();
+            if !thin {
+                sqlx::query("UPDATE objectives SET status='waiting_system' WHERE id=?")
+                    .bind(&objective).execute(&p.db).await.unwrap();
+            }
+            let resume = || crate::commands::chat::check_mixed_resume_fixture(
+                &p.db,&objective,&src,&work,thin,review);
+            assert_eq!(resume().await.unwrap(), *model, "resumed model saw the unverified source path");
+            assert!(!model.contains("file://"));
+            if !thin {
+                sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at)
+                    VALUES ('unbound','s','user','继续',5)").execute(&p.db).await.unwrap();
+                assert!(resume().await.is_err(), "unproven user message accepted as a steer");
+                sqlx::query("DELETE FROM messages WHERE id='unbound'").execute(&p.db).await.unwrap();
+            }
+            std::fs::write(&target, "other").unwrap();
+            assert!(resume().await.is_err(), "replaced copy accepted");
+            std::fs::write(&target, "first").unwrap();
+            sqlx::query("DELETE FROM gate_events WHERE kind='chat_documents'").execute(&p.db).await.unwrap();
+            assert!(resume().await.is_err(), "missing receipt accepted");
+            assert_eq!(std::fs::read_dir(work.join(".codefactory-cache")).unwrap().count(), 1);
+            assert_eq!(std::fs::read(&input).unwrap(), b"later");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_mixed_thin_review_reuses_only_the_verified_copy() {
+        mixed_document_steers(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_mixed_legacy_continue_preserves_the_root() {
+        mixed_document_steers(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_mixed_legacy_review_preserves_the_ceiling() {
+        mixed_document_steers(false, true).await;
     }
 
     #[tokio::test]

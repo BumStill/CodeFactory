@@ -54,7 +54,11 @@ async fn stage_chat_documents(
     capability: crate::agent::TurnCapability,
     handoff: attachment_staging::Handoff<'_>,
 ) -> Result<Vec<crate::storage::Message>, AppError> {
-    if capability == crate::agent::TurnCapability::ReviewOnly {
+    // First admission never copies in review mode. A later read-only
+    // correction still needs the verified, read-only rendering of prior
+    // documents. Entry::Resume cannot stage a missing copy.
+    if capability == crate::agent::TurnCapability::ReviewOnly
+        && handoff.entry == turn_directory::Entry::FirstAdmission {
         return Ok(history);
     }
     let source = PathBuf::from(source_cwd);
@@ -90,6 +94,65 @@ pub(crate) async fn check_legacy_resume_fixture(
 }
 
 const REVIEW_UNVERIFIED: &str = "复查目标不可验证，未改用主目录。";
+
+#[tokio::test]
+async fn dot010r_unisolated_review_does_not_create_an_attachment_copy() {
+    use crate::agent::TurnCapability::ReviewOnly;
+    use turn_directory::Entry;
+    let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let path = src.path().join(".codefactory/attachments/a file.txt");
+    let line = format!("- [a](<file://{0}>) (0.1 KB) — 本地路径: {0}", path.display());
+    assert!(attachment_staging::has_document_records(&line));
+    sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at)
+                 VALUES ('s','fixture',?,'fixture',1,1)").bind(src.path().to_str().unwrap()).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('turn','s','user',?,2)")
+        .bind(&line).execute(&db).await.unwrap();
+    let turn = turn_directory::Turn { session: "s", root: "turn", objective: "review" };
+    for entry in [Entry::FirstAdmission, Entry::Resume] {
+        let history = crate::storage::load_agent_history(&db, "s").await.unwrap();
+        let result = stage_chat_documents(history, src.path().to_str().unwrap(), src.path(), ReviewOnly,
+            attachment_staging::Handoff { db: &db, turn, run: "r", entry, outputs: None }).await.unwrap();
+        assert_eq!(result.last().unwrap().content, line);
+    }
+    assert_eq!(std::fs::read_dir(src.path()).unwrap().count(), 0);
+}
+
+#[cfg(test)]
+pub(crate) async fn check_mixed_resume_fixture(
+    db: &sqlx::SqlitePool, objective: &str, src: &std::path::Path, work: &std::path::Path,
+    thin: bool, review: bool,
+) -> Result<String, AppError> {
+    use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+    let mut history = crate::storage::load_agent_history(db, "s").await?;
+    let turn = turn_directory::Turn { session: "s", root: "turn", objective };
+    let limit = if thin {
+        let mut conn = db.acquire().await?;
+        assert!(restart_still_current(&mut conn, "s", "turn").await?);
+        drop(conn);
+        let contract = thin_resume_contract(db, "s", "turn", "Make a local change", &mut history, Deliver)
+            .await?.expect("interrupted thin turn");
+        assert!(contract.grants.explicit_read_only);
+        contract.capability
+    } else {
+        restore_legacy_document_limits(db, "s", "turn", &mut history, Implement).await?
+    };
+    assert_eq!(limit, if review { ReviewOnly } else { Implement });
+    let effective = if review {
+        turn.resolve_chat_execution_cwd(|| panic!("must not allocate"), db, src.to_str().unwrap(),
+            limit, false, turn_directory::Entry::Resume).await?
+    } else { work.to_owned() };
+    assert_eq!(effective, work);
+    let outputs = crate::agent::thin_restart::restart_file_proofs(db, "s", "turn", "next", &effective)
+        .await?.expect("valid restart");
+    let history = stage_chat_documents(history, src.to_str().unwrap(), &effective, limit,
+        attachment_staging::Handoff { db, turn, run: "next", entry: turn_directory::Entry::Resume,
+            outputs: thin.then_some(&outputs) }
+    ).await?;
+    let root = history.iter().rev().find(|m| m.role == "user" && m.completion_state.is_none()).unwrap();
+    assert_eq!(root.id, "turn", "plain steer became the root");
+    Ok(history[history.len()-2].content.clone())
+}
 
 #[cfg(test)]
 pub(crate) async fn check_legacy_stop_fixture(db: &sqlx::SqlitePool, id: &str) -> bool {
@@ -160,7 +223,7 @@ pub(crate) mod turn_directory {
         Ok(format!("{:x}", hash.finalize()))
     }
 
-    async fn load(db: &SqlitePool, session: &str, root: &str) -> Result<Option<Binding>, AppError> {
+    pub(super) async fn load(db: &SqlitePool, session: &str, root: &str) -> Result<Option<Binding>, AppError> {
         let row = sqlx::query_as::<_, (String, String, String)>(
             "SELECT session_id,kind,content FROM gate_events WHERE id=?",
         )
@@ -5688,35 +5751,25 @@ async fn claim_and_register_restart(
     Ok(Some(key))
 }
 
-// Reconstruct only the restrictions of applied instructions. Do not infer
-// authority by parsing stored prose again or by accepting a later user turn.
-async fn restore_steer_limits(
-    db: &sqlx::SqlitePool,
-    session: &str,
-    root: &str,
-    history: &mut [crate::storage::Message],
-    limit: crate::agent::TurnCapability,
-) -> sqlx::Result<Option<crate::agent::TurnCapability>> {
-    restore_marked_steers(db, session, root, history, limit, false).await
-}
-
 async fn restore_legacy_document_limits(
     db: &sqlx::SqlitePool, session: &str, root: &str, history: &mut [crate::storage::Message],
     limit: crate::agent::TurnCapability,
 ) -> Result<crate::agent::TurnCapability, AppError> {
-    if limit == crate::agent::TurnCapability::ReviewOnly || !history.iter()
-        .skip_while(|m| m.id != root).skip(1)
+    if !history.iter().skip_while(|m| m.id != root)
         .any(|m| m.role == "user" && attachment_staging::has_document_records(&m.content))
+        || !turn_directory::load(db, session, root).await?.is_some_and(|b| b.source != b.execution)
     {
         return Ok(limit);
     }
-    restore_marked_steers(db, session, root, history, limit, true).await?
+    restore_steer_limits(db, session, root, history, limit).await?
         .ok_or_else(|| AppError::Other(attachment_staging::UNVERIFIED.into()))
 }
 
-async fn restore_marked_steers(
+// Reconstruct only the restrictions of applied instructions. Do not infer
+// authority by parsing stored prose again or by accepting a later user turn.
+async fn restore_steer_limits(
     db: &sqlx::SqlitePool, session: &str, root: &str, history: &mut [crate::storage::Message],
-    mut limit: crate::agent::TurnCapability, legacy_documents: bool,
+    mut limit: crate::agent::TurnCapability,
 ) -> sqlx::Result<Option<crate::agent::TurnCapability>> {
     use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
     let Some(start) = history
@@ -5730,7 +5783,6 @@ async fn restore_marked_steers(
     for steer in history[start + 1..]
         .iter_mut()
         .filter(|m| m.role == "user" && matches!(m.completion_state.as_deref(), None | Some("applied_steer")))
-        .filter(|m| !legacy_documents || attachment_staging::has_document_records(&m.content))
     {
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT e.kind FROM gate_events e
@@ -5751,7 +5803,7 @@ async fn restore_marked_steers(
             return Ok(None);
         };
         match kind.as_str() {
-            "applied_steer_review" if !legacy_documents => limit = ReviewOnly,
+            "applied_steer_review" => limit = ReviewOnly,
             "applied_steer_local" if limit == Deliver => limit = Implement,
             "applied_steer_local" | "applied_steer_delivery" => {}
             _ => return Ok(None),
@@ -8958,12 +9010,27 @@ async fn resume_chat_objective_inner(
     } else {
         let structured_read_only =
             crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
-        let inferred = crate::agent::decide_chat_contract_with_intent(
+        let mut inferred = crate::agent::decide_chat_contract_with_intent(
             None,
             &original_content,
             crate::agent::TurnIntent { structured_read_only },
         );
-        (mode, capability, inferred.grants)
+        // Restore the original read-only ceiling before workspace resolution:
+        // a review must never run writable reattachment or automatic repair.
+        let limit = match restore_legacy_document_limits(
+            &db, &session_id, &root_turn_id, &mut history, capability,
+        ).await {
+            Ok(limit) => limit,
+            Err(error) => {
+                running_guard.settle_now(Some(&setup_failure_reason(&error))).await?;
+                return Err(error);
+            }
+        };
+        let mode = if limit == crate::agent::TurnCapability::ReviewOnly {
+            inferred.grants.explicit_read_only = true;
+            crate::agent::AgentMode::Interactive
+        } else { mode };
+        (mode, limit, inferred.grants)
     };
     if thin_mode {
         push_thin_resume_prompt(
@@ -9054,20 +9121,6 @@ async fn resume_chat_objective_inner(
         }
     };
 
-    // Unmanaged legacy sessions never copied files or marked plain text.
-    let capability = if !thin_mode && std::path::Path::new(&session.cwd) != effective_cwd {
-        match restore_legacy_document_limits(
-            &db, &session_id, &root_turn_id, &mut history, capability,
-        ).await {
-            Ok(limit) => limit,
-            Err(error) => {
-                running_guard.settle_now(Some(&setup_failure_reason(&error))).await?;
-                return Err(error);
-            }
-        }
-    } else {
-        capability
-    };
     let history = match stage_chat_documents(
         history, &session.cwd, &effective_cwd, capability,
         attachment_staging::Handoff {

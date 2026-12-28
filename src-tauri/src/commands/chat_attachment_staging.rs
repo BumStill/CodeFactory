@@ -271,10 +271,22 @@ fn message_binding(key: &str, message: &Message) -> serde_json::Result<String> {
 // A durable steer is a new message in the live root, not a new root. Keep
 // its staged files temporary until its existing queue claim commits.
 pub(crate) struct SteerBatch {
-    staged: Option<(tempfile::TempDir, Batch, String)>,
+    staged: SteerInput,
     directory: String,
     source: String,
     legacy_worktree: Option<String>,
+}
+
+enum SteerInput {
+    Text,
+    Failed,
+    Document(tempfile::TempDir, Batch, String),
+}
+
+pub(crate) enum PublishedSteer {
+    Text,
+    Failed,
+    Document(tempfile::TempDir, String),
 }
 
 impl SteerBatch {
@@ -284,9 +296,20 @@ impl SteerBatch {
     ) -> anyhow::Result<Option<Self>> {
         let (source, mode): (String, String) = sqlx::query_as("SELECT cwd,delivery_mode FROM sessions WHERE id=?")
             .bind(session).fetch_one(db).await?;
+        // A queued correction in the same managed legacy turn can change
+        // the ceiling even when the instruction itself has no documents.
+        let text_only = !has_document_records(content);
+        if text_only && (mode != "legacy" || !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM chat_run_controls r JOIN execution_workspaces w
+               ON w.objective_id=r.objective_id AND w.session_id=r.session_id
+             JOIN gate_events d ON d.id='turn-directory:'||r.root_turn_id AND d.session_id=r.session_id
+             WHERE r.session_id=? AND r.run_instance_id=? AND r.root_turn_id=?)"
+        ).bind(session).bind(run).bind(root).fetch_one(db).await?) {
+            return Ok(None);
+        }
         // Older text-only sessions may have neither a turn binding nor a
         // workspace. A bound executor must never fall back to that route.
-        if mode == "legacy" && !sqlx::query_scalar::<_, bool>(
+        if !text_only && mode == "legacy" && !sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS(SELECT 1 FROM gate_events WHERE id='turn-directory:'||?)
                  OR EXISTS(SELECT 1 FROM chat_run_controls r JOIN execution_workspaces w
                            ON w.objective_id=r.objective_id WHERE r.session_id=? AND r.run_instance_id=?)"
@@ -321,6 +344,9 @@ impl SteerBatch {
         } else {
             None
         };
+        if text_only {
+            return Ok(Some(Self { staged: SteerInput::Text, directory, source, legacy_worktree }));
+        }
         let dst = cwd.to_owned();
         let text = content.to_owned();
         let staged = tokio::task::spawn_blocking(move || -> io::Result<_> {
@@ -332,11 +358,15 @@ impl SteerBatch {
         // workspace, owner, task or DB transaction must never consume it.
         anyhow::ensure!(turn_directory::identity(Path::new(&source))? == binding.source);
         anyhow::ensure!(turn_directory::identity(cwd)? == binding.execution);
-        Ok(Some(Self { staged: staged.ok(), directory, source, legacy_worktree }))
+        let staged = match staged {
+            Ok((temp,batch,model)) => SteerInput::Document(temp,batch,model),
+            Err(_) => SteerInput::Failed,
+        };
+        Ok(Some(Self { staged, directory, source, legacy_worktree }))
     }
 
     pub(crate) async fn publish(self, tx: &mut sqlx::SqliteConnection, id: &str)
-        -> anyhow::Result<Option<(tempfile::TempDir, String)>>
+        -> anyhow::Result<PublishedSteer>
     {
         // The capability marker inserted by persist_steer is authoritative.
         // Recheck its directory, current grant and cancellation after copying.
@@ -354,15 +384,20 @@ impl SteerBatch {
                      AND EXISTS(SELECT 1 FROM execution_workspaces w WHERE w.objective_id=o.id
                         AND w.session_id=s.id AND w.state IN ('active','delivering') AND w.worktree_path=?4)))
                AND d.kind='turn_directory' AND json_extract(d.content,'$.objective')=o.id
-               AND e.kind IN ('applied_steer_local','applied_steer_delivery') AND o.revision=r.objective_revision
+               AND (e.kind IN ('applied_steer_local','applied_steer_delivery')
+                    OR (?5 AND e.kind='applied_steer_review')) AND o.revision=r.objective_revision
                AND o.status IN ('active','waiting_system') AND t.terminal_revision IS NULL
                AND t.visible_final_message_id IS NULL
                AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=m.session_id AND n.rowid>t.rowid)
                AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
                                WHERE c.session_id=r.session_id AND c.status='requested')"
         ).bind(id).bind(&self.source).bind(&self.directory).bind(&self.legacy_worktree)
-            .fetch_one(&mut *tx).await?;
-        let Some((temp, mut batch, model)) = self.staged else { return Ok(None) };
+            .bind(matches!(&self.staged, SteerInput::Text)).fetch_one(&mut *tx).await?;
+        let (temp, mut batch, model) = match self.staged {
+            SteerInput::Text => return Ok(PublishedSteer::Text),
+            SteerInput::Failed => return Ok(PublishedSteer::Failed),
+            SteerInput::Document(temp,batch,model) => (temp,batch,model),
+        };
         let binding: turn_directory::Binding = serde_json::from_str(&self.directory)?;
         let key = receipt_id(&message.session_id, &binding.objective, id, &binding.source, &binding.execution)?;
         batch.binding = message_binding(&key, &message)?;
@@ -370,7 +405,7 @@ impl SteerBatch {
                      VALUES (?,?,'chat_documents',?,?,?)")
             .bind(key).bind(&message.session_id).bind(id).bind(serde_json::to_string(&batch)?)
             .bind(message.created_at).execute(tx).await?;
-        Ok(Some((temp, model)))
+        Ok(PublishedSteer::Document(temp, model))
     }
 }
 
