@@ -461,6 +461,56 @@ describe("CF-HDE-R8 · 插话与排队可选", () => {
     ],
   };
 
+  it.each([true, false])("010-R 已拒绝的追加材料不能回报送达或排队，运行中=%s", async (streaming) => {
+    seed({ a: runningA });
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd !== "queue_interjection") return true;
+      // The durable refusal may reach the renderer before queue_interjection returns.
+      useChatStore.setState(({ runtime }) => ({
+        runtime: { ...runtime, A: {
+          ...runtime.A,
+          streaming,
+          messages: runtime.A.messages.map((m) => m.steerPending
+            ? { ...m, steerClientMessageId: args.clientMessageId, steerPending: undefined, steerRejected: true }
+            : m),
+        } },
+      }));
+      return true;
+    });
+    await expect(dispatchSend(
+      { sessionId: "A", message: "原附件已失效", mode: "steer" },
+      { steerAppliedTimeoutMs: 50 },
+    )).rejects.toMatchObject({ code: "delivery_failed" });
+    expect(invokeMock.mock.calls.filter(([c]) => c === "queue_interjection")).toHaveLength(1);
+    expect(invokeMock).not.toHaveBeenCalledWith("send_message", expect.anything());
+  });
+
+  it("010-R 同文重传按本次回执判定，历史拒绝与其他待发项不影响它", async () => {
+    seed({ a: runningA });
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd !== "queue_interjection") return true;
+      const copy = userMessage("old", args.message);
+      useChatStore.setState(({ runtime }) => ({
+        runtime: { ...runtime, A: {
+          ...runtime.A,
+          messages: [
+            ...runtime.A.messages.map((m) => m.steerPending
+              ? { ...m, steerClientMessageId: args.clientMessageId, steerPending: undefined }
+              : m),
+            { ...copy, steerClientMessageId: "old-rejected", steerRejected: true },
+            { ...copy, id: "other", steerClientMessageId: "other-pending", steerPending: true },
+          ],
+        } },
+      }));
+      return true;
+    });
+    const receipt = await dispatchSend(
+      { sessionId: "A", message: "按原指令重传", mode: "steer" },
+      { steerAppliedTimeoutMs: 50 },
+    );
+    expect(receipt.delivery).toEqual({ status: "delivered", into: "current_run" });
+  });
+
   it("运行中 + steer：这一轮真的读到了才算 delivered", async () => {
     seed({ a: runningA });
     // 模拟这一轮在下一个回合边界读走了这条插话（`steer_applied` 清掉待处理标记）。

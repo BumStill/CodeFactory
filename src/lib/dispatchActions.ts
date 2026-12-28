@@ -200,16 +200,21 @@ function pendingSteerCount(sessionId: string, content: string): number {
   ).length;
 }
 
-/** 等到这一轮真的把插话读走（`steer_applied` 清掉待处理标记）。 */
+/** 只认本次插话的回执。拒绝和正常送达都会清除待处理标记。 */
 async function waitForSteerApplied(
   sessionId: string,
-  content: string,
+  clientMessageId: string,
   timeoutMs: number,
 ): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    if (pendingSteerCount(sessionId, content) === 0) return true;
-    if (Date.now() >= deadline) return false;
+    const runtime = runtimeOf(sessionId);
+    const message = runtime?.messages.find((m) => m.steerClientMessageId === clientMessageId);
+    if (message?.steerRejected) {
+      throw new DispatchRequestError("delivery_failed", `session ${sessionId} rejected the interjection`);
+    }
+    if (message && !message.steerPending) return true;
+    if (!runtime?.streaming || Date.now() >= deadline) return false;
     await new Promise((resolve) => setTimeout(resolve, 25));
   }
 }
@@ -285,8 +290,8 @@ export async function dispatchSend(
     // CF-STOP-R4（M63）：同一条消息不能因为停止后又续跑而落两遍。这一轮里已经
     // 交出去、还没被读到的同类插话不再送第二次（后端按客户端消息 id 也会拒绝）。
     const alreadyPending = pendingSteerCount(session.id, input.message);
-    if (alreadyPending === 0) {
-      const clientMessageId = crypto.randomUUID();
+    const clientMessageId = alreadyPending === 0 ? crypto.randomUUID() : undefined;
+    if (clientMessageId) {
       await withDeadline(
         useChatStore.getState().steerRun(input.message, session.id, clientMessageId),
         timeoutMs,
@@ -295,13 +300,7 @@ export async function dispatchSend(
     }
     // `steerRun` 成功只说明消息进了这个会话的插话队列。送达的证据是这一轮把它
     // 读走（`steer_applied`）；拿不到就如实说"排在当前这一轮、当前工具返回后读取"。
-    const hasConfirmationChannel = runtimeOf(session.id)?.streaming === true;
-    const applied = hasConfirmationChannel && await waitForSteerApplied(
-      session.id,
-      input.message,
-      steerAppliedTimeoutMs,
-    );
-    if (applied && alreadyPending === 0) {
+    if (clientMessageId && await waitForSteerApplied(session.id, clientMessageId, steerAppliedTimeoutMs)) {
       return {
         session_id: session.id,
         delivery: { status: "delivered", into: "current_run" },

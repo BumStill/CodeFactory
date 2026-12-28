@@ -1031,6 +1031,16 @@ fn office_output(name: &str, args: &serde_json::Value) -> Option<String> {
 pub(crate) async fn restart_files_current(
     db: &sqlx::SqlitePool, session: &str, root: &str, run: &str, cwd: &Path,
 ) -> sqlx::Result<bool> {
+    Ok(restart_file_proofs(db, session, root, run, cwd).await?.is_some())
+}
+
+// Only a native target + digest pair can authorize changed attachment bytes.
+// A legacy write or a fresh restart can pass preflight without proving any.
+pub(crate) type RestartFiles = std::collections::HashMap<std::path::PathBuf, String>;
+
+pub(crate) async fn restart_file_proofs(
+    db: &sqlx::SqlitePool, session: &str, root: &str, run: &str, cwd: &Path,
+) -> sqlx::Result<Option<RestartFiles>> {
     // Before restart only completed predecessors count. Inside an admitted
     // model wake a later call can repeat the current executor's own edit.
     // Match the same owners used to select that receipt in preflight.
@@ -1063,14 +1073,15 @@ pub(crate) async fn restart_files_current(
     if rows.is_empty() {
         // A fresh restart may have no outputs. A wake replay must have
         // an actual completed write, even if an earlier replay was recorded.
-        return Ok(!wake);
+        return Ok((!wake).then(RestartFiles::new));
     }
     // Never hold the SQLite write lock or block the executor while reading files.
     let (session, root, cwd) = (session.to_owned(), root.to_owned(), cwd.to_owned());
-    Ok(tokio::task::spawn_blocking(move || -> Option<()> {
+    Ok(tokio::task::spawn_blocking(move || {
         let workspace = cwd.canonicalize().ok()?;
         let directory = bytes_digest(cwd.as_os_str().as_encoded_bytes());
         let mut seen = HashSet::new();
+        let mut files = RestartFiles::new();
         for row in rows {
             let name: &str = row.try_get("tool_name").ok()?;
             let owner: serde_json::Value = serde_json::from_str(row.try_get("owner").ok()?).ok()?;
@@ -1108,9 +1119,12 @@ pub(crate) async fn restart_files_current(
             if current_digest(&path)? != expected {
                 return None;
             }
+            if !proof.is_null() {
+                files.insert(path, expected);
+            }
         }
-        Some(())
-    }).await.ok().flatten().is_some())
+        Some(files)
+    }).await.ok().flatten())
 }
 
 /// Completion evidence and durable side-effect admission answer different

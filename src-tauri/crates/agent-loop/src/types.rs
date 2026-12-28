@@ -380,6 +380,13 @@ pub enum StreamEvent {
         kind: String,
         detail: String,
     },
+    /// The journal committed the message and stopped its turn without
+    /// sending this input to the model. Never include the attachment text.
+    SteerRejected {
+        message_id: String,
+        client_message_id: Option<String>,
+        root_turn_id: String,
+    },
     /// Mid-run user input reached the model. Emitted at the round boundary
     /// where it was actually applied, not when it was typed — the frontend
     /// shows it as pending until this lands, so a turn that ends first can
@@ -404,6 +411,21 @@ pub enum StreamEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steer_rejection_is_a_distinct_identity_only_receipt() {
+        for client in [Some("client"), None] {
+            let event = StreamEvent::SteerRejected {
+                message_id: "persisted".into(),
+                client_message_id: client.map(str::to_owned),
+                root_turn_id: "root".into(),
+            };
+            assert_eq!(serde_json::to_value(event).unwrap(), serde_json::json!({
+                "type": "steer_rejected", "message_id": "persisted",
+                "client_message_id": client, "root_turn_id": "root"
+            }));
+        }
+    }
 
     #[test]
     fn next_action_owner_uses_the_wire_contract_and_fails_safe_when_persisted() {

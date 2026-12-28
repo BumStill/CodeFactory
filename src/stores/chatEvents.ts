@@ -77,10 +77,11 @@ export interface UIMessage {
   completionState?: string;
   /** User-facing runtime warnings/notices retained for this turn. */
   gateActions?: GateActionState[];
-  /** A steer typed mid-run that the loop has not reached yet. Shown as sent
-   *  but undelivered, because until a round boundary drains it the model has
-   *  genuinely not seen it. Cleared by `steer_applied`. */
+  /** Only unacknowledged steers can be retried at settlement. */
   steerPending?: boolean;
+  steerClientMessageId?: string;
+  /** The original instruction was recorded but never sent to the model. */
+  steerRejected?: boolean;
   /** Local save transcript, never a new model turn or history seed. */
   loginSaveReply?: boolean;
   loginSavePromptId?: string;
@@ -199,6 +200,7 @@ export interface CompressionToast {
 
 export interface ChatEventState {
   messages: UIMessage[];
+  localMessages?: UIMessage[];
   streaming: boolean;
   inputTokenTotal: number;
   outputTokenTotal: number;
@@ -227,6 +229,27 @@ function updateMessageById(
   const next = messages.slice();
   next[index] = update(messages[index]);
   return next;
+}
+
+function acknowledgeSteer(
+  state: ChatEventState,
+  pending: UIMessage,
+  messageId: string | null,
+  rejected: boolean,
+): ChatEventState {
+  const record = (message: UIMessage): UIMessage => ({
+    ...message,
+    id: messageId ?? message.id,
+    steerPending: undefined,
+    ...(rejected && { steerRejected: true }),
+  });
+  return {
+    ...state,
+    messages: updateMessageById(state.messages, pending.id, record),
+    ...(state.localMessages && {
+      localMessages: updateMessageById(state.localMessages, pending.id, record),
+    }),
+  };
 }
 
 function messageBelongsToRootTurn(message: UIMessage, rootTurnId: string): boolean {
@@ -572,6 +595,7 @@ export function reduceChatStreamEvent(
               event.status === "completed" ||
               event.status === "cancelled" ||
               event.status === "system_incident" ||
+              event.status === "objective_failed" ||
               event.status === "failed_setup" ||
               waitingUserReleased;
             const settled = message.durationMs == null
@@ -623,19 +647,27 @@ export function reduceChatStreamEvent(
         })),
       };
 
+    case "steer_rejected": {
+      // A rejected attachment has already been journaled. Never infer which
+      // retry to suppress from the text, a transport error or settlement.
+      if (
+        !event.client_message_id?.trim() || !event.message_id?.trim() || !event.root_turn_id?.trim() ||
+        currentTurnOwnership(state.messages).rootTurnId !== event.root_turn_id ||
+        (event.source_root_turn_id != null && event.source_root_turn_id !== event.root_turn_id) ||
+        state.messages.some((m) => m.id === event.message_id)
+      ) return state;
+      const matches = state.messages.filter((m) =>
+        m.role === "user" && m.rootTurnId === event.root_turn_id &&
+        m.steerClientMessageId === event.client_message_id,
+      );
+      if (matches.length !== 1 || !matches[0].steerPending) return state;
+      return acknowledgeSteer(state, matches[0], event.message_id, true);
+    }
+
     case "steer_applied": {
-      // Confirm the oldest still-pending steer with this text. Matching by
-      // content (not id) because the optimistic bubble was created before the
-      // backend had persisted anything to give it an id.
-      let confirmed = false;
-      return {
-        ...state,
-        messages: state.messages.map((m) => {
-          if (confirmed || !m.steerPending || m.content !== event.content) return m;
-          confirmed = true;
-          return { ...m, steerPending: undefined, id: event.message_id ?? m.id };
-        }),
-      };
+      // The original success protocol confirms the oldest exact text match.
+      const pending = state.messages.find((m) => m.steerPending && m.content === event.content);
+      return pending ? acknowledgeSteer(state, pending, event.message_id, false) : state;
     }
 
     case "completion_gate_action":
