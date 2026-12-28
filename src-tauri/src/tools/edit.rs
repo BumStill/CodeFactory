@@ -272,7 +272,7 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     if test_path::is_test_path(&std::path::Path::new(&requested_path)) {
         body = format!("{}\n{}", test_path::TEST_MODIFIED_BANNER, body);
     }
-    Ok(ToolOutput::ok(body))
+    Ok(super::write::verified_output(body, &path, &actual))
 }
 
 #[cfg(test)]

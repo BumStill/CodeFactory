@@ -19,7 +19,7 @@
 // 真的开始了"的证据时回 `delivery_failed`。
 
 import { invoke } from "./tauri";
-import { useChatStore, type SessionRuntime } from "../stores/chat";
+import { enqueueWithPosition, useChatStore, type SessionRuntime } from "../stores/chat";
 import { useSettingsStore } from "../stores/settings";
 import { deliveryReferenceFromMessages } from "./deliveryReference";
 import { DispatchRequestError } from "./dispatchErrors";
@@ -264,8 +264,8 @@ export async function dispatchSend(
     if (input.mode === "queue") {
       // M236: `queued` is only reported after the row is committed, so this
       // await is what makes the dispatch answer a durability promise.
-      const queued = await useChatStore.getState().enqueueMessage(session.id, input.message);
-      if (queued !== "queued") {
+      const queued = await enqueueWithPosition(session.id, input.message);
+      if (typeof queued === "string") {
         throw new DispatchRequestError(
           "delivery_failed",
           queued === "full"
@@ -273,12 +273,11 @@ export async function dispatchSend(
             : `session ${session.id} could not accept a queued message`,
         );
       }
-      const after = runtimeOf(session.id);
       return {
         session_id: session.id,
         delivery: {
           status: "queued",
-          queue_position: after?.queue.length ?? 1,
+          queue_position: queued.position ?? 1,
           ahead: DISPATCH_DELIVERY_AHEAD_CURRENT_RUN,
         },
       };
@@ -331,10 +330,31 @@ export async function dispatchSend(
     return { session_id: session.id, delivery: { status: "queued", queue_position: queuePosition } };
   }
   const content = queuedRow?.content ?? input.message;
+  // An idle queue dispatch is already durable before the direct start.
+  // If another owner wins, sendMessage may restore a local busy draft.
+  // Retire only the copy introduced by this attempt, even after a timeout.
+  const start = async () => {
+    const prior = runtimeOf(session.id)?.queue;
+    try {
+      await useChatStore.getState().sendMessage(content, session.id, rootTurnId);
+    } finally {
+      if (queuedRow) {
+        useChatStore.setState((s) => {
+          const rt = s.runtime[session.id];
+          if (!rt) return {};
+          const queue = rt.queue.filter((m) => m.durable || prior?.includes(m) ||
+            m.id !== rootTurnId || m.rootTurnId !== rootTurnId ||
+            m.clientMessageId !== rootTurnId || m.content !== content);
+          if (queue.length === rt.queue.length) return {};
+          return { runtime: { ...s.runtime, [session.id]: { ...rt, queue, revision: rt.revision + 1 } } };
+        });
+      }
+    }
+  };
   let sendError: unknown;
   try {
     await withDeadline(
-      useChatStore.getState().sendMessage(content, session.id, rootTurnId),
+      start(),
       timeoutMs,
       `session ${session.id} did not start a new turn in time`,
     );

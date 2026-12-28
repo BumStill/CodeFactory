@@ -84,6 +84,607 @@ async fn stage_chat_documents(
 
 const REVIEW_UNVERIFIED: &str = "复查目标不可验证，未改用主目录。";
 
+// CF-DOT-048-D. A path is not proof that the same project survived a restart.
+// Store opaque fingerprints with the original user turn. A new turn may reuse
+// the path, but a continuation must never replace an existing binding.
+pub(crate) mod turn_directory {
+    use super::{AppError, AppHandle, Digest, PathBuf, Sha256, Utc};
+    use crate::agent::TurnCapability;
+    use sqlx::SqlitePool;
+    use std::path::Path;
+
+    #[derive(Clone, Copy)]
+    pub(super) struct Turn<'a> {
+        pub session: &'a str,
+        pub root: &'a str,
+        pub objective: &'a str,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Entry {
+        FirstAdmission,
+        Resume,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+    struct Binding {
+        objective: String,
+        source: String,
+        execution: String,
+    }
+
+    pub(super) const CONFLICT: &str = "无法确认原工作目录，已停止本轮执行";
+
+    fn conflict() -> AppError {
+        AppError::Other(CONFLICT.into())
+    }
+
+    fn identity(path: &Path) -> Result<String, AppError> {
+        use cap_fs_ext::MetadataExt;
+        let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
+            .map_err(|_| conflict())?;
+        // Use handle metadata on both platforms. Neither mtime nor directory
+        // contents are stable as tools write their outputs.
+        let meta = dir.dir_metadata().map_err(|_| conflict())?;
+        let mut hash = Sha256::new();
+        hash.update(meta.dev().to_le_bytes());
+        hash.update(meta.ino().to_le_bytes());
+        if let Some(birth) = meta
+            .created()
+            .ok()
+            .and_then(|t| t.into_std().duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            hash.update(birth.as_nanos().to_le_bytes());
+        }
+        hash.update(
+            path.canonicalize()
+                .map_err(|_| conflict())?
+                .as_os_str()
+                .as_encoded_bytes(),
+        );
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
+    async fn load(db: &SqlitePool, session: &str, root: &str) -> Result<Option<Binding>, AppError> {
+        let row = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT session_id,kind,content FROM gate_events WHERE id=?",
+        )
+        .bind(format!("turn-directory:{root}"))
+        .fetch_optional(db)
+        .await?;
+        let Some((owner, kind, data)) = row else {
+            return Ok(None);
+        };
+        if owner != session || kind != "turn_directory" {
+            return Err(conflict());
+        }
+        serde_json::from_str(&data)
+            .map(Some)
+            .map_err(|_| conflict())
+    }
+
+    impl Turn<'_> {
+        // A failed directory check during tool dispatch cannot be repaired
+        // by retrying the model. Settle both projections under the same lock.
+        pub(super) async fn stop_dispatch(self, db: &SqlitePool) -> Result<(), AppError> {
+            self.stop_conflict(db, None, CONFLICT).await
+        }
+
+        pub(super) async fn stop_conflict(
+            self, db: &SqlitePool, wake: Option<&crate::ChatRunControl>, reason: &str,
+        ) -> Result<(), AppError> {
+            crate::agent::thin_state::ensure(db).await?;
+            if wake.is_some() {
+                crate::agent::usage_windows::model_wait::ensure(db).await?;
+            }
+            let mut tx = crate::storage::db::begin_write(db).await?;
+            let live: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM chat_turn_state t
+                   JOIN chat_run_controls r ON r.session_id=t.session_id AND r.root_turn_id=t.root_turn_id
+                   WHERE t.session_id=? AND t.root_turn_id=? AND t.objective_id=? AND t.objective_id=r.objective_id
+                     AND r.status='active' AND r.cancel_requested_at IS NULL
+                     AND (?4 IS NULL OR (r.run_instance_id=?4 AND r.settled_at IS NULL AND t.terminal_reason IS NULL
+                       AND EXISTS (SELECT 1 FROM objectives o WHERE o.id=r.objective_id AND o.session_id=r.session_id
+                                   AND o.revision=r.objective_revision AND o.status IN ('active','waiting_system'))))
+                     AND t.completed_at IS NULL AND t.terminal_revision IS NULL AND t.visible_final_message_id IS NULL
+                     AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=t.session_id AND n.rowid>t.rowid)
+                     AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c WHERE c.session_id=t.session_id AND c.status='requested'))",
+            ).bind(self.session).bind(self.root).bind(self.objective)
+                .bind(wake.map(|c| c.run_instance_id.as_str())).fetch_one(&mut *tx).await?;
+            if live {
+                if let Some(control) = wake {
+                    // Waits are session-scoped. Only retire a due wake owned
+                    // by this exact run and latest waiting turn, in the stop transaction.
+                    let retired = sqlx::query(
+                        "DELETE FROM model_availability_waits WHERE session_id=?1
+                           AND (resume_at_ms IS NULL OR resume_at_ms<=?2)
+                           AND EXISTS (SELECT 1 FROM chat_turn_state t JOIN thin_session_state s USING(session_id)
+                             WHERE t.session_id=?1 AND t.root_turn_id=?3 AND t.recent_activity_kind='thin_waiting_wake'
+                               AND s.state='waiting_wake' AND s.wake_source='model-availability')"
+                    ).bind(self.session).bind(Utc::now().timestamp_millis()).bind(self.root)
+                        .execute(&mut *tx).await?.rows_affected();
+                    // The live run above can be resuming a closed approval
+                    // channel. Its turn still says waiting even though it owns
+                    // a running session. Never consume an older model wait or
+                    // overwrite a renewed wake. An interrupted first setup may
+                    // have neither a session projection nor a model wait yet.
+                    if retired == 0 && !sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM thin_session_state
+                           WHERE session_id=?1 AND state='running' AND wake_source IS NULL)
+                         OR (NOT EXISTS(SELECT 1 FROM thin_session_state WHERE session_id=?1)
+                             AND NOT EXISTS(SELECT 1 FROM model_availability_waits WHERE session_id=?1))"
+                    ).bind(self.session).fetch_one(&mut *tx).await? {
+                        return Ok(());
+                    }
+                    if !super::owns_restart(self.session, control) {
+                        return Ok(());
+                    }
+                }
+                crate::agent::thin_state::stop_interrupted_restart(
+                    db, tx, self.session, self.root, reason,
+                ).await?;
+            }
+            Ok(())
+        }
+
+        pub(super) async fn resolve_chat_execution_cwd<'a>(
+            self,
+            app: impl FnOnce() -> &'a AppHandle,
+            db: &SqlitePool,
+            path: &str,
+            capability: TurnCapability,
+            router_session: bool,
+            entry: Entry,
+        ) -> Result<PathBuf, AppError> {
+            // A router session may own a development objective. Resume the
+            // admitted kind even if the router now has different pending work.
+            let router_chat = router_session && sqlx::query_scalar::<_, bool>(
+                "SELECT kind='informational' FROM objectives WHERE id=? AND session_id=?",
+            )
+            .bind(self.objective)
+            .bind(self.session)
+            .fetch_one(db)
+            .await?;
+            let source = identity(Path::new(path))?;
+            let previous = load(db, self.session, self.root).await?;
+            if let Some(old) = &previous {
+                if old.source != source || old.objective != self.objective {
+                    return Err(conflict());
+                }
+                // attach_existing may restore a branch or rebuild the checkout.
+                // Check the recorded target before allowing either operation.
+                let managed: Option<String> = sqlx::query_scalar(
+                    "SELECT worktree_path FROM execution_workspaces WHERE objective_id=? AND session_id=?",
+                ).bind(self.objective).bind(self.session).fetch_optional(db).await?;
+                if let Some(work) = managed {
+                    if router_chat || identity(Path::new(&work))? != old.execution {
+                        return Err(conflict());
+                    }
+                } else if old.execution != source
+                    || (!router_chat
+                        && capability != TurnCapability::ReviewOnly
+                        && crate::agent::execution_workspace::is_git_repository(Path::new(path)))
+                {
+                    return Err(conflict());
+                }
+            } else {
+                // An earlier process may have stopped before its first tool.
+                // Only initial admission can bind an unverified path. A legacy
+                // read-only review may still use its independently checked tree.
+                if entry == Entry::Resume && (router_chat || capability != TurnCapability::ReviewOnly) {
+                    return Err(conflict());
+                }
+                let fresh: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM messages root
+                       WHERE root.id=? AND root.session_id=? AND root.role='user'
+                         AND NOT EXISTS(SELECT 1 FROM messages m JOIN tool_calls k ON k.message_id=m.id
+                           WHERE m.session_id=root.session_id AND m.rowid>root.rowid))",
+                ).bind(self.root).bind(self.session).fetch_one(db).await?;
+                if !fresh {
+                    return Err(conflict());
+                }
+            }
+            let cwd = if router_chat {
+                PathBuf::from(path)
+            } else {
+                super::resolve_chat_execution_cwd(
+                    app,
+                    db,
+                    self.objective,
+                    self.session,
+                    path,
+                    capability,
+                )
+                .await?
+            };
+            if identity(Path::new(path))? != source {
+                return Err(conflict());
+            }
+            let current = Binding {
+                objective: self.objective.to_owned(),
+                source,
+                execution: identity(&cwd)?,
+            };
+            if previous.is_none() {
+                // review_current_workspace returns the source itself if no
+                // workspace was registered. That fallback cannot prove identity.
+                if entry == Entry::Resume && current.execution == current.source {
+                    return Err(conflict());
+                }
+                sqlx::query(
+                    "INSERT INTO gate_events(id,session_id,kind,content,created_at)
+                     VALUES (?,?,'turn_directory',?,?) ON CONFLICT(id) DO NOTHING",
+                )
+                .bind(format!("turn-directory:{}", self.root))
+                .bind(self.session)
+                .bind(serde_json::to_string(&current)?)
+                .bind(Utc::now().timestamp_millis())
+                .execute(db)
+                .await?;
+            }
+            if load(db, self.session, self.root).await?.as_ref() != Some(&current) {
+                return Err(conflict());
+            }
+            Ok(cwd)
+        }
+    }
+
+    pub(crate) async fn check_tool(
+        db: &SqlitePool,
+        session: &str,
+        root: &str,
+        cwd: &Path,
+    ) -> Result<(), AppError> {
+        if let Some(binding) = load(db, session, root).await? {
+            if identity(cwd)? != binding.execution {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+
+        async fn fixture(db: &sqlx::SqlitePool, path: &Path) {
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','test',?,'test',1,1)")
+                .bind(path.to_str().unwrap()).execute(db).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('r','s','user','export',1)")
+                .execute(db).await.unwrap();
+        }
+
+        #[tokio::test]
+        async fn dot048d_reopen_never_writes_into_a_same_name_replacement() {
+            let tmp = tempfile::tempdir().unwrap();
+            let source = tmp.path().join("project");
+            let moved = tmp.path().join("original");
+            fs::create_dir(&source).unwrap();
+            let url = format!("sqlite:{}", tmp.path().join("state.db").display());
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            fixture(&db, &source).await;
+            let turn = Turn {
+                session: "s",
+                root: "r",
+                objective: "obj",
+            };
+            let path = source.to_str().unwrap();
+            let run = |db, entry| {
+                turn.resolve_chat_execution_cwd(
+                    || panic!("must reject a replacement before allocating a workspace"),
+                    db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false,
+                    entry,
+                )
+            };
+            assert_eq!(run(&db, Entry::FirstAdmission).await.unwrap(), source);
+            fs::write(source.join("work.txt"), "unfinished").unwrap();
+            db.close().await;
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            assert!(run(&db, Entry::Resume).await.is_ok());
+            fs::rename(&source, &moved).unwrap();
+            assert!(run(&db, Entry::Resume).await.is_err());
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("work.txt"), "unfinished").unwrap();
+            assert!(run(&db, Entry::Resume).await.is_err());
+            assert!(check_tool(&db, "s", "r", &source).await.is_err());
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new','s','user','fresh',3)").execute(&db).await.unwrap();
+            let fresh = Turn {
+                root: "new",
+                ..turn
+            };
+            fresh
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false,
+                    Entry::FirstAdmission,
+                )
+                .await
+                .unwrap();
+            assert!(check_tool(&db, "s", "new", &source).await.is_ok());
+            fs::rename(&source, tmp.path().join("other")).unwrap();
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(tmp.path().join("other"), &source).unwrap();
+                assert!(run(&db, Entry::Resume).await.is_err());
+                fs::remove_file(&source).unwrap();
+            }
+            fs::rename(&moved, &source).unwrap();
+            assert!(run(&db, Entry::Resume).await.is_ok());
+            assert!(check_tool(&db, "s", "r", &source).await.is_ok());
+            assert!(check_tool(&db, "s", "new", &source).await.is_err());
+            assert!(check_tool(&db, "another", "r", &source).await.is_err());
+            let wrong = Turn {
+                objective: "other",
+                ..turn
+            };
+            assert!(wrong
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false,
+                    Entry::Resume,
+                )
+                .await
+                .is_err());
+        }
+
+        #[tokio::test]
+        async fn dot048d_reject_replaced_git_checkout_before_auto_repair() {
+            use crate::agent::execution_workspace::{
+                allocate_or_attach, ExecutionWorkspaceRequest,
+            };
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("src");
+            let git = |cwd: &Path, args: &[&str]| {
+                use crate::util::no_window::NoWindow;
+                let output = std::process::Command::new("git")
+                    .no_window()
+                    .args([
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@example.com",
+                        "-c",
+                        "commit.gpgsign=false",
+                    ])
+                    .args(args)
+                    .current_dir(cwd)
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{:?}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                String::from_utf8(output.stdout).unwrap().trim().to_owned()
+            };
+            fs::create_dir(&repo).unwrap();
+            git(&repo, &["init", "-b", "main"]);
+            git(&repo, &["commit", "--allow-empty", "-m", "test"]);
+            let db = crate::storage::db::connect("sqlite::memory:")
+                .await
+                .unwrap();
+            fixture(&db, &repo).await;
+            sqlx::query("INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at)
+                VALUES ('obj','local_mutation','s','r','active','continue','chat','validated_change',1,1)").execute(&db).await.unwrap();
+            let turn = Turn {
+                session: "s",
+                root: "r",
+                objective: "obj",
+            };
+            let ws = allocate_or_attach(
+                &db,
+                ExecutionWorkspaceRequest {
+                    objective_id: "obj".into(),
+                    session_id: Some("s".into()),
+                    source_cwd: repo.clone(),
+                    workspace_container: tmp.path().join("managed"),
+                    process_instance: crate::agent::objective::current_process_instance(),
+                },
+            )
+            .await
+            .unwrap();
+            let work = &ws.worktree_path;
+            let binding = Binding {
+                objective: "obj".into(),
+                source: identity(&repo).unwrap(),
+                execution: identity(work).unwrap(),
+            };
+            sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,created_at) VALUES ('turn-directory:r','s','turn_directory',?,1)")
+                .bind(serde_json::to_string(&binding).unwrap()).execute(&db).await.unwrap();
+            // A non-conversational objective can still belong to the local
+            // router. Recovery must keep its managed checkout, even when the
+            // process died before writing a turn binding.
+            for kind in ["project_pm", "project_pm_archived"] {
+                sqlx::query("UPDATE sessions SET kind=? WHERE id='s'")
+                    .bind(kind).execute(&db).await.unwrap();
+                for bound in [true, false] {
+                    if !bound {
+                        sqlx::query("DELETE FROM gate_events WHERE id='turn-directory:r'")
+                            .execute(&db).await.unwrap();
+                    }
+                    let resumed = turn.resolve_chat_execution_cwd(
+                        || panic!("review must not allocate a new checkout"),
+                        &db, repo.to_str().unwrap(), TurnCapability::ReviewOnly, true,
+                        Entry::Resume,
+                    ).await;
+                    assert_eq!(resumed.as_ref().ok(), Some(work), "{kind} bound={bound}: {resumed:?}");
+                }
+            }
+            sqlx::query("UPDATE sessions SET kind='chat' WHERE id='s'").execute(&db).await.unwrap();
+            git(work, &["checkout", "-b", "other"]);
+            let original = tmp.path().join("moved");
+            fs::rename(work, &original).unwrap();
+            fs::create_dir(work).unwrap();
+            fs::copy(original.join(".git"), work.join(".git")).unwrap();
+            let resume = || {
+                turn.resolve_chat_execution_cwd(
+                    || panic!("unexpected reattachment"),
+                    &db,
+                    repo.to_str().unwrap(),
+                    TurnCapability::Implement,
+                    false,
+                    Entry::Resume,
+                )
+            };
+            assert!(resume().await.is_err());
+            assert_eq!(git(work, &["branch", "--show-current"]), "other");
+            fs::rename(work, tmp.path().join("alternate")).unwrap();
+            assert!(resume().await.is_err());
+            assert!(!work.exists());
+        }
+
+        #[tokio::test]
+        async fn dot048d_router_observation_can_resume_without_development_checkout() {
+            let tmp = tempfile::tempdir().unwrap();
+            let db = crate::storage::db::connect("sqlite::memory:")
+                .await
+                .unwrap();
+            fixture(&db, tmp.path()).await;
+            sqlx::raw_sql("UPDATE sessions SET kind='project_pm' WHERE id='s';
+                INSERT INTO objectives(id,kind,session_id,root_turn_id,status,decision_type,domain,requested_acceptance,created_at,updated_at)
+                VALUES ('obj','informational','s','r','active','continue','chat','informational_answer',1,1)").execute(&db).await.unwrap();
+            let turn = Turn {
+                session: "s",
+                root: "r",
+                objective: "obj",
+            };
+            let run = |entry| {
+                turn.resolve_chat_execution_cwd(
+                    || panic!("unexpected allocation"),
+                    &db,
+                    tmp.path().to_str().unwrap(),
+                    TurnCapability::Implement,
+                    true,
+                    entry,
+                )
+            };
+            run(Entry::FirstAdmission).await.unwrap();
+            sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a','s','assistant','',2);
+                INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,result,created_at) VALUES ('k','a','pm_observe','{}','done','ok',2)").execute(&db).await.unwrap();
+            assert_eq!(run(Entry::Resume).await.unwrap(), tmp.path());
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("SELECT count(*) FROM execution_workspaces")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        #[tokio::test]
+        async fn dot048d_upgrade_before_first_tool_cannot_adopt_a_replacement() {
+            let tmp = tempfile::tempdir().unwrap();
+            let project = tmp.path().join("project");
+            fs::create_dir(&project).unwrap();
+            let url = format!("sqlite:{}", tmp.path().join("state.db").display());
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            let path = project.to_str().unwrap();
+            crate::commands::session::materialize_session_and_first_message(
+                &db, "s", "project", path, "chatgpt", "fixture", "fixed", "r", "写入 result.txt", 1,
+            ).await.unwrap();
+            let control = crate::ChatRunControl::pending();
+            let admitted = super::super::admit_persisted_chat_turn(
+                &db, &control, "s", Some("r"), "写入 result.txt",
+            ).await.unwrap();
+            let turn = Turn { session: "s", root: "r", objective: &admitted.objective.id };
+            assert_eq!(admitted.directory_entry, Entry::FirstAdmission);
+            // Legacy interruption before the first tool: the turn survived,
+            // but the directory identity was never recorded.
+            db.close().await;
+            fs::rename(&project, tmp.path().join("original")).unwrap();
+            fs::create_dir(&project).unwrap();
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            let cwd: String = sqlx::query_scalar("SELECT cwd FROM sessions WHERE id='s'")
+                .fetch_one(&db).await.unwrap();
+            let resumed = turn.resolve_chat_execution_cwd(
+                || panic!(), &db, &cwd, TurnCapability::Implement, false,
+                Entry::Resume,
+            ).await;
+            if let Ok(dir) = &resumed {
+                fs::write(dir.join("result.txt"), "wrong project").unwrap();
+            }
+            assert!(!project.join("result.txt").exists(), "resumed in the replacement project");
+            assert!(matches!(resumed, Err(AppError::Other(ref reason)) if reason == CONFLICT));
+            let review = turn.resolve_chat_execution_cwd(
+                || panic!(), &db, &cwd, TurnCapability::ReviewOnly, false, Entry::Resume,
+            ).await;
+            assert!(matches!(review, Err(AppError::Other(ref reason)) if reason == CONFLICT));
+            assert!(load(&db, "s", "r").await.unwrap().is_none());
+        }
+
+        #[tokio::test]
+        async fn dot048d_upgrade_cannot_adopt_a_directory_after_prior_tool_use() {
+            let source = tempfile::tempdir().unwrap();
+            let db = crate::storage::db::connect("sqlite::memory:")
+                .await
+                .unwrap();
+            fixture(&db, source.path()).await;
+            sqlx::raw_sql("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a','s','assistant','',2);
+                INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,result,created_at) VALUES ('k','a','read_file','{}','done','ok',2);
+                INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('new','s','user','fresh',3)")
+                .execute(&db).await.unwrap();
+            let turn = Turn {
+                session: "s",
+                root: "r",
+                objective: "obj",
+            };
+            let path = source.path().to_str().unwrap();
+            assert!(turn
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false,
+                    Entry::FirstAdmission,
+                )
+                .await
+                .is_err());
+            let fresh = Turn {
+                root: "new",
+                ..turn
+            };
+            assert!(fresh
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false,
+                    Entry::FirstAdmission,
+                )
+                .await
+                .is_ok());
+            sqlx::query("UPDATE gate_events SET content='broken' WHERE kind='turn_directory'")
+                .execute(&db)
+                .await
+                .unwrap();
+            assert!(check_tool(&db, "s", "new", source.path()).await.is_err());
+            assert!(fresh
+                .resolve_chat_execution_cwd(
+                    || panic!(),
+                    &db,
+                    path,
+                    crate::agent::TurnCapability::Implement,
+                    false,
+                    Entry::Resume,
+                )
+                .await
+                .is_err());
+        }
+    }
+}
+
 async fn resolve_chat_execution_cwd<'a>(
     app: impl FnOnce() -> &'a AppHandle,
     db: &sqlx::SqlitePool,
@@ -1892,6 +2493,11 @@ struct ChatFailure {
     text: String,
     dispatch: bool,
 }
+impl ChatFailure {
+    fn directory_conflict(&self) -> bool {
+        self.dispatch && self.text == turn_directory::CONFLICT
+    }
+}
 impl std::ops::Deref for ChatFailure {
     type Target = str;
     fn deref(&self) -> &str { &self.text }
@@ -2060,6 +2666,17 @@ async fn project_chat_objective(
     root_turn_id: &str,
     objective: &crate::agent::objective::ObjectiveSnapshot,
 ) -> Result<(), AppError> {
+    if let Some(event) = persist_chat_objective_projection(db, root_turn_id, objective).await? {
+        app.emit(event_name, event).ok();
+    }
+    Ok(())
+}
+
+async fn persist_chat_objective_projection(
+    db: &sqlx::SqlitePool,
+    root_turn_id: &str,
+    objective: &crate::agent::objective::ObjectiveSnapshot,
+) -> Result<Option<StreamEvent>, AppError> {
     let now = Utc::now().timestamp_millis();
     let ChatTurnProjection {
         mut phase,
@@ -2088,6 +2705,9 @@ async fn project_chat_objective(
         .or(objective.request_key.as_deref())
         .or(objective.decision_key.as_deref());
     let completed_at = terminal_reason.is_some().then_some(now);
+    // A stopped thin turn keeps its Objective active for subsequent requests.
+    // Check both durable records in the UPDATE so a late projection cannot
+    // erase this turn's completion or emit a new running event for it.
     let revision: Option<i64> = sqlx::query_scalar(
         "UPDATE chat_turn_state SET revision=revision+1, phase=?, status=?,
            recent_activity_kind=?, recent_activity_label=?, waiting_reason=?,
@@ -2098,6 +2718,16 @@ async fn project_chat_objective(
          WHERE root_turn_id=? AND objective_id=?
            AND terminal_revision IS NULL
            AND (completed_at IS NULL OR terminal_reason IS NOT 'tool_result_unknown')
+           AND NOT (
+             ?='thin_running' AND completed_at IS NOT NULL AND (
+               (status IS 'failed_internal' AND terminal_reason IS 'model_output_incomplete')
+               OR (recent_activity_kind IS 'thin_ended' AND EXISTS (
+                 SELECT 1 FROM thin_session_state stopped
+                 WHERE stopped.session_id=chat_turn_state.session_id AND stopped.state='ended'
+                   AND stopped.failure_signature='round_stopped' AND stopped.reason=chat_turn_state.terminal_reason
+               ))
+             )
+           )
            AND EXISTS (
              SELECT 1 FROM objectives current
              WHERE current.id=? AND current.revision=? AND current.status=?
@@ -2115,6 +2745,7 @@ async fn project_chat_objective(
     .bind(objective.revision)
     .bind(root_turn_id)
     .bind(&objective.id)
+    .bind(activity_kind)
     .bind(&objective.id)
     .bind(objective.revision)
     .bind(objective.status.as_str())
@@ -2153,29 +2784,24 @@ async fn project_chat_objective(
             objective_status = %objective.status.as_str(),
             "ignored stale Chat projection after Objective advanced"
         );
-        return Ok(());
+        return Ok(None);
     };
-    app.emit(
-        event_name,
-        StreamEvent::TurnActivityUpdated {
-            root_turn_id: root_turn_id.to_string(),
-            revision,
-            phase: phase.into(),
-            status: objective.status.as_str().into(),
-            recent_activity_kind: activity_kind.into(),
-            recent_activity_label: activity_label.into(),
-            waiting_reason: waiting_reason.map(str::to_string),
-            updated_at: now,
-            terminal_reason: terminal_reason.map(str::to_string),
-            objective_id: Some(objective.id.clone()),
-            objective_status: Some(objective.status.as_str().into()),
-            recovery_owner: objective.recovery_owner.clone(),
-            next_observation_at: objective.next_observation_at,
-            last_progress_at: objective.last_progress_at,
-        },
-    )
-    .ok();
-    Ok(())
+    Ok(Some(StreamEvent::TurnActivityUpdated {
+        root_turn_id: root_turn_id.to_string(),
+        revision,
+        phase: phase.into(),
+        status: objective.status.as_str().into(),
+        recent_activity_kind: activity_kind.into(),
+        recent_activity_label: activity_label.into(),
+        waiting_reason: waiting_reason.map(str::to_string),
+        updated_at: now,
+        terminal_reason: terminal_reason.map(str::to_string),
+        objective_id: Some(objective.id.clone()),
+        objective_status: Some(objective.status.as_str().into()),
+        recovery_owner: objective.recovery_owner.clone(),
+        next_observation_at: objective.next_observation_at,
+        last_progress_at: objective.last_progress_at,
+    }))
 }
 
 async fn settle_chat_objective_from_outcome(
@@ -2455,6 +3081,11 @@ async fn settle_chat_objective_from_error(
     // no model is a wait for the model's own recovery, not a failure.
     if let Some(session) = current.session_id.as_deref() {
         if crate::agent::thin::is_thin(db, session).await {
+            if failure.directory_conflict() {
+                turn_directory::Turn { session, root: root_turn_id, objective: objective_id }
+                    .stop_dispatch(db).await?;
+                return Ok(current);
+            }
             let thin = crate::agent::thin_state::settle_classified_error(db, session, root_turn_id, error_text, !failure.dispatch)
                 .await.map_err(|error| AppError::Other(error.to_string()))?;
             crate::agent::thin_state::close_objective(db, objective_id, &thin)
@@ -2632,6 +3263,9 @@ async fn settle_chat_objective_from_error(
 /// The text lands in the conversation/objective diagnostics, so it must not
 /// contain paths, error chains or internal codes.
 fn setup_failure_reason(error: &AppError) -> String {
+    if matches!(error, AppError::Other(reason) if reason == turn_directory::CONFLICT) {
+        return turn_directory::CONFLICT.to_owned();
+    }
     if matches!(error, AppError::Other(reason) if reason == REVIEW_UNVERIFIED) {
         return REVIEW_UNVERIFIED.to_owned();
     }
@@ -2839,7 +3473,13 @@ async fn converge_aborted_chat_setup(
         // M173: a freshly admitted thin turn has no state row yet. Passing
         // its setup error to the legacy router retires it as legacy_orphan.
         // Keep the opaque Objective active and settle only the thin authority.
-        if objective.status == ObjectiveStatus::Active && objective.revision == objective_revision {
+        // Both active and waiting_system may own a resumed turn. Validate
+        // ownership and any model wait under the same lock as the stop.
+        if failure_text == Some(turn_directory::CONFLICT) {
+            let reason = format!("任务未能启动：{}。用户消息已保留在本会话。", turn_directory::CONFLICT);
+            turn_directory::Turn { session: session_id, root: &root_turn_id, objective: &objective_id }
+                .stop_conflict(pool, Some(control), &reason).await?;
+        } else if objective.status == ObjectiveStatus::Active && objective.revision == objective_revision {
             let reason = failure_text.unwrap_or("启动阶段中断，系统自动重试/自愈，稍后自动继续");
             let retry = crate::agent::failover::ModelUnavailable::parse(reason)
                 .map(|_| reason.to_string())
@@ -3013,6 +3653,7 @@ struct ChatContinuationSetup {
 #[derive(Debug)]
 struct ChatAdmissionReceipt {
     root_turn_id: String,
+    directory_entry: turn_directory::Entry,
     objective: crate::agent::objective::ObjectiveSnapshot,
     contract: crate::agent::dispatch::ChatContract,
     cancel_requested: bool,
@@ -3228,6 +3869,18 @@ async fn admit_persisted_chat_turn_with_origin(
     content: &str,
     origin: crate::agent::objective::TurnOrigin,
 ) -> Result<ChatAdmissionReceipt, AppError> {
+    admit_turn_with_queue_claim(pool, control, session_id, requested_root_turn_id, content, origin, None).await
+}
+
+async fn admit_turn_with_queue_claim(
+    pool: &sqlx::SqlitePool,
+    control: &crate::ChatRunControl,
+    session_id: &str,
+    requested_root_turn_id: Option<&str>,
+    content: &str,
+    origin: crate::agent::objective::TurnOrigin,
+    claim: Option<(&str, i64)>,
+) -> Result<ChatAdmissionReceipt, AppError> {
     if content.trim().is_empty() {
         return Err(AppError::Other("chat input cannot be empty".into()));
     }
@@ -3286,10 +3939,39 @@ async fn admit_persisted_chat_turn_with_origin(
     }
     // A new user intent supersedes a previous workspace-recovery conclusion.
     if origin.is_user() {
-        let already_delivered: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND root_turn_id=? AND status='delivered')")
-            .bind(session_id).bind(&root_turn_id).fetch_one(&mut *tx).await?;
-        if already_delivered {
-            return Err(AppError::Other("CHAT_RUN_BUSY: queued user message was already delivered".into()));
+        // A PM stop can retire a claimed dispatch before its consumer reaches admission.
+        // Check the exact root under the writer lock, not the worker's terminal status:
+        // ordinary completion still allows a queued follow-up.
+        // A direct first send can race the drainer. Once claimed, even a
+        // caller with the same root must present the exact queue attempt.
+        let terminal: Option<String> = sqlx::query_scalar(
+            "SELECT status FROM queued_dispatch_messages WHERE session_id=?1 AND root_turn_id=?2
+             AND (status='delivered' OR (?3 AND (status='delivering' OR (status='queued' AND attempts>0)))
+                  OR (status='failed' AND failure_reason='blocked'
+                  AND (client_message_id GLOB 'pm-start:*' OR client_message_id GLOB 'pm-message:*')
+                  AND EXISTS (SELECT 1 FROM sessions WHERE id=?1 AND kind='pm_worker')))
+             LIMIT 1")
+            .bind(session_id).bind(&root_turn_id).bind(claim.is_none()).fetch_optional(&mut *tx).await?;
+        if let Some(status) = terminal {
+            let reason = match status.as_str() {
+                "delivered" => "queued user message was already delivered",
+                "failed" => "stopped worker dispatch",
+                _ => "queued dispatch claim expired",
+            };
+            return Err(AppError::Other(format!("CHAT_RUN_BUSY: {reason}")));
+        }
+        // Verify the specific consumer before admission. The same writer lock
+        // covers the receipt below, so a released claim cannot admit a turn.
+        if let Some((id, attempt)) = claim {
+            let owns_claim: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages
+                 WHERE id=? AND attempts=? AND status='delivering'
+                   AND session_id=? AND root_turn_id=? AND content=?)")
+                .bind(id).bind(attempt).bind(session_id).bind(&root_turn_id).bind(content)
+                .fetch_one(&mut *tx).await?;
+            if !owns_claim {
+                return Err(AppError::Other("CHAT_RUN_BUSY: queued dispatch claim expired".into()));
+            }
         }
         sqlx::query("DELETE FROM workspace_recovery_budget WHERE session_id=?")
             .bind(session_id).execute(&mut *tx).await?;
@@ -3864,6 +4546,7 @@ async fn admit_persisted_chat_turn_with_origin(
             .bind(now).bind(session_id).execute(&mut *tx).await?;
     }
     if origin.is_user() {
+        // A single accepted turn also settles queued copies of that exact input.
         sqlx::query("UPDATE queued_dispatch_messages SET status='delivered', delivered_at=?, updated_at=?, failure_reason=NULL WHERE session_id=? AND root_turn_id=? AND content=? AND status IN ('queued','delivering')")
             .bind(now).bind(now).bind(session_id).bind(&root_turn_id).bind(content).execute(&mut *tx).await?;
     }
@@ -3880,6 +4563,13 @@ async fn admit_persisted_chat_turn_with_origin(
     }
     Ok(ChatAdmissionReceipt {
         root_turn_id,
+        // A draft may already have a user message. Only the transaction
+        // that creates the turn can establish its first directory binding.
+        directory_entry: if existing_turn.is_none() {
+            turn_directory::Entry::FirstAdmission
+        } else {
+            turn_directory::Entry::Resume
+        },
         objective,
         contract,
         cancel_requested: control_status == "cancel_requested",
@@ -4053,7 +4743,7 @@ pub(crate) async fn deliver_queued_head(
         };
         Box::pin(send_message_with_origin(
             app.clone(), session_id.to_owned(), row.content, Some(row.root_turn_id),
-            origin, state, app.state::<Arc<McpManager>>(),
+            origin, Some((row.id, row.attempts)), state, app.state::<Arc<McpManager>>(),
         ))
     }).await
 }
@@ -4086,12 +4776,19 @@ where
     result
 }
 
+#[derive(serde::Deserialize)]
+pub struct RendererQueueClaim {
+    id: String,
+    attempts: i64,
+}
+
 #[tauri::command]
 pub async fn send_message(
     app: AppHandle,
     session_id: String,
     content: String,
     root_turn_id: Option<String>,
+    queue_claim: Option<RendererQueueClaim>,
     state: State<'_, AppState>,
     mcp: State<'_, Arc<McpManager>>,
 ) -> Result<(), AppError> {
@@ -4101,6 +4798,7 @@ pub async fn send_message(
         content,
         root_turn_id,
         crate::agent::objective::TurnOrigin::User,
+        queue_claim.map(|claim| (claim.id, claim.attempts)),
         state,
         mcp,
     )
@@ -4113,6 +4811,7 @@ async fn send_message_with_origin(
     content: String,
     root_turn_id: Option<String>,
     origin: crate::agent::objective::TurnOrigin,
+    claim: Option<(String, i64)>,
     state: State<'_, AppState>,
     mcp: State<'_, Arc<McpManager>>,
 ) -> Result<(), AppError> {
@@ -4135,13 +4834,14 @@ async fn send_message_with_origin(
     );
     let db = state.db.read().await.clone();
     running_setup_guard.attach_durable_db(db.clone());
-    let admission = admit_persisted_chat_turn_with_origin(
+    let admission = admit_turn_with_queue_claim(
         &db,
         &run_control,
         &session_id,
         root_turn_id.as_deref(),
         &content,
         origin,
+        claim.as_ref().map(|(id, attempt)| (id.as_str(), *attempt)),
     )
     .await?;
     tracing::debug!(stage = "admission", elapsed_ms = preparation_started.elapsed().as_millis() as u64, "first request preparation");
@@ -4256,13 +4956,11 @@ async fn send_message_with_origin(
     // a development checkout for the coordination turn itself.
     let router_chat = objective.kind == crate::agent::objective::ObjectiveKind::Informational
         && setup_or_recover!(super::pm_runtime::is_local_router(&db, &session_id).await);
-    let effective_cwd = if router_chat {
-        PathBuf::from(&session.cwd)
-    } else {
-        setup_or_recover!(resolve_chat_execution_cwd(
-            || &app, &db, &objective.id, &session_id, &session.cwd, contract.capability,
-        ).await)
-    };
+    let turn = turn_directory::Turn { session: &session_id, root: &root_turn_id, objective: &objective.id };
+    let effective_cwd = setup_or_recover!(turn.resolve_chat_execution_cwd(
+        || &app, &db, &session.cwd, contract.capability, router_chat,
+        admission.directory_entry,
+    ).await);
     // A placeholder can survive a crash between the first reply and its
     // background title request. Re-read the first real user message on every
     // later turn while the source is still placeholder so the next successful
@@ -4731,6 +5429,2496 @@ pub(crate) async fn resume_context_objective(
     resume_chat_objective_inner(app, objective, mutation_permit, Some(authorization)).await
 }
 
+// Older builds cleared the model wait without clearing its projection.
+// Repair a captured active turn only inside the ownership transaction so a
+// failed admission, a stop or a newer turn rolls back the projection too.
+async fn repair_cleared_model_wait(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+    root: &str,
+    now: i64,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE thin_session_state SET state='running', waiting_for=NULL, wake_source=NULL,
+             reason=NULL, updated_at=?
+         WHERE session_id=? AND state='waiting_wake' AND wake_source='model-availability'
+           AND question IS NULL AND failure_signature IS NULL
+           AND NOT EXISTS (SELECT 1 FROM model_availability_waits WHERE session_id=?)
+           AND EXISTS (SELECT 1 FROM chat_turn_state t
+               JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
+               WHERE t.session_id=? AND t.root_turn_id=? AND t.status='active'
+                 AND t.completed_at IS NULL AND t.terminal_reason IS NULL)",
+    )
+    .bind(now)
+    .bind(session)
+    .bind(session)
+    .bind(session)
+    .bind(root)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+// Do not expose a one-shot claim without the run that owns it. A crash or
+// failed INSERT before commit must leave the original interruption eligible.
+async fn claim_and_register_restart(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    (objective, revision): (&str, i64),
+    control: &crate::ChatRunControl,
+) -> sqlx::Result<Option<String>> {
+    let Some((key, now, mut tx)) =
+        crate::agent::thin_restart::begin_restart_claim(db, session, root).await?
+    else {
+        return Ok(None);
+    };
+    repair_cleared_model_wait(&mut tx, session, root, now).await?;
+    if !register_restart_owner(&mut tx, session, root, (objective, revision), control, now).await? {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    sqlx::query(
+        "INSERT INTO thin_restart_preparations(claim_key,run_instance_id,phase)
+        VALUES (?,?,'preparing')",
+    )
+    .bind(&key)
+    .bind(&control.run_instance_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(key))
+}
+
+// Reconstruct only the restrictions of applied instructions. Do not infer
+// authority by parsing stored prose again or by accepting a later user turn.
+async fn restore_steer_limits(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    history: &mut [crate::storage::Message],
+    mut limit: crate::agent::TurnCapability,
+) -> sqlx::Result<Option<crate::agent::TurnCapability>> {
+    use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+    let Some(start) = history
+        .iter()
+        .position(|m| m.id == root && m.role == "user" && m.completion_state.is_none())
+    else {
+        return Ok(None);
+    };
+    // Internal notices also travel with the user role on some providers.
+    // Like user_turn_root, authenticate only user-authored messages.
+    for steer in history[start + 1..]
+        .iter_mut()
+        .filter(|m| m.role == "user" && matches!(m.completion_state.as_deref(), None | Some("applied_steer")))
+    {
+        let markers: Vec<String> = sqlx::query_scalar(
+            "SELECT e.kind FROM gate_events e
+             JOIN chat_run_controls r ON r.run_instance_id=e.content AND r.session_id=e.session_id
+             JOIN chat_turn_state t ON t.session_id=r.session_id AND t.root_turn_id=r.root_turn_id
+             JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id
+             WHERE e.session_id=? AND e.message_id=? AND r.root_turn_id=? AND t.objective_id=r.objective_id
+               AND r.objective_revision<=o.revision
+               AND r.status='completed' AND r.settled_at IS NOT NULL AND r.cancel_requested_at IS NULL
+               AND e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery')",
+        )
+        .bind(session)
+        .bind(&steer.id)
+        .bind(root)
+        .fetch_all(db)
+        .await?;
+        let [kind] = &markers[..] else {
+            return Ok(None);
+        };
+        match kind.as_str() {
+            "applied_steer_review" => limit = ReviewOnly,
+            "applied_steer_local" if limit == Deliver => limit = Implement,
+            "applied_steer_local" | "applied_steer_delivery" => {}
+            _ => return Ok(None),
+        }
+        // Only mark the reconstructed history. Keep the instruction in the
+        // model context, without making it the root of a new conversation.
+        steer.completion_state = Some("applied_steer".into());
+    }
+    Ok(Some(limit))
+}
+
+// A previous process exiting does not authorize an old turn to supersede a
+// newer request. Sequence numbers, unlike wall time, survive clock rollback.
+async fn restart_still_current(
+    conn: &mut sqlx::SqliteConnection,
+    session: &str,
+    root: &str,
+) -> sqlx::Result<bool> {
+    // System continuations cannot cut in front of a newly queued human
+    // request. Older databases may predate the optional wake marker.
+    let marked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots')",
+    ).fetch_one(&mut *conn).await?;
+    if marked
+        && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)
+            AND EXISTS(SELECT 1 FROM queued_dispatch_messages
+                       WHERE session_id=? AND status IN ('queued','delivering'))",
+        )
+        .bind(root)
+        .bind(session)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM chat_turn_state t
+         JOIN sessions s ON s.id=t.session_id AND s.delivery_mode='thin'
+         JOIN messages u ON u.id=t.root_turn_id AND u.session_id=t.session_id AND u.role='user'
+         JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id
+         WHERE t.session_id=? AND t.root_turn_id=? AND t.terminal_revision IS NULL
+           AND t.visible_final_message_id IS NULL AND (o.root_turn_id=t.root_turn_id OR o.resume_cursor=t.root_turn_id)
+           AND NOT EXISTS (SELECT 1 FROM thin_session_state state
+               WHERE state.session_id=t.session_id AND state.state<>'running')
+           AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=t.session_id AND n.rowid>t.rowid)
+           AND NOT EXISTS (SELECT 1 FROM model_availability_waits w WHERE w.session_id=t.session_id)
+           AND NOT EXISTS (SELECT 1 FROM permission_intents i WHERE i.session_id=t.session_id
+               AND (i.status='pending' OR (i.status='denied' AND i.objective_id=t.objective_id)))
+           AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.session_id=t.session_id AND m.seq>u.seq
+               AND ((m.role='user' AND m.completion_state IS NULL AND NOT EXISTS (
+                     SELECT 1 FROM gate_events e
+                     JOIN chat_run_controls prior ON prior.run_instance_id=e.content AND prior.session_id=e.session_id
+                     WHERE e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery') AND e.session_id=m.session_id AND e.message_id=m.id
+                       AND prior.root_turn_id=t.root_turn_id AND prior.objective_id=t.objective_id
+                       AND prior.objective_revision<=o.revision
+                       AND prior.status='completed' AND prior.settled_at IS NOT NULL
+                       AND prior.cancel_requested_at IS NULL))
+                 OR (m.role='assistant' AND trim(m.content)<>''
+                 AND coalesce(m.tool_calls,'') IN ('','[]') AND coalesce(m.completion_state,'') IN ('','final')
+                 AND NOT EXISTS (SELECT 1 FROM tool_calls call WHERE call.message_id=m.id)))))",
+    )
+    .bind(session)
+    .bind(root)
+    .fetch_one(conn)
+    .await
+}
+
+async fn register_restart_owner(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    session: &str,
+    root: &str,
+    (objective, revision): (&str, i64),
+    control: &crate::ChatRunControl,
+    now: i64,
+) -> sqlx::Result<bool> {
+    if !restart_still_current(tx, session, root).await? {
+        return Ok(false);
+    }
+    let cancelled = control.cancel.load(Ordering::SeqCst);
+    let bound = sqlx::query(
+        "INSERT INTO chat_run_controls
+         (run_instance_id, session_id, root_turn_id, objective_id, objective_revision, status,
+          created_process_instance, cancel_requested_at, created_at, updated_at)
+         SELECT ?, t.session_id, t.root_turn_id, o.id, o.revision, ?, ?, ?, ?, ?
+         FROM chat_turn_state t JOIN objectives o ON o.id=t.objective_id
+         JOIN thin_restart_interruptions i ON i.root_turn_id=t.root_turn_id AND i.session_id=t.session_id
+         WHERE t.session_id=? AND t.root_turn_id=? AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+           AND o.id=? AND o.revision=? AND o.status IN ('active','waiting_system')
+           AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop WHERE stop.session_id=t.session_id
+                           AND (stop.status='requested' OR stop.requested_at>=t.started_at))
+           AND NOT EXISTS (SELECT 1 FROM chat_run_controls live WHERE live.session_id=t.session_id
+                           AND live.status IN ('active','cancel_requested') AND live.settled_at IS NULL)",
+    )
+    .bind(&control.run_instance_id)
+    .bind(if cancelled { "cancel_requested" } else { "active" })
+    .bind(crate::agent::objective::current_process_instance())
+    .bind(cancelled.then_some(now))
+    .bind(now)
+    .bind(now)
+    .bind(session)
+    .bind(root)
+    .bind(objective)
+    .bind(revision)
+    .execute(&mut **tx)
+    .await?;
+    Ok(bound.rows_affected() == 1)
+}
+
+// Transfer the unstarted work, never the right to issue a second claim.
+// After dispatch or a second interruption only close an unowned root.
+async fn adopt_restart_preparation(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    target: (&str, i64),
+    control: &crate::ChatRunControl,
+) -> sqlx::Result<Option<String>> {
+    let now = Utc::now().timestamp_millis();
+    if crate::agent::thin_restart::filter_restart_candidates(
+        db,
+        now,
+        vec![session.to_owned()],
+        Some(root),
+    )
+    .await?
+    .is_empty()
+    {
+        return Ok(None);
+    }
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    repair_cleared_model_wait(&mut tx, session, root, now).await?;
+    // A supervisor may preserve uncommitted work while an interrupted run
+    // is still bound to the preceding revision. Only an already exhausted
+    // run can cross such revisions, and only to report the stop below.
+    // One unambiguous preservation event per revision is required.
+    let pending: Option<(String, i64, bool, i64)> = sqlx::query_as(
+        "SELECT p.claim_key,p.transfers,p.phase='uncertain',c.claimed_at FROM thin_restart_preparations p
+         JOIN thin_restart_claims c ON c.claim_key=p.claim_key
+         JOIN chat_run_controls r ON r.run_instance_id=p.run_instance_id
+              AND r.session_id=c.session_id AND r.root_turn_id=c.root_turn_id
+         JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id AND t.session_id=r.session_id
+         JOIN objectives o ON t.objective_id=o.id AND o.id=r.objective_id
+         JOIN messages u ON u.id=c.root_turn_id AND u.session_id=c.session_id AND u.role='user'
+         WHERE c.session_id=? AND c.root_turn_id=? AND p.phase IN ('interrupted','uncertain')
+           AND o.status IN ('active','waiting_system') AND o.session_id=c.session_id
+           AND (o.root_turn_id=t.root_turn_id OR o.resume_cursor=t.root_turn_id)
+           AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+           AND r.objective_id=? AND o.revision=? AND r.status='completed'
+           AND (r.objective_revision=o.revision OR (
+               (p.phase='uncertain' OR p.transfers=1)
+               AND o.status='active' AND r.objective_revision>0 AND r.objective_revision<o.revision
+               AND COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)=t.root_turn_id
+               AND (SELECT COUNT(*)=o.revision-r.objective_revision
+                       AND COUNT(DISTINCT e.revision)=COUNT(*)
+                       AND COUNT(CASE WHEN e.event_type='continuation_preserved' AND e.status='active'
+                           AND CASE WHEN json_valid(e.detail_json) THEN
+                               json_extract(e.detail_json,'$.actor') IN ('liveness_supervisor','workspace_supervisor')
+                               AND json_extract(e.detail_json,'$.previous_status') IN ('active','waiting_system')
+                               AND json_extract(e.detail_json,'$.reason')='dirty_workspace'
+                           ELSE 0 END THEN 1 END)=COUNT(*)
+                    FROM objective_events e WHERE e.objective_id=o.id
+                      AND e.revision>r.objective_revision AND e.revision<=o.revision)))
+           AND r.settled_at IS NOT NULL AND r.cancel_requested_at IS NULL
+           AND t.terminal_revision IS NULL AND t.visible_final_message_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM chat_run_controls newer
+              WHERE newer.session_id=c.session_id AND newer.rowid>r.rowid)
+           AND NOT EXISTS (SELECT 1 FROM model_availability_waits w WHERE w.session_id=c.session_id)
+           AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=c.session_id AND n.rowid>t.rowid)
+           AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop WHERE stop.session_id=t.session_id
+              AND (stop.status='requested' OR stop.requested_at>=t.started_at))
+           AND NOT EXISTS (SELECT 1 FROM chat_run_controls live WHERE live.session_id=c.session_id
+              AND live.status IN ('active','cancel_requested'))
+           AND NOT EXISTS (SELECT 1 FROM permission_intents i WHERE i.session_id=c.session_id
+              AND (i.status='pending' OR (i.status='denied' AND i.objective_id=t.objective_id)))
+           AND NOT EXISTS (SELECT 1 FROM messages a WHERE a.session_id=c.session_id AND a.role='assistant'
+              AND a.seq>u.seq AND trim(a.content)<>'' AND coalesce(a.tool_calls,'') IN ('','[]')
+              AND coalesce(a.completion_state,'') IN ('','final')
+              AND NOT EXISTS (SELECT 1 FROM tool_calls call WHERE call.message_id=a.id))
+           AND NOT EXISTS (SELECT 1 FROM thin_session_state s
+              WHERE s.session_id=c.session_id AND s.state<>'running')",
+    )
+    .bind(session)
+    .bind(root)
+    .bind(target.0)
+    .bind(target.1)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((key, transfers, uncertain, claimed_at)) = pending else {
+        return Ok(None);
+    };
+    if !restart_still_current(&mut tx, session, root).await? {
+        return Ok(None);
+    }
+    if uncertain || transfers != 0 {
+        // Do not overwrite a live wake source. These two tables are optional
+        // on a fresh installation, so query them only if already present.
+        for (name, query) in [
+            ("background_tasks", "SELECT EXISTS(SELECT 1 FROM background_tasks WHERE session_id=? AND status='running')"),
+            ("queued_dispatch_messages", "SELECT EXISTS(SELECT 1 FROM queued_dispatch_messages WHERE session_id=? AND status IN ('queued','delivering'))"),
+        ] {
+            let present: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?)")
+                .bind(name).fetch_one(&mut *tx).await?;
+            if present && sqlx::query_scalar::<_,bool>(query).bind(session).fetch_one(&mut *tx).await? {
+                return Ok(None);
+            }
+        }
+        let waiting: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM objectives o
+            WHERE o.id=?1 AND (o.requires_user_action=1 OR o.next_observation_at IS NOT NULL
+              OR o.lease_expires_at>?2
+              OR EXISTS(SELECT 1 FROM session_liveness_leases WHERE session_id=o.session_id AND status='active' AND deadline_at>?2)
+              OR EXISTS(SELECT 1 FROM objective_remediations WHERE objective_id=o.id AND status IN ('pending','claimed'))
+              OR EXISTS(SELECT 1 FROM provider_route_episodes WHERE objective_id=o.id AND status='waiting')
+              OR EXISTS(SELECT 1 FROM delivery_runs WHERE objective_id=o.id AND status NOT IN ('completed','failed','cancelled','rejected','merged'))))")
+            .bind(target.0).bind(now).fetch_one(&mut *tx).await?;
+        if waiting {
+            return Ok(None);
+        }
+        let reason = if uncertain {
+            "自动恢复期间再次中断，无法确认执行进度，已停止以免重复操作。已有记录保留在本会话。"
+        } else {
+            "自动恢复在启动前再次中断，已停止重试。已有记录保留在本会话。"
+        };
+        crate::agent::thin_state::stop_interrupted_restart(db, tx, session, root, reason).await?;
+        return Ok(None);
+    }
+    // Tool receipt ownership is checked against the original claim's clock.
+    // A wall-clock correction must not make this handoff predate the claim.
+    if !register_restart_owner(&mut tx, session, root, target, control, now.max(claimed_at)).await?
+    {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    sqlx::query("UPDATE thin_restart_preparations SET run_instance_id=?, phase='preparing', transfers=1 WHERE claim_key=?")
+        .bind(&control.run_instance_id).bind(&key)
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(Some(key))
+}
+
+fn owns_restart(session: &str, control: &crate::ChatRunControl) -> bool {
+    !control.cancel.load(Ordering::SeqCst)
+        && crate::session_executor_run(session).as_deref() == Some(control.run_instance_id.as_str())
+}
+
+async fn restart_matches(
+    conn: &mut sqlx::SqliteConnection,
+    session: &str,
+    key: &str,
+    control: &crate::ChatRunControl,
+    phase: &str,
+) -> sqlx::Result<bool> {
+    let root: Option<String> = sqlx::query_scalar("SELECT c.root_turn_id FROM thin_restart_preparations JOIN thin_restart_claims c USING (claim_key)
+        WHERE claim_key=? AND run_instance_id=? AND phase=? AND transfers<=1
+          AND EXISTS (SELECT 1 FROM chat_run_controls r JOIN objectives o ON o.id=r.objective_id
+                      JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id AND t.session_id=r.session_id
+                      WHERE r.run_instance_id=thin_restart_preparations.run_instance_id
+                       AND r.root_turn_id=c.root_turn_id AND r.session_id=c.session_id
+                       AND r.created_process_instance=? AND r.session_id=? AND r.status='active'
+                       AND r.settled_at IS NULL AND r.cancel_requested_at IS NULL
+                       AND o.revision=r.objective_revision AND o.status IN ('active','waiting_system')
+                       AND t.objective_id=o.id AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents stop
+                            WHERE stop.session_id=r.session_id AND (stop.status='requested' OR stop.requested_at>=t.started_at)))")
+        .bind(key).bind(&control.run_instance_id).bind(phase)
+        .bind(crate::agent::objective::current_process_instance())
+        .bind(session).fetch_optional(&mut *conn).await?;
+    let Some(root) = root else {
+        return Ok(false);
+    };
+    Ok(restart_still_current(conn, session, &root).await? && owns_restart(session, control))
+}
+
+async fn start_restart_dispatch(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    key: &str,
+    control: &crate::ChatRunControl,
+) -> sqlx::Result<bool> {
+    if !owns_restart(session, control) {
+        return Ok(false);
+    }
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    if !restart_matches(&mut tx, session, key, control, "preparing").await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let changed = sqlx::query(
+        "UPDATE thin_restart_preparations SET phase='started'
+        WHERE claim_key=? AND run_instance_id=? AND phase='preparing' AND transfers<=1",
+    )
+    .bind(key)
+    .bind(&control.run_instance_id)
+    .execute(&mut *tx)
+    .await?;
+    if changed.rows_affected() != 1 || !owns_restart(session, control) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    // A script may have written before its result reached SQLite. Do not
+    // let a model guess success or vary the command to repeat that write.
+    // Restrict this decision to the captured owner of this interrupted root.
+    let unknown: Option<String> = sqlx::query_scalar(
+        "UPDATE chat_turn_state AS turn SET status='waiting', terminal_reason='tool_result_unknown'
+         WHERE session_id=? AND completed_at IS NULL AND terminal_reason IS NULL
+           AND EXISTS (
+               SELECT 1 FROM thin_restart_claims c
+               JOIN thin_restart_interruptions i USING(session_id,root_turn_id)
+               JOIN chat_run_controls old USING(session_id,root_turn_id)
+               JOIN messages m ON m.session_id=c.session_id AND m.role='assistant'
+               JOIN tool_calls t ON t.message_id=m.id
+               WHERE c.claim_key=? AND c.session_id=turn.session_id AND c.root_turn_id=turn.root_turn_id
+                 AND old.created_process_instance=i.process_instance AND old.objective_id=turn.objective_id
+                 AND old.status='completed' AND old.settled_at IS NOT NULL
+                 AND t.tool_name='bash' AND t.status='error' AND t.error=?
+                 AND (t.result IS NULL OR trim(t.result)='')
+                 AND json_valid(t.metadata) AND json_extract(t.metadata,'$.write_owner.run')=old.run_instance_id
+                 AND json_type(t.metadata,'$.write_owner.action')='text'
+                 AND json_type(t.metadata,'$.execution_started_at_ms')='integer')
+         RETURNING root_turn_id",
+    )
+    .bind(session)
+    .bind(key)
+    .bind(crate::agent::thin_restart::INTERRUPTED_TOOL_NOTE)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if let Some(root) = unknown {
+        if !owns_restart(session, control) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        crate::agent::thin_state::stop_unknown_tool(db, tx, session, &root).await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    Ok(owns_restart(session, control))
+}
+
+// A rejected restart no longer owns the turn. The ordinary setup error
+// handler writes a projection, which could overwrite the replacement's work.
+// Retire only this transport and consume an explicit, still pending user stop.
+async fn release_rejected_restart(
+    db: &sqlx::SqlitePool,
+    guard: &mut ChatRunningSetupGuard,
+) -> Result<(), AppError> {
+    guard.disarm();
+    let control = &guard.control;
+    let session = &guard.session_id;
+    let result = async {
+        let stopping: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM chat_session_cancel_intents
+               WHERE session_id=? AND status='requested')",
+        )
+        .bind(session)
+        .fetch_one(db)
+        .await?;
+        if stopping
+            && crate::session_executor_run(session).as_deref()
+                == Some(control.run_instance_id.as_str())
+        {
+            crate::agent::objective::ObjectiveStore::new(db.clone())
+                .consume_chat_session_cancel(session)
+                .await
+                .map_err(|e| AppError::Other(e.to_string()))?;
+        } else if crate::chat_run_stop_is_internal(&control.run_instance_id) {
+            persist_internal_chat_run_stop(db, &control.run_instance_id, session).await?;
+        }
+        settle_chat_run_control(db, &control.run_instance_id).await?;
+        Ok::<(), AppError>(())
+    }
+    .await;
+    clear_chat_running_if_current(&guard.chat_cancels, session, control).await;
+    result
+}
+
+async fn prepare_restart_dispatch(
+    db: &sqlx::SqlitePool,
+    guard: &mut ChatRunningSetupGuard,
+    key: &str,
+) -> Result<bool, AppError> {
+    if !start_restart_dispatch(db, &guard.session_id, key, &guard.control).await? {
+        release_rejected_restart(db, guard).await?;
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+// Route lookup and workspace setup can both outlive the executor. In
+// particular, even a setup error must not settle the replacement's turn.
+async fn retain_restart(
+    db: &sqlx::SqlitePool,
+    guard: &mut ChatRunningSetupGuard,
+    key: &str,
+    phase: &str,
+) -> Result<bool, AppError> {
+    let current = {
+        let mut conn = db.acquire().await?;
+        restart_matches(&mut conn, &guard.session_id, key, &guard.control, phase).await?
+    };
+    if !current {
+        release_rejected_restart(db, guard).await?;
+    }
+    Ok(current)
+}
+
+async fn finish_restart_setup(
+    db: &sqlx::SqlitePool,
+    guard: &mut ChatRunningSetupGuard,
+    key: &str,
+    interrupted_at: i64,
+    history: &mut Vec<crate::storage::Message>,
+) -> Result<bool, AppError> {
+    // The ownership check, tool settlement and acknowledgement must commit
+    // together. A user stop or a newer invocation must not slip between them.
+    let session = &guard.session_id;
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    if !restart_matches(&mut tx, session, key, &guard.control, "started").await? {
+        tx.rollback().await?;
+        release_rejected_restart(db, guard).await?;
+        return Ok(false);
+    }
+    // Under this write lock restart_matches has authenticated every later
+    // user row as an applied steer. Keep those instructions in model history
+    // without switching the loop's root, grants or tool owner to a steer.
+    let users: Vec<String> = sqlx::query_scalar(
+        "SELECT m.id FROM thin_restart_claims c
+         JOIN messages u ON u.id=c.root_turn_id AND u.session_id=c.session_id
+         JOIN messages m ON m.session_id=c.session_id AND m.seq>=u.seq AND m.role='user' AND m.completion_state IS NULL
+         WHERE c.session_id=? AND c.claim_key=? ORDER BY m.seq",
+    )
+    .bind(session)
+    .bind(key)
+    .fetch_all(&mut *tx)
+    .await?;
+    let start = history.iter().position(|m| Some(&m.id) == users.first());
+    if !start.is_some_and(|i| {
+        history[i..]
+            .iter()
+            .filter(|m| m.role == "user" && matches!(m.completion_state.as_deref(), None | Some("applied_steer")))
+            .map(|m| &m.id)
+            .eq(users.iter())
+    }) {
+        tx.rollback().await?;
+        release_rejected_restart(db, guard).await?;
+        return Ok(false);
+    };
+    let (message, tool) = thin_resume_prompt(&mut tx, session, key, interrupted_at).await?;
+    if let Some(id) = key.strip_prefix("tool:") {
+        sqlx::query(
+            "UPDATE tool_calls SET status='error', error=?
+            WHERE id=? AND message_id IN (SELECT id FROM messages WHERE session_id=?)
+              AND status IN ('pending','approved','running','waiting')
+              AND (result IS NULL OR TRIM(result)='')",
+        )
+        .bind(crate::agent::thin_restart::INTERRUPTED_TOOL_NOTE)
+        .bind(id)
+        .bind(session)
+        .execute(&mut *tx)
+        .await?;
+        crate::storage::persist_turn_notice_once_in_tx(
+            &mut tx,
+            session,
+            &format!("resume-interrupt:{key}"),
+            &interrupt_notice_text(tool.as_deref()),
+        )
+        .await?;
+    } else if let Some(root) = key.strip_prefix("turn:") {
+        // Startup already settled the interrupted tool. Keep its single
+        // factual notice and acknowledge continuation only at real dispatch.
+        sqlx::query(
+            "UPDATE messages SET content=rtrim(content,'。') || ?
+             WHERE session_id=? AND role='system' AND completion_state='turn_notice'
+               AND content NOT LIKE '%已自动继续%' AND id=(
+                 SELECT message_id FROM gate_events WHERE session_id=?
+                 AND kind='notice_marker' AND content=?)",
+        )
+        .bind(RESUMED_SUFFIX)
+        .bind(session)
+        .bind(session)
+        .bind(format!("startup-interrupted-tools:{root}"))
+        .execute(&mut *tx)
+        .await?;
+    }
+    if !owns_restart(session, &guard.control) {
+        tx.rollback().await?;
+        release_rejected_restart(db, guard).await?;
+        return Ok(false);
+    }
+    tx.commit().await?;
+    history.push(message);
+    Ok(true)
+}
+
+async fn admit_scheduled_resume(
+    db: &sqlx::SqlitePool,
+    runs: &crate::ChatCancelMap,
+    reserved: &std::sync::atomic::AtomicBool,
+    session_id: &str,
+    root_turn_id: &str,
+    restart: Option<(&str, i64)>,
+    run_control: Arc<crate::ChatRunControl>,
+) -> Result<Option<(ChatRunningSetupGuard, String)>, AppError> {
+    if restart.is_none() {
+        // Model availability has its own timer and owner checks.
+        return admit_thin_resume(
+            db,
+            runs,
+            reserved,
+            session_id,
+            root_turn_id,
+            restart,
+            run_control,
+        )
+        .await;
+    }
+    // Only the captured turn may wait. Subscribe under the admission lock,
+    // never hold it across a wait, and do not follow a replacement owner.
+    let mut released_owner = false;
+    loop {
+        let mut active = runs.lock().await;
+        if let Some(owner) = active.get(session_id) {
+            if released_owner
+                || crate::session_executor_run(session_id).as_deref()
+                    != Some(owner.run_instance_id.as_str())
+            {
+                return Ok(None);
+            }
+            let mut released = owner.released.subscribe();
+            let cancelled = owner.cancel.clone();
+            drop(active);
+            if released.wait_for(|done| *done).await.is_err() || cancelled.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            released_owner = true;
+            continue;
+        }
+        if crate::session_executor_alive(session_id) != Some(false) {
+            return Ok(None);
+        }
+        if !reserved.load(Ordering::SeqCst) {
+            crate::register_session_executor(session_id, &run_control);
+            active.insert(session_id.to_owned(), run_control.clone());
+            break;
+        }
+        // The updater exposes only a flag. Recheck it without scanning the
+        // database or retrying any tool while a restart is reserved.
+        drop(active);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    finish_thin_resume(db, runs, session_id, root_turn_id, restart, run_control).await
+}
+
+async fn admit_thin_resume(
+    db: &sqlx::SqlitePool,
+    runs: &crate::ChatCancelMap,
+    reserved: &std::sync::atomic::AtomicBool,
+    session_id: &str,
+    root_turn_id: &str,
+    restart: Option<(&str, i64)>,
+    run_control: Arc<crate::ChatRunControl>,
+) -> Result<Option<(ChatRunningSetupGuard, String)>, AppError> {
+    // A busy session or a pending app restart can reject a healthy retry.
+    // Reserve the local slot first. A durable claim is never safe to undo.
+    if let Err(error) = admit_chat_run(runs, reserved, session_id, run_control.clone()).await {
+        tracing::info!(session = %session_id, %error, "thin restart: admission deferred");
+        return Ok(None);
+    }
+    finish_thin_resume(db, runs, session_id, root_turn_id, restart, run_control).await
+}
+
+async fn finish_thin_resume(
+    db: &sqlx::SqlitePool,
+    runs: &crate::ChatCancelMap,
+    session_id: &str,
+    root_turn_id: &str,
+    restart: Option<(&str, i64)>,
+    run_control: Arc<crate::ChatRunControl>,
+) -> Result<Option<(ChatRunningSetupGuard, String)>, AppError> {
+    let mut guard =
+        ChatRunningSetupGuard::new(runs.clone(), session_id.to_owned(), run_control.clone());
+    let Some(target) = restart else {
+        return Ok(Some((guard, format!("model:{root_turn_id}"))));
+    };
+    let claim = match claim_and_register_restart(db, session_id, root_turn_id, target, &run_control)
+        .await
+    {
+        Ok(None) => {
+            adopt_restart_preparation(db, session_id, root_turn_id, target, &run_control).await
+        }
+        other => other,
+    };
+    match claim {
+        Ok(Some(key)) => Ok(Some((guard, key))),
+        skipped => {
+            // No durable owner was registered. Release only our own slot,
+            // including on a database error, before returning to the caller.
+            clear_chat_running_if_current(runs, session_id, &run_control).await;
+            guard.disarm();
+            skipped?;
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod restart_admission_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    async fn interrupted_session(url: &str, session: &str) -> (sqlx::SqlitePool, String, i64) {
+        let db = crate::storage::db::connect(url).await.unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?,'fixture','/synthetic','model',1,1,'thin')",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at)
+            VALUES ('root',?,'user','Write the requested artifact once.',1)",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                     VALUES ('root',?,'running','running',1,1)")
+            .bind(session).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at)
+                     VALUES ('old',?,'root','active','2147483647:unknown-process-start',1,1)")
+            .bind(session).execute(&db).await.unwrap();
+        let job = crate::agent::objective::ObjectiveStore::new(db.clone())
+            .ensure_chat_objective(
+                session,
+                "root",
+                crate::agent::objective::ObjectiveKind::LocalMutation,
+                "validated_change",
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_turn_state SET objective_id=? WHERE root_turn_id='root'")
+            .bind(&job.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        crate::agent::thin_restart::capture_restart_interruptions(&db)
+            .await
+            .unwrap();
+        crate::agent::objective::ObjectiveStore::new(db.clone())
+            .reconcile_stale_chat_run_controls(&crate::agent::objective::current_process_instance())
+            .await
+            .unwrap();
+        (db, job.id, job.revision)
+    }
+
+    async fn interrupted_model_wake(session: &str) -> (sqlx::SqlitePool, String, i64) {
+        use crate::agent::thin_state::{save, SessionState, ThinState};
+        let result = interrupted_session("sqlite::memory:", session).await;
+        let db = &result.0;
+        sqlx::query("UPDATE chat_turn_state SET status='active',recent_activity_kind='tool' WHERE root_turn_id='root'")
+            .execute(db).await.unwrap();
+        save(db, session, &ThinState {
+            state: SessionState::WaitingWake,
+            wake_source: Some("model-availability".into()),
+            waiting_for: Some("model".into()),
+            reason: Some("model".into()),
+            ..ThinState::running()
+        }).await.unwrap();
+        result
+    }
+
+    #[tokio::test]
+    async fn dot048c_deferred_model_restart_is_visible_to_heartbeat_only_after_wait_is_gone() {
+        use crate::agent::thin_restart::running_without_executor;
+        let session = "deferred-restart";
+        let (db, _, _) = interrupted_model_wake(session).await;
+        let now = Utc::now().timestamp_millis() + 600_000;
+        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'busy',1)")
+            .bind(session).execute(&db).await.unwrap();
+        assert!(running_without_executor(&db, now, 0, |_| false).await.unwrap().is_empty());
+        sqlx::query("DELETE FROM model_availability_waits").execute(&db).await.unwrap();
+        assert!(running_without_executor(&db, now, 0, |_| true).await.unwrap().is_empty());
+        assert_eq!(running_without_executor(&db, now, 0, |_| false).await.unwrap(), [session]);
+        sqlx::query("DELETE FROM thin_restart_interruptions").execute(&db).await.unwrap();
+        assert!(running_without_executor(&db, now, 0, |_| false).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dot048c_wake_text_requires_ownership_before_streaming_or_settling() {
+        use crate::agent::{model_transport::tests::{wake_round, WakeReply}, thin_restart::MODEL_WAKE, usage_windows::model_wait};
+        let session = "wake-text";
+        let (db, job, rev) = interrupted_model_wake(session).await;
+        let control = crate::ChatRunControl::pending();
+        bind_thin_restart(&db, &control, session, "root", &job, rev).await.unwrap();
+        crate::register_session_executor(session, &control);
+        let request = |kind| MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), control.run_instance_id.clone()),
+            wake_round(&db, session, "root", kind),
+        );
+        // First answer lost its wait to a later retry. A late answer must not
+        // stream, close the turn, or consume the newer timer.
+        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'new',9999999999999)")
+            .bind(session).execute(&db).await.unwrap();
+        for reply in [WakeReply::MissingAuth, WakeReply::Obsolete] {
+            let stale = request(reply).await.expect_err("new wait superseded this answer");
+            assert!(stale.forbids_replay());
+            assert!(stale.message().ends_with(crate::agent::model_transport::WAKE_RESPONSE_REJECTED));
+        }
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        sqlx::query("UPDATE model_availability_waits SET updated_at=1").execute(&db).await.unwrap();
+        let missing = request(WakeReply::MissingAuth).await.expect_err("current missing credential");
+        assert!(!missing.message().ends_with(crate::agent::model_transport::WAKE_RESPONSE_REJECTED));
+        let cancelled = request(WakeReply::CancelRetry).await.expect_err("cancelled during retry");
+        assert!(cancelled.forbids_replay());
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        // A retry can use different wording because the partial text was
+        // never delivered. Only the complete, accepted answer is emitted.
+        assert_eq!(request(WakeReply::Truncated).await.unwrap(), 0);
+        assert!(model_wait::load(&db, session).await.unwrap().is_none());
+        // Later responses without a pending timer still need a current objective.
+        assert_eq!(request(WakeReply::Text).await.unwrap(), 0);
+        // A completed failure must not leave the parent claiming future
+        // messages. It also must not clear a newer wait on a late error.
+        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'due',1)")
+            .bind(session).execute(&db).await.unwrap();
+        let exhausted = request(WakeReply::Exhausted).await.expect_err("truncated three times");
+        assert!(exhausted.message().starts_with("MODEL_OUTPUT_TRUNCATED"));
+        assert!(model_wait::load(&db, session).await.unwrap().is_none());
+        sqlx::query("UPDATE objectives SET revision=revision+1").execute(&db).await.unwrap();
+        assert!(request(WakeReply::Obsolete).await.expect_err("late answer to an old objective").forbids_replay());
+        crate::unregister_session_executor(session, &control);
+    }
+
+    #[tokio::test]
+    async fn dot048c_model_response_retires_only_its_own_wait_and_projection() {
+        use crate::agent::{model_transport::tests::{wake_round, WakeReply}, thin_restart::MODEL_WAKE, thin_state, usage_windows::model_wait};
+        let session = "response-wake";
+        let (db, job, rev) = interrupted_model_wake(session).await;
+        let control = crate::ChatRunControl::pending();
+        bind_thin_restart(&db, &control, session, "root", &job, rev).await.unwrap();
+        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES (?,'busy',1)")
+            .bind(session).execute(&db).await.unwrap();
+        let respond = |run: String| MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), run), model_wait::clear_after_response(&db, session, Some(control.cancel.as_ref())),
+        );
+        assert!(!respond("old".to_owned()).await.unwrap());
+        assert!(model_wait::load(&db, session).await.unwrap().is_some(), "late response erased a newer wait");
+        let state = || thin_state::load(&db, session);
+        assert_eq!(state().await.unwrap().unwrap().state, thin_state::SessionState::WaitingWake);
+        crate::register_session_executor(session, &control);
+        let run = control.run_instance_id.clone();
+        sqlx::query("UPDATE model_availability_waits SET updated_at=9999999999999").execute(&db).await.unwrap();
+        assert!(!respond(run.clone()).await.unwrap());
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        sqlx::query("UPDATE model_availability_waits SET updated_at=1").execute(&db).await.unwrap();
+        control.cancel.store(true, Ordering::SeqCst);
+        assert!(!respond(run.clone()).await.unwrap());
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        assert_eq!(state().await.unwrap().unwrap().state, thin_state::SessionState::WaitingWake);
+        control.cancel.store(false, Ordering::SeqCst);
+        sqlx::query("CREATE TRIGGER reject_projection BEFORE UPDATE ON thin_session_state BEGIN SELECT RAISE(ABORT,'blocked'); END")
+            .execute(&db).await.unwrap();
+        let request = || MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), run.clone()),
+            wake_round(&db, session, "root", WakeReply::Tool),
+        );
+        let error = request().await.expect_err("rolled-back wake returned an executable tool");
+        assert!(error.forbids_replay(), "{error}");
+        assert!(!error.message().contains("blocked"));
+        assert!(model_wait::load(&db, session).await.unwrap().is_some());
+        assert_eq!(state().await.unwrap().unwrap().state, thin_state::SessionState::WaitingWake);
+        sqlx::query("DROP TRIGGER reject_projection").execute(&db).await.unwrap();
+        assert_eq!(request().await.unwrap(), 1);
+        // Later tool rounds on the same executor have no wait left to retire.
+        assert_eq!(request().await.unwrap(), 1);
+        // Losing the objective revision between rounds invalidates the
+        // executor even if it successfully consumed its original wait.
+        sqlx::query("UPDATE objectives SET revision=revision+1").execute(&db).await.unwrap();
+        let stale = MODEL_WAKE.scope(
+            (session.to_owned(), "root".to_owned(), run.clone()),
+            wake_round(&db, session, "root", WakeReply::ObsoleteTool),
+        ).await.expect_err("obsolete objective reached the provider");
+        assert!(stale.forbids_replay());
+        sqlx::query("UPDATE objectives SET revision=revision-1").execute(&db).await.unwrap();
+        // A transient write-lock failure can clear before the final ownership
+        // check. A later round must be able to stop, despite having no timer.
+        let mut tx = crate::storage::db::begin_write(&db).await.unwrap();
+        assert!(model_wait::claim_wake_response(
+            &mut tx, session, "root", &run, Utc::now().timestamp_millis(),
+        ).await.unwrap(), "current later round cannot settle");
+        tx.rollback().await.unwrap();
+        crate::unregister_session_executor(session, &control);
+        assert!(model_wait::load(&db, session).await.unwrap().is_none());
+        let active = state().await.unwrap().unwrap();
+        assert_eq!(active.state, thin_state::SessionState::Running);
+        assert!(active.waiting_for.is_none() && active.wake_source.is_none() && active.reason.is_none());
+    }
+
+    // CF-DOT-048-C. The model responded, the tool finished, then the host died
+    // before the next response. Old builds deleted the wait but left its projection.
+    #[tokio::test]
+    async fn second_restart_after_model_wake_claims_only_the_interrupted_active_turn() {
+        let session = "second-restart";
+        let (db, objective, revision) = interrupted_model_wake(session).await;
+        let claim = || async {
+            claim_and_register_restart(&db, session, "root", (&objective, revision), &crate::ChatRunControl::pending())
+                .await.unwrap()
+        };
+        for (block, undo) in [
+            ("INSERT INTO model_availability_waits(session_id,reason,updated_at) VALUES ('second-restart','busy',1)",
+             "DELETE FROM model_availability_waits"),
+            ("UPDATE thin_session_state SET wake_source='background-task'", "UPDATE thin_session_state SET wake_source='model-availability'"),
+            ("UPDATE chat_turn_state SET status='waiting'", "UPDATE chat_turn_state SET status='active'"),
+            ("UPDATE chat_turn_state SET terminal_reason='cancelled'", "UPDATE chat_turn_state SET terminal_reason=NULL"),
+            ("INSERT INTO chat_session_cancel_intents(session_id,status,requested_at,updated_at) VALUES ('second-restart','requested',2,2)",
+             "DELETE FROM chat_session_cancel_intents WHERE session_id='second-restart'"),
+            ("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('later','second-restart','user','new task',2)",
+             "DELETE FROM messages WHERE id='later'"),
+        ] {
+            sqlx::query(block).execute(&db).await.unwrap();
+            assert!(claim().await.is_none(), "{block}");
+            let saved = crate::agent::thin_state::load(&db, session).await.unwrap().unwrap();
+            assert_eq!(saved.state, crate::agent::thin_state::SessionState::WaitingWake);
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM thin_restart_claims WHERE root_turn_id='root'")
+                .fetch_one(&db).await.unwrap(), 0, "{block}");
+            sqlx::query(undo).execute(&db).await.unwrap();
+        }
+        assert!(claim().await.is_some(), "a cleared model wait cannot strand a captured active turn");
+        assert!(claim().await.is_none(), "never register a second owner");
+        let state = crate::agent::thin_state::load(&db, session).await.unwrap().unwrap();
+        assert_eq!(state.state, crate::agent::thin_state::SessionState::Running);
+        assert!(state.waiting_for.is_none() && state.wake_source.is_none() && state.reason.is_none());
+    }
+
+    #[tokio::test]
+    async fn dot048d_conflict_during_waiting_system_restart_must_end_the_owned_turn() {
+        use crate::agent::thin_state;
+        let session = "dot048d-system-restart";
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query("UPDATE objectives SET status='waiting_system' WHERE id=?")
+            .bind(&job).execute(&db).await.unwrap();
+        let runs = crate::ChatCancelMap::default();
+        let (mut guard, key) = admit_scheduled_resume(
+            &db, &runs, &AtomicBool::new(false), session, "root", Some((&job, rev)),
+            Arc::new(crate::ChatRunControl::pending()),
+        ).await.unwrap().unwrap();
+        guard.attach_durable_db(db.clone());
+        assert!(prepare_restart_dispatch(&db, &mut guard, &key).await.unwrap());
+        assert!(retain_restart(&db, &mut guard, &key, "started").await.unwrap());
+        guard.settle_now(Some(turn_directory::CONFLICT)).await.unwrap();
+        assert!(runs.lock().await.is_empty());
+        let stopped: bool = sqlx::query_scalar(
+            "SELECT completed_at IS NOT NULL AND terminal_reason LIKE '%目录%'
+             FROM chat_turn_state WHERE root_turn_id='root'"
+        ).fetch_one(&db).await.unwrap();
+        assert!(stopped, "resumed waiting_system turn lost its directory failure");
+        let state = thin_state::load(&db, session).await.unwrap().unwrap();
+        assert_eq!(state.failure_signature.as_deref(), Some("round_stopped"));
+    }
+
+    #[tokio::test]
+    async fn waiting_resume_keeps_user_root_and_current_grant_without_steers() {
+        use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+        let session = "waiting-plain";
+        let (db, _, _) = interrupted_session("sqlite::memory:", session).await;
+        let mut history = crate::storage::load_agent_history(&db, session).await.unwrap();
+        let text = "先系统分析，不要修改代码";
+        sqlx::query("UPDATE sessions SET delivery_authorized=1 WHERE id=?")
+            .bind(session).execute(&db).await.unwrap();
+        for (ceiling, expected) in [(Deliver, Deliver), (Implement, Implement), (ReviewOnly, ReviewOnly)] {
+            let cap = thin_resume_contract(&db, session, "root", text, &mut history, ceiling)
+                .await.unwrap().unwrap().capability;
+            assert_eq!(cap, expected);
+        }
+        sqlx::query("UPDATE sessions SET delivery_authorized=0 WHERE id=?")
+            .bind(session).execute(&db).await.unwrap();
+        let revoked = thin_resume_contract(&db, session, "root", "implement", &mut history, Deliver)
+            .await.unwrap().unwrap();
+        assert_eq!(revoked.capability, Implement);
+        history.push(thin_resume_message("wake", session, 1, "resume"));
+        let root = history.iter().rev()
+            .find(|m| m.role == "user" && m.completion_state.is_none()).unwrap();
+        assert_eq!(root.id, "root");
+    }
+
+    #[tokio::test]
+    async fn internal_user_role_warnings_do_not_supersede_a_request() {
+        let session = "internal-warning";
+        let (db, _, _) = interrupted_session("sqlite::memory:", session).await;
+        for state in ["gate_warning", "turn_error", "turn_notice"] {
+            sqlx::query(
+                "INSERT INTO messages(id,session_id,role,content,completion_state,created_at)
+                 VALUES (?,?,'user','notice',?,2)",
+            )
+            .bind(state).bind(session).bind(state).execute(&db).await.unwrap();
+        }
+        let mut history = crate::storage::load_agent_history(&db, session).await.unwrap();
+        let restored = thin_resume_contract(
+            &db, session, "root", "implement", &mut history, crate::agent::TurnCapability::Implement,
+        ).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        let current = restart_still_current(&mut conn, session, "root").await.unwrap();
+        assert_eq!((restored.is_some(), current), (true, true));
+        assert_eq!(history.last().unwrap().completion_state.as_deref(), Some("turn_notice"));
+    }
+
+    #[tokio::test]
+    async fn earlier_steer_remains_bound_across_objective_revisions() {
+        let session = "steer-revision";
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query("UPDATE chat_run_controls SET objective_id=?,objective_revision=? WHERE run_instance_id='old'")
+            .bind(&job).bind(rev).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('note',?,'user','note',2)")
+            .bind(session).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,message_id,created_at)
+                     VALUES ('event',?,'applied_steer_review','old','note',2)")
+            .bind(session).execute(&db).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        for (revision, actor, expected) in [(rev, rev, true), (rev + 1, rev, true), (rev, rev + 1, false)] {
+            sqlx::query("UPDATE chat_run_controls SET objective_revision=? WHERE run_instance_id='old'")
+                .bind(actor).execute(&mut *conn).await.unwrap();
+            sqlx::query("UPDATE objectives SET revision=? WHERE id=?")
+                .bind(revision).bind(&job).execute(&mut *conn).await.unwrap();
+            assert_eq!(restart_still_current(&mut conn, session, "root").await.unwrap(), expected, "revision {revision}");
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_only_recovers_steers_of_the_interrupted_owner() {
+        let session = "applied-steer";
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query("UPDATE chat_run_controls SET objective_id=?,objective_revision=? WHERE run_instance_id='old'")
+            .bind(&job).bind(rev).execute(&db).await.unwrap();
+        let mut conn = db.acquire().await.unwrap();
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at)
+            VALUES ('note',?,'user','Report the result only.',2)",
+        )
+        .bind(session)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert!(!restart_still_current(&mut conn, session, "root")
+            .await
+            .unwrap());
+        for (owner, kind, valid) in [
+            ("other", "applied_steer_review", false),
+            ("old", "notice_marker", false),
+            ("old", "applied_steer_review", true),
+        ] {
+            sqlx::query(
+                "INSERT OR REPLACE INTO gate_events(id,session_id,kind,content,message_id,created_at)
+                VALUES ('event',?,?,?,'note',2)",
+            )
+            .bind(session)
+            .bind(kind)
+            .bind(owner)
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+            assert_eq!(
+                restart_still_current(&mut conn, session, "root")
+                    .await
+                    .unwrap(),
+                valid,
+                "{owner}/{kind}"
+            );
+        }
+        drop(conn);
+        use crate::agent::TurnCapability::{Deliver, ReviewOnly};
+        let mut history = crate::storage::load_agent_history(&db, session)
+            .await
+            .unwrap();
+        let restored = thin_resume_contract(
+            &db, session, "root", "implement", &mut history, Deliver,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(restored.capability, ReviewOnly);
+        assert!(restored.grants.explicit_read_only);
+        let root = history
+            .iter()
+            .rev()
+            .find(|m| m.role == "user" && m.completion_state.is_none())
+            .unwrap();
+        assert_eq!(root.id, "root");
+        assert_eq!(
+            restore_steer_limits(&db, session, "root", &mut history, Deliver)
+                .await
+                .unwrap(),
+            Some(ReviewOnly)
+        );
+        assert_eq!(
+            history.last().unwrap().completion_state.as_deref(),
+            Some("applied_steer")
+        );
+        let mut conn = db.acquire().await.unwrap();
+        // The same words can be a new turn. No inference from text or timestamps.
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at)
+            SELECT 'new',session_id,role,content,created_at FROM messages WHERE id='note'",
+        )
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+        assert!(!restart_still_current(&mut conn, session, "root")
+            .await
+            .unwrap());
+        drop(conn);
+        let mut history = crate::storage::load_agent_history(&db, session)
+            .await
+            .unwrap();
+        assert!(thin_resume_contract(
+            &db, session, "root", "implement", &mut history, Deliver,
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(
+            restore_steer_limits(&db, session, "root", &mut history, Deliver)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_owner_failure_leaves_no_claim_after_reopen() {
+        let session = "restart-failed-owner";
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            temp.path().join("restart.db").display()
+        );
+        let (db, job, revision) = interrupted_session(&url, session).await;
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(false);
+        let first = Arc::new(crate::ChatRunControl::pending());
+        sqlx::query(
+            "CREATE TRIGGER reject_owner BEFORE INSERT ON chat_run_controls
+                     BEGIN SELECT RAISE(ABORT,'fixture rejected owner'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let error = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            first,
+        )
+        .await
+        .err()
+        .expect("expected the owner registration to fail");
+        assert!(
+            error.to_string().contains("fixture rejected owner"),
+            "{error}"
+        );
+        assert!(runs.lock().await.is_empty());
+        crate::storage::db::close_and_release_files(db).await;
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_restart_claims")
+            .fetch_one(&db)
+            .await
+            .unwrap();
+        assert_eq!(claims, 0, "restart claim escaped without its owner");
+        sqlx::query("DROP TRIGGER reject_owner")
+            .execute(&db)
+            .await
+            .unwrap();
+        let stale = Arc::new(crate::ChatRunControl::pending());
+        assert!(admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision + 1)),
+            stale
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(runs.lock().await.is_empty());
+        let retry = Arc::new(crate::ChatRunControl::pending());
+        let (mut guard, key) = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            retry.clone(),
+        )
+        .await
+        .unwrap()
+        .expect("the next owner must be able to resume");
+        let count:i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM thin_restart_claims c JOIN chat_run_controls r USING(session_id,root_turn_id)
+             WHERE c.claim_key=? AND r.run_instance_id=? AND r.status='active'
+               AND r.objective_id=? AND r.objective_revision=? AND r.created_at>=c.claimed_at")
+            .bind(&key).bind(&retry.run_instance_id).bind(&job).bind(revision).fetch_one(&db).await.unwrap();
+        assert_eq!(count, 1);
+        clear_chat_running_if_current(&runs, session, &retry).await;
+        guard.disarm();
+        crate::storage::db::close_and_release_files(db).await;
+    }
+
+    #[tokio::test]
+    async fn restart_crash_on_either_side_of_commit() {
+        use crate::util::no_window::NoWindow;
+        const STAGE: &str = "CODEFACTORY_RESTART_COMMIT_FIXTURE";
+        const SESSION: &str = "restart-crash";
+        if let Ok(stage) = std::env::var(STAGE) {
+            let db = crate::storage::db::connect("sqlite:recovery-fixture.db?mode=rw")
+                .await
+                .unwrap();
+            if stage == "before" {
+                let (key, _, _tx) =
+                    crate::agent::thin_restart::begin_restart_claim(&db, SESSION, "root")
+                        .await
+                        .unwrap()
+                        .unwrap();
+                assert_eq!(key, "turn:root");
+                // No Drop, rollback or graceful pool shutdown.
+                std::process::exit(73);
+            }
+            assert_eq!(stage, "after");
+            let (id, rev): (String, i64) =
+                sqlx::query_as("SELECT id,revision FROM objectives WHERE root_turn_id='root'")
+                    .fetch_one(&db)
+                    .await
+                    .unwrap();
+            let owner = crate::ChatRunControl::pending();
+            assert_eq!(
+                claim_and_register_restart(&db, SESSION, "root", (&id, rev), &owner)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some("turn:root")
+            );
+            std::process::exit(74);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            dir.path().join("recovery-fixture.db").display()
+        );
+        let (db, job, revision) = interrupted_session(&url, SESSION).await;
+        crate::agent::thin_state::save(
+            &db,
+            SESSION,
+            &crate::agent::thin_state::ThinState::running(),
+        )
+        .await
+        .unwrap();
+        crate::storage::db::close_and_release_files(db).await;
+        for (stage, code, expected) in [("before", 73, 0_i64), ("after", 74, 1)] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .no_window()
+                .args(["--exact", "commands::chat::restart_admission_tests::restart_crash_on_either_side_of_commit", "--nocapture"])
+                .env(STAGE, stage).current_dir(dir.path()).output().unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            let rows:(i64,i64) = sqlx::query_as("SELECT
+                 (SELECT COUNT(*) FROM thin_restart_claims),
+                 (SELECT COUNT(*) FROM chat_run_controls WHERE run_instance_id<>'old' AND objective_id=? AND objective_revision=?)")
+                 .bind(&job).bind(revision).fetch_one(&db).await.unwrap();
+            assert_eq!(rows, (expected, expected));
+            if stage == "after" {
+                crate::agent::thin_restart::capture_restart_interruptions(&db)
+                    .await
+                    .unwrap();
+                crate::agent::thin_restart::reconcile_interrupted_tool_calls_on_startup(&db)
+                    .await
+                    .unwrap();
+                crate::agent::objective::ObjectiveStore::new(db.clone())
+                    .reconcile_stale_chat_run_controls(
+                        &crate::agent::objective::current_process_instance(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(claim_and_register_restart(
+                    &db,
+                    SESSION,
+                    "root",
+                    (&job, revision),
+                    &crate::ChatRunControl::pending()
+                )
+                .await
+                .unwrap()
+                .is_none());
+                // The original claim cannot be issued again. Only hand off setup
+                // if this exact process exited before the dispatch fence.
+                crate::agent::thin_derive::reconcile_orphan_turns(&db)
+                    .await
+                    .unwrap();
+                let candidates = crate::agent::thin_restart::ResumeOrigin::Startup
+                    .candidates(&db, Utc::now().timestamp_millis(), |id| {
+                        crate::session_executor_alive(id) != Some(false)
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(candidates, vec![SESSION]);
+                // Simulate a backwards clock step between admission and
+                // handoff. The original receipt fence is keyed by claimed_at.
+                let claimed_at = Utc::now().timestamp_millis() + 60_000;
+                sqlx::query("UPDATE thin_restart_claims SET claimed_at=?")
+                    .bind(claimed_at)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                let runs = crate::ChatCancelMap::default();
+                let retry = Arc::new(crate::ChatRunControl::pending());
+                let (mut guard, key) = admit_thin_resume(
+                    &db,
+                    &runs,
+                    &AtomicBool::new(false),
+                    SESSION,
+                    "root",
+                    Some((&job, revision)),
+                    retry.clone(),
+                )
+                .await
+                .unwrap()
+                .expect("a dead owner lost the unstarted dispatch");
+                assert_eq!(key, "turn:root");
+                let counts: (i64, i64, i64) = sqlx::query_as(
+                    "SELECT
+                     (SELECT COUNT(*) FROM thin_restart_claims),
+                     (SELECT COUNT(*) FROM chat_run_controls WHERE status='active'),
+                     (SELECT COUNT(*) FROM messages WHERE role='user')",
+                )
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                let registered: i64 = sqlx::query_scalar(
+                    "SELECT created_at FROM chat_run_controls WHERE run_instance_id=?",
+                )
+                .bind(&retry.run_instance_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                assert!(
+                    registered >= claimed_at,
+                    "handoff must preserve the receipt fence"
+                );
+                assert_eq!(counts, (1, 1, 1));
+                assert!(!start_restart_dispatch(
+                    &db,
+                    SESSION,
+                    &key,
+                    &crate::ChatRunControl::pending()
+                )
+                .await
+                .unwrap());
+                assert!(start_restart_dispatch(&db, SESSION, &key, &retry)
+                    .await
+                    .unwrap());
+                assert!(!start_restart_dispatch(&db, SESSION, &key, &retry)
+                    .await
+                    .unwrap());
+                clear_chat_running_if_current(&runs, SESSION, &retry).await;
+                guard.disarm();
+            }
+            crate::storage::db::close_and_release_files(db).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn interrupted_dispatch_cannot_disappear_on_same_root_revision_change() -> anyhow::Result<()> {
+        for case in [
+            "preserved",
+            "twice",
+            "gap",
+            "spent",
+            "new_user",
+            "live_lease",
+            "waiting",
+            "stop",
+            "changed",
+            "missing",
+            "ambiguous",
+            "invalid",
+            "preparing",
+        ] {
+            let name = format!("interrupted-dispatch-{case}");
+            let session = name.as_str();
+            let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            crate::agent::thin_state::save(&db, session, &crate::agent::thin_state::ThinState::running()).await?;
+            let runs = crate::ChatCancelMap::default();
+            let reserved = AtomicBool::new(false);
+            let now = Utc::now().timestamp_millis();
+            let steps = if matches!(case, "twice" | "gap") { 2 } else { 1 };
+            let current = rev + steps;
+            // M306 preserves a stale objective when there is uncommitted work.
+            // It advances the revision without assigning another executor.
+            use crate::util::no_window::NoWindow;
+            let repo = tempfile::tempdir()?;
+            assert!(std::process::Command::new("git")
+                .no_window()
+                .current_dir(repo.path())
+                .args(["init", "-q"])
+                .output()
+                .unwrap()
+                .status
+                .success());
+            let path = repo.path().to_string_lossy();
+            let file = repo.path().join("artifact.txt");
+            std::fs::write(&file, "preserved")?;
+            sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('ws',?,?,'fixture',?,?,?,?,'main','main','base','head','active',1,1)")
+                    .bind(&job).bind(session).bind(path.as_ref()).bind(repo.path().join(".git").to_string_lossy().as_ref())
+                    .bind(path.as_ref()).bind(path.as_ref()).execute(&db).await?;
+            for attempt in 0..=usize::from(case == "spent") {
+                let owner = Arc::new(crate::ChatRunControl::pending());
+                let (mut guard, key) = admit_thin_resume(
+                    &db,
+                    &runs,
+                    &reserved,
+                    session,
+                    "root",
+                    Some((&job, rev)),
+                    owner.clone(),
+                )
+                .await?
+                .unwrap();
+                if !matches!(case, "preparing" | "spent") {
+                    assert!(start_restart_dispatch(&db, session, &key, &owner).await?);
+                }
+                if case != "spent" || attempt == 1 {
+                    for _ in 0..steps {
+                        sqlx::query("UPDATE objectives SET updated_at=1 WHERE id=?")
+                            .bind(&job)
+                            .execute(&db)
+                            .await?;
+                        assert!(crate::commands::liveness_store::run_supervision_cycle(&db, now)
+                            .await?
+                            .is_empty());
+                    }
+                    let seen:i64=sqlx::query_scalar("SELECT o.revision FROM objectives o JOIN objective_events e
+                            ON e.objective_id=o.id AND e.revision=o.revision WHERE o.id=? AND o.root_turn_id='root'
+                            AND e.event_type='continuation_preserved' AND json_extract(e.detail_json,'$.reason')='dirty_workspace'")
+                            .bind(&job).fetch_one(&db).await?;
+                    assert_eq!(seen, current);
+                }
+                clear_chat_running_if_current(&runs, session, &owner).await;
+                guard.disarm();
+                sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:fixture' WHERE run_instance_id=?")
+                    .bind(&owner.run_instance_id).execute(&db).await?;
+                crate::agent::thin_restart::capture_restart_interruptions(&db).await?;
+                crate::agent::objective::ObjectiveStore::new(db.clone())
+                    .reconcile_stale_chat_run_controls(&crate::agent::objective::current_process_instance())
+                    .await?;
+            }
+            let eligible = crate::agent::thin_restart::ResumeOrigin::Startup
+                .candidates(&db, now + 1000, |_| false)
+                .await?;
+            assert!(
+                eligible.iter().any(|s| s == session),
+                "startup must see the interrupted root"
+            );
+            match case {
+                "stop" => {
+                    crate::agent::objective::ObjectiveStore::new(db.clone())
+                        .request_chat_session_cancel(session)
+                        .await?;
+                }
+                "new_user" => {
+                    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('later',?,'user','new work',?)")
+                            .bind(session).bind(now+1).execute(&db).await?;
+                }
+                "waiting" => {
+                    sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',9999999999999,2)")
+                            .bind(session).execute(&db).await?;
+                }
+                "preserved" | "preparing" | "twice" | "spent" => {}
+                "gap" => {
+                    assert_eq!(sqlx::query("DELETE FROM objective_events WHERE event_type='continuation_preserved' AND revision=?")
+                            .bind(rev+1).execute(&db).await?.rows_affected(), 1);
+                }
+                _ => {
+                    let change = match case {
+                            "live_lease" => "UPDATE objectives SET lease_expires_at=9999999999999",
+                            "changed" => "UPDATE objective_events SET event_type='status_transition' WHERE event_type='continuation_preserved'",
+                            "missing" => "DELETE FROM objective_events WHERE event_type='continuation_preserved'",
+                            "ambiguous" => "INSERT INTO objective_events(id,objective_id,revision,event_type,status,domain,detail_json,created_at)
+                                SELECT 'extra',objective_id,revision,event_type,status,domain,detail_json,created_at FROM objective_events WHERE event_type='continuation_preserved'",
+                            "invalid" => "UPDATE objective_events SET detail_json='{' WHERE event_type='continuation_preserved'",
+                            _ => unreachable!(),
+                        };
+                    assert_eq!(sqlx::query(change).execute(&db).await?.rows_affected(), 1);
+                }
+            }
+            for _ in 0..2 {
+                crate::agent::thin_derive::reconcile_running_liveness(&db).await?;
+                assert!(admit_thin_resume(
+                    &db,
+                    &runs,
+                    &reserved,
+                    session,
+                    "root",
+                    Some((&job, current)),
+                    Arc::new(crate::ChatRunControl::pending()),
+                )
+                .await?
+                .is_none());
+            }
+            assert!(runs.lock().await.is_empty());
+            let db_state: (String, String, i64, i64, i64) = sqlx::query_as(
+                "SELECT s.state,p.phase,(SELECT count(*) FROM thin_restart_claims),
+                       (SELECT count(*) FROM chat_run_controls WHERE status='active'),
+                       (SELECT count(*) FROM chat_turn_state WHERE completed_at IS NOT NULL)
+                     FROM thin_session_state s CROSS JOIN thin_restart_preparations p WHERE s.session_id=?",
+            )
+            .bind(session)
+            .fetch_one(&db)
+            .await?;
+            assert_eq!(std::fs::read_to_string(&file)?, "preserved");
+            if !matches!(case, "preserved" | "twice" | "spent") {
+                assert_eq!((db_state.2, db_state.3, db_state.4), (1, 0, 0), "{case}");
+                continue;
+            }
+            use crate::agent::objective::{DecisionRouter, ObjectiveStatus, ObjectiveStore, RouteSignal};
+            let store = ObjectiveStore::new(db.clone());
+            for at in [now + 5000, now + 120_000] {
+                let recoveries = crate::commands::liveness_store::run_supervision_cycle(&db, at).await?;
+
+                for r in recoveries {
+                    let id = r.objective_id.as_deref().unwrap();
+                    assert_eq!(id, job);
+                    let o = store.get(id).await?.unwrap();
+                    if o.status == ObjectiveStatus::Active {
+                        let d = DecisionRouter::route(
+                            &o,
+                            RouteSignal::TechnicalFailure {
+                                domain: o.domain,
+                                failure_code: "session_liveness_deadline_exceeded".into(),
+                                failure_signature: format!("session_liveness_deadline_exceeded:{}", o.id),
+                                next_observation_at: at + 5000,
+                                resume_cursor: o.resume_cursor.clone().or_else(|| o.root_turn_id.clone()),
+                            },
+                        )
+                        .unwrap();
+                        store.apply_decision(o.revision, d.as_convergence()).await?;
+                        crate::commands::liveness_store::resolve_event(
+                            &db,
+                            &r.event_id,
+                            "recovered",
+                            "decision_applied",
+                            at,
+                        )
+                        .await?;
+                    }
+                }
+            }
+            let end: (String, i64, i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT status,
+                    (SELECT COUNT(*) FROM objective_remediations WHERE status IN ('pending','claimed')),
+                    (SELECT COUNT(*) FROM chat_run_controls WHERE status='active'),
+                    (SELECT COUNT(*) FROM thin_restart_claims),
+                    (SELECT COUNT(*) FROM chat_turn_state WHERE completed_at IS NOT NULL),
+                    (SELECT COUNT(*) FROM session_liveness_leases WHERE status='active')
+                    FROM objectives WHERE id=?",
+            )
+            .bind(&job)
+            .fetch_one(&db)
+            .await?;
+
+            assert_eq!(end, ("legacy_orphan".into(), 0, 0, 1, 1, 0), "{case}");
+            assert_eq!(std::fs::read_to_string(&file)?, "preserved");
+            crate::agent::thin_derive::reconcile_running_liveness(&db).await?;
+            for origin in [
+                crate::agent::thin_restart::ResumeOrigin::Startup,
+                crate::agent::thin_restart::ResumeOrigin::Heartbeat,
+            ] {
+                assert!(!origin
+                    .candidates(&db, now + 180_000, |_| false)
+                    .await?
+                    .contains(&name));
+            }
+            let view = crate::agent::turn_view::read(&db, session).await?;
+            assert!(
+                matches!(&view,crate::agent::turn_view::TurnView::Ended {reason} if reason.contains(if case=="spent" {"已停止重试"} else {"无法确认"})),
+                "after second interruption: {view:?} {db_state:?}"
+            );
+            let phase = if case == "spent" {
+                "interrupted"
+            } else {
+                "uncertain"
+            };
+            assert_eq!(db_state, ("ended".into(), phase.into(), 1, 0, 1));
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn only_a_dead_preparation_may_transfer_once() {
+        for case in [
+            "legacy", "stop", "newer", "answer", "revision", "sent", "sent-stale", "woken", "woken-wait", "woken-again", "spent", "wait", "system",
+        ] {
+            let session = format!("handoff-{case}");
+            let session = session.as_str();
+            let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            crate::agent::thin_state::save(
+                &db,
+                session,
+                &crate::agent::thin_state::ThinState::running(),
+            )
+            .await
+            .unwrap();
+            let runs = crate::ChatCancelMap::default();
+            let reserved = AtomicBool::new(false);
+            let get =
+                |c| admit_thin_resume(&db, &runs, &reserved, session, "root", Some((&job, rev)), c);
+            for round in 0..=usize::from(matches!(case, "spent" | "system")) {
+                let owner = Arc::new(crate::ChatRunControl::pending());
+                let (mut guard, key) = get(owner.clone()).await.unwrap().unwrap();
+                if matches!(case, "sent" | "sent-stale" | "woken" | "woken-again" | "woken-wait" | "wait") {
+                    assert!(start_restart_dispatch(&db, session, &key, &owner)
+                        .await
+                        .unwrap());
+                }
+                if case == "legacy" {
+                    sqlx::query("DELETE FROM thin_restart_preparations")
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                }
+                clear_chat_running_if_current(&runs, session, &owner).await;
+                guard.disarm();
+                let owner = if matches!(case, "woken" | "woken-again" | "woken-wait") {
+                    // The original restart settled while waiting for the model.
+                    // Its later executor is the one that actually crashed.
+                    settle_chat_run_control(&db, &owner.run_instance_id).await.unwrap();
+                    let next = Arc::new(crate::ChatRunControl::pending());
+                    bind_thin_restart(&db, &next, session, "root", &job, rev).await.unwrap();
+                    next
+                } else {
+                    owner
+                };
+                // The cross-process test covers the real exit. Exercise each
+                // fence between death and adoption with an isolated database.
+                let interrupt = |owner: Arc<crate::ChatRunControl>| {
+                    let db = db.clone();
+                    async move {
+                        sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:fixture' WHERE run_instance_id=?")
+                            .bind(&owner.run_instance_id).execute(&db).await.unwrap();
+                        crate::agent::thin_restart::capture_restart_interruptions(&db)
+                            .await
+                            .unwrap();
+                        crate::agent::objective::ObjectiveStore::new(db.clone())
+                            .reconcile_stale_chat_run_controls(
+                                &crate::agent::objective::current_process_instance(),
+                            )
+                            .await
+                            .unwrap();
+                    }
+                };
+                if case == "woken-again" {
+                    sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',0,2)")
+                        .bind(session).execute(&db).await.unwrap();
+                }
+                interrupt(owner).await;
+                if case == "woken-again" {
+                    assert!(get(Arc::new(crate::ChatRunControl::pending()))
+                        .await.unwrap().is_none());
+                    let last = Arc::new(crate::ChatRunControl::pending());
+                    bind_thin_restart(&db, &last, session, "root", &job, rev).await.unwrap();
+                    crate::agent::usage_windows::model_wait::clear(&db, session)
+                        .await.unwrap();
+                    interrupt(last).await;
+                }
+                if matches!(case, "spent" | "system") && round == 0 {
+                    continue;
+                }
+                match case {
+                    "sent-stale" => {
+                        sqlx::query("UPDATE chat_turn_state SET status='active'").execute(&db).await.unwrap();
+                        sqlx::query("UPDATE thin_session_state SET state='waiting_wake',wake_source='model-availability'")
+                            .execute(&db).await.unwrap();
+                    }
+                    "system" => {
+                        sqlx::query("UPDATE objectives SET status='waiting_system'")
+                            .execute(&db)
+                            .await
+                            .unwrap();
+                    }
+                    "wait" | "woken-wait" => {
+                        sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',9999999999999,2)")
+                            .bind(session).execute(&db).await.unwrap();
+                    }
+                    "stop" => {
+                        crate::agent::objective::ObjectiveStore::new(db.clone())
+                            .request_chat_session_cancel(session)
+                            .await
+                            .unwrap();
+                    }
+                    "newer" | "answer" => {
+                        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('later',?,?,'Later',3)")
+                            .bind(session).bind(if case=="newer" {"user"}else{"assistant"}).execute(&db).await.unwrap();
+                    }
+                    "revision" => {
+                        sqlx::query("UPDATE objectives SET revision=revision+1")
+                            .execute(&db)
+                            .await
+                            .unwrap();
+                    }
+                    _ => {}
+                }
+            }
+            for _ in 0..3 {
+                assert!(
+                    get(Arc::new(crate::ChatRunControl::pending()))
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{case}"
+                );
+                assert!(runs.lock().await.is_empty());
+            }
+            let counts: (i64, i64, i64) = sqlx::query_as(
+                "SELECT
+                 (SELECT COUNT(*) FROM thin_restart_claims),
+                 (SELECT COUNT(*) FROM chat_run_controls WHERE status='active'),
+                 (SELECT COUNT(*) FROM chat_turn_state WHERE completed_at IS NOT NULL)",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert_eq!(
+                counts,
+                (1, 0, i64::from(matches!(case, "spent" | "sent" | "sent-stale" | "woken" | "woken-again" | "system"))),
+                "{case}"
+            );
+            if matches!(case, "spent" | "sent" | "sent-stale" | "woken" | "woken-again" | "system") {
+                assert!(
+                    matches!(crate::agent::turn_view::read(&db,session).await.unwrap(),
+                    crate::agent::turn_view::TurnView::Ended {reason} if !reason.is_empty()),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048c_unconfirmed_script_stops_before_resume_can_claim_success_or_write_again() {
+        for (case, recorded, stop) in [
+            ("current", "old", true),
+            ("unrelated", "other", false),
+            ("read", "old", false),
+            ("confirmed", "old", false),
+        ] {
+            let session = &format!("script-interruption-{case}");
+            let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            sqlx::query("UPDATE chat_run_controls SET objective_id=?,objective_revision=? WHERE run_instance_id='old'")
+                .bind(&job).bind(rev).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a',?,'assistant','',2)")
+                .bind(session).execute(&db).await.unwrap();
+            let mut metadata = serde_json::json!({
+                "execution_started_at_ms": 2, "write_owner": {"run": recorded, "attempt":"1"}
+            });
+            if case != "read" {
+                metadata["write_owner"]["action"] = "script".into();
+                metadata["write_owner"]["cwd"] = "workspace".into();
+            }
+            sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,metadata,created_at)
+                         VALUES ('call','a','bash','{}','pending',?,2)")
+                .bind(metadata.to_string()).execute(&db).await.unwrap();
+            if case == "confirmed" {
+                sqlx::query("UPDATE tool_calls SET status='done',result='output' WHERE id='call'")
+                    .execute(&db).await.unwrap();
+            }
+            crate::agent::thin_restart::reconcile_interrupted_tool_calls_on_startup(&db).await.unwrap();
+            let runs = crate::ChatCancelMap::default();
+            let owner = Arc::new(crate::ChatRunControl::pending());
+            let (mut guard, key) = admit_thin_resume(
+                &db, &runs, &AtomicBool::new(false), session, "root", Some((&job, rev)), owner.clone(),
+            ).await.unwrap().unwrap();
+            guard.attach_durable_db(db.clone());
+            let admitted = prepare_restart_dispatch(&db, &mut guard, &key).await.unwrap();
+            if admitted {
+                release_rejected_restart(&db, &mut guard).await.unwrap();
+            }
+            assert_eq!(admitted, !stop, "unexpected model dispatch for {case}");
+            if stop {
+                let stopped: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM chat_turn_state t JOIN thin_session_state s USING(session_id)
+                     WHERE t.root_turn_id='root' AND t.completed_at IS NOT NULL AND s.state='ended'
+                       AND t.terminal_reason='tool_result_unknown' AND t.visible_final_message_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM chat_run_controls WHERE status='active')
+                       AND NOT EXISTS (SELECT 1 FROM messages WHERE content LIKE '%已自动继续%'))",
+                ).fetch_one(&db).await.unwrap();
+                assert!(stopped);
+                assert_eq!(crate::session_executor_alive(session), Some(false));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_reconciliation_does_not_announce_an_unstarted_resume() {
+        for resume in [true, false] {
+            let session = if resume {
+                "actual-startup"
+            } else {
+                "aborted-startup"
+            };
+            let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,completion_state,created_at)
+                         VALUES ('notice',?,'user','internal','gate_warning',1)")
+                .bind(session).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('a',?,'assistant','',2)")
+                .bind(session).execute(&db).await.unwrap();
+            sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at) VALUES ('call','a','read_file','{}','pending',2)")
+                .execute(&db).await.unwrap();
+            assert_eq!(
+                crate::agent::thin_restart::reconcile_interrupted_tool_calls_on_startup(&db)
+                    .await
+                    .unwrap(),
+                1
+            );
+            let before: (String, String) = sqlx::query_as(
+                "SELECT id,content FROM messages WHERE completion_state='turn_notice'",
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap();
+            assert!(
+                before.1.contains("read_file")
+                    && before.1.contains("结果未知")
+                    && !before.1.contains("已自动继续"),
+                "startup announced an unstarted resume"
+            );
+            let runs = crate::ChatCancelMap::default();
+            let owner = Arc::new(crate::ChatRunControl::pending());
+            let (mut guard, key) = admit_thin_resume(
+                &db,
+                &runs,
+                &AtomicBool::new(false),
+                session,
+                "root",
+                Some((&job, rev)),
+                owner.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            guard.attach_durable_db(db.clone());
+            let mut history = crate::storage::load_agent_history(&db, session)
+                .await
+                .unwrap();
+            assert!(prepare_restart_dispatch(&db, &mut guard, &key)
+                .await
+                .unwrap());
+            if !resume {
+                clear_chat_running_if_current(&runs, session, &owner).await;
+            }
+            assert_eq!(
+                finish_restart_setup(&db, &mut guard, &key, 2, &mut history)
+                    .await
+                    .unwrap(),
+                resume
+            );
+            let notices: Vec<(String, String)> = sqlx::query_as(
+                "SELECT id,content FROM messages WHERE completion_state='turn_notice'",
+            )
+            .fetch_all(&db)
+            .await
+            .unwrap();
+            assert_eq!(
+                notices,
+                vec![(
+                    before.0,
+                    if resume {
+                        interrupt_notice_text(Some("read_file"))
+                    } else {
+                        before.1
+                    }
+                )]
+            );
+            clear_chat_running_if_current(&runs, session, &owner).await;
+            guard.disarm();
+        }
+    }
+
+    #[tokio::test]
+    async fn losing_local_ownership_or_stopping_cannot_dispatch() {
+        let mut lost = Vec::new();
+        for session in [
+            "internal-stop",
+            "slot-gone",
+            "durable-stop",
+            "lost-during-setup",
+            "granted",
+        ] {
+            let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+            sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('call',?,'assistant','',2)")
+                .bind(session).execute(&db).await.unwrap();
+            sqlx::query(
+                "INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at)
+                VALUES ('tool','call','bash','{}','pending',2)",
+            )
+            .execute(&db)
+            .await
+            .unwrap();
+            let runs = crate::ChatCancelMap::default();
+            let owner = Arc::new(crate::ChatRunControl::pending());
+            let (mut guard, key) = admit_thin_resume(
+                &db,
+                &runs,
+                &AtomicBool::new(false),
+                session,
+                "root",
+                Some((&job, rev)),
+                owner.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            guard.attach_durable_db(db.clone());
+            assert_eq!(key, "tool:tool");
+            let mut history = crate::storage::load_agent_history(&db, session)
+                .await
+                .unwrap();
+            if session == "granted" || session == "lost-during-setup" {
+                assert!(prepare_restart_dispatch(&db, &mut guard, &key)
+                    .await
+                    .unwrap());
+                if session == "lost-during-setup" {
+                    clear_chat_running_if_current(&runs, session, &owner).await;
+                }
+                if session == "granted" {
+                    sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at,metadata) VALUES ('other','call','newer_tool','{}','pending',3,json_object('write_owner',json_object('run','other-run')))")
+                        .execute(&db).await.unwrap();
+                }
+                let accepted = finish_restart_setup(&db, &mut guard, &key, 2, &mut history)
+                    .await
+                    .unwrap();
+                let notices: i64 = sqlx::query_scalar(
+                    "SELECT count(*) FROM messages WHERE content LIKE '%已自动继续%'",
+                )
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                let prompts = history
+                    .iter()
+                    .filter(|m| m.completion_state.as_deref() == Some("thin_resume"))
+                    .count();
+                assert_eq!(accepted, session == "granted");
+                assert_eq!(
+                    (notices, prompts),
+                    (accepted as i64, accepted as usize),
+                    "{session}"
+                );
+                if accepted {
+                    let untouched: String =
+                        sqlx::query_scalar("SELECT status FROM tool_calls WHERE id='other'")
+                            .fetch_one(&db)
+                            .await
+                            .unwrap();
+                    assert_eq!(untouched, "pending", "resume touched another invocation");
+                    assert!(
+                        history.last().unwrap().content.contains("bash")
+                            && !history.last().unwrap().content.contains("newer_tool")
+                    );
+                    assert!(!persist_resume_interrupt_notice(&db, session, &key)
+                        .await
+                        .unwrap());
+                    clear_chat_running_if_current(&runs, session, &owner).await;
+                    guard.disarm();
+                }
+                assert!(!guard.armed);
+                continue;
+            }
+            match session {
+                "internal-stop" => assert!(crate::request_chat_run_stop_internal(
+                    &owner.run_instance_id
+                )),
+                "slot-gone" => clear_chat_running_if_current(&runs, session, &owner).await,
+                _ => {
+                    crate::agent::objective::ObjectiveStore::new(db.clone())
+                        .request_chat_session_cancel(session)
+                        .await
+                        .unwrap();
+                }
+            }
+            let before: (String,Option<String>,Option<i64>)=sqlx::query_as(
+                "SELECT status,terminal_reason,completed_at FROM chat_turn_state WHERE root_turn_id='root'")
+                .fetch_one(&db).await.unwrap();
+            if prepare_restart_dispatch(&db, &mut guard, &key)
+                .await
+                .unwrap()
+            {
+                lost.push(session);
+            }
+            assert!(!guard.armed);
+            let after:(String,Option<String>,Option<i64>)=sqlx::query_as(
+                "SELECT status,terminal_reason,completed_at FROM chat_turn_state WHERE root_turn_id='root'")
+                .fetch_one(&db).await.unwrap();
+            let (control, intent, tool, notices): (String, Option<String>, String, i64) =
+                sqlx::query_as(
+                    "SELECT
+                (SELECT status FROM chat_run_controls WHERE run_instance_id=?),
+                (SELECT status FROM chat_session_cancel_intents LIMIT 1),
+                (SELECT status FROM tool_calls WHERE id='tool'),
+                (SELECT count(*) FROM messages WHERE content LIKE '%已自动继续%')",
+                )
+                .bind(&owner.run_instance_id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert!(!history
+                .iter()
+                .any(|m| m.completion_state.as_deref() == Some("thin_resume")));
+            if (session != "durable-stop" && after != before)
+                || (session == "durable-stop"
+                    && (intent.as_deref() != Some("settled")
+                        || !after
+                            .1
+                            .as_deref()
+                            .is_some_and(|r| r.starts_with("cancelled"))))
+                || (session != "durable-stop" && (intent.is_some() || tool != "pending"))
+                || notices > 0
+                || !runs.lock().await.is_empty()
+                || control == "active"
+            {
+                lost.push(session);
+            }
+        }
+        assert!(
+            lost.is_empty(),
+            "rejected restart changed the turn or leaked ownership: {lost:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_after_scan_cannot_claim_the_interrupted_turn() {
+        let session = "restart-stop-after-scan";
+        let (db, job, revision) = interrupted_session("sqlite::memory:", session).await;
+        let eligible = crate::agent::thin_restart::running_interrupted_by_restart(
+            &db,
+            Utc::now().timestamp_millis(),
+            |_| false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(eligible, [session]);
+
+        // The stop fence has committed, but settlement has not reached the objective yet.
+        crate::agent::objective::ObjectiveStore::new(db.clone())
+            .request_chat_session_cancel(session)
+            .await
+            .unwrap();
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(false);
+        let admitted = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            Arc::new(crate::ChatRunControl::pending()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            admitted.is_none(),
+            "the durable stop was bypassed after scanning"
+        );
+        assert!(runs.lock().await.is_empty());
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM thin_restart_claims),
+                    (SELECT COUNT(*) FROM chat_run_controls WHERE run_instance_id<>'old')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(counts, (0, 0));
+    }
+
+    // A startup scan is one-shot. No second invocation or database reopen
+    // should be needed after a transient reservation or a competing local slot.
+    async fn deferred_startup(case: &str) {
+        use crate::agent::thin_restart::ResumeOrigin;
+        use std::time::Duration;
+        let session = format!("deferred-restart-{case}");
+        let (db, job, rev) = interrupted_session("sqlite::memory:", &session).await;
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(case == "update");
+        let owner = Arc::new(crate::ChatRunControl::pending());
+        if case == "busy" {
+            admit_chat_run(&runs, &reserved, &session, owner.clone())
+                .await
+                .unwrap();
+        }
+        let pending = ResumeOrigin::Startup
+            .candidates(&db, Utc::now().timestamp_millis(), |s| {
+                crate::session_executor_alive(s) != Some(false)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            pending,
+            [session.as_str()],
+            "startup forgot an occupied session"
+        );
+        if case != "busy" && case != "update" {
+            admit_chat_run(&runs, &reserved, &session, owner.clone())
+                .await
+                .unwrap();
+        }
+
+        let next = Arc::new(crate::ChatRunControl::pending());
+        let attempt = admit_scheduled_resume(
+            &db,
+            &runs,
+            &reserved,
+            &session,
+            "root",
+            Some((&job, rev)),
+            next.clone(),
+        );
+        tokio::pin!(attempt);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(25), &mut attempt)
+                .await
+                .is_err(),
+            "startup returned while the original slot was unavailable"
+        );
+        if case == "update" {
+            reserved.store(false, Ordering::SeqCst);
+        } else {
+            assert!(Arc::ptr_eq(&runs.lock().await[&session], &owner));
+            match case {
+                "stop" => {
+                    crate::agent::objective::ObjectiveStore::new(db.clone())
+                        .request_chat_session_cancel(&session)
+                        .await
+                        .unwrap();
+                }
+                "later" | "answer" => {
+                    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('later',?,?,'Later',0)")
+                        .bind(&session).bind(if case == "later" { "user" } else { "assistant" }).execute(&db).await.unwrap();
+                }
+                "revision" => {
+                    sqlx::query("UPDATE objectives SET revision=revision+1 WHERE id=?")
+                        .bind(&job)
+                        .execute(&db)
+                        .await
+                        .unwrap();
+                }
+                "ended" => {
+                    crate::agent::thin_state::save(
+                        &db,
+                        &session,
+                        &crate::agent::thin_state::ThinState::ended("cancelled", "synthetic"),
+                    )
+                    .await
+                    .unwrap();
+                }
+                "model-wait" => {
+                    sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',9999999999999,2)")
+                        .bind(&session).execute(&db).await.unwrap();
+                }
+                "next-turn" => {
+                    sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                        VALUES ('later',?,'running','running',0,0)")
+                        .bind(&session).execute(&db).await.unwrap();
+                }
+                "cancel" => owner.cancel.store(true, Ordering::SeqCst),
+                "busy" | "race" | "replace" | "late-answer" => {}
+                _ => unreachable!(),
+            }
+            clear_chat_running_if_current(&runs, &session, &owner).await;
+        }
+        let other = Arc::new(crate::ChatRunControl::pending());
+        if case == "replace" {
+            admit_chat_run(&runs, &reserved, &session, other.clone())
+                .await
+                .unwrap();
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut attempt)
+            .await
+            .expect("original startup did not wake")
+            .unwrap();
+        if case == "replace" {
+            assert!(Arc::ptr_eq(&runs.lock().await[&session], &other));
+            clear_chat_running_if_current(&runs, &session, &other).await;
+        }
+        let expected = matches!(case, "busy" | "update" | "race" | "late-answer");
+        assert_eq!(result.is_some(), expected, "{case}");
+        if let Some((mut guard, key)) = result {
+            assert_eq!(key, "turn:root");
+            if case == "late-answer" {
+                sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('answer',?,'assistant','Done',0)")
+                    .bind(&session).execute(&db).await.unwrap();
+            }
+            assert_eq!(
+                start_restart_dispatch(&db, &session, &key, &next)
+                    .await
+                    .unwrap(),
+                case != "late-answer"
+            );
+            assert!(!start_restart_dispatch(&db, &session, &key, &next)
+                .await
+                .unwrap());
+            clear_chat_running_if_current(&runs, &session, &next).await;
+            guard.disarm();
+        }
+        assert!(runs.lock().await.is_empty());
+        let registered: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM chat_run_controls WHERE run_instance_id<>'old'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(registered, i64::from(expected));
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_waits_for_busy_slot() {
+        deferred_startup("busy").await;
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_waits_for_update() {
+        deferred_startup("update").await;
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_lost_admission_race() {
+        deferred_startup("race").await;
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_does_not_revive_stale_work() {
+        for case in [
+            "stop",
+            "cancel",
+            "later",
+            "answer",
+            "revision",
+            "replace",
+            "model-wait",
+            "next-turn",
+            "late-answer",
+        ] {
+            deferred_startup(case).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_startup_keeps_an_ended_session_closed() {
+        deferred_startup("ended").await;
+    }
+
+    #[tokio::test]
+    async fn restart_clock_previous_reply_cannot_hide_an_interrupted_turn() {
+        let session = "previous-reply";
+        let (db, _, _) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query(
+            "INSERT INTO messages(id,session_id,role,content,created_at,seq)
+                     VALUES ('earlier',?,'assistant','Previous answer',100,0)",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        let pending = crate::agent::thin_restart::ResumeOrigin::Startup
+            .candidates(&db, 200, |_| false)
+            .await
+            .unwrap();
+        assert_eq!(pending, [session]);
+    }
+
+    async fn check_denied_restart(current: bool) {
+        let session = if current {
+            "denied-current"
+        } else {
+            "denied-previous"
+        };
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        let denied_job = if current {
+            job.clone()
+        } else {
+            use crate::agent::objective::*;
+            ObjectiveStore::new(db.clone())
+                .create(CreateObjective {
+                    id: Uuid::new_v4().to_string(),
+                    kind: ObjectiveKind::LocalMutation,
+                    session_id: Some(session.to_string()),
+                    root_turn_id: Some("other".into()),
+                    domain: RecoveryDomain::Chat,
+                    requested_acceptance: "validated_change".into(),
+                    created_surface: "permission-test".into(),
+                })
+                .await
+                .unwrap()
+                .id
+        };
+        sqlx::query("INSERT INTO objective_bindings(id,objective_id,domain,resource_kind,resource_id,
+                     resource_generation,identity_digest,created_at,updated_at)
+                     VALUES ('denied-binding',?,'chat','chat_root_turn','denied-fixture',1,'synthetic',1,1)")
+            .bind(&denied_job).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO permission_intents(intent_id,objective_id,objective_revision,binding_id,
+            resource_generation,session_id,provider_tool_call_id,tool_name,prompt_args_json,action_signature,
+            prompt_generation,status,failure_code,expires_at,decided_at,created_process_instance,created_at,updated_at)
+            VALUES ('denied',?,?,'denied-binding',1,?,'test-call','bash','{}',?,1,'denied',
+                    'permission_denied_by_user',300,101,?,?,101)")
+            .bind(&denied_job).bind(rev).bind(session).bind("a".repeat(64))
+            .bind(if current { "2147483647:unknown-process-start" } else { "other-process" })
+            .bind(if current { 0_i64 } else { 100_i64 }).execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let result = claim_and_register_restart(&db, session, "root", (&job, rev), &control)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.is_some(),
+            !current,
+            "permission must follow the original task"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_clock_denial_survives_rollback() {
+        check_denied_restart(true).await;
+    }
+
+    #[tokio::test]
+    async fn restart_clock_other_tasks_denial_is_unrelated() {
+        check_denied_restart(false).await;
+    }
+
+    #[tokio::test]
+    async fn restart_clock_queued_user_precedes_system_wake() {
+        let session = "queued-user";
+        let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
+        crate::commands::queued_delivery::ensure_schema(&db)
+            .await
+            .unwrap();
+        sqlx::raw_sql("CREATE TABLE IF NOT EXISTS thin_system_wake_roots(root_turn_id TEXT PRIMARY KEY);
+                       INSERT INTO thin_system_wake_roots VALUES ('root');
+                       INSERT INTO queued_dispatch_messages(id,session_id,content,root_turn_id,status,created_at,updated_at)
+                       VALUES ('queued','queued-user','next','next','queued',0,0);")
+            .execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        assert!(
+            claim_and_register_restart(&db, session, "root", (&job, rev), &control)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    async fn refused_then_restarted(session: &str, busy: bool) {
+        let temp = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}?mode=rwc",
+            temp.path().join("restart.db").display()
+        );
+        let (db, job, revision) = interrupted_session(&url, session).await;
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(!busy);
+        let control = || Arc::new(crate::ChatRunControl::pending());
+        let other = control();
+        if busy {
+            admit_chat_run(&runs, &reserved, session, other.clone())
+                .await
+                .unwrap();
+        }
+        let first = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            control(),
+        )
+        .await
+        .unwrap();
+        assert!(first.is_none());
+        if busy {
+            assert!(Arc::ptr_eq(&runs.lock().await[session], &other));
+            clear_chat_running_if_current(&runs, session, &other).await;
+        }
+        assert!(runs.lock().await.is_empty());
+        crate::storage::db::close_and_release_files(db).await;
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        let reserved = AtomicBool::new(false);
+        let next = control();
+        let (mut guard, key) = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            next.clone(),
+        )
+        .await
+        .unwrap()
+        .expect("refused admission consumed the restart claim");
+        assert_eq!(key, "turn:root");
+        clear_chat_running_if_current(&runs, session, &next).await;
+        guard.disarm();
+        assert!(admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some((&job, revision)),
+            control()
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert!(runs.lock().await.is_empty());
+        assert_eq!(crate::session_executor_alive(session), Some(false));
+        crate::storage::db::close_and_release_files(db).await;
+    }
+
+    #[tokio::test]
+    async fn update_reservation_does_not_consume_restart_claim() {
+        refused_then_restarted("restart-update-reserved", false).await;
+    }
+
+    #[tokio::test]
+    async fn racing_owner_does_not_consume_restart_claim() {
+        refused_then_restarted("restart-owner-race", true).await;
+    }
+
+    #[tokio::test]
+    async fn failed_claim_releases_local_slot_without_stealing_model_resume() {
+        let db = crate::storage::db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        db.close().await;
+        let session = "restart-failed-claim";
+        let runs = crate::ChatCancelMap::default();
+        let reserved = AtomicBool::new(false);
+        let control = || Arc::new(crate::ChatRunControl::pending());
+        assert!(admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            Some(("missing", 1)),
+            control()
+        )
+        .await
+        .is_err());
+        assert!(runs.lock().await.is_empty());
+        assert_eq!(crate::session_executor_alive(session), Some(false));
+
+        let current = control();
+        let (mut guard, key) = admit_thin_resume(
+            &db,
+            &runs,
+            &reserved,
+            session,
+            "root",
+            None,
+            current.clone(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(key, "model:root");
+        clear_chat_running_if_current(&runs, session, &current).await;
+        guard.disarm();
+    }
+}
+
 pub(crate) async fn bind_thin_restart(
     db: &sqlx::SqlitePool,
     control: &crate::ChatRunControl,
@@ -4791,14 +7979,6 @@ pub(crate) async fn resume_thin_running_session(
         return Ok(());
     };
     let model_resume = origin == crate::agent::thin_restart::ResumeOrigin::ModelAvailability;
-    let resume_key = if model_resume {
-        format!("model:{root_turn_id}")
-    } else {
-        let Some(key) = crate::agent::thin_restart::claim_restart(&db, &session_id, &root_turn_id).await? else {
-            return Ok(());
-        };
-        key
-    };
     let original_content: Option<String> = sqlx::query_scalar(
         "SELECT content FROM messages WHERE id=? AND session_id=? AND role='user'",
     )
@@ -4811,30 +7991,30 @@ pub(crate) async fn resume_thin_running_session(
     let state = app.state::<AppState>();
     let run_control = Arc::new(crate::ChatRunControl::pending());
     let cancel_flag = run_control.cancel.clone();
-    if let Err(error) = admit_chat_run(
+    let Some((mut running_guard, resume_key)) = admit_scheduled_resume(
+        &db,
         &state.chat_cancels,
         &state.update_restart_reserved,
         &session_id,
+        &root_turn_id,
+        (!model_resume).then_some((objective_id.as_str(), objective_revision)),
         run_control.clone(),
     )
-    .await
-    {
-        // Another live turn owns this session: nothing to resume.
-        tracing::info!(session = %session_id, %error, "thin restart: session already has a live executor");
+    .await?
+    else {
         return Ok(());
-    }
-    let mut running_guard = ChatRunningSetupGuard::new(
-        state.chat_cancels.clone(),
-        session_id.clone(),
-        run_control.clone(),
-    );
+    };
     running_guard.attach_durable_db(db.clone());
     #[cfg(not(test))]
     running_guard.attach_event_app(app.clone());
-    if let Some(cancelled) = bind_thin_restart(
-        &db, &run_control, &session_id, &root_turn_id, &objective_id, objective_revision,
-    ).await?
-    {
+    let cancellation = if model_resume {
+        bind_thin_restart(
+            &db, &run_control, &session_id, &root_turn_id, &objective_id, objective_revision,
+        ).await?
+    } else {
+        consume_requested_chat_cancel(&db, &run_control.run_instance_id).await?
+    };
+    if let Some(cancelled) = cancellation {
         run_control.cancel.store(true, Ordering::SeqCst);
         project_chat_objective(
             &db,
@@ -4876,15 +8056,6 @@ pub(crate) async fn resume_thin_running_session(
     } else {
         thin.updated_at
     };
-    // M189: the claim is keyed by the interrupted invocation, never updated_at.
-    // Pure model-stage recovery has no interrupted tool to announce.
-    if resume_key.starts_with("tool:") {
-        persist_resume_interrupt_notice(&db, &session_id, &resume_key).await?;
-    }
-    if !model_resume {
-        push_thin_resume_prompt(&db, &session_id, &resume_key, interrupt_at, &mut history).await?;
-    }
-
     let requires_vision = history.iter().any(|message| {
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
     });
@@ -4906,6 +8077,9 @@ pub(crate) async fn resume_thin_running_session(
             // 只留一行日志：thin_session_state 永远 running、chat_turn_state 永远
             // working、零模型调用，用户的下一条消息被排在一个死回合后面。
             // 现在原子结算成可解释的等待，完整原因写进会话与日志。
+            if !model_resume && !retain_restart(&db, &mut running_guard, &resume_key, "preparing").await? {
+                return Ok(());
+            }
             let reason = error.to_string();
             if let Err(settle_error) = running_guard.settle_now(Some(&reason)).await {
                 tracing::error!(
@@ -4928,27 +8102,25 @@ pub(crate) async fn resume_thin_running_session(
         .first()
         .ok_or_else(|| AppError::Other("thin restart has no model route".into()))?
         .clone();
-    let structured_read_only = crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
-    let system_wake: bool = if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots')")
-        .fetch_one(&db).await? {
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)")
-            .bind(&root_turn_id).fetch_one(&db).await?
-    } else { false };
-    let (contract, _) = crate::agent::resolve_turn_delivery_authorization(
-        None,
-        if system_wake { "" } else { &original_content },
-        crate::agent::TurnIntent {
-            structured_read_only,
-        },
-        crate::agent::fetch_session_delivery_authorized(&db, &session_id).await,
-    );
-    let effective_cwd = match resolve_chat_execution_cwd(
-        || &app,
-        &db,
-        &objective_id,
-        &session_id,
-        &session.cwd,
-        contract.capability,
+    let Some(contract) = thin_resume_contract(
+        &db, &session_id, &root_turn_id, &original_content, &mut history,
+        crate::agent::TurnCapability::Deliver,
+    )
+    .await?
+    else {
+        release_rejected_restart(&db, &mut running_guard).await?;
+        return Ok(());
+    };
+    // Workspace setup can already write files. Consume the durable authorization
+    // before doing that work, not after the first model or tool response.
+    if !model_resume && !prepare_restart_dispatch(&db, &mut running_guard, &resume_key).await? {
+        return Ok(());
+    }
+    let turn = turn_directory::Turn { session: &session_id, root: &root_turn_id, objective: &objective_id };
+    let effective_cwd = match turn.resolve_chat_execution_cwd(
+        || &app, &db, &session.cwd, contract.capability,
+        matches!(session.kind.as_str(), "project_pm" | "project_pm_archived"),
+        turn_directory::Entry::Resume,
     )
     .await
     {
@@ -4959,6 +8131,9 @@ pub(crate) async fn resume_thin_running_session(
             // leaving chat_turn_state at `working` with zero model calls — the
             // session then showed "working" forever. Settle the admitted turn
             // atomically, with a human reason, before surfacing the error.
+            if !model_resume && !retain_restart(&db, &mut running_guard, &resume_key, "started").await? {
+                return Ok(());
+            }
             let reason = setup_failure_reason(&error);
             if let Err(settle_error) = running_guard.settle_now(Some(&reason)).await {
                 tracing::error!(
@@ -4971,15 +8146,70 @@ pub(crate) async fn resume_thin_running_session(
         }
     };
 
-    let source_cwd_for_run = session.cwd.clone();
+    // An old success must not reach a model if the file was removed or
+    // changed while the process or the provider was unavailable.
+    if !crate::agent::thin_restart::restart_files_current(
+        &db, &session_id, &root_turn_id, &running_guard.control.run_instance_id, &effective_cwd,
+    ).await? {
+        let mut tx = crate::storage::db::begin_write(&db).await?;
+        let current = if model_resume {
+            // Model waits have no restart claim. Retire only the due wait
+            // still owned by this exact active run, never a later turn.
+            sqlx::query(
+                "DELETE FROM model_availability_waits WHERE session_id=?1
+                   AND (resume_at_ms IS NULL OR resume_at_ms<=?2)
+                   AND EXISTS (SELECT 1 FROM chat_run_controls r
+                     JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
+                     JOIN objectives o ON o.id=t.objective_id
+                     WHERE r.session_id=?1 AND r.root_turn_id=?3 AND r.run_instance_id=?4
+                       AND r.status='active' AND r.cancel_requested_at IS NULL AND r.settled_at IS NULL
+                       AND o.revision=r.objective_revision AND o.status IN ('active','waiting_system')
+                       AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=?1 AND n.rowid>t.rowid)
+                       AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
+                                       WHERE c.session_id=?1 AND c.status='requested'))"
+            ).bind(&session_id).bind(Utc::now().timestamp_millis()).bind(&root_turn_id)
+             .bind(&running_guard.control.run_instance_id).execute(&mut *tx).await?.rows_affected() == 1
+        } else {
+            restart_matches(&mut tx, &session_id, &resume_key, &running_guard.control, "started").await?
+        };
+        if current && owns_restart(&session_id, &running_guard.control) {
+            crate::agent::thin_state::stop_interrupted_restart(
+                &db, tx, &session_id, &root_turn_id,
+                "无法确认中断前写入的文件是否仍与原结果一致，已停止本轮执行，未重复写入。",
+            ).await?;
+        } else {
+            tx.rollback().await?;
+        }
+        release_rejected_restart(&db, &mut running_guard).await?;
+        return Ok(());
+    }
+
+    let mut history = match stage_chat_documents(history, &session.cwd, &effective_cwd, contract.capability).await {
+        Ok(history) => history,
+        Err(error) => {
+            if !model_resume && !retain_restart(&db, &mut running_guard, &resume_key, "started").await? {
+                return Ok(());
+            }
+            running_guard.settle_now(Some(&setup_failure_reason(&error))).await?;
+            return Err(error);
+        }
+    };
+    if !model_resume && !finish_restart_setup(
+        &db, &mut running_guard, &resume_key, interrupt_at, &mut history,
+    ).await? {
+        return Ok(());
+    }
     let event_name = format!("stream:{session_id}");
     let app_for_run = app.clone();
     let db_for_run = db.clone();
     let session_for_run = session_id.clone();
     let session_for_error = session_id.clone();
     let interjections_cleanup = interjections.clone();
+    let wake_owner = model_resume.then(|| (
+        session_id.clone(), root_turn_id.clone(), running_guard.control.run_instance_id.clone(),
+    ));
     let loop_result = supervise_chat_task(async move {
-        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, contract.capability).await?;
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
             db_for_run,
@@ -5010,12 +8240,41 @@ pub(crate) async fn resume_thin_running_session(
         .with_failover_plan(route_plan)
         .with_cancel(cancel_flag)
         .with_steer(interjections);
-        agent.run_for_chat(history).await
+        let run = agent.run_for_chat(history);
+        let result = match wake_owner {
+            Some(owner) => crate::agent::thin_restart::MODEL_WAKE.scope(owner, run).await,
+            None => run.await,
+        };
+        match result {
+            Err(crate::agent::ChatRunError::Loop(codefactory_agent_loop::run::LoopError::Transport(e)))
+                if model_resume && e.message().strip_prefix(codefactory_agent_loop::transport::NO_REPLAY)
+                    == Some(crate::agent::model_transport::WAKE_RESPONSE_REJECTED) => Ok(None),
+            other => other.map(Some),
+        }
     })
     .await;
 
     let mut settled_objective = match loop_result {
-        Ok(outcome) => Some(
+        Ok(None) => {
+            // Recheck ownership after rollback. A later wait or a user stop
+            // belongs to its own handler and must survive this stale reply.
+            let mut tx = crate::storage::db::begin_write(&db).await?;
+            if owns_restart(&session_id, &tracked_run_control)
+                && crate::agent::usage_windows::model_wait::claim_wake_response(
+                    &mut tx, &session_id, &root_turn_id, &tracked_run_control.run_instance_id,
+                    Utc::now().timestamp_millis(),
+                ).await?
+            {
+                crate::agent::thin_state::stop_interrupted_restart(
+                    &db, tx, &session_id, &root_turn_id,
+                    "未能保存模型恢复状态，已停止本轮执行，没有执行本次工具调用。",
+                ).await?;
+            } else {
+                tx.rollback().await?;
+            }
+            None
+        }
+        Ok(Some(outcome)) => Some(
             settle_chat_objective_from_outcome(
                 &db,
                 &app,
@@ -5028,6 +8287,10 @@ pub(crate) async fn resume_thin_running_session(
             )
             .await?,
         ),
+        Err(failure) if failure.directory_conflict() => {
+            turn.stop_dispatch(&db).await?;
+            None
+        }
         Err(error_text) if crate::agent::failover::ModelUnavailable::parse(&error_text).is_some() => Some(
             settle_chat_objective_from_error(&db, &app, &event_name, &objective_id, objective_revision, &root_turn_id, false, &error_text, None).await?,
         ),
@@ -5114,12 +8377,32 @@ pub(crate) async fn push_thin_resume_prompt(
     interrupted_at: i64,
     history: &mut Vec<crate::storage::Message>,
 ) -> Result<(), AppError> {
+    let (message, _) = thin_resume_prompt(&mut *db.acquire().await?,session_id,key,interrupted_at).await?;
+    // 阶段 2 P0/R2：重启后不可能再拿到真实结果的工具调用必须显式标成中断，
+    // 而不是继续挂在 pending 上让界面显示“正在执行”。
+    if let Err(error) = crate::agent::thin_restart::mark_interrupted_tool_calls(db, session_id).await
+    {
+        tracing::warn!(%error, session = %session_id, "thin restart: failed to mark interrupted tool calls");
+    }
+    history.push(message);
+    Ok(())
+}
+
+async fn thin_resume_prompt(
+    conn: &mut sqlx::SqliteConnection,
+    session_id: &str,
+    key: &str,
+    interrupted_at: i64,
+) -> Result<(crate::storage::Message, Option<String>), AppError> {
     let last: Option<(String, String, i64, String)> = sqlx::query_as(
-        "SELECT tool.tool_name, tool.arguments, tool.created_at, tool.status FROM tool_calls tool JOIN messages message ON message.id=tool.message_id WHERE message.session_id=? ORDER BY tool.created_at DESC LIMIT 1",
+        "SELECT tool.tool_name, tool.arguments, tool.created_at, tool.status FROM tool_calls tool JOIN messages message ON message.id=tool.message_id WHERE message.session_id=? AND (? IS NULL OR tool.id=?) ORDER BY tool.created_at DESC,tool.id DESC LIMIT 1",
     )
     .bind(session_id)
-    .fetch_optional(db)
+    .bind(key.strip_prefix("tool:"))
+    .bind(key.strip_prefix("tool:"))
+    .fetch_optional(conn)
     .await?;
+    let name = last.as_ref().map(|row| row.0.clone());
     let (summary, at) = last
         .map(|(name, arguments, at, status)| {
             let arguments = arguments.chars().take(500).collect::<String>();
@@ -5133,14 +8416,13 @@ pub(crate) async fn push_thin_resume_prompt(
             }
         })
         .unwrap_or_else(|| ("模型请求（结果未知）".into(), interrupted_at));
-    // 阶段 2 P0/R2：重启后不可能再拿到真实结果的工具调用必须显式标成中断，
-    // 而不是继续挂在 pending 上让界面显示“正在执行”。
-    if let Err(error) = crate::agent::thin_restart::mark_interrupted_tool_calls(db, session_id).await
-    {
-        tracing::warn!(%error, session = %session_id, "thin restart: failed to mark interrupted tool calls");
-    }
-    history.push(thin_resume_message(key, session_id, at, &summary));
-    Ok(())
+    Ok((thin_resume_message(key, session_id, at, &summary), name))
+}
+
+const RESUMED_SUFFIX: &str = "，系统已自动继续，不需要你再补一句。";
+
+pub(crate) fn interrupted_step_text(tool: &str) -> String {
+    format!("上一轮执行在 {tool} 这一步被应用重启中断（结果未知）。")
 }
 
 /// M170 R1：重启续跑时对话里那句人话说明。
@@ -5149,9 +8431,7 @@ pub(crate) async fn push_thin_resume_prompt(
 /// JSON 都不进对话），也不出现 `thin`/`objective`/`completion_state` 这类内部词汇。
 pub(crate) fn interrupt_notice_text(tool_name: Option<&str>) -> String {
     match tool_name {
-        Some(tool) => format!(
-            "上一轮执行在 {tool} 这一步被应用重启中断（结果未知），系统已自动继续，不需要你再补一句。"
-        ),
+        Some(tool) => format!("{}{RESUMED_SUFFIX}", interrupted_step_text(tool).trim_end_matches('。')),
         None => "上一轮执行在模型回复阶段被应用重启中断（结果未知），系统已自动继续，不需要你再补一句。"
             .to_string(),
     }
@@ -5220,6 +8500,54 @@ pub(crate) fn thin_resume_message(
         completion_state: Some("thin_resume".into()),
         created_at: Utc::now().timestamp_millis(),
     }
+}
+
+// Both restart and WaitingSystem must authenticate persisted instructions
+// before adding the synthetic user-role prompt. The objective can only
+// narrow today's session grant, never restore one that was revoked.
+async fn thin_resume_contract(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    original: &str,
+    history: &mut [crate::storage::Message],
+    ceiling: crate::agent::TurnCapability,
+) -> Result<Option<crate::agent::dispatch::ChatContract>, AppError> {
+    use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+    let structured_read_only = crate::storage::tasks::sub_session_read_only(db, session).await?;
+    let system_wake: bool = if sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots')",
+    )
+    .fetch_one(db)
+    .await?
+    {
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM thin_system_wake_roots WHERE root_turn_id=?)")
+            .bind(root)
+            .fetch_one(db)
+            .await?
+    } else {
+        false
+    };
+    let (mut contract, _) = crate::agent::resolve_turn_delivery_authorization(
+        None,
+        if system_wake { "" } else { original },
+        crate::agent::TurnIntent { structured_read_only },
+        crate::agent::fetch_session_delivery_authorized(db, session).await,
+    );
+    let limit = match (ceiling, contract.capability) {
+        (ReviewOnly, _) | (_, ReviewOnly) => ReviewOnly,
+        (Implement, _) | (_, Implement) => Implement,
+        (Deliver, Deliver) => Deliver,
+    };
+    let Some(limit) = restore_steer_limits(db, session, root, history, limit).await? else {
+        return Ok(None);
+    };
+    contract.capability = limit;
+    if limit == ReviewOnly {
+        contract.mode = crate::agent::AgentMode::Interactive;
+        contract.grants.explicit_read_only = true;
+    }
+    Ok(Some(contract))
 }
 
 async fn resume_chat_objective_inner(
@@ -5340,8 +8668,64 @@ async fn resume_chat_objective_inner(
     .bind(&session_id)
     .fetch_one(&db)
     .await?;
-    let thin_mode = crate::agent::thin::is_thin(&db, &session_id).await;
+    // Do not fall back to the legacy path when the mode lookup fails.
+    let thin_mode = sqlx::query_scalar::<_, String>("SELECT delivery_mode FROM sessions WHERE id=?")
+        .bind(&session_id)
+        .fetch_one(&db)
+        .await?
+        != "legacy";
     let mut history = crate::storage::load_agent_history(&db, &session_id).await?;
+    let (mode, capability) = match objective.kind {
+        ObjectiveKind::Informational => (
+            crate::agent::AgentMode::Interactive,
+            crate::agent::TurnCapability::ReviewOnly,
+        ),
+        ObjectiveKind::LocalMutation => (
+            crate::agent::AgentMode::Execute,
+            crate::agent::TurnCapability::Implement,
+        ),
+        ObjectiveKind::Delivery | ObjectiveKind::Live => (
+            crate::agent::AgentMode::Execute,
+            crate::agent::TurnCapability::Deliver,
+        ),
+        ObjectiveKind::LegacyOrphan => {
+            return Err(AppError::Other(
+                "legacy objective requires identity reconciliation before resume".into(),
+            ));
+        }
+    };
+    let (mode, capability, grants) = if thin_mode {
+        let restored = thin_resume_contract(
+            &db, &session_id, &root_turn_id, &original_content, &mut history, capability,
+        )
+        .await
+        .and_then(|contract| {
+            contract.ok_or_else(|| AppError::Other("chat recovery turn identity changed".into()))
+        });
+        let contract = match restored {
+            Ok(contract) => contract,
+            Err(error) => {
+                let reason = setup_failure_reason(&error);
+                running_guard.settle_now(Some(&reason)).await?;
+                return Err(error);
+            }
+        };
+        let mode = if contract.capability == crate::agent::TurnCapability::ReviewOnly {
+            crate::agent::AgentMode::Interactive
+        } else {
+            mode
+        };
+        (mode, contract.capability, contract.grants)
+    } else {
+        let structured_read_only =
+            crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
+        let inferred = crate::agent::decide_chat_contract_with_intent(
+            None,
+            &original_content,
+            crate::agent::TurnIntent { structured_read_only },
+        );
+        (mode, capability, inferred.grants)
+    };
     if thin_mode {
         push_thin_resume_prompt(
             &db,
@@ -5406,44 +8790,11 @@ async fn resume_chat_objective_inner(
         .ok_or_else(|| AppError::Other("objective resume has no model route".into()))?
         .clone();
     let endpoint_for_error = primary_route.endpoint_name.clone();
-    // β (2026-09-28): resume admission mirrors the main admission — the ONLY
-    // structured source of a hard read-only turn is the delegated task's flag,
-    // read from durable storage so a resumed objective cannot come back writable.
-    let structured_read_only =
-        crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
-    let inferred = crate::agent::decide_chat_contract_with_intent(
-        None,
-        &original_content,
-        crate::agent::TurnIntent {
-            structured_read_only,
-        },
-    );
-    let (mode, capability) = match objective.kind {
-        ObjectiveKind::Informational => (
-            crate::agent::AgentMode::Interactive,
-            crate::agent::TurnCapability::ReviewOnly,
-        ),
-        ObjectiveKind::LocalMutation => (
-            crate::agent::AgentMode::Execute,
-            crate::agent::TurnCapability::Implement,
-        ),
-        ObjectiveKind::Delivery | ObjectiveKind::Live => (
-            crate::agent::AgentMode::Execute,
-            crate::agent::TurnCapability::Deliver,
-        ),
-        ObjectiveKind::LegacyOrphan => {
-            return Err(AppError::Other(
-                "legacy objective requires identity reconciliation before resume".into(),
-            ));
-        }
-    };
-    let effective_cwd = match resolve_chat_execution_cwd(
-        || &app,
-        &db,
-        &objective.id,
-        &session_id,
-        &session.cwd,
-        capability,
+    let turn = turn_directory::Turn { session: &session_id, root: &root_turn_id, objective: &objective.id };
+    let effective_cwd = match turn.resolve_chat_execution_cwd(
+        || &app, &db, &session.cwd, capability,
+        matches!(session.kind.as_str(), "project_pm" | "project_pm_archived"),
+        turn_directory::Entry::Resume,
     )
     .await
     {
@@ -5503,7 +8854,7 @@ async fn resume_chat_objective_inner(
             mode,
         )
         .with_turn_capability(capability)
-        .with_turn_grants(inferred.grants)
+        .with_turn_grants(grants)
         .with_failover_plan(route_plan)
         .with_cancel(cancel_flag)
         .with_steer(interjections);
@@ -5826,6 +9177,222 @@ fn select_chat_mode(
 mod tests {
     use super::*;
     use crate::agent::failover::{ActiveRouteState, EndpointHealthRegistry};
+
+    #[tokio::test]
+    async fn dot048d_directory_failure_on_new_request_cannot_leave_it_running_behind_old_wait() {
+        check_directory_failure_behind_old_wait("dot048d-new-request", None).await;
+    }
+
+    #[tokio::test]
+    async fn dot048d_restart_after_running_turn_projection_stops_on_directory_conflict() {
+        check_directory_failure_behind_old_wait("dot048d-progress-turn", Some("working")).await;
+    }
+
+    #[tokio::test]
+    async fn dot048d_restart_after_running_objective_projection_stops_on_directory_conflict() {
+        check_directory_failure_behind_old_wait("dot048d-progress-objective", Some("active")).await;
+    }
+
+    #[tokio::test]
+    async fn dot048d_conflict_after_permission_channel_closed_preserves_the_old_wait() {
+        check_directory_failure_behind_old_wait("dot048d-permission-closed", Some("waiting")).await;
+    }
+
+    async fn check_directory_failure_behind_old_wait(id: &str, progress: Option<&str>) {
+        use crate::agent::{failover::ModelUnavailable, thin_restart::ResumeOrigin, thin_state, usage_windows::model_wait};
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let path = project.to_str().unwrap();
+        let url = format!("sqlite:{}", tmp.path().join("state.db").display());
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        crate::commands::session::materialize_session_and_first_message(
+            &db, id, "project", path, "chatgpt", "fixture", "fixed", "first", "export", 1,
+        ).await.unwrap();
+        let prior = crate::ChatRunControl::pending();
+        let first = admit_persisted_chat_turn(&db, &prior, id, Some("first"), "export").await.unwrap();
+        turn_directory::Turn { session: id, root: "first", objective: &first.objective.id }
+            .resolve_chat_execution_cwd(|| panic!(), &db, path, first.contract.capability, false, first.directory_entry)
+            .await.unwrap();
+        let reset = if progress.is_some() { 1 } else { Utc::now().timestamp_millis() + 600_000 };
+        let error = ModelUnavailable { resume_at_ms: Some(reset), notice: "m329:fixture".into() }.encode();
+        thin_state::settle_error(&db, id, "first", &error).await.unwrap();
+        settle_chat_run_control(&db, &prior.run_instance_id).await.unwrap();
+
+        let next = crate::ChatRunControl::pending();
+        let turn = admit_persisted_chat_turn(&db, &next, id, Some("second"), "read file").await.unwrap();
+        crate::register_session_executor(id, &next);
+        let before = thin_state::load(&db, id).await.unwrap().unwrap();
+        assert_eq!(before.state, thin_state::SessionState::Running);
+        assert!(before.wake_source.is_none());
+        let activity: String = sqlx::query_scalar("SELECT recent_activity_kind FROM chat_turn_state WHERE root_turn_id='second'")
+            .fetch_one(&db).await.unwrap();
+        assert_eq!(activity, "turn_started");
+        assert_eq!(model_wait::load(&db, id).await.unwrap().unwrap().resume_at_ms, Some(reset));
+        let owner = turn_directory::Turn { session: id, root: "second", objective: &turn.objective.id };
+        let (db, next, entry) = if let Some(expected_status) = progress {
+            owner.resolve_chat_execution_cwd(
+                || panic!(), &db, path, turn.contract.capability, false, turn.directory_entry,
+            ).await.unwrap();
+            if expected_status == "waiting" {
+                sqlx::query("UPDATE chat_turn_state SET status='waiting',phase='waiting',
+                             terminal_reason='permission_channel_closed' WHERE root_turn_id='second'")
+                    .execute(&db).await.unwrap();
+                thin_state::settle_outcome(&db, id, "second", false, false, "", "PlatformIncident", None)
+                    .await.unwrap();
+                sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:unknown-process-start'
+                             WHERE run_instance_id=?")
+                    .bind(&next.run_instance_id).execute(&db).await.unwrap();
+            } else if expected_status == "working" {
+                thin_state::project_turn(&db, "second", &before).await.unwrap();
+            } else {
+                assert!(persist_chat_objective_projection(&db, "second", &turn.objective).await.unwrap().is_some());
+            }
+            settle_chat_run_control(&db, &next.run_instance_id).await.unwrap();
+            crate::unregister_session_executor(id, &next);
+            db.close().await;
+            let db = crate::storage::db::connect(&url).await.unwrap();
+            let current: (String, String) = sqlx::query_as(
+                "SELECT recent_activity_kind,status FROM chat_turn_state WHERE root_turn_id='second' AND completed_at IS NULL"
+            ).fetch_one(&db).await.unwrap();
+            if expected_status == "waiting" {
+                crate::agent::thin_restart::capture_restart_interruptions(&db).await.unwrap();
+                assert_eq!(current.1, "waiting");
+                assert!(sqlx::query_scalar::<_, bool>("SELECT terminal_reason IS NULL FROM chat_turn_state WHERE root_turn_id='second'")
+                    .fetch_one(&db).await.unwrap());
+            } else {
+                assert_eq!(current, ("thin_running".into(), expected_status.into()));
+            }
+            let eligible = ResumeOrigin::ModelAvailability.candidates(
+                &db, Utc::now().timestamp_millis(), |s| crate::session_executor_alive(s) != Some(false),
+            ).await.unwrap();
+            assert_eq!(eligible, [id]);
+            let resumed = crate::ChatRunControl::pending();
+            bind_thin_restart(&db, &resumed, id, "second", &turn.objective.id, turn.objective.revision)
+                .await.unwrap();
+            crate::register_session_executor(id, &resumed);
+            (db, resumed, turn_directory::Entry::Resume)
+        } else {
+            (db, next, turn.directory_entry)
+        };
+        std::fs::rename(&project, tmp.path().join("moved")).unwrap();
+        let reason = owner.resolve_chat_execution_cwd(
+            || panic!(), &db, path, turn.contract.capability, false, entry,
+        ).await.unwrap_err().to_string();
+        assert_eq!(reason, turn_directory::CONFLICT);
+        // A stale executor or revised objective must not settle even the latest root.
+        owner.stop_conflict(&db, Some(&prior), &reason).await.unwrap();
+        sqlx::query("UPDATE objectives SET revision=revision+1 WHERE id=?").bind(owner.objective).execute(&db).await.unwrap();
+        owner.stop_conflict(&db, Some(&next), &reason).await.unwrap();
+        assert_eq!(thin_state::load(&db, id).await.unwrap().unwrap().state, thin_state::SessionState::Running);
+        sqlx::query("UPDATE objectives SET revision=revision-1 WHERE id=?").bind(owner.objective).execute(&db).await.unwrap();
+        converge_aborted_chat_setup(&db, &next, id, Some(&reason)).await.unwrap();
+        crate::unregister_session_executor(id, &next);
+        db.close().await;
+
+        let db = crate::storage::db::connect(&url).await.unwrap();
+        let ended = thin_state::load(&db, id).await.unwrap().unwrap();
+        assert_eq!(ended.state, thin_state::SessionState::Ended, "new request still running after its executor exited");
+        assert!(ResumeOrigin::ModelAvailability.candidates(
+            &db, Utc::now().timestamp_millis(), |_| false,
+        ).await.unwrap().is_empty());
+        assert_eq!(crate::agent::thin_derive::refresh(&db, id).await.unwrap().state, thin_state::SessionState::Ended);
+        assert_eq!(ended.failure_signature.as_deref(), Some("round_stopped"));
+        assert_eq!(model_wait::load(&db, id).await.unwrap().unwrap().resume_at_ms, Some(reset));
+        let settled: bool = sqlx::query_scalar(
+            "SELECT t.completed_at IS NOT NULL AND t.terminal_reason LIKE '%目录%' AND r.settled_at IS NOT NULL
+             FROM chat_turn_state t JOIN chat_run_controls r USING(session_id,root_turn_id)
+             WHERE t.root_turn_id='second' AND r.run_instance_id=?"
+        ).bind(&next.run_instance_id).fetch_one(&db).await.unwrap();
+        assert!(settled);
+    }
+
+    #[tokio::test]
+    async fn dot048d_stopped_model_resume_retires_only_its_own_due_wait() {
+        use crate::agent::{failover::ModelUnavailable, thin_state, usage_windows::model_wait};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let id = "dot048d-unbound-wake";
+        let root = "pending";
+        crate::commands::session::materialize_session_and_first_message(
+            &db, id, "project", "/synthetic", "chatgpt", "fixture", "fixed", root, "export", 1,
+        ).await.unwrap();
+        let original = crate::ChatRunControl::pending();
+        let turn = admit_persisted_chat_turn(&db, &original, id, Some(root), "export").await.unwrap();
+        let error = ModelUnavailable { resume_at_ms: None, notice: "m329:fixture".into() }.encode();
+        let wait = thin_state::settle_error(&db, id, root, &error).await.unwrap();
+        assert_eq!(wait.wake_source.as_deref(), Some("model-availability"));
+        settle_chat_run_control(&db, &original.run_instance_id).await.unwrap();
+        model_wait::record(&db, "other", "independent", None).await.unwrap();
+        let control = Arc::new(crate::ChatRunControl::pending());
+        bind_thin_restart(&db, &control, id, root, &turn.objective.id, turn.objective.revision)
+            .await.unwrap();
+        crate::register_session_executor(id, &control);
+        let owner = turn_directory::Turn { session: id, root, objective: &turn.objective.id };
+        let reason = turn_directory::CONFLICT;
+        owner.stop_conflict(&db, Some(&original), reason).await.unwrap();
+        assert!(model_wait::load(&db, id).await.unwrap().is_some());
+        let future = Utc::now().timestamp_millis() + 600_000;
+        model_wait::record(&db, id, "renewed", Some(future)).await.unwrap();
+        owner.stop_conflict(&db, Some(&control), reason).await.unwrap();
+        assert_eq!(model_wait::load(&db, id).await.unwrap().unwrap().resume_at_ms, Some(future));
+        model_wait::record(&db, id, "due", Some(1)).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                     VALUES ('newer',?,'waiting','waiting',2,2)").bind(id).execute(&db).await.unwrap();
+        owner.stop_conflict(&db, Some(&control), reason).await.unwrap();
+        assert!(model_wait::load(&db, id).await.unwrap().is_some());
+        sqlx::query("DELETE FROM chat_turn_state WHERE root_turn_id='newer'").execute(&db).await.unwrap();
+        assert_eq!(thin_state::load(&db, id).await.unwrap().unwrap().wake_source.as_deref(), Some("model-availability"));
+        converge_aborted_chat_setup(&db, &control, id, Some(reason)).await.unwrap();
+        crate::unregister_session_executor(id, &control);
+        let ended = thin_state::load(&db, id).await.unwrap().unwrap();
+        assert_eq!(ended.failure_signature.as_deref(), Some("round_stopped"));
+        assert!(ended.reason.as_deref().unwrap().contains(turn_directory::CONFLICT));
+        assert!(model_wait::load(&db, "other").await.unwrap().is_some());
+        assert!(model_wait::load(&db, id).await.unwrap().is_none(), "stopped turn retained its model wait");
+    }
+
+    #[tokio::test]
+    async fn dot048d_dispatch_conflict_stops_only_the_live_turn() {
+        use crate::agent::thin_state;
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        crate::commands::session::materialize_session_and_first_message(
+            &db, "s", "project", path, "chatgpt", "fixture", "fixed", "r", "export", 1,
+        ).await.unwrap();
+        let run = crate::ChatRunControl::pending();
+        let admitted = admit_persisted_chat_turn_with_origin(
+            &db, &run, "s", Some("r"), "export", crate::agent::objective::TurnOrigin::User,
+        ).await.unwrap();
+        let turn = turn_directory::Turn {
+            session: "s", root: "r", objective: &admitted.objective.id,
+        };
+        turn.resolve_chat_execution_cwd(
+            || panic!(), &db, path, crate::agent::TurnCapability::Implement, false,
+            admitted.directory_entry,
+        ).await.unwrap();
+        let message = turn_directory::CONFLICT.to_string();
+        let provider = ChatFailure::from(AppError::Other(message.clone()));
+        assert!(!provider.directory_conflict());
+        let denied = ChatFailure::from(crate::agent::ChatRunError::Loop(
+            codefactory_agent_loop::run::LoopError::Tool(codefactory_agent_loop::tool::ToolError { message }),
+        ));
+        assert!(denied.directory_conflict());
+        let stale = turn_directory::Turn { root: "older", ..turn };
+        stale.stop_dispatch(&db).await.unwrap();
+        let done = || sqlx::query_scalar::<_, bool>(
+            "SELECT completed_at IS NOT NULL FROM chat_turn_state WHERE root_turn_id='r'",
+        ).fetch_one(&db);
+        assert!(!done().await.unwrap());
+        turn.stop_dispatch(&db).await.unwrap();
+        assert!(done().await.unwrap());
+        settle_chat_run_control(&db, &run.run_instance_id).await.unwrap();
+        let state = thin_state::load(&db, "s").await.unwrap().unwrap();
+        assert_eq!(state.state.as_str(), "ended");
+        assert_eq!(state.reason.as_deref(), Some(turn_directory::CONFLICT));
+        assert_eq!(state.failure_signature.as_deref(), Some("round_stopped"));
+        assert!(state.wake_source.is_none());
+    }
 
     #[tokio::test]
     async fn subscription_dispatch_failed_post_never_wakes() {
@@ -6706,6 +10273,106 @@ mod tests {
         assert!(state.reason.as_deref().unwrap().starts_with("cancelled"));
     }
 
+
+    #[tokio::test]
+    async fn dot048c_active_objective_cannot_reopen_exhausted_model_output() {
+        use crate::agent::thin_state;
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-projection";
+        let root = "old-root";
+        crate::commands::session::materialize_session_and_first_message(
+            &db, session, "project", "/synthetic", "chatgpt", "fixture", "fixed", root,
+            "export", 1,
+        ).await.unwrap();
+        let run = crate::ChatRunControl::pending();
+        let turn = admit_persisted_chat_turn_with_origin(
+            &db, &run, session, Some(root), "export", crate::agent::objective::TurnOrigin::User,
+        ).await.unwrap();
+        assert!(crate::agent::thin::is_thin(&db, session).await);
+        let active = &turn.objective;
+        let event = persist_chat_objective_projection(&db, root, active).await.unwrap();
+        assert!(matches!(event, Some(StreamEvent::TurnActivityUpdated { ref phase, .. }) if phase == "working"));
+        sqlx::query(
+            "UPDATE chat_turn_state SET status='failed_internal', phase='finalizing',
+             recent_activity_kind='model_output_incomplete', terminal_reason='model_output_incomplete',
+             completed_at=42 WHERE root_turn_id=?",
+        ).bind(root).execute(&db).await.unwrap();
+        let stopped = thin_state::settle_outcome(
+            &db, session, root, false, false, "", "FailedInternal", None,
+        ).await.unwrap();
+        thin_state::close_objective(&db, &active.id, &stopped).await.unwrap();
+        for _ in 0..2 {
+            let event = persist_chat_objective_projection(&db, root, active).await.unwrap();
+            let fact: (String, Option<String>, Option<i64>) = sqlx::query_as(
+                "SELECT status,terminal_reason,completed_at FROM chat_turn_state WHERE root_turn_id=?",
+            ).bind(root).fetch_one(&db).await.unwrap();
+            assert_eq!(fact, ("failed_internal".into(), Some("model_output_incomplete".into()), Some(42)));
+            assert!(event.is_none());
+        }
+        settle_chat_run_control(&db, &run.run_instance_id).await.unwrap();
+        let next = admit_persisted_chat_turn(
+            &db, &crate::ChatRunControl::pending(), session, None, "next request",
+        ).await.unwrap();
+        assert_ne!(next.root_turn_id, root);
+        assert!(persist_chat_objective_projection(&db, &next.root_turn_id, &next.objective).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn dot048c_projection_keeps_a_stopped_turn_and_allows_new_work() {
+        use crate::agent::{thin_derive, thin_state};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-projection";
+        let root = "old-root";
+        crate::commands::session::materialize_session_and_first_message(
+            &db, session, "project", "/synthetic", "chatgpt", "fixture", "fixed", root,
+            "export", 1,
+        ).await.unwrap();
+        let run = crate::ChatRunControl::pending();
+        let turn = admit_persisted_chat_turn_with_origin(
+            &db, &run, session, Some(root), "export", crate::agent::objective::TurnOrigin::User,
+        ).await.unwrap();
+        assert!(crate::agent::thin::is_thin(&db, session).await);
+        let active = &turn.objective;
+        let event = persist_chat_objective_projection(&db, root, active).await.unwrap();
+        assert!(matches!(event, Some(StreamEvent::TurnActivityUpdated { ref phase, .. }) if phase == "working"));
+        let stopped = thin_derive::unfinished_session_state(&db, session, "uncommitted fixture").await.unwrap();
+        assert_eq!(stopped.failure_signature.as_deref(), Some("round_stopped"));
+        thin_state::save(&db, session, &stopped).await.unwrap();
+        thin_state::project_turn(&db, root, &stopped).await.unwrap();
+        thin_state::close_objective(&db, &active.id, &stopped).await.unwrap();
+        let snapshot = || sqlx::query_as::<_, (i64, String, String, Option<i64>, Option<String>)>(
+            "SELECT revision, status, recent_activity_kind, completed_at, terminal_reason
+             FROM chat_turn_state WHERE root_turn_id='old-root'",
+        ).fetch_one(&db);
+        let before = snapshot().await.unwrap();
+        assert_eq!(before.1, "finalizing");
+        assert_eq!(before.2, "thin_ended");
+        assert!(before.3.is_some());
+        assert_eq!(before.4.as_deref(), Some("uncommitted fixture"));
+        for _ in 0..2 {
+            let event = persist_chat_objective_projection(&db, root, active).await.unwrap();
+            assert_eq!(snapshot().await.unwrap(), before, "active objective erased completed turn");
+            assert!(event.is_none(), "stale running event");
+        }
+        settle_chat_run_control(&db, &run.run_instance_id).await.unwrap();
+        let fresh = crate::ChatRunControl::pending();
+        let next = admit_persisted_chat_turn(
+            &db, &fresh, session, None, "start another task",
+        ).await.unwrap();
+        assert_ne!(next.root_turn_id, root);
+        let event = persist_chat_objective_projection(&db, &next.root_turn_id, &next.objective).await.unwrap();
+        assert!(matches!(event, Some(StreamEvent::TurnActivityUpdated { ref phase, .. }) if phase == "working"));
+        // A real new request may retire the old Objective, without changing
+        // the time at which the old turn stopped or bringing that row back.
+        let retired = snapshot().await.unwrap();
+        assert!(retired.0 > before.0);
+        assert_eq!(retired.1, "completed");
+        assert_eq!(retired.2, "superseded");
+        assert_eq!(retired.3, before.3);
+        assert_eq!(retired.4.as_deref(), Some("superseded_by_user_reprompt"));
+        assert!(persist_chat_objective_projection(&db, root, active).await.unwrap().is_none());
+        assert_eq!(snapshot().await.unwrap(), retired);
+    }
 
     #[tokio::test]
     async fn thin_settlement_ignores_legacy_timer_and_ends() {
@@ -7671,10 +11338,237 @@ mod tests {
 
 
     #[tokio::test]
+    async fn dot048b_stale_renderer_must_not_admit_the_reclaimed_turn() {
+        use super::super::queued_delivery as queue;
+        use crate::agent::objective::TurnOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("stale.db").display());
+        let db = crate::storage::db::connect_startup(&url).await.unwrap();
+        let session = "synthetic-stale";
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES (?,'synthetic','/synthetic','model',1,1,'thin')",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        queue::enqueue(&db, session, "only once", "client", Some("root"))
+            .await
+            .unwrap();
+        let old = queue::claim_next(&db, session).await.unwrap().unwrap();
+        let worker = crate::storage::db::connect_startup(&url).await.unwrap();
+        sqlx::query("UPDATE queued_dispatch_messages SET updated_at=0 WHERE id=?")
+            .bind(&old.id)
+            .execute(&worker)
+            .await
+            .unwrap();
+        let current = queue::claim_next_background(&worker, session)
+            .await
+            .unwrap()
+            .unwrap();
+        let late = Box::pin(admit_turn_with_queue_claim(
+            &db,
+            &crate::ChatRunControl::pending(),
+            session,
+            Some(&old.root_turn_id),
+            &old.content,
+            TurnOrigin::User,
+            None,
+        ))
+        .await;
+        let n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id=? AND role='user'")
+                .bind(session)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(n, 0, "stale renderer wrote before the current owner");
+        assert!(late.is_err());
+        let stale = Box::pin(admit_turn_with_queue_claim(
+            &db,
+            &crate::ChatRunControl::pending(),
+            session,
+            Some(&old.root_turn_id),
+            &old.content,
+            TurnOrigin::User,
+            Some((&old.id, old.attempts)),
+        )).await;
+        assert!(stale.is_err());
+        let ok = crate::ChatRunControl::pending();
+        Box::pin(admit_turn_with_queue_claim(
+            &worker,
+            &ok,
+            session,
+            Some(&current.root_turn_id),
+            &current.content,
+            TurnOrigin::User,
+            Some((&current.id, current.attempts)),
+        ))
+        .await
+        .unwrap();
+        let n: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE session_id=? AND role='user'")
+                .bind(session)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(n, 1);
+        let row = queue::status_of(&db, session, &old.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((row.status.as_str(), row.attempts), ("delivered", 2));
+    }
+
+    #[tokio::test]
+    async fn dot048b_repeated_root_does_not_block_the_next_message() {
+        use super::super::queued_delivery as queue;
+        use crate::agent::objective::TurnOrigin;
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("queue.db").display());
+        let db = crate::storage::db::connect_startup(&url).await.unwrap();
+        let session = "synthetic-repeat";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+            VALUES (?,'synthetic','/synthetic','model',1,1,'thin')")
+            .bind(session).execute(&db).await.unwrap();
+        let first = queue::enqueue(&db, session, "one", "a", Some("root-a")).await.unwrap();
+        let retry = queue::enqueue(&db, session, "one", "b", Some("root-a")).await.unwrap();
+        let next = queue::enqueue(&db, session, "two", "c", Some("root-b")).await.unwrap();
+        for expected in [&first, &next] {
+            let row = queue::claim_next_background(&db, session).await.unwrap().unwrap();
+            assert_eq!(row.root_turn_id, expected.root_turn_id, "a duplicate stalled the queue");
+            let control = crate::ChatRunControl::pending();
+            Box::pin(admit_turn_with_queue_claim(&db, &control, session, Some(&row.root_turn_id),
+                &row.content, TurnOrigin::User, Some((&row.id, row.attempts)))).await.unwrap();
+            settle_chat_run_control(&db, &control.run_instance_id).await.unwrap();
+        }
+        assert_eq!(queue::status_of(&db, session, &retry.id).await.unwrap().unwrap().status, "delivered");
+        assert!(queue::claim_next_background(&db, session).await.unwrap().is_none());
+        let turns: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_turn_state WHERE session_id=?")
+            .bind(session).fetch_one(&db).await.unwrap();
+        assert_eq!(turns, 2);
+    }
+
+    #[tokio::test]
+    async fn dot048b_background_claim_cannot_move_between_workers_or_attempts() {
+        use super::super::{pm_runtime as pm, queued_delivery as queue};
+        use crate::agent::objective::TurnOrigin;
+
+        async fn admit(db: &sqlx::SqlitePool, worker: &str, row: &queue::QueuedDispatchMessage) -> Result<String, AppError> {
+            let control = crate::ChatRunControl::pending();
+            Box::pin(admit_turn_with_queue_claim(db, &control, worker, Some(&row.root_turn_id),
+                &row.content, TurnOrigin::User, Some((&row.id, row.attempts)))).await?;
+            Ok(control.run_instance_id.clone())
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let db = crate::storage::db::connect_startup(&format!("sqlite:{path}/pm.db")).await.unwrap();
+        let session = pm::ensure_project_pm(&db, path, "model", "safe", 2).await.unwrap().session_id;
+        for key in ["a", "b"] {
+            pm::create_work_item(&db, &session, path, key, "job", Some("fixture"), None, 1).await.unwrap();
+        }
+        let workers = pm::schedule_next(&db, &session).await.unwrap();
+        let a = &workers[0].worker_session_id;
+        let b = &workers[1].worker_session_id;
+        let old = queue::claim_next_background(&db, a).await.unwrap().unwrap();
+        queue::release_claim(&db, &old).await.unwrap();
+        let current = queue::claim_next_background(&db, a).await.unwrap().unwrap();
+        assert_eq!(current.attempts, old.attempts + 1);
+        assert!(admit(&db, a, &old).await.is_err(), "superseded claim admitted");
+        assert!(admit(&db, b, &current).await.is_err(), "cross-worker claim admitted");
+        let mut fake = current.clone();
+        fake.id = uuid::Uuid::new_v4().to_string();
+        assert!(admit(&db, a, &fake).await.is_err(), "unknown claim admitted");
+        let mut changed = current.clone();
+        changed.content.push('!');
+        assert!(admit(&db, a, &changed).await.is_err(), "different body admitted");
+        let deleted = queue::claim_next_background(&db, b).await.unwrap().unwrap();
+        sqlx::query("DELETE FROM queued_dispatch_messages WHERE id=?")
+            .bind(&deleted.id).execute(&db).await.unwrap();
+        assert!(admit(&db, b, &deleted).await.is_err(), "deleted claim admitted");
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM chat_turn_state WHERE session_id IN (?,?)")
+            .bind(a).bind(b).fetch_one(&db).await.unwrap();
+        assert_eq!(count, 0);
+        let run = admit(&db, a, &current).await.unwrap();
+        assert_eq!(queue::status_of(&db, a, &current.id).await.unwrap().unwrap().status, "delivered");
+        let item = &workers[0].work_item_id;
+        pm::message_worker(&db, &session, item, "continue", "ordinary follow-up").await.unwrap();
+        pm::worker_transition(&db, a, "done", Some("accepted")).await.unwrap();
+        settle_chat_run_control(&db, &run).await.unwrap();
+        let follow = queue::claim_next_background(&db, a).await.unwrap().unwrap();
+        admit(&db, a, &follow).await.unwrap();
+        assert_eq!(queue::status_of(&db, a, &follow.id).await.unwrap().unwrap().status, "delivered");
+        Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
+            b, None, "new user request", TurnOrigin::User)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot048b_stop_fences_a_worker_claimed_before_admission() {
+        check_stopped_worker_claim(false).await;
+        check_stopped_worker_claim(true).await;
+    }
+
+    async fn check_stopped_worker_claim(follow: bool) {
+        use super::super::{pm_runtime as pm, queued_delivery as queue};
+        use crate::agent::objective::TurnOrigin;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_str().unwrap();
+        let db = crate::storage::db::connect_startup(&format!("sqlite:{path}/pm.db")).await.unwrap();
+        let session = pm::ensure_project_pm(&db, path, "model", "safe", 2).await.unwrap().session_id;
+        let item = pm::create_work_item(&db, &session, path, "job", "job", Some("fixture"), None, 1).await.unwrap();
+        let worker = pm::start_worker(&db, &session, &item.id, "start", None).await.unwrap().worker_session_id;
+        if follow {
+            let start = queue::claim_next_background(&db, &worker).await.unwrap().unwrap();
+            Box::pin(admit_turn_with_queue_claim(&db, &crate::ChatRunControl::pending(),
+                &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User,
+                Some((&start.id, start.attempts)))).await.unwrap();
+            pm::message_worker(&db, &session, &item.id, "follow", "follow-up").await.unwrap();
+            pm::worker_transition(&db, &worker, "done", Some("accepted")).await.unwrap();
+        }
+        let claim = queue::claim_next_background(&db, &worker).await.unwrap().unwrap();
+        assert_eq!(claim.client_message_id, if follow { "pm-message:follow" } else { "pm-start:start" });
+        let stopped = crate::tools::pm_runtime::execute("pm_stop_worker",
+            serde_json::json!({"work_item_id":item.id,"reason":"operator stop"}),
+            &crate::tools::ExecCtx {
+                cwd: dir.path().into(), db: Some(db.clone()), session_id: Some(session.clone()),
+                root_turn_id: None, task_id: None, outer_receipt_id: None, mutation_permit: None,
+                knowledge_library_ids: None, settings: None,
+            }).await.unwrap();
+        assert!(!stopped.is_error, "{}", stopped.content);
+        assert_eq!(queue::status_of(&db, &worker, &claim.id).await.unwrap().unwrap().status, "failed");
+
+        // The queue consumer still has the row in memory. The stop won the race.
+        let late = Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
+            &worker, Some(&claim.root_turn_id), &claim.content, TurnOrigin::User)).await;
+        let counts: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT COUNT(*) FROM messages WHERE id=?1),
+                    (SELECT COUNT(*) FROM chat_turn_state WHERE root_turn_id=?1),
+                    (SELECT COUNT(*) FROM chat_run_controls WHERE root_turn_id=?1)")
+            .bind(&claim.root_turn_id).fetch_one(&db).await.unwrap();
+        assert_eq!(counts, (0, 0, 0), "stopped dispatch must not admit a turn");
+        assert!(matches!(late, Err(err) if err.to_string().contains("stopped worker dispatch")));
+        let terminal = pm::worker_status(&db, &session, &item.id).await.unwrap().work_item;
+        let expected = if follow { ("done", Some("accepted")) } else { ("blocked", Some("operator stop")) };
+        assert_eq!((terminal.status.as_str(), terminal.acceptance_evidence.as_deref()), expected);
+    }
+
+    #[tokio::test]
     async fn dot048b_pm_sixth_result_survives_claim_and_ack_interruptions_once() {
         use super::super::{pm_runtime as pm, queued_delivery as queue};
         use crate::agent::objective::TurnOrigin;
         use crate::storage::db::connect_startup;
+        use crate::util::no_window::NoWindow;
+        const CHILD: &str = "CF_DOT048B_CRASH_WORKER";
+        if let Ok(worker) = std::env::var(CHILD) {
+            assert_eq!(std::fs::read_to_string("worker.fixture").unwrap(), worker);
+            let db = connect_startup("sqlite:pm.db").await.unwrap();
+            pm::worker_transition(&db, &worker, "done", Some("accepted")).await.unwrap();
+            // Process exit skips pool shutdown and Rust destructors after the receipt commit.
+            std::process::exit(71);
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
         let url = format!("sqlite:{path}/pm.db");
@@ -7683,13 +11577,19 @@ mod tests {
         let item = pm::create_work_item(&db, &session, path, "job", "job", Some("fixture"), None, 1).await.unwrap();
         let worker = pm::start_worker(&db, &session, &item.id, "start", None).await.unwrap().worker_session_id;
         let start = queue::claim_next_background(&db, &worker).await.unwrap().unwrap();
-        Box::pin(admit_persisted_chat_turn_with_origin(&db, &crate::ChatRunControl::pending(),
-            &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User)).await.unwrap();
+        Box::pin(admit_turn_with_queue_claim(&db, &crate::ChatRunControl::pending(),
+            &worker, Some(&start.root_turn_id), &start.content, TurnOrigin::User,
+            Some((&start.id, start.attempts)))).await.unwrap();
         for i in 0..5 {
             queue::enqueue(&db, &session, "ordinary", &format!("ordinary:{i}"), None).await.unwrap();
         }
-        pm::worker_transition(&db, &worker, "done", Some("accepted")).await.unwrap();
         db.close().await;
+        std::fs::write(dir.path().join("worker.fixture"), &worker).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap()).no_window()
+            .current_dir(dir.path()).env(CHILD, &worker)
+            .args(["--exact", "commands::chat::tests::dot048b_pm_sixth_result_survives_claim_and_ack_interruptions_once", "--nocapture"])
+            .status().unwrap();
+        assert_eq!(status.code(), Some(71));
 
         let db = connect_startup(&url).await.unwrap();
         pm::reconcile_runtime(&db).await.unwrap();
@@ -7700,9 +11600,11 @@ mod tests {
         let old = queue::fail_pending(&db, &session, "fixture retired").await.unwrap();
         assert_eq!(old.len(), 5);
         assert!(old.iter().all(|row| row.content == "ordinary"));
-        let (a, b) = tokio::join!(pm::retry_worker_wakeups(&db), pm::retry_worker_wakeups(&db));
+        let peer = connect_startup(&url).await.unwrap();
+        let (a, b) = tokio::join!(pm::retry_worker_wakeups(&db), pm::retry_worker_wakeups(&peer));
         a.unwrap();
         b.unwrap();
+        peer.close().await;
         let claim = queue::claim_next_background(&db, &session).await.unwrap().unwrap();
         assert_eq!(claim.client_message_id, format!("pm-transition:{}:done", item.id));
         assert_eq!(serde_json::from_str::<serde_json::Value>(&claim.content).unwrap()["detail"], "accepted");
@@ -7718,8 +11620,8 @@ mod tests {
             let db = &db;
             let session = &session;
             async move {
-                Box::pin(admit_persisted_chat_turn_with_origin(db, &crate::ChatRunControl::pending(),
-                    session, Some(&row.root_turn_id), &row.content, TurnOrigin::User)).await?;
+                Box::pin(admit_turn_with_queue_claim(db, &crate::ChatRunControl::pending(),
+                    session, Some(&row.root_turn_id), &row.content, TurnOrigin::User, Some((&row.id, row.attempts)))).await?;
                 Err(AppError::Other("synthetic lost reply after commit".into()))
             }
         });
@@ -7783,7 +11685,8 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(30), consume_queued_head(&pool, session, false, |row| {
             let pool = &pool;
             async move {
-                admit_persisted_chat_turn_with_origin(pool, &crate::ChatRunControl::pending(), session, Some(&row.root_turn_id), &row.content, TurnOrigin::User).await?;
+                admit_turn_with_queue_claim(pool, &crate::ChatRunControl::pending(), session,
+                    Some(&row.root_turn_id), &row.content, TurnOrigin::User, Some((&row.id, row.attempts))).await?;
                 Ok(())
             }
         })).await.unwrap().unwrap();
@@ -7997,6 +11900,70 @@ mod tests {
         assert_eq!(status, "active");
         let tagged: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM thin_system_wake_roots WHERE root_turn_id=?").bind(&second.root_turn_id).fetch_one(&pool).await.unwrap();
         assert_eq!(tagged, 1);
+    }
+
+    #[tokio::test]
+    async fn dot048_first_turn_enters_liveness_scan_before_any_refresh() {
+        use crate::agent::{thin_restart::ResumeOrigin, thin_state};
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-first-turn";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?, 'fixture', '/synthetic', 'model', 1, 1, 'thin')")
+            .bind(session).execute(&db).await.unwrap();
+        let receipt = admit_persisted_chat_turn(
+            &db, &crate::ChatRunControl::pending(), session, Some("first-root"), "first task",
+        ).await.unwrap();
+        assert!(!receipt.already_settled);
+        let now = crate::agent::turn_view::now();
+        let stale = now + 3_600_000;
+        let heartbeat = ResumeOrigin::Heartbeat;
+        // The original process still owns this turn, even without a local callback.
+        assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty());
+        sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:unknown-process-start'
+                     WHERE root_turn_id=? AND status='active'")
+            .bind(&receipt.root_turn_id).execute(&db).await.unwrap();
+        assert!(heartbeat.candidates(&db, now, |_| false).await.unwrap().is_empty());
+        assert!(heartbeat.candidates(&db, stale, |id| id == session).await.unwrap().is_empty());
+        assert_eq!(heartbeat.candidates(&db, stale, |_| false).await.unwrap(), vec![session]);
+        assert!(thin_state::load(&db, session).await.unwrap().is_none(), "a scan must not create a running projection");
+
+        // A missing projection alone cannot authorize recovery.
+        for (block, restore) in [
+            ("UPDATE chat_run_controls SET status='cancel_requested', cancel_requested_at=1",
+             "UPDATE chat_run_controls SET status='active', cancel_requested_at=NULL"),
+            ("UPDATE messages SET role='assistant' WHERE id='first-root'",
+             "UPDATE messages SET role='user' WHERE id='first-root'"),
+            ("UPDATE chat_turn_state SET status='waiting'",
+             "UPDATE chat_turn_state SET status='active'"),
+            ("INSERT INTO thin_session_state(session_id,state,updated_at) VALUES ('synthetic-first-turn','waiting_user',1)",
+             "DELETE FROM thin_session_state WHERE session_id='synthetic-first-turn'"),
+            ("INSERT INTO thin_session_state(session_id,state,updated_at) VALUES ('synthetic-first-turn','ended',1)",
+             "DELETE FROM thin_session_state WHERE session_id='synthetic-first-turn'"),
+        ] {
+            assert_eq!(sqlx::query(block).execute(&db).await.unwrap().rows_affected(), 1);
+            assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty(), "{block}");
+            sqlx::query(restore).execute(&db).await.unwrap();
+            assert_eq!(heartbeat.candidates(&db, stale, |_| false).await.unwrap(), vec![session]);
+        }
+        sqlx::query("UPDATE chat_run_controls SET status='cancelled', settled_at=? WHERE root_turn_id=?")
+            .bind(now).bind(&receipt.root_turn_id).execute(&db).await.unwrap();
+        assert!(heartbeat.candidates(&db, stale, |_| false).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dot048_first_turn_does_not_create_a_thin_state_for_legacy() {
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        let session = "synthetic-legacy-turn";
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES (?, 'fixture', '/synthetic', 'model', 1, 1, 'legacy')")
+            .bind(session).execute(&db).await.unwrap();
+        admit_persisted_chat_turn(
+            &db, &crate::ChatRunControl::pending(), session, Some("legacy-root"), "legacy task",
+        ).await.unwrap();
+        let mode: String = sqlx::query_scalar("SELECT delivery_mode FROM sessions WHERE id=?")
+            .bind(session).fetch_one(&db).await.unwrap();
+        assert_eq!(mode, "legacy");
+        assert!(crate::agent::thin_state::load(&db, session).await.unwrap().is_none());
     }
 
     /// M206: a fresh human admission reopens any ended projection atomically.
@@ -10131,6 +14098,12 @@ mod tests {
             "async fn resume_chat_objective_inner(",
         ] {
             let body = source_body(source, entry);
+            let limit = body.find("thin_resume_contract(")
+                .expect("restore applied instructions before workspace setup");
+            if let Some(prompt) = body.find("push_thin_resume_prompt(") {
+                assert!(limit < prompt, "validate stored history before appending the resume prompt");
+            }
+            assert!(limit < body.find("resolve_chat_execution_cwd(").unwrap(), "{entry}");
             assert!(
                 body.contains("resolve_turn_route(") || body.contains("resolve_turn_route_with_history("),
                 "{entry} 必须走唯一路由入口"

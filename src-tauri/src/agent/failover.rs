@@ -619,6 +619,23 @@ impl ModelUnavailable {
     }
 }
 
+// BillingHold embeds the endpoint name in a local budget refusal. Only
+// interpret a number in a status position, never inside an ID or a reset time.
+fn is_payment_failure(lower: &str) -> bool {
+    let reason = lower.trim_start();
+    if reason.starts_with("daily_budget_exhausted:") || reason.starts_with("subscription_quota_cap:") {
+        return false;
+    }
+    let status = ["http ", "chatgpt 后端请求失败（", "后端请求失败（"]
+        .into_iter()
+        .find_map(|prefix| reason.strip_prefix(prefix))
+        .unwrap_or(reason)
+        .trim_start();
+    status.strip_prefix("402").is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(char::is_whitespace) || rest.starts_with([':', '：', '）'])
+    }) || reason.contains("insufficient_balance") || reason.contains("insufficient balance")
+}
+
 /// Older versions persisted prose mixed with raw provider diagnostics. Only
 /// carry recognizable reasons forward; never show the raw response body.
 pub(crate) fn plain_model_wait(notice: &str) -> String {
@@ -630,7 +647,13 @@ pub(crate) fn plain_model_wait(notice: &str) -> String {
         let label = [("chatgpt", "ChatGPT"), ("deepseek", "DeepSeek"), ("openrouter", "OpenRouter"), ("openai", "OpenAI")]
             .into_iter().find(|(key, _)| lower.trim_start().starts_with(key)).map(|(_, label)| label);
         if let Some(label) = label {
-            let reason = if lower.contains("余额不足") || lower.contains("402") || lower.contains("insufficient balance") {
+            let detail = lower.trim_start()[label.len()..].trim_start_matches([' ', ':', '：']);
+            // exhausted_error stored attempts as "label / model：reason"
+            // or "label / model（reason）". Model IDs may contain '/' or ':'.
+            let detail = detail.strip_prefix("/ ")
+                .and_then(|attempt| attempt.split_once(['：', '（']))
+                .map_or(detail, |(_, reason)| reason);
+            let reason = if lower.contains("余额不足") || is_payment_failure(detail) {
                 "余额不足，充值后自动继续"
             } else if lower.contains("今日预算") || lower.contains("daily_budget_exhausted") {
                 "今日预算已用完，可在设置中提高上限"
@@ -1169,7 +1192,7 @@ impl ActiveRouteState {
             let failure = inner.failures.iter().rev().find(|(endpoint, model, _)| endpoint == &route.endpoint_name && model == &route.model_id)
                 .map(|(_, _, reason)| reason.as_str()).unwrap_or(if index == inner.current_index { final_reason } else { "" });
             let normalized = failure.to_ascii_lowercase();
-            let (reason, at) = if normalized.contains("402") || normalized.contains("insufficient_balance") || normalized.contains("insufficient balance") {
+            let (reason, at) = if is_payment_failure(&normalized) {
                 ("余额不足，充值后自动继续", None)
             } else if normalized.contains("daily_budget_exhausted") {
                 ("今日预算已用完，可在设置中提高上限", failure_reset_ms(failure, "daily_budget_exhausted:").or_else(|| super::quota_cap::daily_spend::next_reset_ms(now)))
@@ -1990,6 +2013,75 @@ mod tests {
             supports_vision: true,
             api_style: ApiStyle::Openai,
         }
+    }
+
+    #[test]
+    fn quota_reset_digits_are_not_payment_status() {
+        let state = ActiveRouteState::from_plan_with_health(
+            RouteCandidatePlan::new(route("chatgpt", "synthetic")),
+            EndpointHealthRegistry::new(std::time::Duration::from_secs(60)),
+        );
+        // Keep the exact digit sequence that broke a real scheduled wake,
+        // but make the deadline future independent of when the test runs.
+        let reset = (chrono::Utc::now().timestamp_millis() / 1_000_000 + 2) * 1_000_000 + 402_227;
+        for (marker, expected) in [
+            ("subscription_quota_cap", "订阅用量"),
+            ("daily_budget_exhausted", "今日预算"),
+        ] {
+            let reason = format!("{marker}:{}", serde_json::json!({"resets_at_ms": reset}));
+            let wait = ModelUnavailable::parse(&state.model_wait_error(&reason)).unwrap();
+            assert_eq!(wait.resume_at_ms, Some(reset + 250), "{marker}");
+            assert!(wait.notice.contains(expected));
+            assert!(plain_model_wait(&format!("ChatGPT {reason}")).contains(expected));
+        }
+        for reason in ["HTTP 402 Payment Required", "402", "402: Payment Required",
+            "ChatGPT 后端请求失败（402 Payment Required）：error", "insufficient_balance"] {
+            let wait = ModelUnavailable::parse(&state.model_wait_error(reason)).unwrap();
+            assert!(wait.resume_at_ms.is_none());
+            assert!(wait.notice.contains("余额不足"));
+        }
+    }
+
+    #[test]
+    fn endpoint_and_request_ids_are_not_payment_status() {
+        let state = ActiveRouteState::from_plan_with_health(
+            RouteCandidatePlan::new(route("req-402", "synthetic")),
+            EndpointHealthRegistry::new(std::time::Duration::from_secs(60)),
+        );
+        // BillingHold includes the configured endpoint name in its refusal.
+        let reason = "DAILY_BUDGET_EXHAUSTED: req-402 今日预算已用尽";
+        let wait = ModelUnavailable::parse(&state.model_wait_error(reason)).unwrap();
+        assert!(wait.resume_at_ms.is_some());
+        assert!(wait.notice.contains("今日预算"));
+        assert!(plain_model_wait(&format!("ChatGPT {reason}")).contains("今日预算"));
+        for reason in ["HTTP 503: req-402", "HTTP 429: request id 402", "402-req"] {
+            let wait = ModelUnavailable::parse(&state.model_wait_error(reason)).unwrap();
+            assert!(!wait.notice.contains("余额不足"), "{reason}");
+            assert!(!plain_model_wait(&format!("ChatGPT {reason}")).contains("余额不足"));
+        }
+        for reason in ["ChatGPT 402", "DeepSeek：HTTP 402 Payment Required", "ChatGPT 后端请求失败（402）"] {
+            assert!(plain_model_wait(reason).contains("余额不足"), "{reason}");
+        }
+    }
+
+    #[test]
+    fn legacy_attempts_distinguish_http_payment_from_model_and_request_ids() {
+        let mut plan = RouteCandidatePlan::new(route("openrouter", "vendor/model:free"));
+        plan.push_fallback(route("deepseek", "model-402"));
+        let state = ActiveRouteState::from_plan_with_health(
+            plan,
+            EndpointHealthRegistry::new(Duration::from_secs(60)),
+        );
+        state.advance_after_failure("HTTP 402 Payment Required: no credits").unwrap();
+        let encoded = state.exhausted_error("HTTP 503 Service Unavailable: req-402");
+        let wait = ModelUnavailable::parse(&encoded).unwrap();
+        assert!(wait.notice.contains("OpenRouter / vendor/model:free：HTTP 402"));
+        let plain = plain_model_wait(&wait.notice);
+        assert!(plain.contains("OpenRouter 余额不足"), "{plain}");
+        assert!(!plain.contains("DeepSeek 余额不足"), "{plain}");
+        assert!(!plain.contains("no credits"));
+        assert!(plain_model_wait("DeepSeek / v4（HTTP 402 Payment Required）").contains("余额不足"));
+        assert!(!plain_model_wait("DeepSeek / 402：HTTP 503: req-402").contains("余额不足"));
     }
 
     /// M274/R3/R4/R7: once the OpenAI API USD budget is gone this candidate
