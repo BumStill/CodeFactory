@@ -45,7 +45,7 @@ fn emit_execution_workspace(
 }
 
 #[path = "chat_attachment_staging.rs"]
-mod attachment_staging;
+pub(crate) mod attachment_staging;
 
 async fn stage_chat_documents(
     mut history: Vec<crate::storage::Message>,
@@ -99,10 +99,10 @@ pub(crate) mod turn_directory {
     }
 
     #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
-    struct Binding {
-        objective: String,
-        source: String,
-        execution: String,
+    pub(super) struct Binding {
+        pub(super) objective: String,
+        pub(super) source: String,
+        pub(super) execution: String,
     }
 
     pub(super) const CONFLICT: &str = "无法确认原工作目录，已停止本轮执行";
@@ -111,7 +111,7 @@ pub(crate) mod turn_directory {
         AppError::Other(CONFLICT.into())
     }
 
-    pub(super) fn identity(path: &Path) -> Result<String, AppError> {
+    pub(crate) fn identity(path: &Path) -> Result<String, AppError> {
         use cap_fs_ext::MetadataExt;
         let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
             .map_err(|_| conflict())?;
@@ -3073,6 +3073,15 @@ async fn settle_chat_objective_from_error(
     // no model is a wait for the model's own recovery, not a failure.
     if let Some(session) = current.session_id.as_deref() {
         if crate::agent::thin::is_thin(db, session).await {
+            // An unavailable steer already committed its original message,
+            // queue acknowledgement and stop together. Never reopen it as
+            // a transient agent failure.
+            if error_text == attachment_staging::UNVERIFIED && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=? AND session_id=?
+                 AND objective_id=? AND completed_at IS NOT NULL AND terminal_reason=?)"
+            ).bind(root_turn_id).bind(session).bind(objective_id).bind(error_text).fetch_one(db).await? {
+                return Ok(current);
+            }
             if failure.directory_conflict() {
                 turn_directory::Turn { session, root: root_turn_id, objective: objective_id }
                     .stop_dispatch(db).await?;
@@ -5026,6 +5035,15 @@ async fn send_message_with_origin(
     let requires_vision = history.iter().any(|message| {
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
     });
+    // A missing route may immediately hand this turn to model-availability
+    // recovery. Bind its uploads in the admitted workspace before that wait.
+    let history = setup_or_recover!(stage_chat_documents(
+        history, &session.cwd, &effective_cwd, contract.capability,
+        attachment_staging::Handoff {
+            db: &db, turn, run: &run_control.run_instance_id, entry: admission.directory_entry,
+            outputs: None,
+        },
+    ).await);
     let TurnRoute {
         settings: turn_settings,
         plan: route_plan,
@@ -5118,13 +5136,6 @@ async fn send_message_with_origin(
     let pending_permissions = state.pending_permissions.clone();
     let mcp_manager: Arc<McpManager> = Arc::clone(&mcp);
 
-    let history = setup_or_recover!(stage_chat_documents(
-        history, &session.cwd, &effective_cwd, contract.capability,
-        attachment_staging::Handoff {
-            db: &db, turn, run: &run_control.run_instance_id, entry: admission.directory_entry,
-            outputs: None,
-        },
-    ).await);
     // Spawn agent loop (non-blocking); emit Error event to frontend if it fails
     let app_clone = app.clone();
     let event_name = format!("stream:{}", session_id);
@@ -14103,6 +14114,14 @@ mod tests {
                 candidate.endpoint_name
             );
         }
+    }
+
+    #[test]
+    fn dot010r_first_route_wait_already_owns_the_workspace_uploads() {
+        let send = source_body(include_str!("chat.rs"), "async fn send_message_with_origin(");
+        let handoff = send.find("stage_chat_documents(").unwrap();
+        assert!(send.find("turn.resolve_chat_execution_cwd(").unwrap() < handoff);
+        assert!(handoff < send.find("resolve_turn_route_with_history(").unwrap());
     }
 
     /// M155 R1/R2（结构回归）：续跑入口不得再自己拼路由，也不得在模型调用之前

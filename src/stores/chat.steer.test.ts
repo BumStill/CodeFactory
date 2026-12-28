@@ -87,12 +87,14 @@ describe("steering a run in flight", () => {
     expect(invokeMock).toHaveBeenCalledWith("queue_interjection", {
       sessionId: SID,
       message: "改用 chrome channel",
+      clientMessageId: messages()[0].id,
     });
     expect(messages()).toHaveLength(1);
     expect(messages()[0]).toMatchObject({
       role: "user",
       content: "改用 chrome channel",
       steerPending: true,
+      steerClientMessageId: messages()[0].id,
     });
     // It is NOT a new turn — no send_message.
     expect(invokeMock).not.toHaveBeenCalledWith("send_message", expect.anything());
@@ -118,6 +120,77 @@ describe("steering a run in flight", () => {
 
     await expect(useChatStore.getState().steerRun("试试")).rejects.toThrow("no such session");
     expect(messages()).toHaveLength(0);
+  });
+
+  it("does not resend a rejected attachment as a new root after the original turn stops", async () => {
+    const path = "/proj/.codefactory/attachments/missing.xlsx";
+    const text = `- [missing.xlsx](file://${path}) (0.1 KB) — 本地路径: ${path}`;
+    await useChatStore.getState().sendMessage("原始任务", SID);
+    const root = messages()[0].id;
+    await useChatStore.getState().steerRun(text, SID, "client-a");
+    expect(invokeMock).toHaveBeenCalledWith("queue_interjection", {
+      sessionId: SID, message: text, clientMessageId: "client-a",
+    });
+    invokeMock.mockClear();
+    streamMock.handler?.({
+      type: "steer_rejected", root_turn_id: root, client_message_id: "client-a", message_id: "db-a",
+    });
+    streamMock.handler?.({ type: "error", message: "无法核验本轮原始附件，已停止执行，请重新上传" });
+    streamMock.handler?.({
+      type: "turn_settled", root_turn_id: root, run_instance_id: "run-1",
+      objective_id: "objective-1", status: "waiting_system",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(invokeMock).not.toHaveBeenCalledWith("send_message", expect.anything());
+    const runtime = useChatStore.getState().runtime[SID];
+    for (const rows of [runtime.messages, runtime.localMessages]) {
+      const recorded = rows.filter((m) => m.content === text);
+      expect(recorded).toHaveLength(1);
+      expect(recorded[0]).toMatchObject({
+        id: "db-a", steerClientMessageId: "client-a", rootTurnId: root, steerRejected: true,
+      });
+      expect(recorded[0].steerPending).toBeUndefined();
+    }
+    expect(runtime.streaming).toBe(false);
+  });
+
+  it("still recovers an unrelated pending steer with identical text", async () => {
+    await useChatStore.getState().sendMessage("原始任务", SID);
+    await useChatStore.getState().steerRun("同样的正文", SID, "client-a");
+    await useChatStore.getState().steerRun("同样的正文", SID, "client-b");
+    streamMock.handler?.({
+      type: "steer_rejected", root_turn_id: messages()[0].id,
+      client_message_id: "client-b", message_id: "db-b",
+    });
+    invokeMock.mockClear();
+    settle();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(invokeMock.mock.calls.filter(([name]) => name === "send_message")).toHaveLength(1);
+    expect(queue()).toHaveLength(0);
+    expect(messages().find((m) => m.id === "db-b")?.steerRejected).toBe(true);
+  });
+
+  it("keeps a single rejected record when the database page catches up", async () => {
+    await useChatStore.getState().sendMessage("原始任务", SID);
+    await useChatStore.getState().steerRun("失效附件", SID, "client-a");
+    streamMock.handler?.({
+      type: "steer_rejected", root_turn_id: messages()[0].id,
+      client_message_id: "client-a", message_id: "db-a",
+    });
+    settle();
+    seed({ hasOlderHistory: true, historyBeforeRowid: 9 });
+    invokeMock.mockImplementation(async (name, args) => {
+      if (name === "get_message_page") return {
+        messages: args.beforeRowid == null
+          ? [{ id: "db-a", session_id: SID, role: "user", content: "失效附件", created_at: 1 }]
+          : [],
+        has_more: false,
+      };
+    });
+    await useChatStore.getState().loadOlderMessages();
+    const rows = messages().filter((m) => m.id === "db-a");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ steerClientMessageId: "client-a", steerRejected: true });
   });
 
   it("re-sends a steer the loop never reached as the next turn", async () => {
@@ -232,13 +305,20 @@ describe("steering a run in flight", () => {
 
   it("leaves a confirmed steer alone when the turn ends", async () => {
     await useChatStore.getState().sendMessage("原始任务", SID);
-    await useChatStore.getState().steerRun("已经送到了");
+    await useChatStore.getState().steerRun("已经送到了", SID, "confirmed");
     streamMock.handler?.({
       type: "steer_applied",
       message_id: "db-1",
       content: "已经送到了",
     });
     expect(messages().some((m) => m.steerPending)).toBe(false);
+    const runtime = useChatStore.getState().runtime[SID];
+    for (const rows of [runtime.messages, runtime.localMessages]) {
+      const applied = rows.find((m) => m.steerClientMessageId === "confirmed");
+      expect(applied?.id).toBe("db-1");
+      expect(applied?.steerPending).toBeUndefined();
+      expect(applied?.steerRejected).toBeUndefined();
+    }
 
     invokeMock.mockClear();
     streamMock.handler?.({ type: "done", input_tokens: 0, output_tokens: 0 });

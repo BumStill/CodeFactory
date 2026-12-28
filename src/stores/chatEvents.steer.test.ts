@@ -27,6 +27,64 @@ const pendingSteer = (id: string, content: string): UIMessage => ({
   steerPending: true,
 });
 
+describe("steer_rejected", () => {
+  const receipt = {
+    type: "steer_rejected" as const, root_turn_id: "root", client_message_id: "b", message_id: "saved",
+  };
+  const steer = (id: string) => ({
+    ...pendingSteer(id, "同样的正文"), rootTurnId: "root", steerClientMessageId: id,
+  });
+  const assistant: UIMessage = {
+    role: "assistant", id: "assistant", rootTurnId: "root", createdAt: 1, content: "",
+  };
+
+  it("preserves the rejection when late tool output follows objective_failed", () => {
+    const rejected = reduceChatStreamEvent(stateWith([steer("b"), assistant]), receipt, assistant.id);
+    const stopped = reduceChatStreamEvent(rejected, { type: "error", message: "附件无法核验" }, assistant.id);
+    const settled = reduceChatStreamEvent(stopped, {
+      type: "turn_settled", root_turn_id: "root", run_instance_id: "run", status: "objective_failed",
+    }, assistant.id);
+    const late = reduceChatStreamEvent(settled, {
+      type: "tool_call_start", id: "late", name: "read_xlsx", args: {},
+    }, assistant.id);
+    expect(late).toBe(settled);
+    expect(settled.messages[0].steerRejected).toBe(true);
+    expect(settled.messages[1].turnSettledAt).toBeDefined();
+  });
+
+  it("rejects only the matching client in this root and leaves settlement to the owner", () => {
+    const first = steer("a");
+    const second = steer("b");
+    const state = stateWith([first, second, assistant]);
+    const next = reduceChatStreamEvent(state, receipt, assistant.id);
+    expect(next.streaming).toBe(true);
+    expect(next.messages[0]).toBe(first);
+    expect(next.messages[1]).toEqual({
+      ...second, id: "saved", steerPending: undefined, steerRejected: true,
+    });
+    expect(reduceChatStreamEvent(next, receipt, assistant.id)).toBe(next);
+  });
+
+  it.each([
+    { client_message_id: null }, { client_message_id: "" }, { client_message_id: "unknown" },
+    { message_id: "" }, { message_id: "assistant" }, { root_turn_id: "" },
+    { root_turn_id: "old-root" }, { source_root_turn_id: "other" },
+  ])("ignores missing or mismatched identity %o", (change) => {
+    const state = stateWith([steer("b"), assistant]);
+    expect(reduceChatStreamEvent(state, { ...receipt, ...change }, assistant.id)).toBe(state);
+  });
+
+  it("does not guess between duplicate client ids or consume an earlier root's steer", () => {
+    for (const rows of [
+      [steer("b"), { ...steer("c"), steerClientMessageId: "b" }],
+      [{ ...steer("b"), rootTurnId: "other" }],
+    ]) {
+      const state = stateWith([...rows, assistant]);
+      expect(reduceChatStreamEvent(state, receipt, assistant.id)).toBe(state);
+    }
+  });
+});
+
 describe("steer_applied", () => {
   it("confirms the pending steer and adopts its persisted id", () => {
     const next = reduceChatStreamEvent(

@@ -46,6 +46,19 @@ impl std::error::Error for PersistError {}
 
 pub type PersistResult<T> = Result<T, PersistError>;
 
+/// Failures before commit remain PersistError. A committed rejection must
+/// instead retire exactly its own optimistic input before the turn ends.
+#[derive(Debug)]
+pub enum SteerResult {
+    Continue { message_id: Option<String>, model_text: Option<String> },
+    Rejected {
+        message_id: String,
+        client_message_id: Option<String>,
+        root_turn_id: String,
+        error: PersistError,
+    },
+}
+
 /// One `usage_events` row. Primitive/borrowed fields only — the bin decomposes
 /// its `Usage` into these so the trait carries no bin-specific type.
 #[derive(Debug, Clone)]
@@ -162,6 +175,20 @@ pub trait Persistence: Send + Sync {
         }
         self.persist_message("user", content, None, None, None, None, None, None, None)
             .await
+    }
+
+    /// Keep the accepted user text for the journal, policy and UI. A
+    /// desktop implementation can provide a workspace-local model copy.
+    async fn persist_steer_for_model(
+        &self,
+        root_turn_id: Option<&str>,
+        capability: crate::run::TurnCapability,
+        content: &str,
+        queue_id: Option<&str>,
+        _workspace: Option<&std::path::Path>,
+    ) -> PersistResult<SteerResult> {
+        let message_id = self.persist_steer(root_turn_id, capability, content, queue_id).await?;
+        Ok(SteerResult::Continue { message_id, model_text: None })
     }
 
     /// A RAW (un-redacted) gate/notice row, role `user`, tagged with a

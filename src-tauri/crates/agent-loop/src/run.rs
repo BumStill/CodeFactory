@@ -1155,14 +1155,25 @@ pub async fn run_agent_loop(
                 let next = steer
                     .capability_override(&steer_text)
                     .filter(|_| turn_capability != TurnCapability::ReviewOnly);
-                let message_id = persistence
-                    .persist_steer(
+                let steer_result = persistence
+                    .persist_steer_for_model(
                         root_turn_id.as_deref(),
                         next.unwrap_or(turn_capability),
                         &steer_text,
                         input.queue_id.as_deref(),
+                        Some(&cwd),
                     )
                     .await?;
+                let (message_id, model_text) = match steer_result {
+                    crate::journal::SteerResult::Continue { message_id, model_text } => (message_id, model_text),
+                    crate::journal::SteerResult::Rejected { message_id, client_message_id, root_turn_id, error } => {
+                        events.emit(crate::types::StreamEvent::SteerRejected {
+                            message_id, client_message_id, root_turn_id,
+                        });
+                        events.emit(crate::types::StreamEvent::Error { message: error.message.clone() });
+                        return Err(LoopError::Persist(error));
+                    }
+                };
                 if input.queue_id.is_some() && message_id.is_none() {
                     continue;
                 }
@@ -1191,7 +1202,7 @@ pub async fn run_agent_loop(
                 }
                 messages.push(crate::types::ChatMessage {
                     role: "user".into(),
-                    content: crate::types::MessageContent::Text(steer_text.clone()),
+                    content: crate::types::MessageContent::Text(model_text.unwrap_or_else(|| steer_text.clone())),
                     tool_calls: None,
                     tool_call_id: None,
                     name: None,

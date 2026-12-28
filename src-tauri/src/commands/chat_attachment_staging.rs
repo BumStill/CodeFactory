@@ -50,7 +50,7 @@ fn project_record(line: &str) -> Option<(&str, PathBuf)> {
         .then_some((stem, path))
 }
 
-pub(super) fn has_document_records(content: &str) -> bool {
+pub(crate) fn has_document_records(content: &str) -> bool {
     content.contains(UPLOAD_PATH_LABEL) && content.lines().any(|line| project_record(line).is_some())
 }
 
@@ -251,7 +251,105 @@ fn render(content: &str, workspace: &Path, receipt: Option<&Batch>, outputs: &Re
     Ok(rewritten)
 }
 
-pub(super) const UNVERIFIED: &str = "无法核验本轮原始附件，已停止执行，请重新上传";
+pub(crate) const UNVERIFIED: &str = "无法核验本轮原始附件，已停止执行，请重新上传";
+
+fn receipt_id(session: &str, objective: &str, id: &str, source: &str, workspace: &str)
+    -> serde_json::Result<String>
+{
+    Ok(format!("chat-documents:{:x}", Sha256::digest(serde_json::to_vec(&(
+        session, objective, id, source, workspace,
+    ))?)))
+}
+
+fn message_binding(key: &str, message: &Message) -> serde_json::Result<String> {
+    Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(&(
+        key, message.seq, message.revision, &message.content,
+    ))?)))
+}
+
+// A durable steer is a new message in the live root, not a new root. Keep
+// its staged files temporary until its existing queue claim commits.
+pub(crate) struct SteerBatch {
+    staged: Option<(tempfile::TempDir, Batch, String)>,
+    directory: String,
+    source: String,
+}
+
+impl SteerBatch {
+    pub(crate) async fn prepare(
+        db: &sqlx::SqlitePool, session: &str, root: &str, run: &str, queue: &str,
+        content: &str, cwd: &Path,
+    ) -> anyhow::Result<Option<Self>> {
+        let (source, mode): (String, String) = sqlx::query_as("SELECT cwd,delivery_mode FROM sessions WHERE id=?")
+            .bind(session).fetch_one(db).await?;
+        if mode == "legacy" {
+            return Ok(None);
+        }
+        let (directory, pending): (String, bool) = sqlx::query_as(
+            "SELECT d.content, q.status='pending'
+             FROM chat_run_controls r JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
+             JOIN gate_events d ON d.id='turn-directory:'||r.root_turn_id AND d.session_id=r.session_id
+             JOIN pending_steer_messages q ON q.session_id=r.session_id AND q.id=? AND q.content=?
+             WHERE r.session_id=? AND r.root_turn_id=? AND r.run_instance_id=? AND d.kind='turn_directory'
+               AND json_extract(d.content,'$.objective')=r.objective_id AND r.created_process_instance=?
+               AND r.status='active' AND r.cancel_requested_at IS NULL AND r.settled_at IS NULL
+               AND t.completed_at IS NULL AND t.terminal_reason IS NULL"
+        ).bind(queue).bind(content).bind(session).bind(root).bind(run)
+         .bind(crate::agent::objective::current_process_instance()).fetch_one(db).await?;
+        let binding: turn_directory::Binding = serde_json::from_str(&directory)?;
+        let src = PathBuf::from(&source);
+        anyhow::ensure!(turn_directory::identity(&src)? == binding.source);
+        anyhow::ensure!(turn_directory::identity(cwd)? == binding.execution);
+        if !pending || src == cwd {
+            return Ok(None);
+        }
+        let dst = cwd.to_owned();
+        let text = content.to_owned();
+        let staged = tokio::task::spawn_blocking(move || -> io::Result<_> {
+            let (temp, batch) = stage_batch(&text, &src, &dst, String::new())?;
+            let model = render(&text, &dst, Some(&batch), &RestartFiles::new())?;
+            Ok((temp, batch, model))
+        }).await?;
+        // Only a file failure belongs to the accepted instruction. A lost
+        // workspace, owner, task or DB transaction must never consume it.
+        anyhow::ensure!(turn_directory::identity(Path::new(&source))? == binding.source);
+        anyhow::ensure!(turn_directory::identity(cwd)? == binding.execution);
+        Ok(Some(Self { staged: staged.ok(), directory, source }))
+    }
+
+    pub(crate) async fn publish(self, tx: &mut sqlx::SqliteConnection, id: &str)
+        -> anyhow::Result<Option<(tempfile::TempDir, String)>>
+    {
+        // The capability marker inserted by persist_steer is authoritative.
+        // Recheck its directory, current grant and cancellation after copying.
+        let message: Message = sqlx::query_as(
+            "SELECT m.* FROM messages m JOIN sessions s ON s.id=m.session_id
+             JOIN gate_events e ON e.session_id=m.session_id AND e.message_id=m.id
+             JOIN chat_run_controls r ON r.run_instance_id=e.content AND r.session_id=m.session_id
+             JOIN objectives o ON o.id=r.objective_id AND o.session_id=r.session_id
+             JOIN chat_turn_state t ON t.root_turn_id=r.root_turn_id AND t.session_id=m.session_id
+             JOIN gate_events d ON d.id='turn-directory:'||r.root_turn_id AND d.session_id=r.session_id
+             JOIN messages root ON root.session_id=m.session_id AND root.id=r.root_turn_id
+             WHERE m.id=? AND m.role='user' AND m.seq>root.seq AND s.cwd=? AND d.content=?
+               AND d.kind='turn_directory' AND json_extract(d.content,'$.objective')=o.id
+               AND e.kind IN ('applied_steer_local','applied_steer_delivery') AND o.revision=r.objective_revision
+               AND o.status IN ('active','waiting_system') AND t.terminal_revision IS NULL
+               AND t.visible_final_message_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=m.session_id AND n.rowid>t.rowid)
+               AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
+                               WHERE c.session_id=r.session_id AND c.status='requested')"
+        ).bind(id).bind(&self.source).bind(&self.directory).fetch_one(&mut *tx).await?;
+        let Some((temp, mut batch, model)) = self.staged else { return Ok(None) };
+        let binding: turn_directory::Binding = serde_json::from_str(&self.directory)?;
+        let key = receipt_id(&message.session_id, &binding.objective, id, &binding.source, &binding.execution)?;
+        batch.binding = message_binding(&key, &message)?;
+        sqlx::query("INSERT INTO gate_events(id,session_id,kind,message_id,content,created_at)
+                     VALUES (?,?,'chat_documents',?,?,?)")
+            .bind(key).bind(&message.session_id).bind(id).bind(serde_json::to_string(&batch)?)
+            .bind(message.created_at).execute(tx).await?;
+        Ok(Some((temp, model)))
+    }
+}
 
 pub(super) struct Handoff<'a> {
     pub db: &'a sqlx::SqlitePool,
@@ -267,13 +365,16 @@ impl Handoff<'_> {
     {
         let root = self.turn.root;
         let session = self.turn.session;
-        anyhow::ensure!(message.session_id == session && historical == (message.id != root));
+        let steer = !historical && message.id != root;
+        anyhow::ensure!(message.session_id == session && (!historical || message.id != root));
+        if steer {
+            anyhow::ensure!(self.entry == turn_directory::Entry::Resume
+                && message.completion_state.as_deref() == Some("applied_steer"));
+        }
         // Scope the key to the receiving task and both directory identities.
         // A different worktree cannot reuse caches from an earlier task.
-        let key = format!("chat-documents:{:x}", Sha256::digest(serde_json::to_vec(&(
-            session, self.turn.objective, &message.id,
-            turn_directory::identity(source)?, turn_directory::identity(workspace)?,
-        ))?));
+        let key = receipt_id(session, self.turn.objective, &message.id,
+            &turn_directory::identity(source)?, &turn_directory::identity(workspace)?)?;
         let lookup = || async {
             sqlx::query_as::<_,(String,String,Option<String>,String)>(
                 "SELECT session_id, kind, message_id, content FROM gate_events WHERE id=?"
@@ -281,9 +382,7 @@ impl Handoff<'_> {
         };
         let mut stored = lookup().await?;
         // An edited row cannot be accepted as another first send.
-        let binding = format!("{:x}", Sha256::digest(serde_json::to_vec(&(
-            &key, message.seq, message.revision, &message.content,
-        ))?));
+        let binding = message_binding(&key, message)?;
         if !historical && stored.is_none() {
             anyhow::ensure!(message.id == root && self.entry == turn_directory::Entry::FirstAdmission);
             let (text, src, dst, stamp) = (message.content.clone(), source.to_owned(), workspace.to_owned(), binding.clone());
@@ -346,7 +445,14 @@ impl Handoff<'_> {
                AND r.status='active' AND r.settled_at IS NULL AND r.cancel_requested_at IS NULL
                AND t.completed_at IS NULL AND o.revision=r.objective_revision
                AND m.id=? AND m.revision=? AND m.role='user' AND m.content=? AND m.seq IS ?
-               AND (m.id=root.id OR (m.seq<root.seq
+               AND (m.id=root.id OR (? AND m.seq>root.seq AND 1=(
+                 SELECT count(*) FROM gate_events e JOIN chat_run_controls prior ON prior.run_instance_id=e.content
+                 WHERE e.session_id=m.session_id AND e.message_id=m.id AND prior.session_id=r.session_id
+                   AND e.kind IN ('applied_steer_local','applied_steer_delivery')
+                   AND prior.root_turn_id=r.root_turn_id AND prior.objective_id=r.objective_id AND prior.rowid<r.rowid
+                   AND prior.status='completed' AND prior.settled_at IS NOT NULL AND prior.cancel_requested_at IS NULL
+                   AND prior.objective_revision<=o.revision))
+                 OR (m.seq<root.seq
                  AND NOT EXISTS (SELECT 1 FROM chat_turn_state prior
                                  WHERE prior.session_id=m.session_id AND prior.root_turn_id=m.id
                                    AND prior.completed_at IS NULL)
@@ -356,7 +462,7 @@ impl Handoff<'_> {
                AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
                                WHERE c.session_id=r.session_id AND c.status='requested'))"
         ).bind(session).bind(root).bind(self.run).bind(self.turn.objective)
-         .bind(&message.id).bind(message.revision).bind(&message.content).bind(message.seq)
+         .bind(&message.id).bind(message.revision).bind(&message.content).bind(message.seq).bind(steer)
          .fetch_one(self.db).await?;
         anyhow::ensure!(current);
         Ok(rendered)
@@ -469,6 +575,15 @@ mod tests {
         let rendered = first.stage(msg, &source, &work, false).await.unwrap();
         let rel = rendered.split_once(UPLOAD_PATH_LABEL).unwrap().1;
         let target = work.join(rel).canonicalize().unwrap();
+        #[cfg(windows)]
+        {
+            let workspace = work.canonicalize().unwrap();
+            let proof = crate::tools::workspace_path::resolve_existing(&workspace, rel).unwrap();
+            // The link uses '/', but the native proof hashes the exact canonical path bytes.
+            assert!(rel.contains('/'));
+            assert_eq!(workspace.join(rel).as_os_str(), proof.as_os_str());
+            assert_eq!(proof.as_os_str(), target.as_os_str());
+        }
         let ctx = ExecCtx::new(work.clone(), None);
         let args = json!({"path":rel,"edits":[{"cell":"A1","value":"after"}]});
         let edited = xlsx::execute_edit(args.clone(), &ctx).await.unwrap();
