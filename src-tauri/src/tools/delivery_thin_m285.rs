@@ -262,6 +262,11 @@ fn preserve_remote_fields(args: &Value, guarded: &mut Value, pr: &Value) {
 
 #[cfg(test)]
 pub(super) use legacy::finish_result;
+pub(super) use legacy::observe_due;
+pub(crate) use legacy::{
+    park_pr_observation, pr_observation_pending, pr_wait_for_display, restore_interrupted_pr_wait,
+    PrObservationChange, PrObservationPhase,
+};
 
 pub(super) async fn execute(
     args: &Value,
@@ -271,12 +276,13 @@ pub(super) async fn execute(
 ) -> crate::errors::Result<ToolOutput> {
     let requested = args.get("ceiling").and_then(Value::as_str).and_then(DeliveryCeiling::from_label);
     let mut ceiling = super::delivery_m285_policy::effective_delivery_ceiling(authorized_ceiling, requested);
+    let grant = legacy::capture_observation_grant(ctx).await;
     let (guarded, pr_checked) = guarded_args(args, ctx, ceiling).await?;
     // F3：无法读取 PR 状态时不得打 armed/转 ready —— 本次执行降级为 pr_only
     if !pr_checked && ceiling.rank() >= DeliveryCeiling::ThroughMerge.rank() {
         ceiling = DeliveryCeiling::PrOnly;
     }
-    legacy::execute(&guarded, args.get("title").and_then(Value::as_str), ctx, ceiling, excludes).await
+    legacy::execute(&guarded, args.get("title").and_then(Value::as_str), ctx, ceiling, excludes, grant).await
 }
 
 #[cfg(test)]
