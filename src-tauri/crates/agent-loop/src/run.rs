@@ -2046,8 +2046,12 @@ pub async fn run_agent_loop(
                 .await?;
 
                 let remaining = max_iterations.saturating_sub(segment_iteration + 1) as u32;
-                let completion_evidence =
-                    crate::policy::evidence_for_call(&completion_gate, &tc.function.name, &args);
+                let sidecar_shell = finalization == FinalizationPolicy::Benchmark
+                    && gate_benchmark
+                    && tc.function.name == "run_shell";
+                let completion_evidence = crate::policy::evidence_for_call(
+                    &completion_gate, &tc.function.name, &args, sidecar_shell,
+                );
                 // Classify ONCE, via the backend (slice 4.8c b5): the default
                 // rule is bash-only, so a surface whose shell tool has another
                 // name must override it or every call reads as ReadOnly.
@@ -2821,7 +2825,11 @@ pub async fn run_agent_loop(
                     cwd = std::path::PathBuf::from(next);
                 }
                 let previous_failures = project_test.as_ref().map(|_| completion_gate.failed_project_test_keys());
-                let completion_record = crate::policy::record_tool_completion(
+                // Bind the live bridge result to the command and directory at
+                // dispatch. A directory refresh must not retarget a relative log.
+                let sidecar_command = (sidecar_shell && cwd == tool_ctx.working_directory)
+                    .then_some(classified_command.as_str());
+                let completion_record = crate::policy::record_dispatched_completion(
                     &tc.function.name,
                     &mut completion_gate,
                     &mut progress_tracker,
@@ -2829,6 +2837,7 @@ pub async fn run_agent_loop(
                     &cwd,
                     &tc.id,
                     &output,
+                    sidecar_command,
                 );
                 if completion_record.plan_annotation {
                     successful_local_verifications = plan_checks.unwrap_or_default();
@@ -5010,6 +5019,89 @@ mod tests {
         cfg.max_iterations = 6;
         run_agent_loop(inputs(), cfg, svc).await.unwrap();
         tools.executed()
+    }
+
+    #[tokio::test]
+    async fn sidecar_log_read_needs_a_live_matching_process_result() {
+        use crate::tool::ToolExecutionStatus;
+        use serde_json::json;
+
+        const CHECK: &str = "cargo test migration > migration.log 2>&1";
+        const READ: &str = "tail -n 80 migration.log";
+        struct Bridge(CountingTools, &'static str);
+        #[async_trait::async_trait]
+        impl ToolBackend for Bridge {
+            fn classify(&self, tc: &ToolCall, args: &serde_json::Value) -> (String, ToolKind) {
+                if tc.function.name != "run_shell" {
+                    return self.0.classify(tc, args);
+                }
+                let cmd = args["command"].as_str().unwrap();
+                (cmd.to_owned(), codefactory_agent_core::classify_command(cmd, 30_000))
+            }
+            async fn list_schemas(&self) -> Vec<ToolDefinition> {
+                self.0.list_schemas().await
+            }
+            async fn execute(
+                &self,
+                tc: &ToolCall,
+                args: &serde_json::Value,
+                ctx: &ToolCtx,
+            ) -> Result<ToolInvocationResult, ToolError> {
+                let mut output = self.0.execute(tc, args, ctx).await?;
+                (output.command, output.kind) = self.classify(tc, args);
+                if output.command == CHECK {
+                    output.status = ToolExecutionStatus::Error;
+                    output.is_error = true;
+                    output.return_code = (self.1 != "missing").then_some(101);
+                    output.error = (self.1 == "error").then(|| "tool failed".to_string());
+                    if self.1 == "moved" {
+                        output.next_working_directory = Some("/elsewhere".into());
+                    }
+                    if self.1 == "other" {
+                        output.command = "cargo test other > migration.log 2>&1".into();
+                    }
+                    assert!(output.metadata.is_none());
+                }
+                Ok(output)
+            }
+        }
+        for case in ["live", "desktop", "error", "missing", "other", "moved"] {
+            let tools = Arc::new(Bridge(CountingTools::default(), case));
+            let shell = |id, cmd| call(id, "run_shell", json!({"command":cmd}));
+            let transport = Arc::new(ScriptedTransport::new(vec![
+                response("", vec![call("edit", "edit_file", json!({"path":"src/input.rs"}))], 0),
+                response("", vec![shell("test", CHECK)], 1),
+                response("", vec![
+                    shell("unrelated", "tail -n 80 other.log"),
+                    shell("diagnose", READ),
+                    shell("repeat", "tail -n 79 migration.log"),
+                    shell("rebuild", "cargo build"),
+                ], 2),
+                response("done", vec![], 3),
+            ]));
+            let mut svc = services(
+                transport,
+                Arc::new(RecordingPersistence::default()),
+                Arc::new(CollectingEventSink::new()),
+            );
+            svc.tools = tools.clone();
+            let mut input = inputs();
+            input.completion_instruction = "source compatibility".into();
+            let mut cfg = config();
+            cfg.max_iterations = 6;
+            if case != "desktop" {
+                cfg.finalization = FinalizationPolicy::Benchmark;
+                cfg.gate_benchmark = true;
+            }
+            let result = run_agent_loop(input, cfg, svc).await.unwrap();
+            let mut expected = vec!["edit_file src/input.rs", CHECK];
+            if case == "live" {
+                expected.push(READ);
+            }
+            assert_eq!(tools.0.executed(), expected, "{case}");
+            assert!(!result.completion_evidence.completed);
+            assert!(result.completion_evidence.last_successful_verification_sequence.is_none());
+        }
     }
 
     #[tokio::test]

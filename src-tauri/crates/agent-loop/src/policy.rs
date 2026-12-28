@@ -52,6 +52,22 @@ pub fn record_tool_completion(
     request_id: &str,
     result: &crate::tool::ToolInvocationResult,
 ) -> CompletionRecord {
+    record_dispatched_completion(
+        tool_name, gate, progress, sequence, working_directory, request_id, result, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_dispatched_completion(
+    tool_name: &str,
+    gate: &mut CompletionGate,
+    progress: &mut ProgressTracker,
+    sequence: &mut u64,
+    working_directory: &Path,
+    request_id: &str,
+    result: &crate::tool::ToolInvocationResult,
+    sidecar_command: Option<&str>,
+) -> CompletionRecord {
     if matches!(result.status, crate::tool::ToolExecutionStatus::Waiting) {
         return CompletionRecord {
             progress_prompt: None,
@@ -98,13 +114,22 @@ pub fn record_tool_completion(
     }
     .with_detected_semantic_failure();
     let succeeded = outcome.succeeded();
-    // A synthetic failure, rejected call or replay has no native process receipt.
+    // The desktop persists a native exit receipt. The live sidecar instead
+    // receives a tool_result checked against this call ID by read_tool_result.
+    // Never infer an exit from content, a bridge error or a replay.
     let process_exit = result.return_code.filter(|code| {
-        matches!(result.status, crate::tool::ToolExecutionStatus::Error)
-            && result.is_error
-            && result.metadata.as_ref().is_some_and(|metadata| {
-                metadata["native_process_exit"]["code"].as_i64() == Some(i64::from(*code))
-            })
+        if !matches!(result.status, crate::tool::ToolExecutionStatus::Error) || !result.is_error {
+            return false;
+        }
+        if tool_name == "run_shell" {
+            return sidecar_command == Some(result.command.as_str())
+                && !request_id.is_empty()
+                && result.error.is_none()
+                && result.metadata.is_none();
+        }
+        result.metadata.as_ref().is_some_and(|metadata| {
+            metadata["native_process_exit"]["code"].as_i64() == Some(i64::from(*code))
+        })
     });
     let plan_annotation = tool_name == "update_plan"
         && result.command == "update_plan"
@@ -613,11 +638,12 @@ pub(crate) fn evidence_for_call(
     gate: &CompletionGate,
     tool: &str,
     args: &serde_json::Value,
+    sidecar_shell: bool,
 ) -> CompletionEvidence {
     let mut evidence = gate.evidence();
     if evidence.failed_test_log.is_some() {
         let valid = match tool {
-            "bash" => args["command"]
+            "bash" | "run_shell" if tool == "bash" || sidecar_shell => args["command"]
                 .as_str()
                 .is_some_and(|cmd| cmd.starts_with("tail -n ")),
             "read_file" => {
@@ -2044,7 +2070,7 @@ mod tests {
         };
         let allowed = |gate: &CompletionGate, name, args| {
             let (command, kind) = completion_command_and_kind(name, &args);
-            let evidence = evidence_for_call(gate, name, &args);
+            let evidence = evidence_for_call(gate, name, &args, false);
             autonomous_budget_denial(false, 30, None, &evidence, &command, &kind, cwd).is_none()
         };
         let check = json!({"command":"cargo test migration > /tmp/migration.log 2>&1"});
