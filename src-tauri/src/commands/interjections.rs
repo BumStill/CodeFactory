@@ -1,16 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Mid-execution interjections — short user notes the scheduler picks up
-//! before dispatching the **next** pending task. Honest scope: we can't
-//! safely surgery into a sub-agent that's already mid-tool-call, but
-//! redirecting before the next task starts catches most "wait, change X"
-//! moments cheaply and predictably.
-//!
-//! Queue lives in-memory per session — interjections are transient by
-//! design. The scheduler drains the queue when it begins dispatching a
-//! task and appends the notes to that task's `SubagentBrief.parent_summary`.
-//!
-//! If you find yourself wanting durable interjections, write them to
-//! memory.md or as a preference instead — that's the persistent channel.
+//! The chat loop and task scheduler share a session inbox. Durable entries
+//! are acknowledged with the destination message. Anonymous runs use only
+//! the in-memory queue.
 
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqlitePool};
@@ -59,11 +50,10 @@ pub type InterjectionQueue = Arc<Mutex<HashMap<String, SessionInterjections>>>;
 // never persisted, never shown anywhere, and died with the process when the run
 // was stopped.
 //
-// Every steer is now a row in `pending_steer_messages` *before* the command
+// Every durable steer is now a row in `pending_steer_messages` *before* the command
 // answers. The row is the record of the promise: `pending` means "accepted, not
-// yet handed to a model call", `delivered` means a run read it. A run that dies
-// leaves `pending` rows behind, and the next turn's inbox recovers them, so a
-// steer can no longer disappear into RAM.
+// yet stored in the transcript or task brief". Reading alone never marks a
+// durable row delivered. The corresponding destination write must commit.
 // ---------------------------------------------------------------------------
 
 pub async fn ensure_steer_schema(db: &SqlitePool) -> Result<(), AppError> {
@@ -133,8 +123,8 @@ pub async fn persist_steer(
     }))
 }
 
-/// Steers this session still owes a model call, oldest first. Recovered rows
-/// are exactly the ones a dead or still-parked run never read.
+/// Read in SQLite insertion order. UUIDs are random, milliseconds can tie,
+/// and a clock rollback must not reverse two conflicting instructions.
 pub async fn unrecovered_steers(
     db: &SqlitePool,
     session_id: &str,
@@ -142,7 +132,7 @@ pub async fn unrecovered_steers(
     ensure_steer_schema(db).await?;
     let rows = sqlx::query(
         "SELECT * FROM pending_steer_messages \
-         WHERE session_id=? AND status='pending' ORDER BY created_at, id",
+         WHERE session_id=? AND status='pending' ORDER BY rowid",
     )
     .bind(session_id)
     .fetch_all(db)
@@ -150,48 +140,50 @@ pub async fn unrecovered_steers(
     Ok(rows.iter().map(row_to_interjection).collect())
 }
 
-/// A memory copy is only a hint. Only the winner of the durable transition
-/// may hand the message to chat or to the scheduler.
-async fn claim_steer(db: &SqlitePool, session: &str, id: &str) -> Result<bool, AppError> {
-    let result = sqlx::query(
-        "UPDATE pending_steer_messages SET status='delivered', delivered_at=? \
-         WHERE session_id=? AND id=? AND status='pending'",
+/// This is a snapshot, not a lease. A crash here leaves every durable
+/// row pending. The winner is decided when its destination is written.
+pub(crate) async fn pending_steers(
+    db: &SqlitePool,
+    queue: &InterjectionQueue,
+    session: &str,
+) -> Result<Vec<Interjection>, AppError> {
+    let mut candidates = unrecovered_steers(db, session).await?;
+    let memory = drain_for_session(queue, session).await;
+    candidates.extend(memory.into_iter().filter(|item| item.id.is_empty()));
+    Ok(candidates)
+}
+
+pub(crate) async fn claim_steer_tx(
+    conn: &mut sqlx::SqliteConnection,
+    session: &str,
+    item: &Interjection,
+) -> sqlx::Result<bool> {
+    if item.session_id != session {
+        return Ok(false);
+    }
+    if item.id.is_empty() {
+        return Ok(true);
+    }
+    claim_message_tx(conn, session, &item.id, &item.message).await
+}
+
+pub(crate) async fn claim_message_tx(
+    conn: &mut sqlx::SqliteConnection,
+    session: &str,
+    id: &str,
+    content: &str,
+) -> sqlx::Result<bool> {
+    let claimed = sqlx::query(
+        "UPDATE pending_steer_messages SET status='delivered', delivered_at=?
+         WHERE session_id=? AND id=? AND content=? AND status='pending'",
     )
     .bind(chrono::Utc::now().timestamp_millis())
     .bind(session)
     .bind(id)
-    .execute(db)
+    .bind(content)
+    .execute(conn)
     .await?;
-    Ok(result.rows_affected() == 1)
-}
-
-pub(crate) async fn take_steers(
-    db: &SqlitePool,
-    queue: &InterjectionQueue,
-    session: &str,
-) -> Vec<Interjection> {
-    let memory = drain_for_session(queue, session).await;
-    let mut candidates = unrecovered_steers(db, session).await.unwrap_or_else(|error| {
-        tracing::warn!(%error, "steer recovery failed; pending rows remain retryable");
-        Vec::new()
-    });
-    // Durable entries (including late or stale copies) are sourced only from SQLite.
-    candidates.extend(memory.into_iter().filter(|item| item.id.is_empty()));
-    let mut claimed = Vec::new();
-    for item in candidates {
-        if !item.id.is_empty() {
-            match claim_steer(db, session, &item.id).await {
-                Ok(true) => {}
-                Ok(false) => continue,
-                Err(error) => {
-                    tracing::warn!(%error, "steer claim failed; leaving pending for retry");
-                    continue;
-                }
-            }
-        }
-        claimed.push(item);
-    }
-    claimed
+    Ok(claimed.rows_affected() == 1)
 }
 
 /// `true` = queued, `false` = this exact client message was already accepted
@@ -204,18 +196,48 @@ pub async fn queue_interjection(
     state: State<'_, AppState>,
 ) -> Result<bool, AppError> {
     let db = state.db.read().await.clone();
-    if crate::agent::is_delivery_revocation(&message) {
-        sqlx::query("UPDATE sessions SET delivery_authorized=0, delivery_ceiling=NULL WHERE id=?")
-            .bind(&session_id).execute(&db).await?;
-    }
-    enqueue_durable_steer(
+    queue_for_run(
         &db,
         &state.interjections,
+        &state.chat_cancels,
         &session_id,
         &message,
         client_message_id.as_deref(),
     )
     .await
+}
+
+async fn queue_for_run(
+    db: &SqlitePool,
+    queue: &InterjectionQueue,
+    runs: &crate::ChatCancelMap,
+    session_id: &str,
+    message: &str,
+    client_message_id: Option<&str>,
+) -> Result<bool, AppError> {
+    // An anonymous turn has a live control and no sessions row. Its ID is
+    // generated by the client, so a late request cannot be identified by ID.
+    let durable = runs.lock().await.get(session_id).map(|run| run.durable);
+    if durable == Some(false) {
+        return enqueue_interjection(queue, session_id, message, client_message_id).await;
+    }
+    if durable.is_none()
+        && !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)")
+            .bind(session_id)
+            .fetch_one(db)
+            .await?
+    {
+        return Err(AppError::Other(
+            "no active or stored session for steering".into(),
+        ));
+    }
+    if crate::agent::is_delivery_revocation(message) {
+        sqlx::query("UPDATE sessions SET delivery_authorized=0, delivery_ceiling=NULL WHERE id=?")
+            .bind(session_id)
+            .execute(db)
+            .await?;
+    }
+    enqueue_durable_steer(db, queue, session_id, message, client_message_id).await
 }
 
 /// The command's rule, split out so it is testable without `AppState`:
@@ -242,7 +264,7 @@ pub async fn enqueue_durable_steer(
 }
 
 /// The queueing rule itself, free of `AppState` so it stays directly testable.
-/// Memory-only variant: used by the scheduler's own drain consumer.
+/// Memory-only variant for anonymous sessions and local fixtures.
 pub async fn enqueue_interjection(
     queue: &InterjectionQueue,
     session_id: &str,
@@ -287,9 +309,8 @@ async fn enqueue_item(
     Ok(true)
 }
 
-/// Drain (return + clear) the pending queue for a session. Used by the
-/// scheduler at the start of each task dispatch. The delivered-id set stays:
-/// draining means "the message was handed over", not "it may come again".
+/// Take the in-memory entries while retaining client-id deduplication.
+/// This has no effect on the delivery state of durable entries.
 pub async fn drain_for_session(
     queue: &InterjectionQueue,
     session_id: &str,
@@ -301,10 +322,8 @@ pub async fn drain_for_session(
     std::mem::take(&mut session.pending)
 }
 
-/// The chat loop's view of the same queue. Both consumers drain at their own
-/// safe boundary — the scheduler before dispatching the next task, the agent
-/// loop before its next model request — so one `queue_interjection` call means
-/// the same thing to the user no matter which is running.
+/// The chat loop snapshots the queue before each request. A task may
+/// concurrently see the same entries until one destination commits.
 pub struct SessionSteerInbox {
     pub queue: InterjectionQueue,
     pub session_id: String,
@@ -320,12 +339,26 @@ pub struct SessionSteerInbox {
 
 #[async_trait::async_trait]
 impl codefactory_agent_loop::services::SteerInbox for SessionSteerInbox {
-    async fn drain(&self) -> Vec<String> {
+    async fn pending(
+        &self,
+    ) -> codefactory_agent_loop::journal::PersistResult<
+        Vec<codefactory_agent_loop::services::PendingSteer>,
+    > {
         let items = match &self.db {
-            Some(db) => take_steers(db, &self.queue, &self.session_id).await,
+            Some(db) => pending_steers(db, &self.queue, &self.session_id)
+                .await
+                .map_err(|err| codefactory_agent_loop::journal::PersistError {
+                    message: format!("failed to read pending instructions: {err}"),
+                })?,
             None => drain_for_session(&self.queue, &self.session_id).await,
         };
-        items.into_iter().map(|item| item.message).collect()
+        Ok(items
+            .into_iter()
+            .map(|item| codefactory_agent_loop::services::PendingSteer {
+                queue_id: (self.db.is_some() && !item.id.is_empty()).then_some(item.id),
+                content: item.message,
+            })
+            .collect())
     }
 
     fn capability_override(
@@ -342,6 +375,50 @@ impl codefactory_agent_loop::services::SteerInbox for SessionSteerInbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn anonymous_steers_never_reach_disk_even_if_the_run_has_ended() {
+        use codefactory_agent_loop::services::SteerInbox;
+        let db = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY); INSERT INTO sessions VALUES ('stored')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let live: crate::ChatCancelMap = Default::default();
+        live.lock().await.insert(
+            "private".into(),
+            Arc::new(crate::ChatRunControl::ephemeral()),
+        );
+        let inbox = SessionSteerInbox {
+            queue: Default::default(),
+            session_id: "private".into(),
+            delivery_authorized: false,
+            db: None,
+        };
+        let send = |session| queue_for_run(&db, &inbox.queue, &live, session, "same", Some("id"));
+        assert!(send("private").await.unwrap());
+        assert!(!send("private").await.unwrap());
+        let items = inbox.pending().await.unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].queue_id.is_none());
+        assert_eq!(items[0].content, "same");
+        assert!(unrecovered_steers(&db, "private").await.unwrap().is_empty());
+        live.lock().await.remove("private");
+        assert!(
+            queue_for_run(&db, &inbox.queue, &live, "private", "late", None)
+                .await
+                .is_err()
+        );
+        assert!(unrecovered_steers(&db, "private").await.unwrap().is_empty());
+        assert!(send("stored").await.unwrap());
+        assert_eq!(unrecovered_steers(&db, "stored").await.unwrap().len(), 1);
+    }
 
     #[tokio::test]
     async fn drain_clears_queue() {
@@ -430,10 +507,29 @@ mod tests {
         );
     }
 
-    /// M261 回归：会话一个回合长时间卡在审批/工具里时，steer 只会进内存队列，
-    /// 而队列只在回合顶部被读。这一回合没走到顶部，消息就没有任何记录——
-    /// 停止后再发才通。这里断言：接受到的消息先落库，新的 inbox 能把它捡回来，
-    /// 且只交付一次。
+    async fn consume_in_test(inbox: &SessionSteerInbox) -> Vec<String> {
+        use codefactory_agent_loop::services::SteerInbox;
+        let db = inbox.db.as_ref().unwrap();
+        let items = inbox.pending().await.unwrap();
+        let mut won = Vec::new();
+        let mut tx = db.begin().await.unwrap();
+        for item in items {
+            if claim_message_tx(
+                &mut tx,
+                &inbox.session_id,
+                item.queue_id.as_deref().unwrap(),
+                &item.content,
+            )
+            .await
+            .unwrap()
+            {
+                won.push(item.content);
+            }
+        }
+        tx.commit().await.unwrap();
+        won
+    }
+
     #[tokio::test]
     async fn recovered_delivery_cannot_reenter_through_a_stale_queue() {
         use codefactory_agent_loop::services::SteerInbox;
@@ -451,21 +547,44 @@ mod tests {
             assert!(enqueue_durable_steer(&db, &live.queue, session, "same", Some(id)).await.unwrap());
         }
         let recovered = fresh("a");
-        assert_eq!(recovered.drain().await, ["same", "same"]);
+        assert_eq!(consume_in_test(&recovered).await, ["same", "same"]);
         assert!(!enqueue_durable_steer(&db, &live.queue, "a", "same", Some("1")).await.unwrap());
-        assert!(live.drain().await.is_empty());
+        assert!(live.pending().await.unwrap().is_empty());
         drain_for_session(&live.queue, "b").await;
         let other = fresh("b");
-        let rival = fresh("b");
-        let (mut first, second) = tokio::join!(
-            other.drain(),
-            take_steers(&db, &rival.queue, "b")
+        let snapshot = pending_steers(&db, &live.queue, "b").await.unwrap();
+        let inputs = other.pending().await.unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(inputs[0].queue_id.as_ref(), Some(&snapshot[0].id));
+        let (chat, scheduler) = tokio::join!(
+            async {
+                let mut tx = db.begin().await.unwrap();
+                let won = claim_message_tx(
+                    &mut tx,
+                    "b",
+                    inputs[0].queue_id.as_deref().unwrap(),
+                    &inputs[0].content,
+                )
+                .await
+                .unwrap();
+                tx.commit().await.unwrap();
+                won
+            },
+            async {
+                let mut tx = db.begin().await.unwrap();
+                let won = claim_steer_tx(&mut tx, "b", &snapshot[0]).await.unwrap();
+                tx.commit().await.unwrap();
+                won
+            }
         );
-        first.extend(second.into_iter().map(|item| item.message));
-        assert_eq!(first, ["same"]);
-        assert!(fresh("b").drain().await.is_empty());
+        assert_ne!(chat, scheduler, "exactly one destination wins");
+        assert!(fresh("b").pending().await.unwrap().is_empty());
     }
 
+    /// M261 回归：会话一个回合长时间卡在审批/工具里时，steer 只会进内存队列，
+    /// 而队列只在回合顶部被读。这一回合没走到顶部，消息就没有任何记录——
+    /// 停止后再发才通。这里断言：接受到的消息先落库，新的 inbox 能把它捡回来，
+    /// 且只交付一次。
     #[tokio::test]
     async fn a_steer_survives_the_round_that_never_read_it() {
         use codefactory_agent_loop::services::SteerInbox;
@@ -492,16 +611,19 @@ mod tests {
             delivery_authorized: true,
             db: Some(pool.clone()),
         };
-        assert_eq!(inbox.drain().await, vec!["改用 chrome channel".to_string()]);
+        assert_eq!(
+            consume_in_test(&inbox).await,
+            vec!["改用 chrome channel".to_string()]
+        );
 
-        // 交给模型之后就是 delivered：下一个回合不能再重复注入。
+        // 领取事务提交之后，下一个回合不能再重复注入。
         let again = SessionSteerInbox {
             queue: fresh_queue,
             session_id: "s1".into(),
             delivery_authorized: true,
             db: Some(pool.clone()),
         };
-        assert!(again.drain().await.is_empty());
+        assert!(again.pending().await.unwrap().is_empty());
         let pending: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pending_steer_messages WHERE session_id='s1' AND status='pending'",
         )
@@ -511,8 +633,6 @@ mod tests {
         assert_eq!(pending, 0);
     }
 
-    /// 状态必须是可查的：接受之后、被读走之前，行留在库里的 `pending`，
-    /// 而不是只在内存里"说已排队"。
     #[tokio::test]
     async fn an_accepted_steer_is_visible_as_pending_before_any_run_reads_it() {
         let pool = SqlitePool::connect("sqlite::memory:").await.unwrap();

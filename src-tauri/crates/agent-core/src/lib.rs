@@ -2468,6 +2468,41 @@ fn verification_is_nonexecuting(command: &str) -> bool {
     })
 }
 
+/// Matches the executable prefix of a single, already split shell segment.
+/// This does not inspect other commands, redirects or shell substitutions.
+pub fn starts_project_test_command(segment: &str) -> bool {
+    contains_any_at_start(
+        segment.trim_start(),
+        &[
+            "pytest",
+            "python -m pytest",
+            "python3 -m pytest",
+            "python -m unittest",
+            "python3 -m unittest",
+            "vitest",
+            "jest",
+            "cargo test",
+            "pnpm cargo:shared test",
+            "pnpm cargo:shared -- test",
+            "npm test",
+            "npm run test",
+            "pnpm test",
+            "pnpm exec vitest",
+            "yarn test",
+            "bun test",
+            "make test",
+            "ctest",
+            "go test",
+            "mvn test",
+            "gradle test",
+            "gradlew test",
+            "./gradlew test",
+            "dotnet test",
+            "swift test",
+        ],
+    )
+}
+
 fn invokes_project_test_command(command: &str) -> bool {
     shell_verification_segments(command)
         .iter()
@@ -2477,36 +2512,7 @@ fn invokes_project_test_command(command: &str) -> bool {
                 if verification_is_nonexecuting(&lower) {
                     return false;
                 }
-                contains_any_at_start(
-                    &lower,
-                    &[
-                        "pytest",
-                        "python -m pytest",
-                        "python3 -m pytest",
-                        "python -m unittest",
-                        "python3 -m unittest",
-                        "vitest",
-                        "jest",
-                        "cargo test",
-                        "pnpm cargo:shared test",
-                        "pnpm cargo:shared -- test",
-                        "npm test",
-                        "npm run test",
-                        "pnpm test",
-                        "pnpm exec vitest",
-                        "yarn test",
-                        "bun test",
-                        "make test",
-                        "ctest",
-                        "go test",
-                        "mvn test",
-                        "gradle test",
-                        "gradlew test",
-                        "./gradlew test",
-                        "dotnet test",
-                        "swift test",
-                    ],
-                )
+                starts_project_test_command(&lower)
             })
         })
 }

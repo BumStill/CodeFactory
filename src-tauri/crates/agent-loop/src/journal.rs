@@ -119,6 +119,16 @@ pub trait Persistence: Send + Sync {
         Ok(())
     }
 
+    /// A provider may start numbering at zero again after a restart. Rebind
+    /// only proven collisions, returning local -> provider ids for this round.
+    async fn bind_restart_tool_ids(
+        &self,
+        _root: &str,
+        _calls: &mut [ToolCall],
+    ) -> PersistResult<std::collections::HashMap<String, String>> {
+        Ok(Default::default())
+    }
+
     /// A redacted user/assistant/tool message. Returns the new id, or `None`
     /// when not written (anonymous) — the `None` is control-flow load-bearing.
     #[allow(clippy::too_many_arguments)]
@@ -134,6 +144,25 @@ pub trait Persistence: Send + Sync {
         model_id: Option<&str>,
         usage_request_id: Option<&str>,
     ) -> PersistResult<Option<String>>;
+
+    /// A durable queue item must be claimed in the same transaction as the
+    /// user message. For such an item None means another consumer won.
+    /// Memory-only input can be applied without a stored message id.
+    async fn persist_steer(
+        &self,
+        _root_turn_id: Option<&str>,
+        _capability: crate::run::TurnCapability,
+        content: &str,
+        queue_id: Option<&str>,
+    ) -> PersistResult<Option<String>> {
+        if queue_id.is_some() {
+            return Err(PersistError {
+                message: "the journal cannot acknowledge durable steering".into(),
+            });
+        }
+        self.persist_message("user", content, None, None, None, None, None, None, None)
+            .await
+    }
 
     /// A RAW (un-redacted) gate/notice row, role `user`, tagged with a
     /// `completion_state` (`gate_recovery` / `gate_ready` / `gate_warning` /
@@ -186,6 +215,25 @@ pub trait Persistence: Send + Sync {
         error: Option<&str>,
         duration_ms: u64,
     ) -> PersistResult<()>;
+
+    /// Save a result together with the metadata needed to recover it. Durable
+    /// implementations can commit both atomically. Other journals keep their
+    /// existing result and metadata callbacks.
+    async fn record_tool_call_receipt(
+        &self,
+        tool_call: &ToolCall,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        duration_ms: u64,
+        metadata: Option<&serde_json::Value>,
+    ) -> PersistResult<()> {
+        self.record_tool_call_outcome(tool_call, status, result, error, duration_ms).await?;
+        if let Some(metadata) = metadata {
+            self.record_tool_call_metadata(tool_call, metadata).await?;
+        }
+        Ok(())
+    }
 
     /// Persist machine-readable tool metadata separately from the model-facing
     /// result text. Default no-op keeps headless/anonymous surfaces compatible.

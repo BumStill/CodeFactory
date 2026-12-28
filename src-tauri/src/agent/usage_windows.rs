@@ -468,6 +468,100 @@ pub(crate) mod model_wait {
         Ok(())
     }
 
+    // None means that this executor no longer owns the response. A valid
+    // later round has no pending timer and returns Some(false).
+    async fn wake_wait_status(
+        conn: &mut sqlx::SqliteConnection, session: &str, root: &str, run: &str, now: i64,
+    ) -> sqlx::Result<Option<bool>> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT w.session_id IS NOT NULL FROM chat_run_controls r
+             JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
+             JOIN objectives o ON o.id=t.objective_id
+             JOIN thin_session_state s ON s.session_id=t.session_id
+             LEFT JOIN model_availability_waits w ON w.session_id=t.session_id
+             WHERE r.session_id=?1 AND r.root_turn_id=?3 AND r.run_instance_id=?4
+               AND r.status='active' AND r.cancel_requested_at IS NULL AND r.settled_at IS NULL
+               AND o.revision=r.objective_revision AND o.status IN ('active','waiting_system')
+               AND t.status='active' AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+               AND t.terminal_revision IS NULL AND t.visible_final_message_id IS NULL
+               AND (w.session_id IS NULL OR (w.updated_at<=r.created_at
+                 AND (w.resume_at_ms IS NULL OR w.resume_at_ms<=?2)))
+               AND (s.state='running' OR (w.session_id IS NOT NULL AND s.state='waiting_wake'
+                 AND s.wake_source='model-availability' AND s.question IS NULL AND s.failure_signature IS NULL))
+               AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=?1 AND n.rowid>t.rowid)
+               AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
+                 WHERE c.session_id=?1 AND c.status='requested')",
+        )
+        .bind(session).bind(now).bind(root).bind(run)
+        .fetch_optional(conn).await
+    }
+
+    /// Errors and retries must respect the same owner as a successful reply
+    /// without consuming the timer or resetting the retry budget.
+    pub(crate) async fn wake_is_current(db: &SqlitePool, session: &str) -> sqlx::Result<bool> {
+        let Ok((owner, root, run)) = crate::agent::thin_restart::MODEL_WAKE.try_with(Clone::clone) else {
+            return Ok(false);
+        };
+        let mut conn = db.acquire().await?;
+        Ok(owner == session
+            && crate::session_executor_run(session).as_deref() == Some(run.as_str())
+            && wake_wait_status(&mut conn, session, &root, &run, chrono::Utc::now().timestamp_millis())
+                .await?.is_some())
+    }
+
+    // 首个响应要兑现等待，后续响应没有等待。两者都必须仍属于同一执行者和
+    // 目标版本。工具执行前与失败收尾共用这项检查，全程持有写事务。
+    pub(crate) async fn claim_wake_response(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        session: &str, root: &str, run: &str, now: i64,
+    ) -> sqlx::Result<bool> {
+        let pending = wake_wait_status(tx, session, root, run, now).await?;
+        match pending {
+            None => Ok(false),
+            Some(false) => Ok(true),
+            Some(true) => Ok(sqlx::query("DELETE FROM model_availability_waits WHERE session_id=?")
+                .bind(session).execute(&mut **tx).await?.rows_affected() == 1),
+        }
+    }
+
+    /// 模型可用性唤醒的第一轮响应可能只有工具调用。删除等待和恢复运行状态
+    /// 必须在同一事务内完成，否则下一次中断会留下没有定时器的等待状态。
+    pub(crate) async fn clear_after_response(
+        db: &SqlitePool, session: &str, cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> sqlx::Result<bool> {
+        let Ok((owner, root, run)) = crate::agent::thin_restart::MODEL_WAKE.try_with(Clone::clone) else {
+            return clear(db, session).await.map(|_| true);
+        };
+        let owns = || owner == session
+            && !cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
+            && crate::session_executor_run(session).as_deref() == Some(run.as_str());
+        if !owns() {
+            return Ok(false);
+        }
+        let mut tx = crate::storage::db::begin_write(db).await?;
+        let now = chrono::Utc::now().timestamp_millis();
+        if !claim_wake_response(&mut tx, session, &root, &run, now).await? {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("UPDATE thin_session_state SET state='running', waiting_for=NULL, wake_source=NULL,
+                     reason=NULL, updated_at=? WHERE session_id=? AND state='waiting_wake'")
+            .bind(now).bind(session).execute(&mut *tx).await?;
+        if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM sqlite_master
+                WHERE type='table' AND name='model_transient_retries')").fetch_one(&mut *tx).await? {
+            sqlx::query("DELETE FROM model_transient_retries WHERE session_id=?")
+                .bind(session).execute(&mut *tx).await?;
+        }
+        // The executor may have been stopped or replaced while SQLite
+        // waited for the writer. Roll back both state changes together.
+        if !owns() {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// 真正的模型回合跑出来了（拿到了回答）——等待结束。
     ///
     /// 同时退休还挂着的模型唤醒：模型已经可用，再叫醒它一次就是把会话从已完成的
