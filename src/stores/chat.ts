@@ -460,14 +460,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       const localMessages =
         staleStreamingRevision != null ? currentRuntime?.localMessages ?? [] : [];
       const hydrated = freshRuntime(
-        [
-          ...dbMessagesToUI(
-            page.messages,
-            page.plans ?? [],
-            page.turn_states ?? [],
-          ),
-          ...localMessages,
-        ],
+        withLocalMessages(
+          dbMessagesToUI(page.messages, page.plans ?? [], page.turn_states ?? []),
+          localMessages,
+        ),
         {
           persistedMessages: page.messages,
           persistedPlans: page.plans ?? [],
@@ -586,14 +582,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
             ...s.runtime,
             [id]: {
               ...runtime,
-              messages: [
-                ...dbMessagesToUI(
-                  persistedMessages,
-                  persistedPlans,
-                  turnStates,
-                ),
-                ...runtime.localMessages,
-              ],
+              messages: withLocalMessages(
+                dbMessagesToUI(persistedMessages, persistedPlans, turnStates),
+                runtime.localMessages,
+              ),
               persistedMessages,
               persistedPlans,
               historyBeforeRowid: page.next_before_rowid ?? null,
@@ -1342,12 +1334,15 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       });
       return;
     }
+    const bubbleId = crypto.randomUUID();
     const msg: UIMessage = {
-      id: crypto.randomUUID(),
+      id: bubbleId,
       role: "user",
       content: text,
       createdAt: Date.now(),
       steerPending: true,
+      rootTurnId: currentTurnOwnership(get().runtime[id].messages).rootTurnId ?? undefined,
+      steerClientMessageId: clientMessageId?.trim() ? clientMessageId : bubbleId,
     };
     set((s) => {
       const prev = s.runtime[id] ?? freshRuntime();
@@ -1372,7 +1367,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       await invoke("queue_interjection", {
         sessionId: id,
         message: text,
-        clientMessageId,
+        clientMessageId: msg.steerClientMessageId,
       });
     } catch (error) {
       // Never leave a bubble claiming to be on its way when it isn't — and
@@ -1924,6 +1919,23 @@ function handleStreamEvent(
     }
     })();
   }
+}
+
+// Acknowledged steers keep their local identity for dispatch receipts. Once
+// the page contains their stored id, keep the database order and content.
+function withLocalMessages(history: UIMessage[], local: UIMessage[]): UIMessage[] {
+  if (!local.length) return history;
+  const positions = new Map(history.map((m, index) => [m.id, index]));
+  const messages = history.slice();
+  for (const row of local) {
+    const index = positions.get(row.id);
+    if (index !== undefined && row.steerClientMessageId && !row.steerPending && history[index].role === "user") {
+      messages[index] = { ...row, ...history[index] };
+    } else {
+      messages.push(row);
+    }
+  }
+  return messages;
 }
 
 function mergePersistedMessages(

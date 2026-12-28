@@ -163,6 +163,7 @@ export type StreamEvent = { source_root_turn_id?: string | null } & (
         | "system_incident"
         | "waiting_system"
         | "waiting_user"
+        | "objective_failed"
         | "failed_setup";
     }
   | {
@@ -182,6 +183,12 @@ export type StreamEvent = { source_root_turn_id?: string | null } & (
     }
   | { type: "completion_gate_action"; kind: string; detail: string }
   | { type: "steer_applied"; message_id: string | null; content: string }
+  | {
+      type: "steer_rejected";
+      message_id: string;
+      client_message_id: string | null;
+      root_turn_id: string;
+    }
   | {
       type: "runtime_error";
       code: string;
