@@ -13,6 +13,8 @@
 use sqlx::SqlitePool;
 use tauri::Manager;
 
+pub(crate) use super::tool_backend::{restart_file_proofs, RestartFiles};
+#[cfg(test)]
 pub(crate) use super::tool_backend::restart_files_current;
 
 /// 心跳判定「执行者已死」的宽限期：`running` 超过这么久还没有活执行者就续跑。

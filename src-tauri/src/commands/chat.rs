@@ -52,6 +52,7 @@ async fn stage_chat_documents(
     source_cwd: &str,
     execution_cwd: &std::path::Path,
     capability: crate::agent::TurnCapability,
+    handoff: attachment_staging::Handoff<'_>,
 ) -> Result<Vec<crate::storage::Message>, AppError> {
     if capability == crate::agent::TurnCapability::ReviewOnly {
         return Ok(history);
@@ -62,24 +63,15 @@ async fn stage_chat_documents(
     }) {
         return Ok(history);
     }
-    let workspace = execution_cwd.to_path_buf();
-    // Files can be large; keep copies off the async executor. Rewrite only
-    // the model-facing history; persisted messages still open the originals.
-    tokio::task::spawn_blocking(move || {
-        for message in history.iter_mut().filter(|message| message.role == "user") {
-            if let Err(error) = attachment_staging::prepare_document_attachments(
-                &mut message.content,
-                &source,
-                &workspace,
-            ) {
-                tracing::warn!(%error, "could not stage chat documents");
-                message.content.push_str("\n\n附件准备失败：无法将此消息的附件复制到执行工作区。请重新上传或检查磁盘与权限。");
-            }
+    let root = history.iter().position(|m| m.id == handoff.turn.root && m.role == "user")
+        .ok_or_else(|| AppError::Other(attachment_staging::UNVERIFIED.into()))?;
+    for (i, message) in history.iter_mut().enumerate() {
+        if message.role == "user" && attachment_staging::has_document_records(&message.content) {
+            message.content = handoff.stage(message, &source, execution_cwd, i < root).await
+                .map_err(|_| AppError::Other(attachment_staging::UNVERIFIED.into()))?;
         }
-        history
-    })
-    .await
-    .map_err(|error| AppError::Other(format!("附件准备任务中断：{error}")))
+    }
+    Ok(history)
 }
 
 const REVIEW_UNVERIFIED: &str = "复查目标不可验证，未改用主目录。";
@@ -119,7 +111,7 @@ pub(crate) mod turn_directory {
         AppError::Other(CONFLICT.into())
     }
 
-    fn identity(path: &Path) -> Result<String, AppError> {
+    pub(super) fn identity(path: &Path) -> Result<String, AppError> {
         use cap_fs_ext::MetadataExt;
         let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
             .map_err(|_| conflict())?;
@@ -3266,6 +3258,9 @@ fn setup_failure_reason(error: &AppError) -> String {
     if matches!(error, AppError::Other(reason) if reason == turn_directory::CONFLICT) {
         return turn_directory::CONFLICT.to_owned();
     }
+    if matches!(error, AppError::Other(reason) if reason == attachment_staging::UNVERIFIED) {
+        return attachment_staging::UNVERIFIED.to_owned();
+    }
     if matches!(error, AppError::Other(reason) if reason == REVIEW_UNVERIFIED) {
         return REVIEW_UNVERIFIED.to_owned();
     }
@@ -3475,8 +3470,8 @@ async fn converge_aborted_chat_setup(
         // Keep the opaque Objective active and settle only the thin authority.
         // Both active and waiting_system may own a resumed turn. Validate
         // ownership and any model wait under the same lock as the stop.
-        if failure_text == Some(turn_directory::CONFLICT) {
-            let reason = format!("任务未能启动：{}。用户消息已保留在本会话。", turn_directory::CONFLICT);
+        if let Some(conflict @ (turn_directory::CONFLICT | attachment_staging::UNVERIFIED)) = failure_text {
+            let reason = format!("任务未能启动：{conflict}。用户消息已保留在本会话。");
             turn_directory::Turn { session: session_id, root: &root_turn_id, objective: &objective_id }
                 .stop_conflict(pool, Some(control), &reason).await?;
         } else if objective.status == ObjectiveStatus::Active && objective.revision == objective_revision {
@@ -5028,7 +5023,6 @@ async fn send_message_with_origin(
         let pool = state.db.read().await;
         setup_or_recover!(crate::storage::load_agent_history(&pool, &session_id).await)
     };
-    let source_cwd_for_run = session.cwd.clone();
     let requires_vision = history.iter().any(|message| {
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
     });
@@ -5124,6 +5118,13 @@ async fn send_message_with_origin(
     let pending_permissions = state.pending_permissions.clone();
     let mcp_manager: Arc<McpManager> = Arc::clone(&mcp);
 
+    let history = setup_or_recover!(stage_chat_documents(
+        history, &session.cwd, &effective_cwd, contract.capability,
+        attachment_staging::Handoff {
+            db: &db, turn, run: &run_control.run_instance_id, entry: admission.directory_entry,
+            outputs: None,
+        },
+    ).await);
     // Spawn agent loop (non-blocking); emit Error event to frontend if it fails
     let app_clone = app.clone();
     let event_name = format!("stream:{}", session_id);
@@ -5170,7 +5171,6 @@ async fn send_message_with_origin(
         let db_for_error = db.clone();
         let session_for_error = session_id_clone.clone();
         let loop_result = supervise_chat_task(async move {
-            let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, contract.capability).await?;
             let mut agent = AgentLoop::new_with_mode(
                 app,
                 db,
@@ -8148,9 +8148,9 @@ pub(crate) async fn resume_thin_running_session(
 
     // An old success must not reach a model if the file was removed or
     // changed while the process or the provider was unavailable.
-    if !crate::agent::thin_restart::restart_files_current(
+    let Some(outputs) = crate::agent::thin_restart::restart_file_proofs(
         &db, &session_id, &root_turn_id, &running_guard.control.run_instance_id, &effective_cwd,
-    ).await? {
+    ).await? else {
         let mut tx = crate::storage::db::begin_write(&db).await?;
         let current = if model_resume {
             // Model waits have no restart claim. Retire only the due wait
@@ -8183,9 +8183,15 @@ pub(crate) async fn resume_thin_running_session(
         }
         release_rejected_restart(&db, &mut running_guard).await?;
         return Ok(());
-    }
+    };
 
-    let mut history = match stage_chat_documents(history, &session.cwd, &effective_cwd, contract.capability).await {
+    let mut history = match stage_chat_documents(
+        history, &session.cwd, &effective_cwd, contract.capability,
+        attachment_staging::Handoff {
+            db: &db, turn, run: &running_guard.control.run_instance_id, entry: turn_directory::Entry::Resume,
+            outputs: Some(&outputs),
+        },
+    ).await {
         Ok(history) => history,
         Err(error) => {
             if !model_resume && !retain_restart(&db, &mut running_guard, &resume_key, "started").await? {
@@ -8815,7 +8821,19 @@ async fn resume_chat_objective_inner(
         }
     };
 
-    let source_cwd_for_run = session.cwd.clone();
+    let history = match stage_chat_documents(
+        history, &session.cwd, &effective_cwd, capability,
+        attachment_staging::Handoff {
+            db: &db, turn, run: &run_control.run_instance_id, entry: turn_directory::Entry::Resume,
+            outputs: None,
+        },
+    ).await {
+        Ok(history) => history,
+        Err(error) => {
+            running_guard.settle_now(Some(&setup_failure_reason(&error))).await?;
+            return Err(error);
+        }
+    };
     let event_name = format!("stream:{session_id}");
     let force_context_compression = context_authorization.and_then(|authorization| {
         crate::agent::claimed_context_compression_authorization(
@@ -8829,7 +8847,6 @@ async fn resume_chat_objective_inner(
     let session_for_run = session_id.clone();
     let permit_for_run = mutation_permit.clone();
     let loop_result = supervise_chat_task(async move {
-        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, capability).await?;
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
             db_for_run,

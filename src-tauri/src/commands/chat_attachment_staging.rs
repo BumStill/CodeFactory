@@ -1,4 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::turn_directory;
+use crate::agent::thin_restart::{restart_file_proofs, RestartFiles};
+use crate::storage::Message;
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -33,8 +37,21 @@ fn document_record(line: &str) -> Option<(&str, &str)> {
     Some((stem, path))
 }
 
+// This only classifies M319 records. Import still requires the exact project
+// directory and a no-follow handle. Do not use source existence to decide
+// whether an interrupted turn had an attachment.
+fn project_record(line: &str) -> Option<(&str, PathBuf)> {
+    let (stem, raw) = document_record(line)?;
+    let path = native_upload_path(raw);
+    let parent = path.parent()?;
+    (path.is_absolute()
+        && parent.file_name()?.to_str()?.eq_ignore_ascii_case("attachments")
+        && parent.parent()?.file_name()?.to_str()?.eq_ignore_ascii_case(".codefactory"))
+        .then_some((stem, path))
+}
+
 pub(super) fn has_document_records(content: &str) -> bool {
-    content.contains(UPLOAD_PATH_LABEL) && content.lines().any(|line| document_record(line).is_some())
+    content.contains(UPLOAD_PATH_LABEL) && content.lines().any(|line| project_record(line).is_some())
 }
 
 fn native_upload_path(raw: &str) -> PathBuf {
@@ -54,13 +71,17 @@ fn native_upload_path(raw: &str) -> PathBuf {
 // The composer path is only a selector. Open the selected file relative to
 // the project's upload directory and validate the handle we actually read.
 fn open_document(source: &Path, name: &str) -> io::Result<cap_std::fs::File> {
+    open_file(source, ".codefactory", "attachments", name)
+}
+
+fn open_file(source: &Path, top: &str, sub: &str, name: &str) -> io::Result<cap_std::fs::File> {
     use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
     use cap_primitives::fs::open_dir_nofollow;
     use cap_std::fs::{Dir, OpenOptions};
 
     let root = Dir::open_ambient_dir(source, cap_std::ambient_authority())?.into_std_file();
-    let data = open_dir_nofollow(&root, Path::new(".codefactory"))?;
-    let uploads = Dir::from_std_file(open_dir_nofollow(&data, Path::new("attachments"))?);
+    let data = open_dir_nofollow(&root, Path::new(top))?;
+    let uploads = Dir::from_std_file(open_dir_nofollow(&data, Path::new(sub))?);
     let mut options = OpenOptions::new();
     options.read(true).follow(FollowSymlinks::No);
     #[cfg(unix)]
@@ -71,7 +92,26 @@ fn open_document(source: &Path, name: &str) -> io::Result<cap_std::fs::File> {
     uploads.open_with(name, &options)
 }
 
-fn copy_document(mut input: cap_std::fs::File, dest: &Path) -> io::Result<()> {
+// The persisted descriptor never holds a source path, display name or file bytes.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Part {
+    nonce: String,
+    size: u64,
+    digest: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Batch {
+    binding: String,
+    directory: String,
+    parts: Vec<Part>,
+}
+
+fn invalid() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, "unverified document handoff")
+}
+
+fn transfer(mut input: cap_std::fs::File, dest: Option<&Path>) -> io::Result<(u64, String)> {
     use cap_fs_ext::MetadataExt;
     use io::Read;
 
@@ -92,98 +132,235 @@ fn copy_document(mut input: cap_std::fs::File, dest: &Path) -> io::Result<()> {
         // Do not expose partial bytes before restoring the original mode.
         options.mode(0o000);
     }
-    let mut output = options.open(dest)?;
-    let written = io::copy(&mut (&mut input).take(before.len()), &mut output)?;
+    let mut output = dest.map(|path| options.open(path)).transpose()?;
+    let mut hash = Sha256::new();
+    let mut remaining = before.len();
+    let mut buf = vec![0u8; 64 * 1024];
+    while remaining > 0 {
+        let len = remaining.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..len])?;
+        hash.update(&buf[..len]);
+        if let Some(file) = output.as_mut() {
+            io::Write::write_all(file, &buf[..len])?;
+        }
+        remaining -= len as u64;
+    }
     let after = input.metadata()?;
-    if written != before.len() || after.len() != before.len() || after.nlink() != 1
+    if after.len() != before.len() || after.nlink() != 1
         || after.modified().ok() != before.modified().ok()
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "attachment changed while copying"));
     }
-    output.set_permissions(before.permissions().into_std(&output)?)
+    if let Some(file) = output {
+        file.set_permissions(before.permissions().into_std(&file)?)?;
+    }
+    Ok((before.len(), format!("{:x}", hash.finalize())))
 }
 
-pub(super) fn prepare_document_attachments(
-    content: &mut String,
-    source_cwd: &Path,
-    execution_cwd: &Path,
-) -> io::Result<()> {
-    if !content.contains(UPLOAD_PATH_LABEL) || source_cwd == execution_cwd {
-        return Ok(());
+fn copy_document(input: cap_std::fs::File, dest: &Path) -> io::Result<(u64, String)> {
+    transfer(input, Some(dest))
+}
+
+fn stage_batch(content: &str, source: &Path, workspace: &Path, binding: String)
+    -> io::Result<(tempfile::TempDir, Batch)>
+{
+    let source = source.canonicalize()?;
+    let upload_root = source.join(".codefactory/attachments");
+    let cache = workspace.canonicalize()?.join(".codefactory-cache");
+    if upload_root.canonicalize()? != upload_root {
+        return Err(invalid());
     }
-    let source = source_cwd.canonicalize()?;
-    let workspace = execution_cwd.canonicalize()?;
-    if source == workspace {
-        return Ok(());
-    }
-    let upload_root = source.join(".codefactory").join("attachments");
-    // Do not treat a relocated attachment directory as authority to import
-    // files from any other path on the machine.
-    match upload_root.canonicalize() {
-        Ok(root) if root == upload_root => {}
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+    match fs::create_dir(&cache) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
         Err(error) => return Err(error),
     }
+    if cache.canonicalize()? != cache {
+        return Err(invalid());
+    }
+    let dir = tempfile::Builder::new().prefix("chat-attachments-").tempdir_in(cache)?;
+    fs::write(dir.path().join(".gitignore"), "*\n")?;
+    let mut batch = Batch {
+        binding,
+        directory: dir.path().file_name().and_then(|n| n.to_str()).ok_or_else(invalid)?.into(),
+        parts: Vec::new(),
+    };
+    for (_, path) in content.lines().filter_map(project_record) {
+        if path.parent().ok_or_else(invalid)?.canonicalize()? != upload_root
+            || !fs::symlink_metadata(&path)?.is_file()
+            || path.canonicalize()?.parent() != Some(upload_root.as_path())
+        {
+            return Err(invalid());
+        }
+        let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(invalid)?;
+        let input = open_document(&source, name)?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let (size, digest) = copy_document(input, &dir.path().join(format!("{nonce}-{name}")))?;
+        batch.parts.push(Part { nonce, size, digest });
+    }
+    Ok((dir, batch))
+}
 
-    let mut staging: Option<tempfile::TempDir> = None;
+// Keep the exact original message in SQLite. A resumed turn can only refer
+// to the batch it admitted, even if uploads have been replaced or deleted.
+fn render(content: &str, workspace: &Path, receipt: Option<&Batch>, outputs: &RestartFiles) -> io::Result<String> {
     let mut rewritten = String::with_capacity(content.len());
+    let mut index = 0;
     for segment in content.split_inclusive('\n') {
         let line = segment.trim_end_matches(['\r', '\n']);
-        let Some((stem, raw)) = document_record(line) else {
-            rewritten.push_str(segment);
-            continue;
-        };
-        let path = native_upload_path(raw);
-        if !path.is_absolute()
-            || path.parent().and_then(|parent| parent.canonicalize().ok()).as_ref() != Some(&upload_root)
-        {
-            rewritten.push_str(segment);
-            continue;
-        }
-        let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file() || path.canonicalize()?.parent() != Some(upload_root.as_path()) {
-            rewritten.push_str(segment);
-            continue;
-        }
-        if metadata.len() > crate::clipboard_attachments::MAX_ATTACHMENT_BYTES as u64 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "attachment exceeds upload limit"));
-        }
-        let name = path.file_name().and_then(|name| name.to_str()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "invalid attachment filename")
-        })?;
-        let dir = match &staging {
-            Some(dir) => dir,
-            None => {
-                let cache = workspace.join(".codefactory-cache");
-                match fs::create_dir(&cache) {
-                    Ok(()) => {}
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-                    Err(error) => return Err(error),
+        if let Some((stem, path)) = project_record(line) {
+            if let Some(batch) = receipt {
+                let dir = &batch.directory;
+                let part = batch.parts.get(index).ok_or_else(invalid)?;
+                if !dir.strip_prefix("chat-attachments-").is_some_and(|s|
+                    !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+                    || part.nonce.len() != 32 || !part.nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(invalid());
                 }
-                if cache.canonicalize()? != cache {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "attachment cache resolves outside its expected path"));
+                let original = path.file_name().and_then(|n| n.to_str()).ok_or_else(invalid)?;
+                let name = format!("{}-{original}", part.nonce);
+                let input = open_file(workspace, ".codefactory-cache", dir, &name)?;
+                let (size, digest) = transfer(input, None)?;
+                let relative = format!(".codefactory-cache/{dir}/{name}");
+                // A verified, in-place native edit supersedes the upload (even
+                // if someone has since restored the initial bytes). Still read
+                // the same bounded, single-link handle, never a receipt path.
+                let target = workspace.canonicalize()?.join(&relative);
+                let valid = match outputs.get(&target) {
+                    Some(expected) => expected == &format!("sha256:{digest}"),
+                    None => size == part.size && digest == part.digest,
+                };
+                if !valid {
+                    return Err(invalid());
                 }
-                let dir = tempfile::Builder::new().prefix("chat-attachments-").tempdir_in(cache)?;
-                // User repositories need not ignore CodeFactory's cache.
-                fs::write(dir.path().join(".gitignore"), "*\n")?;
-                staging.insert(dir)
+                let link = relative.replace('<', "%3C").replace('>', "%3E").replace('(', "%28").replace(')', "%29");
+                rewritten.push_str(&format!("{stem}(<{link}>){UPLOAD_PATH_LABEL}{relative}"));
+                index += 1;
+            } else {
+                rewritten.push_str("[历史附件未在当前工作区核验，不能使用]");
             }
+            rewritten.push_str(&segment[line.len()..]);
+        } else {
+            rewritten.push_str(segment);
+        }
+    }
+    if receipt.is_some_and(|b| index != b.parts.len()) {
+        return Err(invalid());
+    }
+    Ok(rewritten)
+}
+
+pub(super) const UNVERIFIED: &str = "无法核验本轮原始附件，已停止执行，请重新上传";
+
+pub(super) struct Handoff<'a> {
+    pub db: &'a sqlx::SqlitePool,
+    pub turn: turn_directory::Turn<'a>,
+    pub run: &'a str,
+    pub entry: turn_directory::Entry,
+    pub outputs: Option<&'a RestartFiles>,
+}
+
+impl Handoff<'_> {
+    pub async fn stage(&self, message: &Message, source: &Path, workspace: &Path, historical: bool)
+        -> anyhow::Result<String>
+    {
+        let root = self.turn.root;
+        let session = self.turn.session;
+        anyhow::ensure!(message.session_id == session && historical == (message.id != root));
+        // Scope the key to the receiving task and both directory identities.
+        // A different worktree cannot reuse caches from an earlier task.
+        let key = format!("chat-documents:{:x}", Sha256::digest(serde_json::to_vec(&(
+            session, self.turn.objective, &message.id,
+            turn_directory::identity(source)?, turn_directory::identity(workspace)?,
+        ))?));
+        let lookup = || async {
+            sqlx::query_as::<_,(String,String,Option<String>,String)>(
+                "SELECT session_id, kind, message_id, content FROM gate_events WHERE id=?"
+            ).bind(&key).fetch_optional(self.db).await
         };
-        let input = open_document(&source, name)?;
-        let name = format!("{}-{name}", uuid::Uuid::new_v4().simple());
-        copy_document(input, &dir.path().join(&name))?;
-        let dir_name = dir.path().file_name().and_then(|name| name.to_str()).expect("generated directory name");
-        let relative = format!(".codefactory-cache/{dir_name}/{name}");
-        let link = relative.replace('<', "%3C").replace('>', "%3E").replace('(', "%28").replace(')', "%29");
-        rewritten.push_str(&format!("{stem}(<{link}>){UPLOAD_PATH_LABEL}{relative}"));
-        rewritten.push_str(&segment[line.len()..]);
+        let mut stored = lookup().await?;
+        // An edited row cannot be accepted as another first send.
+        let binding = format!("{:x}", Sha256::digest(serde_json::to_vec(&(
+            &key, message.seq, message.revision, &message.content,
+        ))?));
+        if !historical && stored.is_none() {
+            anyhow::ensure!(message.id == root && self.entry == turn_directory::Entry::FirstAdmission);
+            let (text, src, dst, stamp) = (message.content.clone(), source.to_owned(), workspace.to_owned(), binding.clone());
+            let (temp, batch) = tokio::task::spawn_blocking(move || stage_batch(&text, &src, &dst, stamp)).await??;
+            // Never hold a database writer while copying. A competing attempt
+            // cannot publish over a winner or keep its losing temp directory.
+            let written = sqlx::query(
+                "INSERT INTO gate_events(id, session_id, kind, message_id, content, created_at)
+                 SELECT ?, m.session_id, 'chat_documents', m.id, ?, ?
+                 FROM messages m JOIN chat_run_controls r ON r.session_id=m.session_id AND r.root_turn_id=m.id
+                 JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
+                 WHERE m.id=? AND m.session_id=? AND m.role='user' AND m.revision=? AND m.content=?
+                   AND r.run_instance_id=? AND r.objective_id=? AND r.status='active'
+                   AND r.cancel_requested_at IS NULL AND r.settled_at IS NULL AND t.completed_at IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c WHERE c.session_id=m.session_id AND c.status='requested')
+                 ON CONFLICT(id) DO NOTHING"
+            ).bind(&key).bind(serde_json::to_string(&batch)?).bind(chrono::Utc::now().timestamp_millis())
+             .bind(root).bind(session).bind(message.revision).bind(&message.content)
+             .bind(self.run).bind(self.turn.objective).execute(self.db).await?;
+            if written.rows_affected() == 1 {
+                let _ = temp.keep();
+            }
+            stored = lookup().await?;
+        }
+        // A malformed or misbound *receipt* proves nothing. Only a prior,
+        // settled message may be replaced with path-free placeholders. The
+        // live run and message identities are checked below even in that case.
+        let batch = stored
+            .filter(|(owner, kind, id, _)| {
+                owner == session && kind == "chat_documents" && id.as_deref() == Some(message.id.as_str())
+            })
+            .and_then(|(_, _, _, data)| serde_json::from_str::<Batch>(&data).ok())
+            .filter(|batch| batch.binding == binding);
+        anyhow::ensure!(historical || batch.is_some());
+        let outputs = if !historical && self.entry == turn_directory::Entry::Resume {
+            match self.outputs {
+                Some(checked) => checked.clone(),
+                None => restart_file_proofs(self.db, session, root, self.run, workspace).await?.ok_or_else(invalid)?,
+            }
+        } else {
+            RestartFiles::new()
+        };
+        let text = message.content.clone();
+        let dst = workspace.to_owned();
+        let rendered = tokio::task::spawn_blocking(move || {
+            match render(&text, &dst, batch.as_ref(), &outputs) {
+                Err(_) if historical => render(&text, &dst, None, &outputs),
+                result => result,
+            }
+        }).await??;
+        // Copying or checking a large batch may outlive the run. The winner
+        // of the insert and any concurrent reader must still own dispatch.
+        let current: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_run_controls r
+             JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
+             JOIN objectives o ON o.id=r.objective_id AND o.session_id=r.session_id
+             JOIN messages m ON m.session_id=r.session_id
+             JOIN messages root ON root.session_id=r.session_id AND root.id=r.root_turn_id AND root.role='user'
+             WHERE r.session_id=? AND r.root_turn_id=? AND r.run_instance_id=? AND r.objective_id=?
+               AND r.status='active' AND r.settled_at IS NULL AND r.cancel_requested_at IS NULL
+               AND t.completed_at IS NULL AND o.revision=r.objective_revision
+               AND m.id=? AND m.revision=? AND m.role='user' AND m.content=? AND m.seq IS ?
+               AND (m.id=root.id OR (m.seq<root.seq
+                 AND NOT EXISTS (SELECT 1 FROM chat_turn_state prior
+                                 WHERE prior.session_id=m.session_id AND prior.root_turn_id=m.id
+                                   AND prior.completed_at IS NULL)
+                 AND NOT EXISTS (SELECT 1 FROM chat_run_controls old
+                                 WHERE old.session_id=m.session_id AND old.root_turn_id=m.id
+                                   AND (old.settled_at IS NULL OR old.status IN ('active','cancel_requested')))))
+               AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
+                               WHERE c.session_id=r.session_id AND c.status='requested'))"
+        ).bind(session).bind(root).bind(self.run).bind(self.turn.objective)
+         .bind(&message.id).bind(message.revision).bind(&message.content).bind(message.seq)
+         .fetch_one(self.db).await?;
+        anyhow::ensure!(current);
+        Ok(rendered)
     }
-    if let Some(dir) = staging {
-        let _ = dir.keep();
-        *content = rewritten;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -205,6 +382,319 @@ mod tests {
 
     fn document_line(path: &str) -> String {
         format!("- [附件 文件](<file://{path}>) (0.1 KB) — 本地路径: {path}")
+    }
+
+    #[tokio::test]
+    async fn dot010r_restart_uses_original_bytes_after_equal_length_replacement() {
+        restart_document(true).await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_restart_reuses_the_only_staged_copy() {
+        restart_document(false).await;
+    }
+
+    async fn restart_document(replace: bool) {
+        use crate::agent::TurnCapability::Implement;
+        use crate::storage::{db::connect_startup, load_agent_history};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let uploads = source.join(".codefactory/attachments");
+        let workspace = tmp.path().join("work");
+        fs::create_dir_all(&uploads).unwrap();
+        fs::create_dir(&workspace).unwrap();
+        let input = uploads.join("fixture document.txt");
+        fs::write(&input, "original").unwrap();
+        let line = document_line(input.to_str().unwrap());
+        let path = tmp.path().join("state.sqlite");
+        let url = path.to_str().unwrap();
+        let db = connect_startup(url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','fixture',?,'fixture',1,1)")
+            .bind(source.to_str().unwrap()).execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let admitted = super::super::admit_persisted_chat_turn(&db, &control, "s", Some("root"), &line)
+            .await.unwrap();
+        let turn = turn_directory::Turn { session: "s", root: "root", objective: &admitted.objective.id };
+        let first = super::super::stage_chat_documents(
+            load_agent_history(&db, "s").await.unwrap(), source.to_str().unwrap(), &workspace, Implement,
+            Handoff { outputs: None, db: &db, turn, run: &control.run_instance_id, entry: admitted.directory_entry },
+        ).await.unwrap();
+        let initial = first[0].content.split_once(UPLOAD_PATH_LABEL).unwrap().1;
+        assert!(Path::new(initial).is_relative());
+        assert_eq!(fs::read(workspace.join(initial)).unwrap(), b"original");
+        db.close().await;
+        if replace {
+            let other = uploads.join("later.txt");
+            fs::write(&other, "replaced").unwrap();
+            fs::rename(other, &input).unwrap();
+        }
+        let db = connect_startup(url).await.unwrap();
+        let history = load_agent_history(&db, "s").await.unwrap();
+        assert_eq!(history[0].content, line);
+        let second = super::super::stage_chat_documents(
+            history, source.to_str().unwrap(), &workspace, Implement,
+            Handoff { outputs: None, db: &db, turn, run: &control.run_instance_id, entry: turn_directory::Entry::Resume },
+        ).await.unwrap();
+        let resumed = second[0].content.split_once(UPLOAD_PATH_LABEL).unwrap().1;
+        let result = read::execute(json!({"path": resumed}), &ExecCtx::new(workspace.clone(), None)).await.unwrap();
+        assert!(!result.is_error && result.content.contains("original"), "resumed with different bytes");
+        assert_eq!(fs::read_dir(workspace.join(".codefactory-cache")).unwrap().count(), 1);
+        assert_eq!(resumed, initial);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_restart_accepts_only_the_latest_proven_edit_of_the_original_target() {
+        use crate::storage::{db::connect_startup, load_agent_history};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("project");
+        let work = tmp.path().join("work");
+        let uploads = source.join(".codefactory/attachments");
+        fs::create_dir_all(&uploads).unwrap();
+        fs::create_dir(&work).unwrap();
+        let input = uploads.join("fixture sheet.xlsx");
+        let mut book = rust_xlsxwriter::Workbook::new();
+        book.add_worksheet().write_string(0, 0, "before").unwrap();
+        book.save(&input).unwrap();
+        let line = document_line(input.to_str().unwrap());
+        let db = connect_startup(tmp.path().join("state.sqlite").to_str().unwrap()).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES ('s','fixture',?,'fixture',1,1,'thin')")
+            .bind(source.to_str().unwrap()).execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let admission = super::super::admit_persisted_chat_turn(&db, &control, "s", Some("r"), &line).await.unwrap();
+        let turn = turn_directory::Turn { session: "s", root: "r", objective: &admission.objective.id };
+        let first = Handoff { outputs: None, db: &db, turn, run: &control.run_instance_id, entry: admission.directory_entry };
+        let msg = &load_agent_history(&db, "s").await.unwrap()[0];
+        let rendered = first.stage(msg, &source, &work, false).await.unwrap();
+        let rel = rendered.split_once(UPLOAD_PATH_LABEL).unwrap().1;
+        let target = work.join(rel).canonicalize().unwrap();
+        let ctx = ExecCtx::new(work.clone(), None);
+        let args = json!({"path":rel,"edits":[{"cell":"A1","value":"after"}]});
+        let edited = xlsx::execute_edit(args.clone(), &ctx).await.unwrap();
+        assert!(!edited.is_error, "{}", edited.content);
+        let bytes = fs::read(&target).unwrap();
+        let digest = |data: &[u8]| format!("sha256:{:x}", Sha256::digest(data));
+        let meta = json!({
+            "native_file":{"target":digest(target.as_os_str().as_encoded_bytes()),"expected":digest(&bytes)},
+            "write_owner":{"run":control.run_instance_id,"cwd":digest(work.as_os_str().as_encoded_bytes())}
+        });
+        super::super::settle_chat_run_control(&db, &control.run_instance_id).await.unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,objective_id,
+                     objective_revision,status,created_process_instance,created_at,updated_at)
+                     SELECT 'now',session_id,root_turn_id,objective_id,objective_revision,'active','fixture',2,2
+                     FROM chat_run_controls WHERE run_instance_id=?")
+            .bind(&control.run_instance_id).execute(&db).await.unwrap();
+        let resume = Handoff { run: "now", entry: turn_directory::Entry::Resume, ..first };
+        let check = || resume.stage(msg, &source, &work, false);
+        let all_outputs = || crate::agent::thin_restart::restart_files_current(&db, "s", "r", "now", &work);
+        assert!(all_outputs().await.unwrap() && check().await.is_err(), "empty proof");
+        let calls = json!([{"id":"c","function":{"name":"edit_xlsx","arguments":args.to_string()}}]);
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at,seq,tool_calls)
+                     VALUES ('edit','s','assistant','',2,2,?)").bind(calls.to_string()).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO tool_calls(id,message_id,tool_name,arguments,status,created_at,metadata)
+                     VALUES ('s:c','edit','edit_xlsx','{}','done',2,?)").bind(meta.to_string()).execute(&db).await.unwrap();
+        assert!(all_outputs().await.unwrap());
+        assert_eq!(check().await.expect("048-C verified the in-place edit"), rendered);
+        assert!(xlsx::execute_read(json!({"path":rel}), &ctx).await.unwrap().content.contains("after"));
+        for (key, value) in [("$.native_file.target", "wrong path"), ("$.native_file.expected", "stale"),
+                             ("$.write_owner.run", "other run"), ("$.receipt_replayed", "1")] {
+            sqlx::query("UPDATE tool_calls SET metadata=json_set(?,?,?)")
+                .bind(meta.to_string()).bind(key).bind(value).execute(&db).await.unwrap();
+            assert!(check().await.is_err(), "{key}");
+        }
+        sqlx::query("UPDATE tool_calls SET metadata=?").bind(meta.to_string()).execute(&db).await.unwrap();
+        fs::copy(&input, &target).unwrap();
+        assert!(check().await.is_err(), "the initial digest cannot override a later output");
+        assert_eq!(fs::read_dir(work.join(".codefactory-cache")).unwrap().count(), 1);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_stopped_history_missing_file_allows_an_explicit_resend() {
+        stopped_history("missing").await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_stopped_history_changed_file_allows_an_explicit_resend() {
+        stopped_history("changed").await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_stopped_history_broken_receipt_allows_an_explicit_resend() {
+        stopped_history("broken").await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_stopped_history_missing_receipt_allows_an_explicit_resend() {
+        stopped_history("no-receipt").await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_only_a_settled_older_turn_can_discard_mismatched_receipts() {
+        for fault in ["binding", "owner", "kind", "id"] {
+            stopped_history(fault).await;
+        }
+    }
+
+    async fn stopped_history(fault: &str) {
+        use super::super::{admit_persisted_chat_turn, settle_chat_run_control, stage_chat_documents};
+        use crate::agent::{thin_state, TurnCapability::Implement};
+        use crate::storage::{db, load_agent_history};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("project");
+        let work = tmp.path().join("work");
+        let uploads = source.join(".codefactory/attachments");
+        fs::create_dir_all(&uploads).unwrap();
+        fs::create_dir(&work).unwrap();
+        let input = uploads.join("upload A.txt");
+        let line = document_line(input.to_str().unwrap());
+        fs::write(&input, "first").unwrap();
+        let pool = db::connect_startup(tmp.path().join("sessions.db").to_str().unwrap()).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES ('s','fixture',?,'fixture',1,1,'thin')")
+            .bind(source.to_str().unwrap()).execute(&pool).await.unwrap();
+        thin_state::ensure(&pool).await.unwrap();
+        let mut task = None;
+        for (root, text) in [("old", format!("旧材料\n{line}")), ("resend", format!("主动重发\n{line}")),
+                             ("next", "后续无附件".to_owned())] {
+            let control = crate::ChatRunControl::pending();
+            let admission = admit_persisted_chat_turn(&pool, &control, "s", Some(root), &text).await.unwrap();
+            assert_eq!(&admission.objective.id, task.get_or_insert(admission.objective.id.clone()));
+            let turn = turn_directory::Turn { session: "s", root, objective: &admission.objective.id };
+            let current = Handoff { outputs: None, db: &pool, turn, run: &control.run_instance_id, entry: admission.directory_entry };
+            let history = load_agent_history(&pool, "s").await.unwrap();
+            let output = stage_chat_documents(history.clone(), source.to_str().unwrap(), &work, Implement, current).await
+                .expect("an unusable attachment from a stopped turn blocked a new request");
+            let body = |id: &str| output.iter().find(|m| m.id == id).unwrap().content.as_str();
+            let path = |id: &str| work.join(body(id).split_once(UPLOAD_PATH_LABEL).unwrap().1);
+            if root == "old" {
+                let cached = path("old");
+                assert_eq!(fs::read(&cached).unwrap(), b"first");
+                match fault {
+                    "missing" => fs::remove_file(cached).unwrap(),
+                    "changed" => fs::write(cached, "other").unwrap(),
+                    "no-receipt" => { sqlx::query("DELETE FROM gate_events WHERE kind='chat_documents'")
+                        .execute(&pool).await.unwrap(); }
+                    _ => {
+                        let update = match fault {
+                            "binding" => "UPDATE gate_events SET content=json_set(content,'$.binding',hex(zeroblob(32)))",
+                            "owner" => "UPDATE gate_events SET session_id='other'",
+                            "kind" => "UPDATE gate_events SET kind='other'",
+                            "id" => "UPDATE gate_events SET message_id='other'",
+                            "broken" => "UPDATE gate_events SET content='broken'",
+                            _ => unreachable!(),
+                        };
+                        assert_eq!(sqlx::query(&format!("{update} WHERE kind='chat_documents'"))
+                            .execute(&pool).await.unwrap().rows_affected(), 1);
+                    }
+                }
+                fs::write(&input, "later").unwrap();
+                let resume = Handoff { outputs: None, db: &pool, turn, run: &control.run_instance_id, entry: turn_directory::Entry::Resume };
+                assert!(stage_chat_documents(history, source.to_str().unwrap(), &work, Implement, resume).await.is_err());
+            } else {
+                assert!(body("old").contains("旧材料") && body("old").contains("不能使用"));
+                assert!(!body("old").contains("file://") && !body("old").contains("upload A"));
+                assert_eq!(fs::read(path("resend")).unwrap(), b"later");
+                if root == "next" {
+                    assert_eq!(body(root), text);
+                }
+                let stale = Handoff { outputs: None, db: &pool, turn, run: "lost-owner", entry: turn_directory::Entry::Resume };
+                assert!(stale.stage(&history[0], &source, &work, true).await.is_err());
+                if root == "resend" && fault == "binding" {
+                    let active = Handoff { run: &control.run_instance_id, ..stale };
+                    for (invalidate, restore) in [
+                        ("UPDATE chat_turn_state SET completed_at=NULL WHERE root_turn_id='old'",
+                         "UPDATE chat_turn_state SET completed_at=1 WHERE root_turn_id='old'"),
+                        ("UPDATE chat_run_controls SET cancel_requested_at=1 WHERE root_turn_id='resend'",
+                         "UPDATE chat_run_controls SET cancel_requested_at=NULL WHERE root_turn_id='resend'"),
+                    ] {
+                        sqlx::query(invalidate).execute(&pool).await.unwrap();
+                        assert!(active.stage(&history[0], &source, &work, true).await.is_err());
+                        sqlx::query(restore).execute(&pool).await.unwrap();
+                    }
+                }
+            }
+            thin_state::stop_interrupted_restart(&pool, db::begin_write(&pool).await.unwrap(), "s", root, "fixture stopped").await.unwrap();
+            settle_chat_run_control(&pool, &control.run_instance_id).await.unwrap();
+            assert!(sqlx::query_scalar::<_, bool>(
+                "SELECT t.completed_at IS NOT NULL AND o.status='active' FROM chat_turn_state t
+                 JOIN objectives o ON o.id=t.objective_id WHERE t.root_turn_id=?"
+            ).bind(root).fetch_one(&pool).await.unwrap());
+        }
+        assert_eq!(fs::read_dir(work.join(".codefactory-cache")).unwrap().count(), 2);
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_concurrent_publish_and_replay_verify_the_whole_batch() {
+        use crate::storage::{db::connect_startup, load_agent_history};
+        use turn_directory::Entry::{FirstAdmission, Resume};
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        let uploads = source.join(".codefactory/attachments");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&uploads).unwrap();
+        fs::create_dir(&work).unwrap();
+        let first = uploads.join("private A.txt");
+        let second = uploads.join("private B.txt");
+        fs::write(&first, "original").unwrap();
+        fs::write(&second, "another").unwrap();
+        let line = format!("{}\n{}", document_line(first.to_str().unwrap()), document_line(second.to_str().unwrap()));
+        let db = connect_startup(tmp.path().join("state.sqlite").to_str().unwrap()).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','fixture',?,'fixture',1,1)")
+            .bind(source.to_str().unwrap()).execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let admitted = super::super::admit_persisted_chat_turn(&db, &control, "s", Some("root"), &line)
+            .await.unwrap();
+        let turn = turn_directory::Turn { session: "s", root: "root", objective: &admitted.objective.id };
+        let history = load_agent_history(&db, "s").await.unwrap();
+        let msg = &history[0];
+        let staging = Handoff { outputs: None, db: &db, turn, run: &control.run_instance_id, entry: FirstAdmission };
+        let resume = Handoff { entry: Resume, ..staging };
+        assert!(resume.stage(msg, &source, &work, false).await.is_err());
+        assert!(resume.stage(msg, &source, &work, true).await.is_err());
+        let (a, b) = tokio::join!(staging.stage(msg, &source, &work, false), staging.stage(msg, &source, &work, false));
+        let rendered = a.unwrap();
+        assert_eq!(rendered, b.unwrap());
+        assert_eq!(fs::read_dir(work.join(".codefactory-cache")).unwrap().count(), 1);
+        let rows: Vec<String> = sqlx::query_scalar("SELECT content FROM gate_events WHERE kind='chat_documents'")
+            .fetch_all(&db).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].contains("private") && !rows[0].contains("original") && !rows[0].contains("file://"));
+        fs::remove_file(first).unwrap();
+        fs::remove_file(second).unwrap();
+        assert_eq!(resume.stage(msg, &source, &work, false).await.unwrap(), rendered);
+        let stale = Handoff { run: "expired", ..resume };
+        assert!(stale.stage(msg, &source, &work, false).await.is_err());
+        let mut edited = msg.clone();
+        edited.revision += 1;
+        assert!(resume.stage(&edited, &source, &work, false).await.is_err());
+        let last = rendered.lines().last().unwrap().split_once(UPLOAD_PATH_LABEL).unwrap().1;
+        let copy = work.join(last);
+        fs::write(&copy, "tampered").unwrap();
+        assert!(resume.stage(msg, &source, &work, false).await.is_err());
+        fs::remove_file(&copy).unwrap();
+        assert!(resume.stage(msg, &source, &work, false).await.is_err());
+        sqlx::query("UPDATE gate_events SET content='broken' WHERE kind='chat_documents'")
+            .execute(&db).await.unwrap();
+        assert!(resume.stage(msg, &source, &work, false).await.is_err());
+        assert_eq!(fs::read_dir(work.join(".codefactory-cache")).unwrap().count(), 1);
+        db.close().await;
+    }
+
+    #[test]
+    fn dot010r_other_session_files_and_images_are_not_project_uploads() {
+        let outside = document_line("/data/attachments/session/fixture note.txt");
+        assert!(!has_document_records(&outside));
+        assert!(!has_document_records("![image](file:///project/.codefactory/attachments/file.png)"));
+    }
+
+    fn prepare_document_attachments(message: &mut String, source: &Path, work: &Path) -> io::Result<()> {
+        let (temp, batch) = stage_batch(message, source, work, "fixture".into())?;
+        *message = render(message, work, Some(&batch), &RestartFiles::new())?;
+        let _ = temp.keep();
+        Ok(())
     }
 
     #[test]
