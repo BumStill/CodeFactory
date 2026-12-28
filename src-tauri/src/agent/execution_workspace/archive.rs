@@ -63,6 +63,21 @@ fn archive_tempdir(parent: &Path) -> std::io::Result<tempfile::TempDir> {
     tempfile::tempdir_in(parent)
 }
 
+fn is_workspace_artifact(name: &str) -> bool {
+    // .tar.gz is a common extension. Only expire the managed macOS names
+    // produced by allocate_or_attach, never arbitrary gzip archives.
+    name.ends_with(".bundle")
+        || name.ends_with(".tar.zst")
+        || (cfg!(target_os = "macos")
+            && name
+                .strip_prefix("workspace-")
+                .and_then(|s| s.strip_suffix(".tar.gz"))
+                .is_some_and(|id| {
+                    id.len() == 32
+                        && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                }))
+}
+
 fn expire_archives(root: &Path, today: chrono::NaiveDate) -> Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -80,7 +95,7 @@ fn expire_archives(root: &Path, today: chrono::NaiveDate) -> Result<()> {
                     && artifact
                         .file_name()
                         .to_str()
-                        .is_some_and(|name| name.ends_with(".bundle") || name.ends_with(".tar.zst"))
+                        .is_some_and(is_workspace_artifact)
                 {
                     fs::remove_file(artifact.path())?;
                 }
@@ -430,12 +445,19 @@ fn archive_workspace(
         list_file.write_all(&[0])?;
     }
     drop(list_file);
-    let tar = scratch.path().join("workspace.tar.zst");
+    // macOS bsdtar supports gzip in-process but shells out to an optional
+    // zstd executable. Select the format up front, never retry a failed tar.
+    let (compression, extension) = if cfg!(target_os = "macos") {
+        ("-z", "tar.gz")
+    } else {
+        ("--zstd", "tar.zst")
+    };
+    let tar = scratch.path().join(format!("workspace.{extension}"));
     let tar_name = external_path_str(&tar)?;
     run_tar(
         &[
             "-c",
-            "--zstd",
+            compression,
             "-f",
             &tar_name,
             "--no-recursion",
@@ -464,7 +486,7 @@ fn archive_workspace(
         .create(true)
         .append(true)
         .open(&index_path)?;
-    let tar_path = day.join(format!("{}.tar.zst", candidate.id));
+    let tar_path = day.join(format!("{}.{extension}", candidate.id));
     let bundle_path = day.join(format!("{}.bundle", candidate.id));
     let mut bytes = fs::metadata(&tar)?.len();
     // A retry may replace its same-day artifacts, but cannot treat a
@@ -669,6 +691,29 @@ pub(super) async fn sweep(
         }
     }
     Ok(outcome)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn m309e_macos_expires_only_workspace_archives_after_thirty_days() {
+    let archive = tempfile::tempdir().unwrap();
+    let date = chrono::NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let day = archive.path().join(date.to_string());
+    fs::create_dir(&day).unwrap();
+    let id = "workspace-0123456789abcdef0123456789abcdef";
+    let owned = ["tar.zst", "tar.gz", "bundle"].map(|suffix| day.join(format!("{id}.{suffix}")));
+    let unrelated = day.join("notes.tar.gz");
+    let link = day.join("workspace-0123456789abcdef0123456789abcdee.tar.gz");
+    std::os::unix::fs::symlink(&unrelated, &link).unwrap();
+    for file in owned.iter().chain([&unrelated]) {
+        fs::write(file, "keep").unwrap();
+    }
+    expire_archives(archive.path(), date + chrono::Days::new(29)).unwrap();
+    assert!(owned.iter().all(|path| path.exists()));
+    expire_archives(archive.path(), date + chrono::Days::new(30)).unwrap();
+    assert!(owned.iter().all(|path| !path.exists()));
+    assert!(link.is_symlink());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
 }
 
 #[cfg(all(test, unix))]
