@@ -541,7 +541,14 @@ pub(crate) mod turn_directory {
 
         #[tokio::test]
         async fn dot045d_keep_workspace_until_recovery_settles() {
-            for mode in ["thin", "current", "replaced", "cancelled", "superseded"] {
+            for mode in [
+                "transport",
+                "thin",
+                "current",
+                "replaced",
+                "cancelled",
+                "superseded",
+            ] {
                 Box::pin(archive_resume_case(mode)).await;
             }
         }
@@ -604,6 +611,30 @@ pub(crate) mod turn_directory {
             git(work, &["commit", "-m", "local only"]);
             let head = git(work, &["rev-parse", "HEAD"]);
             fs::write(work.join("draft.txt"), "unsaved").unwrap();
+            let transport = mode == "transport";
+            let mut probe = None;
+            let code = if transport {
+                use crate::agent::objective::PROVIDER_TRANSPORT_UNREACHABLE;
+                let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                let addr = socket.local_addr().unwrap();
+                drop(socket);
+                probe = Some(addr);
+                store
+                    .record_failure_detail(
+                        &original.id,
+                        RecoveryDomain::Chat,
+                        PROVIDER_TRANSPORT_UNREACHABLE,
+                        "sha256:transport",
+                        &format!(
+                            "error sending request for url (http://{addr}/v1/chat/completions)"
+                        ),
+                    )
+                    .await
+                    .unwrap();
+                PROVIDER_TRANSPORT_UNREACHABLE
+            } else {
+                "provider_timeout"
+            };
             let now = Utc::now().timestamp_millis();
             if mode == "thin" {
                 let reason = ModelUnavailable {
@@ -620,8 +651,8 @@ pub(crate) mod turn_directory {
                     &original,
                     RouteSignal::TechnicalFailure {
                         domain: RecoveryDomain::Chat,
-                        failure_code: "provider_timeout".into(),
-                        failure_signature: "provider_timeout:archive".into(),
+                        failure_code: code.into(),
+                        failure_signature: "sha256:transport".into(),
                         next_observation_at: now - 1,
                         resume_cursor: Some("r".into()),
                     },
@@ -676,11 +707,33 @@ pub(crate) mod turn_directory {
                 );
                 return;
             }
+            if transport {
+                let count: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM objective_remediations WHERE objective_id=?",
+                )
+                .bind(&original.id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                assert_eq!(count, 0, "a probe wait has no claimable remediation");
+            }
             let outcome = cleanup().await.unwrap();
             assert_eq!((outcome.scanned, outcome.closed), (0, 0), "{mode}");
             assert!(work.exists());
             if mode == "thin" {
                 return;
+            }
+            if let Some(addr) = probe {
+                let listener = std::net::TcpListener::bind(addr).unwrap();
+                sqlx::query("UPDATE objectives SET next_observation_at=? WHERE id=?")
+                    .bind(now - 1)
+                    .bind(&original.id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                assert_eq!(store.reobserve_transport_probe_waits(now).await.unwrap(), 1);
+                drop(listener);
+                assert_eq!(cleanup().await.unwrap().scanned, 0);
             }
             // A wake in the future must survive until it can actually be claimed.
             for status in ["queued", "waiting"] {
@@ -696,12 +749,14 @@ pub(crate) mod turn_directory {
                 assert_eq!(updated.rows_affected(), 1);
                 assert_eq!(cleanup().await.unwrap().scanned, 0);
             }
-            sqlx::query("UPDATE objective_remediations SET next_observation_at=? WHERE objective_id=?")
-                .bind(now - 1)
-                .bind(&original.id)
-                .execute(&db)
-                .await
-                .unwrap();
+            sqlx::query(
+                "UPDATE objective_remediations SET next_observation_at=? WHERE objective_id=?",
+            )
+            .bind(now - 1)
+            .bind(&original.id)
+            .execute(&db)
+            .await
+            .unwrap();
             db.close().await;
             let db = crate::storage::db::connect(&url).await.unwrap();
             let store = ObjectiveStore::new(db.clone());

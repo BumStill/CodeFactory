@@ -564,16 +564,38 @@ pub(super) async fn sweep(
     .fetch_one(pool)
     .await?;
     let recovery_guard = if has_recovery {
-        "AND NOT EXISTS (
-            SELECT 1 FROM execution_workspaces other
-            JOIN sessions s ON s.id=other.session_id
-            JOIN objectives o ON o.id=other.objective_id AND o.session_id=s.id
-            JOIN objective_remediations r ON r.id=o.remediation_id AND r.objective_id=o.id
-            WHERE other.worktree_path=execution_workspaces.worktree_path
-              AND o.status='waiting_system' AND r.status IN ('queued','waiting','claimed')
-        )"
+        // A transport probe reserves the recovery ID, but the supervisor only
+        // creates its queued row once the connection is back. Match the same
+        // durable wait as ObjectiveStore::reobserve_transport_probe_waits.
+        let has_probe_fields: bool = sqlx::query_scalar(
+            "SELECT COUNT(*)=2 FROM pragma_table_info('objectives')
+             WHERE name IN ('failure_code','next_observation_at')",
+        )
+        .fetch_one(pool)
+        .await?;
+        let probe = if has_probe_fields {
+            format!(
+                "OR (r.id IS NULL AND o.remediation_id IS NOT NULL
+                     AND o.next_observation_at IS NOT NULL AND o.failure_code='{}')",
+                crate::agent::objective::PROVIDER_TRANSPORT_UNREACHABLE
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "AND NOT EXISTS (
+                SELECT 1 FROM execution_workspaces other
+                JOIN sessions s ON s.id=other.session_id
+                JOIN objectives o ON o.id=other.objective_id AND o.session_id=s.id
+                LEFT JOIN objective_remediations r ON r.id=o.remediation_id
+                WHERE other.worktree_path=execution_workspaces.worktree_path
+                  AND o.status='waiting_system'
+                  AND ((r.objective_id=o.id AND r.status IN ('queued','waiting','claimed'))
+                       {probe})
+            )"
+        )
     } else {
-        ""
+        String::new()
     };
     let candidate_scope = format!("state IN ('active','cleanup_pending','incident','delivering','allocating') AND COALESCE(lease_expires_at,0)<=? {live_guard} {recovery_guard}
         AND NOT EXISTS (SELECT 1 FROM execution_workspaces other WHERE other.id<>execution_workspaces.id AND other.worktree_path=execution_workspaces.worktree_path AND other.state<>'closed' AND COALESCE(other.lease_expires_at,0)>?)");
