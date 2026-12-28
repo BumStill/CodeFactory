@@ -5356,6 +5356,79 @@ mod tests {
         assert_eq!(text(&index), row);
     }
 
+    #[test]
+    fn m309e_readable_bundle_from_another_commit_cannot_authorize_cleanup() {
+        let (temp, root, _remote, _container) = init_repo();
+        let published = git(&root, &["rev-parse", "refs/remotes/origin/main"]);
+        git(&root, &["checkout", "--detach", &published]);
+        commit_file(&root, "first.txt", "first");
+        let first = git(&root, &["rev-parse", "HEAD"]);
+        git(&root, &["checkout", "--detach", &published]);
+        commit_file(&root, "other.txt", "other");
+        let other = git(&root, &["rev-parse", "HEAD"]);
+        let bundle = temp.path().join("other.bundle");
+        let name = external_path_str(&bundle).unwrap();
+        git(&root, &["bundle", "create", &name, "HEAD"]);
+        git(&root, &["checkout", "--detach", &first]);
+        git(&root, &["bundle", "verify", &name]);
+        assert!(super::archive::verify_archived_head(&root, &first, Some(&bundle)).is_err());
+        assert!(super::archive::verify_archived_head(&root, &first, None).is_err());
+        super::archive::verify_archived_head(&root, &other, Some(&bundle)).unwrap();
+        super::archive::verify_archived_head(&root, &published, None).unwrap();
+    }
+
+    #[tokio::test]
+    async fn m309e_detached_commit_after_archive_is_kept_until_the_next_verified_bundle() {
+        use std::future::{poll_fn, Future};
+
+        let (temp, root, _remote, container) = init_repo();
+        let pool = pool_with_objective("objective-dirty-root").await;
+        let workspace = allocate_or_attach(&pool, request(&root, &container, "archive-test"))
+            .await
+            .unwrap();
+        let path = &workspace.worktree_path;
+        git(path, &["checkout", "--detach"]);
+        commit_file(path, "first.txt", "first snapshot\n");
+        let first = git(path, &["rev-parse", "HEAD"]);
+        age_workspace_for_archive(&pool, &workspace).await;
+
+        // The archive worker publishes the index before the async sweep
+        // reacquires its lock. Interleave a real local commit at that boundary
+        // without sleeps, extra hooks or changes to the managed branch.
+        let archive = temp.path().join("workspace-archive");
+        let index = archive.join("index.jsonl");
+        let mut sweep = std::pin::pin!(run_cleanup_pass(&pool, &container, "archive-sweep"));
+        let mut late = None;
+        let outcome = poll_fn(|cx| {
+            if late.is_none() && index.metadata().is_ok_and(|meta| meta.len() > 0) {
+                commit_file(path, "late.txt", "new unpushed work\n");
+                late = Some(git(path, &["rev-parse", "HEAD"]));
+            }
+            sweep.as_mut().poll(cx)
+        })
+        .await
+        .unwrap();
+        let late = late.expect("the archive must have been published before removal");
+        assert_ne!(first, late);
+        let heads = || {
+            let entries = text(&index);
+            let receipt: serde_json::Value = serde_json::from_str(entries.lines().last().unwrap()).unwrap();
+            let bundle = archive.join(receipt["path"].as_str().unwrap())
+                .with_extension("").with_extension("bundle");
+            git(&root, &["bundle", "list-heads", &external_path_str(&bundle).unwrap()])
+        };
+        assert!(heads().lines().any(|line| line == format!("{first} HEAD")));
+        assert_eq!((outcome.closed, outcome.preserved), (0, 1));
+        assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "active");
+        assert_eq!(git(path, &["rev-parse", "HEAD"]), late);
+        assert_eq!(text(&path.join("late.txt")), "new unpushed work\n");
+
+        let retry = run_cleanup_pass(&pool, &container, "archive-retry").await.unwrap();
+        assert_eq!(retry.closed, 1);
+        assert!(!path.exists());
+        assert!(heads().lines().any(|line| line == format!("{late} HEAD")));
+    }
+
     #[tokio::test]
     async fn m309e_stale_workspace_cleanup_archives_and_restores() {
         let (_temp, root, remote, container) = init_repo();
@@ -6525,6 +6598,173 @@ mod tests {
         sqlx::query("UPDATE execution_workspaces SET updated_at=?, lease_owner=NULL, lease_expires_at=NULL WHERE id=?")
             .bind(chrono::Utc::now().timestamp_millis() - 25 * 60 * 60 * 1000)
             .bind(&workspace.id).execute(pool).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn m309e_unmerged_index_archives_the_worktree_once_and_restores_the_branch() {
+        let (temp, root, _remote, container) = init_repo();
+        let pool = pool_with_objective("objective-dirty-root").await;
+        let workspace = allocate_or_attach(&pool, request(&root, &container, "archive-conflict"))
+            .await
+            .unwrap();
+        let path = &workspace.worktree_path;
+        git(path, &["checkout", "-b", "fixture-other"]);
+        commit_file(path, "base.txt", "theirs\n");
+        git(path, &["checkout", &workspace.branch_name]);
+        commit_file(path, "base.txt", "ours\n");
+        let head = git(path, &["rev-parse", "HEAD"]);
+        let merge = Command::new("git")
+            .no_window()
+            .current_dir(path)
+            .args(["merge", "--no-edit", "fixture-other"])
+            .output()
+            .unwrap();
+        assert_eq!(merge.status.code(), Some(1));
+        assert_eq!(git(path, &["ls-files", "-u", "--", "base.txt"]).lines().count(), 3);
+        let conflict = std::fs::read(path.join("base.txt")).unwrap();
+        assert!(conflict.starts_with(b"<<<<<<<"));
+        std::fs::write(path.join("draft.txt"), b"unsaved\n").unwrap();
+        age_workspace_for_archive(&pool, &workspace).await;
+
+        let first = run_cleanup_pass(&pool, &container, "conflict-sweep").await.unwrap();
+        let next = run_cleanup_pass(&pool, &container, "conflict-retry").await.unwrap();
+        let archive = temp.path().join("workspace-archive");
+        let index = text(&archive.join("index.jsonl"));
+        assert_eq!((first.closed, next.closed, index.lines().count()), (1, 0, 1));
+        assert!(!path.exists());
+        assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "closed");
+        let receipt: serde_json::Value = serde_json::from_str(&index).unwrap();
+        let tar = archive.join(receipt["path"].as_str().unwrap());
+        let bundle = tar.with_extension("").with_extension("bundle");
+        let restored = temp.path().join("restored");
+        git(&root, &["clone", "--branch", &workspace.branch_name,
+            bundle.to_str().unwrap(), restored.to_str().unwrap()]);
+        assert_eq!(git(&restored, &["rev-parse", "HEAD"]), head);
+        let listing = Command::new("tar").no_window().arg("-tf").arg(&tar).output().unwrap();
+        assert!(listing.status.success());
+        let names = String::from_utf8(listing.stdout).unwrap();
+        assert_eq!(names.lines().filter(|name| *name == "base.txt").count(), 1);
+        assert!(Command::new("tar").no_window().arg("-xf").arg(&tar).arg("-C").arg(&restored)
+            .status().unwrap().success());
+        assert_eq!(std::fs::read(restored.join("base.txt")).unwrap(), conflict);
+        assert_eq!(std::fs::read(restored.join("draft.txt")).unwrap(), b"unsaved\n");
+    }
+
+    #[tokio::test]
+    async fn m309e_late_archive_writes_survive_until_a_matching_retry() {
+        use std::future::{poll_fn, Future};
+        let mut missed = Vec::new();
+        for (case, name) in [
+            ("new", "new work.txt"),
+            ("tracked", "base.txt"),
+            ("same-size-and-time", "base.txt"),
+            ("untracked", "draft.txt"),
+            ("tracked-but-ignored", "base.txt"),
+            #[cfg(unix)]
+            ("symlink", "link"),
+            #[cfg(unix)]
+            ("mode", "base.txt"),
+            ("moved-directory", "nested/kept.txt"),
+            ("ignored", "output.cache"),
+        ] {
+            let (temp, root, _remote, container) = init_repo();
+            let pool = pool_with_objective("objective-dirty-root").await;
+            let workspace = allocate_or_attach(&pool, request(&root, &container, "archive-content"))
+                .await
+                .unwrap();
+            let path = &workspace.worktree_path;
+            let ignore = if case == "tracked-but-ignored" { "*.cache\nbase.txt\n" } else { "*.cache\n" };
+            std::fs::write(path.join(".gitignore"), ignore).unwrap();
+            std::fs::write(path.join("draft.txt"), b"prev").unwrap();
+            std::fs::write(path.join("base.txt"), b"prev").unwrap();
+            if case == "moved-directory" {
+                std::fs::create_dir(path.join("nested")).unwrap();
+                std::fs::write(path.join(name), b"prev").unwrap();
+            }
+            #[cfg(unix)]
+            if case == "symlink" {
+                std::os::unix::fs::symlink("base.txt", path.join(name)).unwrap();
+            }
+            age_workspace_for_archive(&pool, &workspace).await;
+            let file = path.join(name);
+            let index = temp.path().join("workspace-archive/index.jsonl");
+            let mut sweep = std::pin::pin!(run_cleanup_pass(&pool, &container, "content-sweep"));
+            let mut changed = false;
+            let result = poll_fn(|cx| {
+                if !changed && index.metadata().is_ok_and(|meta| meta.len() > 0) {
+                    #[cfg(unix)]
+                    if case == "new" {
+                        use std::os::unix::fs::PermissionsExt;
+                        let restored = walkdir::WalkDir::new(index.parent().unwrap())
+                            .min_depth(2)
+                            .max_depth(2)
+                            .into_iter()
+                            .map(|entry| entry.unwrap())
+                            .find(|entry| entry.file_type().is_dir() && entry.path().join("base.txt").is_file())
+                            .expect("restored worktree before final verification");
+                        let mode = restored.metadata().unwrap().permissions().mode();
+                        assert_eq!(mode & 0o077, 0, "temporary restored files exposed by mode {mode:o}");
+                    }
+                    match case {
+                        "same-size-and-time" => {
+                            let time = file.metadata().unwrap().modified().unwrap();
+                            std::fs::write(&file, b"late").unwrap();
+                            std::fs::OpenOptions::new().write(true).open(&file).unwrap()
+                                .set_modified(time).unwrap();
+                        }
+                        #[cfg(unix)]
+                        "symlink" => {
+                            let next = path.join("replacement");
+                            std::os::unix::fs::symlink("draft.txt", &next).unwrap();
+                            std::fs::rename(next, &file).unwrap();
+                        }
+                        #[cfg(unix)]
+                        "mode" => {
+                            use std::os::unix::fs::PermissionsExt;
+                            let mode = file.metadata().unwrap().permissions().mode();
+                            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode ^ 0o100)).unwrap();
+                        }
+                        "moved-directory" => std::fs::rename(path.join("nested"), temp.path().join("moved")).unwrap(),
+                        _ => std::fs::write(&file, b"late").unwrap(),
+                    }
+                    changed = true;
+                }
+                sweep.as_mut().poll(cx)
+            }).await.unwrap();
+            assert!(changed, "{case}");
+            if case == "ignored" {
+                assert_eq!(result.closed, 1);
+                continue;
+            }
+            if (result.closed, result.preserved) != (0, 1) || !path.exists() {
+                missed.push(case);
+                continue;
+            }
+            assert_eq!(workspace_state(&pool, &workspace.objective_id).await, "active");
+            let retry = run_cleanup_pass(&pool, &container, "content-retry").await.unwrap();
+            assert_eq!(retry.closed, 1, "{case}");
+            let (_, _, detail) = workspace_cleanup_cell(&pool, &workspace.objective_id).await;
+            let detail = detail.unwrap();
+            let tar = detail.strip_prefix("工作区归档： ").unwrap();
+            if matches!(case, "symlink" | "mode" | "moved-directory") {
+                let restored = temp.path().join("restore");
+                std::fs::create_dir(&restored).unwrap();
+                assert!(Command::new("tar").no_window().args(["-xf", tar])
+                    .current_dir(&restored).status().unwrap().success());
+                match case {
+                    "moved-directory" => assert!(!restored.join(name).exists()),
+                    #[cfg(unix)]
+                    "mode" => {
+                        use std::os::unix::fs::PermissionsExt;
+                        assert_ne!(restored.join(name).metadata().unwrap().permissions().mode() & 0o100, 0);
+                    }
+                    _ => assert_eq!(std::fs::read_link(restored.join(name)).unwrap(), Path::new("draft.txt")),
+                }
+            } else {
+                assert_eq!(read_archived_file(tar, name), "late", "{case}");
+            }
+        }
+        assert!(missed.is_empty(), "unarchived writes discarded: {missed:?}");
     }
 
     #[tokio::test]
