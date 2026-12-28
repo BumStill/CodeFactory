@@ -177,7 +177,15 @@ pub fn definition() -> ToolDefinition {
         function: FunctionDefinition {
             name: "bash".into(),
             description:
-                format!("Run a shell command in the project directory. Returns stdout+stderr. Default timeout 300s; long-running builds, installs, CI watches, and release polling may run up to 1800s. {}", command_env::shell_description()),
+                format!(
+                    "Run a shell command in the project directory. Returns stdout+stderr. \
+                     Prefer focused project tests. For ad hoc verification, group related normal and \
+                     boundary cases in one read-only check that exits nonzero on any mismatch. \
+                     Inline scripts may require approval. If assertions ran with exit_code=0, \
+                     do not repeat them just to print output. \
+                     Default timeout 300s; long-running builds, installs, CI watches, and release polling may run up to 1800s. {}",
+                    command_env::shell_description()
+                ),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -1203,6 +1211,45 @@ mod tests {
         } else {
             assert!(out.is_error);
             assert!(out.content.contains("5.1") && out.content.contains("if ($?)"));
+        }
+    }
+
+    #[test]
+    fn dot048_shell_explains_how_to_verify_related_cases_in_one_request() {
+        for vision in [true, false] {
+            let tools = crate::tools::definitions_for_capability(vision);
+            let shell = tools.iter().find(|t| t.function.name == "bash").unwrap();
+            let wire = serde_json::to_value(shell).unwrap();
+            let help = wire["function"]["description"].as_str().unwrap();
+            for concept in ["project tests", "one read-only check", "boundary cases",
+                "nonzero", "exit_code=0", "approval"] {
+                assert!(help.contains(concept), "missing verification guidance: {concept}");
+            }
+            assert_eq!(wire["function"]["parameters"]["required"], serde_json::json!(["command"]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048_quiet_grouped_checks_keep_approval_and_report_the_failing_case() {
+        use crate::tools::shell_policy::{classify_command, ShellCommandPolicy};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::ExecCtx::new(dir.path().to_owned(), None);
+        let path = dir.path().join("sample.py");
+        let command = "python3 -I -B -c 'import runpy; f=runpy.run_path(\"sample.py\")[\"clamp\"]; assert f(2)==2; assert f(-1)==0'";
+        assert!(matches!(classify_command(command), ShellCommandPolicy::Ask { .. }));
+        // Run the synthetic fixture at the executor boundary, just as for an approved call.
+        for (expr, fails) in [("max(n, 0)", false), ("n", true)] {
+            std::fs::write(&path, format!("def clamp(n): return {expr}\n")).unwrap();
+            let out = super::execute(serde_json::json!({"command": command}), &ctx).await.unwrap();
+            assert_eq!(out.is_error, fails, "{}", out.content);
+            if fails {
+                assert!(out.content.contains("AssertionError"));
+                assert!(out.content.contains("exit_code=1"));
+            } else {
+                assert!(out.stdout.is_empty());
+                assert!(out.content.contains("exit_code=0"));
+            }
         }
     }
 
