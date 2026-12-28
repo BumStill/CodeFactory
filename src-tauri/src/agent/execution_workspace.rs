@@ -5429,6 +5429,22 @@ mod tests {
         assert!(heads().lines().any(|line| line == format!("{late} HEAD")));
     }
 
+    // Finder launches the app without Homebrew. Restrict only this child,
+    // never the shared test process or Cargo.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn m309e_macos_system_tar_restores_and_preserves_on_failure() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .arg("--exact")
+            .arg(format!("{module}::m309e_stale_workspace_cleanup_archives_and_restores"))
+            .arg(format!("{module}::m309e_archive_failure_preserves_workspace_without_incident"))
+            .output().unwrap();
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && report.contains("2 passed"), "{report}\n{}", String::from_utf8_lossy(&output.stderr));
+    }
+
     #[tokio::test]
     async fn m309e_stale_workspace_cleanup_archives_and_restores() {
         let (_temp, root, remote, container) = init_repo();
@@ -5464,7 +5480,12 @@ mod tests {
         let mut days = std::fs::read_dir(&archive).unwrap().map(|entry| entry.unwrap().path());
         let day = days.find(|p| p.is_dir()).unwrap();
         let bundle = day.join(format!("{}.bundle", workspace.id));
-        let tar = day.join(format!("{}.tar.zst", workspace.id));
+        let extension = if cfg!(target_os = "macos") { "tar.gz" } else { "tar.zst" };
+        let tar = day.join(format!("{}.{extension}", workspace.id));
+        let receipt: serde_json::Value = serde_json::from_str(&text(&archive.join("index.jsonl"))).unwrap();
+        assert_eq!(archive.join(receipt["path"].as_str().unwrap()), tar);
+        #[cfg(target_os = "macos")]
+        assert!(std::fs::read(&tar).unwrap().starts_with(&[0x1f, 0x8b]));
         let restored = container.parent().unwrap().join("restored");
         git(&root, &["clone", "--branch", &workspace.branch_name, bundle.to_str().unwrap(), restored.to_str().unwrap()]);
         assert_eq!(git(&restored, &["rev-parse", "HEAD"]), head);
