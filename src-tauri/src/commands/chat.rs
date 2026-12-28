@@ -45,15 +45,20 @@ fn emit_execution_workspace(
 }
 
 #[path = "chat_attachment_staging.rs"]
-mod attachment_staging;
+pub(crate) mod attachment_staging;
 
 async fn stage_chat_documents(
     mut history: Vec<crate::storage::Message>,
     source_cwd: &str,
     execution_cwd: &std::path::Path,
     capability: crate::agent::TurnCapability,
+    handoff: attachment_staging::Handoff<'_>,
 ) -> Result<Vec<crate::storage::Message>, AppError> {
-    if capability == crate::agent::TurnCapability::ReviewOnly {
+    // First admission never copies in review mode. A later read-only
+    // correction still needs the verified, read-only rendering of prior
+    // documents. Entry::Resume cannot stage a missing copy.
+    if capability == crate::agent::TurnCapability::ReviewOnly
+        && handoff.entry == turn_directory::Entry::FirstAdmission {
         return Ok(history);
     }
     let source = PathBuf::from(source_cwd);
@@ -62,27 +67,100 @@ async fn stage_chat_documents(
     }) {
         return Ok(history);
     }
-    let workspace = execution_cwd.to_path_buf();
-    // Files can be large; keep copies off the async executor. Rewrite only
-    // the model-facing history; persisted messages still open the originals.
-    tokio::task::spawn_blocking(move || {
-        for message in history.iter_mut().filter(|message| message.role == "user") {
-            if let Err(error) = attachment_staging::prepare_document_attachments(
-                &mut message.content,
-                &source,
-                &workspace,
-            ) {
-                tracing::warn!(%error, "could not stage chat documents");
-                message.content.push_str("\n\n附件准备失败：无法将此消息的附件复制到执行工作区。请重新上传或检查磁盘与权限。");
-            }
+    let root = history.iter().position(|m| m.id == handoff.turn.root && m.role == "user")
+        .ok_or_else(|| AppError::Other(attachment_staging::UNVERIFIED.into()))?;
+    for (i, message) in history.iter_mut().enumerate() {
+        if message.role == "user" && attachment_staging::has_document_records(&message.content) {
+            message.content = handoff.stage(message, &source, execution_cwd, i < root).await
+                .map_err(|_| AppError::Other(attachment_staging::UNVERIFIED.into()))?;
         }
-        history
-    })
-    .await
-    .map_err(|error| AppError::Other(format!("附件准备任务中断：{error}")))
+    }
+    Ok(history)
+}
+
+#[cfg(test)]
+pub(crate) async fn check_legacy_resume_fixture(
+    db: &sqlx::SqlitePool, objective: &str, src: &std::path::Path, work: &std::path::Path,
+) -> Result<String, AppError> {
+    use crate::agent::TurnCapability::{Deliver, Implement};
+    let mut history = crate::storage::load_agent_history(db, "s").await?;
+    let turn = turn_directory::Turn { session: "s", root: "turn", objective };
+    let limit = restore_legacy_document_limits(db, "s", "turn", &mut history, Deliver).await?;
+    assert_eq!(limit, Implement);
+    let history = stage_chat_documents(history, src.to_str().unwrap(), work, limit,
+        attachment_staging::Handoff { db, turn, run: "next", entry: turn_directory::Entry::Resume, outputs: None }
+    ).await?;
+    Ok(history.last().unwrap().content.clone())
 }
 
 const REVIEW_UNVERIFIED: &str = "复查目标不可验证，未改用主目录。";
+
+#[tokio::test]
+async fn dot010r_unisolated_review_does_not_create_an_attachment_copy() {
+    use crate::agent::TurnCapability::ReviewOnly;
+    use turn_directory::Entry;
+    let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+    let src = tempfile::tempdir().unwrap();
+    let path = src.path().join(".codefactory/attachments/a file.txt");
+    let line = format!("- [a](<file://{0}>) (0.1 KB) — 本地路径: {0}", path.display());
+    assert!(attachment_staging::has_document_records(&line));
+    sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at)
+                 VALUES ('s','fixture',?,'fixture',1,1)").bind(src.path().to_str().unwrap()).execute(&db).await.unwrap();
+    sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('turn','s','user',?,2)")
+        .bind(&line).execute(&db).await.unwrap();
+    let turn = turn_directory::Turn { session: "s", root: "turn", objective: "review" };
+    for entry in [Entry::FirstAdmission, Entry::Resume] {
+        let history = crate::storage::load_agent_history(&db, "s").await.unwrap();
+        let result = stage_chat_documents(history, src.path().to_str().unwrap(), src.path(), ReviewOnly,
+            attachment_staging::Handoff { db: &db, turn, run: "r", entry, outputs: None }).await.unwrap();
+        assert_eq!(result.last().unwrap().content, line);
+    }
+    assert_eq!(std::fs::read_dir(src.path()).unwrap().count(), 0);
+}
+
+#[cfg(test)]
+pub(crate) async fn check_mixed_resume_fixture(
+    db: &sqlx::SqlitePool, objective: &str, src: &std::path::Path, work: &std::path::Path,
+    thin: bool, review: bool,
+) -> Result<String, AppError> {
+    use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+    let mut history = crate::storage::load_agent_history(db, "s").await?;
+    let turn = turn_directory::Turn { session: "s", root: "turn", objective };
+    let limit = if thin {
+        let mut conn = db.acquire().await?;
+        assert!(restart_still_current(&mut conn, "s", "turn").await?);
+        drop(conn);
+        let contract = thin_resume_contract(db, "s", "turn", "Make a local change", &mut history, Deliver)
+            .await?.expect("interrupted thin turn");
+        assert!(contract.grants.explicit_read_only);
+        contract.capability
+    } else {
+        restore_legacy_document_limits(db, "s", "turn", &mut history, Implement).await?
+    };
+    assert_eq!(limit, if review { ReviewOnly } else { Implement });
+    let effective = if review {
+        turn.resolve_chat_execution_cwd(|| panic!("must not allocate"), db, src.to_str().unwrap(),
+            limit, false, turn_directory::Entry::Resume).await?
+    } else { work.to_owned() };
+    assert_eq!(effective, work);
+    let outputs = crate::agent::thin_restart::restart_file_proofs(db, "s", "turn", "next", &effective)
+        .await?.expect("valid restart");
+    let history = stage_chat_documents(history, src.to_str().unwrap(), &effective, limit,
+        attachment_staging::Handoff { db, turn, run: "next", entry: turn_directory::Entry::Resume,
+            outputs: thin.then_some(&outputs) }
+    ).await?;
+    let root = history.iter().rev().find(|m| m.role == "user" && m.completion_state.is_none()).unwrap();
+    assert_eq!(root.id, "turn", "plain steer became the root");
+    Ok(history[history.len()-2].content.clone())
+}
+
+#[cfg(test)]
+pub(crate) async fn check_legacy_stop_fixture(db: &sqlx::SqlitePool, id: &str) -> bool {
+    let objective = crate::agent::objective::ObjectiveStore::new(db.clone()).get(id).await.unwrap().unwrap();
+    let error = ChatFailure { text: attachment_staging::UNVERIFIED.into(), dispatch: false };
+    assert!(!error.committed_legacy_steer_stop(db, "other", &objective).await.unwrap());
+    error.committed_legacy_steer_stop(db, "turn", &objective).await.unwrap()
+}
 
 // CF-DOT-048-D. A path is not proof that the same project survived a restart.
 // Store opaque fingerprints with the original user turn. A new turn may reuse
@@ -107,10 +185,10 @@ pub(crate) mod turn_directory {
     }
 
     #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
-    struct Binding {
-        objective: String,
-        source: String,
-        execution: String,
+    pub(super) struct Binding {
+        pub(super) objective: String,
+        pub(super) source: String,
+        pub(super) execution: String,
     }
 
     pub(super) const CONFLICT: &str = "无法确认原工作目录，已停止本轮执行";
@@ -119,7 +197,7 @@ pub(crate) mod turn_directory {
         AppError::Other(CONFLICT.into())
     }
 
-    fn identity(path: &Path) -> Result<String, AppError> {
+    pub(crate) fn identity(path: &Path) -> Result<String, AppError> {
         use cap_fs_ext::MetadataExt;
         let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
             .map_err(|_| conflict())?;
@@ -145,7 +223,7 @@ pub(crate) mod turn_directory {
         Ok(format!("{:x}", hash.finalize()))
     }
 
-    async fn load(db: &SqlitePool, session: &str, root: &str) -> Result<Option<Binding>, AppError> {
+    pub(super) async fn load(db: &SqlitePool, session: &str, root: &str) -> Result<Option<Binding>, AppError> {
         let row = sqlx::query_as::<_, (String, String, String)>(
             "SELECT session_id,kind,content FROM gate_events WHERE id=?",
         )
@@ -2535,6 +2613,41 @@ impl ChatFailure {
     fn directory_conflict(&self) -> bool {
         self.dispatch && self.text == turn_directory::CONFLICT
     }
+
+    // Only an atomically stopped turn is settled. Preparing an upload or
+    // rolling back a failed claim can surface the same error without a stop.
+    async fn committed_steer_stop(
+        &self,
+        db: &sqlx::SqlitePool,
+        turn: turn_directory::Turn<'_>,
+    ) -> sqlx::Result<bool> {
+        if self.text != attachment_staging::UNVERIFIED {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_turn_state WHERE root_turn_id=? AND session_id=?
+             AND objective_id=? AND completed_at IS NOT NULL AND terminal_reason=?)",
+        )
+        .bind(turn.root).bind(turn.session).bind(turn.objective).bind(&self.text)
+        .fetch_one(db).await
+    }
+
+    async fn committed_legacy_steer_stop(
+        &self, db: &sqlx::SqlitePool, root: &str, objective: &crate::agent::objective::ObjectiveSnapshot,
+    ) -> sqlx::Result<bool> {
+        if self.text != attachment_staging::UNVERIFIED
+            || objective.status != crate::agent::objective::ObjectiveStatus::Failed
+            || objective.failure_code.as_deref() != Some(attachment_staging::LEGACY_STEER_REJECTED)
+        {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_turn_state t JOIN sessions s ON s.id=t.session_id
+             WHERE s.delivery_mode='legacy' AND t.session_id=? AND t.root_turn_id=? AND t.objective_id=?
+               AND t.terminal_revision=? AND t.completed_at IS NOT NULL AND t.terminal_reason=?)"
+        ).bind(objective.session_id.as_deref()).bind(root).bind(&objective.id)
+            .bind(objective.revision).bind(&self.text).fetch_one(db).await
+    }
 }
 impl std::ops::Deref for ChatFailure {
     type Target = str;
@@ -3159,6 +3272,21 @@ fn chat_failure_code_for_error(error_text: &str) -> &'static str {
     }
 }
 
+// A stopped steer ends this turn, not its still-active objective. Carry
+// that distinction through run cancellation before choosing the event status.
+fn chat_run_status(
+    objective: &crate::agent::objective::ObjectiveSnapshot,
+    steer_stopped: bool,
+    committed_status: &'static str,
+) -> &'static str {
+    use crate::agent::objective::ObjectiveStatus;
+    if steer_stopped && matches!(objective.status, ObjectiveStatus::Active | ObjectiveStatus::WaitingSystem) {
+        "failed_setup"
+    } else {
+        committed_status
+    }
+}
+
 async fn settle_chat_objective_from_error(
     db: &sqlx::SqlitePool,
     app: &AppHandle,
@@ -3169,7 +3297,7 @@ async fn settle_chat_objective_from_error(
     auth_expired: bool,
     failure: &ChatFailure,
     mutation_permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
-) -> Result<crate::agent::objective::ObjectiveSnapshot, AppError> {
+) -> Result<(crate::agent::objective::ObjectiveSnapshot, bool), AppError> {
     let error_text = failure.text.as_str();
     use crate::agent::objective::{DecisionRouter, RecoveryDomain, RouteSignal};
     let store = crate::agent::objective::ObjectiveStore::new(db.clone());
@@ -3179,17 +3307,25 @@ async fn settle_chat_objective_from_error(
         .map_err(|error| AppError::Other(error.to_string()))?
         .ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")))?;
     if current.status.is_terminal() {
+        // This exact transaction already projected the rejection. A generic
+        // terminal projection would replace its actionable attachment reason.
+        if failure.committed_legacy_steer_stop(db, root_turn_id, &current).await? {
+            return Ok((current, true));
+        }
         project_chat_objective(db, app, event_name, root_turn_id, &current).await?;
-        return Ok(current);
+        return Ok((current, false));
     }
     // R5: three identical real failures end a thin task with a human reason;
     // no model is a wait for the model's own recovery, not a failure.
     if let Some(session) = current.session_id.as_deref() {
         if crate::agent::thin::is_thin(db, session).await {
+            let turn = turn_directory::Turn { session, root: root_turn_id, objective: objective_id };
+            if failure.committed_steer_stop(db, turn).await? {
+                return Ok((current, true));
+            }
             if failure.directory_conflict() {
-                turn_directory::Turn { session, root: root_turn_id, objective: objective_id }
-                    .stop_dispatch(db).await?;
-                return Ok(current);
+                turn.stop_dispatch(db).await?;
+                return Ok((current, false));
             }
             let thin = crate::agent::thin_state::settle_classified_error(db, session, root_turn_id, error_text, !failure.dispatch)
                 .await.map_err(|error| AppError::Other(error.to_string()))?;
@@ -3198,7 +3334,7 @@ async fn settle_chat_objective_from_error(
             if thin.wake_source.as_deref() != Some("model-availability") {
                 project_chat_objective(db, app, event_name, root_turn_id, &current).await?;
             }
-            return Ok(current);
+            return Ok((current, false));
         }
     }
     if error_text.contains("PROVIDER_DURABLE_IDENTITY_SUPERSEDED") {
@@ -3224,7 +3360,7 @@ async fn settle_chat_objective_from_error(
             .or(current.root_turn_id.as_deref())
             .unwrap_or(root_turn_id);
         project_chat_objective(db, app, event_name, live_root, &current).await?;
-        return Ok(current);
+        return Ok((current, false));
     }
     if current.revision != expected_revision {
         return Err(AppError::Other(format!(
@@ -3360,7 +3496,7 @@ async fn settle_chat_objective_from_error(
         }
     }
     project_chat_objective(db, app, event_name, root_turn_id, &revised).await?;
-    Ok(revised)
+    Ok((revised, false))
 }
 
 /// M151 R10: turn a setup failure into one sentence the user can act on.
@@ -3370,6 +3506,9 @@ async fn settle_chat_objective_from_error(
 fn setup_failure_reason(error: &AppError) -> String {
     if matches!(error, AppError::Other(reason) if reason == turn_directory::CONFLICT) {
         return turn_directory::CONFLICT.to_owned();
+    }
+    if matches!(error, AppError::Other(reason) if reason == attachment_staging::UNVERIFIED) {
+        return attachment_staging::UNVERIFIED.to_owned();
     }
     if matches!(error, AppError::Other(reason) if reason == REVIEW_UNVERIFIED) {
         return REVIEW_UNVERIFIED.to_owned();
@@ -3464,6 +3603,9 @@ struct ChatRunningSetupGuard {
     session_id: String,
     control: Arc<crate::ChatRunControl>,
     durable_db: Option<sqlx::SqlitePool>,
+    // Only a known attachment rejection may be retried with its original
+    // diagnosis and lease. Never retain arbitrary error text across Drop.
+    document_retry: Option<(&'static str, Option<codefactory_agent_loop::tool::MutationPermit>)>,
     #[cfg(not(test))]
     event_app: Option<AppHandle>,
     armed: bool,
@@ -3479,11 +3621,22 @@ struct ChatSetupConvergence {
 /// derives identity from the durable run receipt instead of values captured by
 /// the dropping future: a cancel racing setup and a restart both observe the
 /// same root/Objective/revision tuple.
+#[cfg(test)]
 async fn converge_aborted_chat_setup(
     pool: &sqlx::SqlitePool,
     control: &crate::ChatRunControl,
     session_id: &str,
     failure_text: Option<&str>,
+) -> Result<Option<ChatSetupConvergence>, AppError> {
+    converge_setup_with_claim(pool, control, session_id, failure_text, None).await
+}
+
+async fn converge_setup_with_claim(
+    pool: &sqlx::SqlitePool,
+    control: &crate::ChatRunControl,
+    session_id: &str,
+    failure_text: Option<&str>,
+    permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
 ) -> Result<Option<ChatSetupConvergence>, AppError> {
     use crate::agent::objective::{DecisionRouter, ObjectiveStatus, RecoveryDomain, RouteSignal};
 
@@ -3580,8 +3733,8 @@ async fn converge_aborted_chat_setup(
         // Keep the opaque Objective active and settle only the thin authority.
         // Both active and waiting_system may own a resumed turn. Validate
         // ownership and any model wait under the same lock as the stop.
-        if failure_text == Some(turn_directory::CONFLICT) {
-            let reason = format!("任务未能启动：{}。用户消息已保留在本会话。", turn_directory::CONFLICT);
+        if let Some(conflict @ (turn_directory::CONFLICT | attachment_staging::UNVERIFIED)) = failure_text {
+            let reason = format!("任务未能启动：{conflict}。用户消息已保留在本会话。");
             turn_directory::Turn { session: session_id, root: &root_turn_id, objective: &objective_id }
                 .stop_conflict(pool, Some(control), &reason).await?;
         } else if objective.status == ObjectiveStatus::Active && objective.revision == objective_revision {
@@ -3607,7 +3760,22 @@ async fn converge_aborted_chat_setup(
         return Ok(Some(ChatSetupConvergence { root_turn_id, objective }));
     }
 
-    if objective.status == ObjectiveStatus::Active && objective.revision == objective_revision {
+    if failure_text == Some(attachment_staging::UNVERIFIED) && objective.status.is_system_owned() {
+        // A resume cannot create a missing original receipt. Do not schedule
+        // technical recovery for an attachment that requires a new upload.
+        let stopped = objective.revision == objective_revision
+            && crate::agent::persistence::stop_legacy_document_setup(
+                pool, session_id, &root_turn_id, &control.run_instance_id, &objective, permit,
+            ).await.map_err(|error| AppError::Other(error.to_string()))?;
+        if !stopped {
+            // Retire only this stale transport. A newer turn or claim owns
+            // the projection; a racing cancellation still takes precedence.
+            return Ok(settle_chat_run_control(pool, &control.run_instance_id).await?
+                .map(|objective| ChatSetupConvergence { root_turn_id, objective }));
+        }
+        objective = store.get(&objective_id).await.map_err(|error| AppError::Other(error.to_string()))?
+            .ok_or_else(|| AppError::Other("settled attachment objective missing".into()))?;
+    } else if objective.status == ObjectiveStatus::Active && objective.revision == objective_revision {
         // Only the exact admitted revision may be transferred. If another
         // actor already advanced the Objective, this stale setup guard merely
         // retires its own transport receipt and projects the durable winner.
@@ -3690,8 +3858,9 @@ async fn converge_and_project_aborted_chat_setup(
     session_id: &str,
     event_app: Option<&AppHandle>,
     failure_text: Option<&str>,
+    permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
 ) -> Result<(), AppError> {
-    let settlement = converge_aborted_chat_setup(pool, control, session_id, failure_text).await?;
+    let settlement = converge_setup_with_claim(pool, control, session_id, failure_text, permit).await?;
     if let (Some(app), Some(settlement)) = (event_app, settlement) {
         let event_name = format!("stream:{session_id}");
         if crate::agent::thin::is_thin(pool, session_id).await {
@@ -4716,6 +4885,7 @@ impl ChatRunningSetupGuard {
             session_id,
             control,
             durable_db: None,
+            document_retry: None,
             #[cfg(not(test))]
             event_app: None,
             armed: true,
@@ -4736,6 +4906,13 @@ impl ChatRunningSetupGuard {
     /// setup errors await their durable recovery receipt before the command
     /// reports success to the frontend.
     async fn settle_now(&mut self, failure_text: Option<&str>) -> Result<(), AppError> {
+        self.settle_with_claim(failure_text, None).await
+    }
+
+    async fn settle_with_claim(
+        &mut self, failure_text: Option<&str>,
+        permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
+    ) -> Result<(), AppError> {
         if !self.armed {
             return Ok(());
         }
@@ -4744,6 +4921,11 @@ impl ChatRunningSetupGuard {
                 "admitted chat setup has no durable database handle".into(),
             ));
         };
+        if failure_text == Some(attachment_staging::UNVERIFIED)
+            && !crate::agent::thin::is_thin(db, &self.session_id).await
+        {
+            self.document_retry = Some((attachment_staging::UNVERIFIED, permit.cloned()));
+        }
         #[cfg(not(test))]
         converge_and_project_aborted_chat_setup(
             db,
@@ -4752,11 +4934,12 @@ impl ChatRunningSetupGuard {
             &self.session_id,
             self.event_app.as_ref(),
             failure_text,
+            permit,
         )
         .await?;
         #[cfg(test)]
         {
-            converge_aborted_chat_setup(db, &self.control, &self.session_id, failure_text).await?;
+            converge_setup_with_claim(db, &self.control, &self.session_id, failure_text, permit).await?;
             clear_chat_running_if_current(&self.chat_cancels, &self.session_id, &self.control)
                 .await;
         }
@@ -4778,6 +4961,10 @@ impl Drop for ChatRunningSetupGuard {
         let session_id = self.session_id.clone();
         let control = self.control.clone();
         let durable_db = self.durable_db.clone();
+        let (reason, permit) = match self.document_retry.take() {
+            Some((reason, permit)) => (Some(reason), permit),
+            None => (None, None),
+        };
         #[cfg(not(test))]
         let event_app = self.event_app.clone();
         tokio::spawn(async move {
@@ -4792,15 +4979,13 @@ impl Drop for ChatRunningSetupGuard {
                             &control,
                             &session_id,
                             event_app.as_ref(),
-                            // Drop is the panic/cancellation fallback: it has no
-                            // error text to hand down, and inventing one would
-                            // put a made-up reason in the durable diagnosis.
-                            None,
+                            reason,
+                            permit.as_ref(),
                         )
                         .await;
                         #[cfg(test)]
                         let convergence = async {
-                            converge_aborted_chat_setup(&db, &control, &session_id, None).await?;
+                            converge_setup_with_claim(&db, &control, &session_id, reason, permit.as_ref()).await?;
                             clear_chat_running_if_current(&chat_cancels, &session_id, &control)
                                 .await;
                             Ok::<(), AppError>(())
@@ -5133,10 +5318,18 @@ async fn send_message_with_origin(
         let pool = state.db.read().await;
         setup_or_recover!(crate::storage::load_agent_history(&pool, &session_id).await)
     };
-    let source_cwd_for_run = session.cwd.clone();
     let requires_vision = history.iter().any(|message| {
         !crate::agent::attachments::extract_openai_parts(&message.content).is_empty()
     });
+    // A missing route may immediately hand this turn to model-availability
+    // recovery. Bind its uploads in the admitted workspace before that wait.
+    let history = setup_or_recover!(stage_chat_documents(
+        history, &session.cwd, &effective_cwd, contract.capability,
+        attachment_staging::Handoff {
+            db: &db, turn, run: &run_control.run_instance_id, entry: admission.directory_entry,
+            outputs: None,
+        },
+    ).await);
     let TurnRoute {
         settings: turn_settings,
         plan: route_plan,
@@ -5275,7 +5468,6 @@ async fn send_message_with_origin(
         let db_for_error = db.clone();
         let session_for_error = session_id_clone.clone();
         let loop_result = supervise_chat_task(async move {
-            let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, contract.capability).await?;
             let mut agent = AgentLoop::new_with_mode(
                 app,
                 db,
@@ -5349,6 +5541,7 @@ async fn send_message_with_origin(
                 }
             }
         }
+        let mut steer_stopped = false;
         let mut settled_objective = match loop_result {
             Ok(outcome) => {
                 match settle_chat_objective_from_outcome(
@@ -5404,7 +5597,10 @@ async fn send_message_with_origin(
                 )
                 .await
                 {
-                    Ok(settled) => Some(settled),
+                    Ok((settled, stopped)) => {
+                        steer_stopped = stopped;
+                        Some(settled)
+                    }
                     Err(error) => {
                         tracing::error!("failed to persist chat objective recovery: {error}");
                         match recover_chat_settlement_failure(
@@ -5473,9 +5669,13 @@ async fn send_message_with_origin(
                 &tracked_run_control,
                 Some(&root_turn_for_error),
                 Some(&settled.id),
-                committed_chat_settlement_status(
-                    &db_for_error, &session_for_error, &root_turn_for_error, settled,
-                ).await,
+                chat_run_status(
+                    settled,
+                    steer_stopped,
+                    committed_chat_settlement_status(
+                        &db_for_error, &session_for_error, &root_turn_for_error, settled,
+                    ).await,
+                ),
             );
         }
         if let Some((title_route, title_user_message, assistant_summary)) = deferred_title_job {
@@ -5597,13 +5797,33 @@ async fn claim_and_register_restart(
     Ok(Some(key))
 }
 
+async fn restore_legacy_document_limits(
+    db: &sqlx::SqlitePool, session: &str, root: &str, history: &mut [crate::storage::Message],
+    limit: crate::agent::TurnCapability,
+) -> Result<crate::agent::TurnCapability, AppError> {
+    if !turn_directory::load(db, session, root).await?.is_some_and(|b| b.source != b.execution) {
+        return Ok(limit);
+    }
+    // A verified text correction may have made this workspace read-only
+    // before its first upload. Never infer a grant from unmarked old prose.
+    let has_documents = history.iter().skip_while(|m| m.id != root)
+        .any(|m| m.role == "user" && attachment_staging::has_document_records(&m.content));
+    if !has_documents && !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM gate_events e
+         JOIN chat_run_controls r ON r.session_id=e.session_id AND r.run_instance_id=e.content
+         WHERE r.session_id=? AND r.root_turn_id=?
+           AND e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery'))"
+    ).bind(session).bind(root).fetch_one(db).await? {
+        return Ok(limit);
+    }
+    restore_steer_limits(db, session, root, history, limit).await?
+        .ok_or_else(|| AppError::Other(attachment_staging::UNVERIFIED.into()))
+}
+
 // Reconstruct only the restrictions of applied instructions. Do not infer
 // authority by parsing stored prose again or by accepting a later user turn.
 async fn restore_steer_limits(
-    db: &sqlx::SqlitePool,
-    session: &str,
-    root: &str,
-    history: &mut [crate::storage::Message],
+    db: &sqlx::SqlitePool, session: &str, root: &str, history: &mut [crate::storage::Message],
     mut limit: crate::agent::TurnCapability,
 ) -> sqlx::Result<Option<crate::agent::TurnCapability>> {
     use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
@@ -8255,9 +8475,9 @@ pub(crate) async fn resume_thin_running_session(
 
     // An old success must not reach a model if the file was removed or
     // changed while the process or the provider was unavailable.
-    if !crate::agent::thin_restart::restart_files_current(
+    let Some(outputs) = crate::agent::thin_restart::restart_file_proofs(
         &db, &session_id, &root_turn_id, &running_guard.control.run_instance_id, &effective_cwd,
-    ).await? {
+    ).await? else {
         let mut tx = crate::storage::db::begin_write(&db).await?;
         let current = if model_resume {
             // Model waits have no restart claim. Retire only the due wait
@@ -8290,9 +8510,15 @@ pub(crate) async fn resume_thin_running_session(
         }
         release_rejected_restart(&db, &mut running_guard).await?;
         return Ok(());
-    }
+    };
 
-    let mut history = match stage_chat_documents(history, &session.cwd, &effective_cwd, contract.capability).await {
+    let mut history = match stage_chat_documents(
+        history, &session.cwd, &effective_cwd, contract.capability,
+        attachment_staging::Handoff {
+            db: &db, turn, run: &running_guard.control.run_instance_id, entry: turn_directory::Entry::Resume,
+            outputs: Some(&outputs),
+        },
+    ).await {
         Ok(history) => history,
         Err(error) => {
             if !model_resume && !retain_restart(&db, &mut running_guard, &resume_key, "started").await? {
@@ -8361,6 +8587,7 @@ pub(crate) async fn resume_thin_running_session(
     })
     .await;
 
+    let mut steer_stopped = false;
     let mut settled_objective = match loop_result {
         Ok(None) => {
             // Recheck ownership after rollback. A later wait or a user stop
@@ -8398,8 +8625,16 @@ pub(crate) async fn resume_thin_running_session(
             turn.stop_dispatch(&db).await?;
             None
         }
+        // A rejected steer also stops a resumed turn. Keep the committed
+        // result and let the normal run-control cleanup emit TurnSettled.
+        Err(failure) if failure.committed_steer_stop(&db, turn).await? => {
+            steer_stopped = true;
+            let current = crate::agent::objective::ObjectiveStore::new(db.clone())
+                .get(&objective_id).await.map_err(|error| AppError::Other(error.to_string()))?;
+            Some(current.ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")))?)
+        }
         Err(error_text) if crate::agent::failover::ModelUnavailable::parse(&error_text).is_some() => Some(
-            settle_chat_objective_from_error(&db, &app, &event_name, &objective_id, objective_revision, &root_turn_id, false, &error_text, None).await?,
+            settle_chat_objective_from_error(&db, &app, &event_name, &objective_id, objective_revision, &root_turn_id, false, &error_text, None).await?.0,
         ),
         Err(error_text) => {
             tracing::error!("thin restart agent loop error: {error_text}");
@@ -8462,7 +8697,11 @@ pub(crate) async fn resume_thin_running_session(
             &tracked_run_control,
             Some(&root_turn_id),
             Some(&settled.id),
-            committed_chat_settlement_status(&db, &session_id, &root_turn_id, settled).await,
+            chat_run_status(
+                settled,
+                steer_stopped,
+                committed_chat_settlement_status(&db, &session_id, &root_turn_id, settled).await,
+            ),
         );
     }
     crate::commands::interjections::drain_for_session(&interjections_cleanup, &session_for_error)
@@ -8826,12 +9065,27 @@ async fn resume_chat_objective_inner(
     } else {
         let structured_read_only =
             crate::storage::tasks::sub_session_read_only(&db, &session_id).await?;
-        let inferred = crate::agent::decide_chat_contract_with_intent(
+        let mut inferred = crate::agent::decide_chat_contract_with_intent(
             None,
             &original_content,
             crate::agent::TurnIntent { structured_read_only },
         );
-        (mode, capability, inferred.grants)
+        // Restore the original read-only ceiling before workspace resolution:
+        // a review must never run writable reattachment or automatic repair.
+        let limit = match restore_legacy_document_limits(
+            &db, &session_id, &root_turn_id, &mut history, capability,
+        ).await {
+            Ok(limit) => limit,
+            Err(error) => {
+                running_guard.settle_with_claim(Some(&setup_failure_reason(&error)), Some(&mutation_permit)).await?;
+                return Err(error);
+            }
+        };
+        let mode = if limit == crate::agent::TurnCapability::ReviewOnly {
+            inferred.grants.explicit_read_only = true;
+            crate::agent::AgentMode::Interactive
+        } else { mode };
+        (mode, limit, inferred.grants)
     };
     if thin_mode {
         push_thin_resume_prompt(
@@ -8922,7 +9176,19 @@ async fn resume_chat_objective_inner(
         }
     };
 
-    let source_cwd_for_run = session.cwd.clone();
+    let history = match stage_chat_documents(
+        history, &session.cwd, &effective_cwd, capability,
+        attachment_staging::Handoff {
+            db: &db, turn, run: &run_control.run_instance_id, entry: turn_directory::Entry::Resume,
+            outputs: None,
+        },
+    ).await {
+        Ok(history) => history,
+        Err(error) => {
+            running_guard.settle_with_claim(Some(&setup_failure_reason(&error)), Some(&mutation_permit)).await?;
+            return Err(error);
+        }
+    };
     let event_name = format!("stream:{session_id}");
     let force_context_compression = context_authorization.and_then(|authorization| {
         crate::agent::claimed_context_compression_authorization(
@@ -8936,7 +9202,6 @@ async fn resume_chat_objective_inner(
     let session_for_run = session_id.clone();
     let permit_for_run = mutation_permit.clone();
     let loop_result = supervise_chat_task(async move {
-        let history = stage_chat_documents(history, &source_cwd_for_run, &effective_cwd, capability).await?;
         let mut agent = AgentLoop::new_with_mode(
             app_for_run,
             db_for_run,
@@ -8969,6 +9234,7 @@ async fn resume_chat_objective_inner(
     })
     .await;
 
+    let mut steer_stopped = false;
     let mut settled_objective = match loop_result {
         Ok(outcome) => Some(
             settle_chat_objective_from_outcome(
@@ -8988,7 +9254,7 @@ async fn resume_chat_objective_inner(
             // did not, so half of every `agent_loop_error` left no trace at all.
             tracing::error!("Agent loop error: {error_text}");
             let auth_expired = is_chatgpt_auth_expired(&endpoint_for_error, &error_text);
-            let settled = settle_chat_objective_from_error(
+            let (settled, stopped) = settle_chat_objective_from_error(
                 &db,
                 &app,
                 &event_name,
@@ -9000,6 +9266,7 @@ async fn resume_chat_objective_inner(
                 Some(&mutation_permit),
             )
             .await?;
+            steer_stopped = stopped;
             if auth_expired {
                 app.emit(
                     &event_name,
@@ -9032,7 +9299,11 @@ async fn resume_chat_objective_inner(
             &tracked_run_control,
             Some(&root_turn_id),
             Some(&settled.id),
-            committed_chat_settlement_status(&db, &session_id, &root_turn_id, settled).await,
+            chat_run_status(
+                settled,
+                steer_stopped,
+                committed_chat_settlement_status(&db, &session_id, &root_turn_id, settled).await,
+            ),
         );
     }
     let reclaimed = crate::tools::browser_session::close_for_session(&session_id).await;
@@ -14193,6 +14464,212 @@ mod tests {
                 candidate.endpoint_name
             );
         }
+    }
+
+    #[test]
+    fn dot010r_stopped_steer_ends_the_turn_without_overriding_cancellation_or_permission() {
+        use crate::agent::objective::{DecisionType, ObjectiveStatus};
+        for status in [ObjectiveStatus::Active, ObjectiveStatus::WaitingSystem] {
+            let current = projection_objective(status, DecisionType::Waiting, None);
+            assert_eq!(chat_run_status(&current, true, chat_settlement_status(&current)), "failed_setup");
+            assert_eq!(chat_run_status(&current, false, chat_settlement_status(&current)), "waiting_system");
+        }
+        // PR observation can have a durable answer even for an orphan.
+        let orphan = projection_objective(ObjectiveStatus::LegacyOrphan, DecisionType::Waiting, None);
+        assert_eq!(chat_run_status(&orphan, false, "completed"), "completed");
+        assert_eq!(chat_run_status(&orphan, true, "system_incident"), "system_incident");
+        let cancelled = projection_objective(ObjectiveStatus::Cancelled, DecisionType::Cancelled, None);
+        assert_eq!(chat_run_status(&cancelled, true, chat_settlement_status(&cancelled)), "cancelled");
+        let waiting = projection_objective(ObjectiveStatus::WaitingAuthorization, DecisionType::Waiting, None);
+        assert_eq!(chat_run_status(&waiting, true, chat_settlement_status(&waiting)), "waiting_user");
+    }
+
+    async fn legacy_document_setup_case(case: &str) {
+        use crate::agent::{objective::{ObjectiveStatus, ObjectiveStore}, TurnCapability::Implement};
+        use crate::storage::{db::connect_startup, load_agent_history};
+        use attachment_staging::{Handoff, UNVERIFIED};
+        use turn_directory::{identity, Entry, Turn};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let work = tmp.path().join("work");
+        let input = src.join(".codefactory/attachments/input file.txt");
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        let path = tmp.path().join("fixture.sqlite");
+        let url = path.to_str().unwrap();
+        let db = connect_startup(url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES ('s','fixture',?,'fixture',1,1,'legacy')")
+            .bind(src.to_str().unwrap()).execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let line = format!("请修改项目代码\n- [input](<file://{0}>) (0.1 KB) — 本地路径: {0}", input.display());
+        let admission = admit_persisted_chat_turn(&db,&control,"s",Some("root"),&line).await.unwrap();
+        assert_eq!(admission.contract.capability, Implement);
+        let objective = &admission.objective.id;
+        let turn = Turn { session: "s", root: "root", objective };
+        let binding = serde_json::json!({
+            "source": identity(&src).unwrap(), "execution": identity(&work).unwrap(), "objective": objective
+        });
+        sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,created_at)
+            VALUES ('turn-directory:root','s','turn_directory',?,1)")
+            .bind(binding.to_string()).execute(&db).await.unwrap();
+        let resume = matches!(case, "resume" | "reclaimed" | "resume_rollback");
+        if resume { std::fs::write(&input, "before").unwrap(); }
+        let first = stage_chat_documents(load_agent_history(&db, "s").await.unwrap(),
+            src.to_str().unwrap(), &work, Implement,
+            Handoff { db: &db, turn, run: &control.run_instance_id, entry: admission.directory_entry, outputs: None }).await;
+        let (db,control,reason,permit) = if resume {
+            let prepared = first.unwrap();
+            let rel = prepared[0].content.split_once(" — 本地路径: ").unwrap().1;
+            let waiting = converge_aborted_chat_setup(&db,&control,"s",Some("ordinary transient setup failure"))
+                .await.unwrap().unwrap().objective;
+            assert_eq!(waiting.status, ObjectiveStatus::WaitingSystem);
+            persist_chat_objective_projection(&db,"root",&waiting).await.unwrap().unwrap();
+            db.close().await;
+            std::fs::write(work.join(rel), "change").unwrap();
+            let db = connect_startup(url).await.unwrap();
+            let stale = Utc::now().timestamp_millis()-31*60_000;
+            sqlx::query("UPDATE objective_remediations SET status='claimed', lease_owner='previous',
+                lease_expires_at=?1, created_at=?1, updated_at=?1, next_observation_at=?1 WHERE objective_id=?2")
+                .bind(stale).bind(objective).execute(&db).await.unwrap();
+            let claims = ObjectiveStore::new(db.clone()).claim_due_remediations("fixture-worker",1,60_000)
+                .await.unwrap();
+            assert_eq!(claims.len(),1);
+            assert_eq!(claims[0].objective.id,*objective);
+            let control = crate::ChatRunControl::pending();
+            register_chat_run_control(&db,&control,"s").await.unwrap();
+            bind_chat_run_root(&db,&control.run_instance_id,"s","root").await.unwrap();
+            assert!(bind_chat_run_objective(&db,&control.run_instance_id,"s","root",objective,claims[0].objective.revision)
+                .await.unwrap().is_none());
+            let err = stage_chat_documents(load_agent_history(&db,"s").await.unwrap(),src.to_str().unwrap(),
+                &work,Implement,Handoff { db:&db,turn,run:&control.run_instance_id,entry:Entry::Resume,outputs:None })
+                .await.unwrap_err();
+            let claim = &claims[0];
+            let permit = codefactory_agent_loop::tool::MutationPermit {
+                objective_id: claim.objective.id.clone(),
+                remediation_id: claim.remediation_id.clone(),
+                owner: "fixture-worker".into(),
+                claim_epoch: claim.claim_epoch,
+                binding_id: claim.binding_id.clone(),
+                resource_generation: claim.resource_generation,
+            };
+            (db,control,setup_failure_reason(&err),Some(permit))
+        } else {
+            (db,control,first.unwrap_err().to_string(),None)
+        };
+        assert_eq!(reason,UNVERIFIED);
+        let control = Arc::new(control);
+        match case {
+            "cancel" => control.cancel.store(true, Ordering::SeqCst),
+            "newer" => { sqlx::query("UPDATE objectives SET revision=revision+1 WHERE id=?")
+                .bind(objective).execute(&db).await.unwrap(); }
+            "reclaimed" => { sqlx::query("UPDATE objective_remediations SET attempt_index=attempt_index+1 WHERE objective_id=?")
+                .bind(objective).execute(&db).await.unwrap(); }
+            "other" => { sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                VALUES ('other','s','running','running',2,2)").execute(&db).await.unwrap(); }
+            "rollback" | "resume_rollback" => {
+                sqlx::query("CREATE TRIGGER reject_stop BEFORE UPDATE OF terminal_revision ON chat_turn_state
+                    BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(&db).await.unwrap();
+                let flags: crate::ChatCancelMap = Default::default();
+                flags.lock().await.insert("s".into(),control.clone());
+                let mut guard = ChatRunningSetupGuard::new(flags.clone(),"s".into(),control.clone());
+                guard.attach_durable_db(db.clone());
+                assert!(guard.settle_with_claim(Some(&reason),permit.as_ref()).await.is_err());
+                assert!(sqlx::query_scalar::<_,bool>("SELECT o.status=? AND r.status='active'
+                    AND NOT EXISTS(SELECT 1 FROM objective_events WHERE objective_id=o.id AND status='failed')
+                    FROM objectives o JOIN chat_run_controls r ON r.objective_id=o.id WHERE o.id=? AND r.run_instance_id=?")
+                    .bind(if resume {"waiting_system"} else {"active"}).bind(objective)
+                    .bind(&control.run_instance_id).fetch_one(&db).await.unwrap());
+                sqlx::query("DROP TRIGGER reject_stop").execute(&db).await.unwrap();
+                drop(guard);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while flags.lock().await.contains_key("s") { tokio::task::yield_now().await; }
+                }).await.unwrap();
+                assert_eq!(ObjectiveStore::new(db.clone()).get(objective).await.unwrap().unwrap().status,
+                           ObjectiveStatus::Failed,"case={case}");
+            }
+            _ => {}
+        }
+        let result = converge_setup_with_claim(&db,&control,"s",Some(&reason),permit.as_ref()).await.unwrap();
+        if matches!(case,"newer"|"other"|"reclaimed") {
+            assert!(result.is_none());
+            let current = ObjectiveStore::new(db.clone()).get(objective).await.unwrap().unwrap();
+            assert_eq!(current.status,if resume {ObjectiveStatus::WaitingSystem} else {ObjectiveStatus::Active});
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM chat_turn_state WHERE completed_at IS NOT NULL")
+                .fetch_one(&db).await.unwrap(),0);
+            return;
+        }
+        let settled = result.unwrap();
+        if case=="cancel" { assert_eq!(settled.objective.status,ObjectiveStatus::Cancelled); return; }
+        assert_eq!(settled.objective.status,ObjectiveStatus::Failed,"case={case}");
+        persist_chat_objective_projection(&db,"root",&settled.objective).await.unwrap().unwrap();
+        let again = converge_aborted_chat_setup(&db,&control,"s",Some(&reason)).await.unwrap().unwrap();
+        assert_eq!(again.objective.revision,settled.objective.revision);
+        assert!(sqlx::query_scalar::<_,bool>(
+            "SELECT t.completed_at IS NOT NULL AND t.terminal_reason=? AND t.terminal_revision=o.revision
+               AND o.completed_at IS NOT NULL AND o.next_observation_at IS NULL AND o.remediation_id IS NULL
+               AND r.status='completed' AND r.settled_at IS NOT NULL AND m.content=?
+               AND (SELECT count(*) FROM objective_events WHERE objective_id=o.id AND status='failed')=1
+               AND NOT EXISTS(SELECT 1 FROM objective_remediations WHERE objective_id=o.id
+                    AND status NOT IN ('superseded','completed','cancelled'))
+             FROM chat_turn_state t JOIN objectives o ON o.id=t.objective_id JOIN messages m ON m.id=t.root_turn_id
+             JOIN chat_run_controls r ON r.objective_id=t.objective_id AND r.root_turn_id=t.root_turn_id
+             WHERE t.root_turn_id='root' AND r.run_instance_id=?")
+            .bind(UNVERIFIED).bind(&line).bind(&control.run_instance_id).fetch_one(&db).await.unwrap());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_legacy_setup_missing_document_stops_first_attempt() {
+        legacy_document_setup_case("first").await;
+    }
+    #[tokio::test]
+    async fn dot010r_legacy_setup_replaced_copy_stops_resumed_wait() {
+        legacy_document_setup_case("resume").await;
+    }
+    #[tokio::test]
+    async fn dot010r_legacy_setup_document_stop_is_atomic_and_fenced() {
+        for case in ["cancel","newer","other","reclaimed","rollback","resume_rollback"] {
+            legacy_document_setup_case(case).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dot010r_resumed_steer_stop_requires_the_committed_turn() {
+        let db = SqlitePoolOptions::new().max_connections(1).connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE chat_turn_state(root_turn_id,session_id,objective_id,completed_at,terminal_reason)")
+            .execute(&db).await.unwrap();
+        let turn = turn_directory::Turn { session: "s", root: "r", objective: "o" };
+        let error = ChatFailure { text: attachment_staging::UNVERIFIED.into(), dispatch: false };
+        let stop = "INSERT INTO chat_turn_state VALUES ('r','s','o',1,?)";
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query(stop).bind(&error.text).execute(&mut *tx).await.unwrap();
+        tx.rollback().await.unwrap();
+        assert!(!error.committed_steer_stop(&db, turn).await.unwrap());
+        sqlx::query(stop).bind(&error.text).execute(&db).await.unwrap();
+        for other in [
+            turn_directory::Turn { root: "previous", ..turn },
+            turn_directory::Turn { session: "other", ..turn },
+            turn_directory::Turn { objective: "other", ..turn },
+        ] {
+            assert!(!error.committed_steer_stop(&db, other).await.unwrap());
+        }
+        for _ in 0..2 {
+            assert!(error.committed_steer_stop(&db, turn).await.unwrap());
+        }
+        sqlx::query("UPDATE chat_turn_state SET terminal_reason='cancelled'").execute(&db).await.unwrap();
+        assert!(!error.committed_steer_stop(&db, turn).await.unwrap());
+        sqlx::query("UPDATE chat_turn_state SET terminal_reason=?,completed_at=NULL")
+            .bind(&error.text).execute(&db).await.unwrap();
+        assert!(!error.committed_steer_stop(&db, turn).await.unwrap());
+    }
+
+    #[test]
+    fn dot010r_first_route_wait_already_owns_the_workspace_uploads() {
+        let send = source_body(include_str!("chat.rs"), "async fn send_message_with_origin(");
+        let handoff = send.find("stage_chat_documents(").unwrap();
+        assert!(send.find("turn.resolve_chat_execution_cwd(").unwrap() < handoff);
+        assert!(handoff < send.find("resolve_turn_route_with_history(").unwrap());
     }
 
     /// M155 R1/R2（结构回归）：续跑入口不得再自己拼路由，也不得在模型调用之前
