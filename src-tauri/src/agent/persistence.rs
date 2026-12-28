@@ -352,13 +352,14 @@ async fn stop_legacy_document_steer(
     let changed = super::objective::transition_objective_in_tx(
         tx, &objective, "chat_command", LEGACY_STEER_REJECTED, now,
         sqlx::query(
-            "UPDATE objectives SET status='failed', decision_type='failed_internal', revision=revision+1,
+            "UPDATE objectives SET status=?, decision_type='failed_internal', revision=revision+1,
                requires_user_action=0, request_key=NULL, decision_key=NULL, attention_request_json=NULL,
                failure_code=?, failure_signature=NULL, recovery_owner=NULL, remediation_id=NULL,
                next_observation_at=NULL, lease_owner=NULL, lease_expires_at=NULL, completed_at=?, updated_at=?
              WHERE id=? AND session_id=? AND revision=? AND status IN ('active','waiting_system')
                AND COALESCE(NULLIF(resume_cursor,''),root_turn_id)=?"
-        ).bind(LEGACY_STEER_REJECTED).bind(now).bind(now).bind(&objective).bind(session).bind(revision).bind(root)
+        ).bind(super::objective::ObjectiveStatus::Failed.as_str())
+            .bind(LEGACY_STEER_REJECTED).bind(now).bind(now).bind(&objective).bind(session).bind(revision).bind(root)
     ).await?;
     if changed != 1 {
         return Err(sqlx::Error::RowNotFound);
