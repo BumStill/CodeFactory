@@ -18,7 +18,7 @@
 //! observe identical state. Shared helpers live in the parent `agent` module and
 //! are reached via `super::` (this is a child module, so it sees them).
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -237,19 +237,35 @@ enum ProviderFailureAction {
     DurableWaiting,
 }
 
+fn same_recovery_action(
+    name: &str,
+    previous: &serde_json::Value,
+    next: &serde_json::Value,
+    latest: bool,
+) -> bool {
+    match name {
+        "browser_session" => crate::tools::browser_session::same_recovery_action(previous, next, latest),
+        "bash" => super::tool_backend::same_bash_write(name, previous, next),
+        _ => false,
+    }
+}
+
 // CF-DOT-027E. Stream the first answer normally. A recovery attempt is
 // provisional until its prefix and the entire batch of tools are validated.
 struct ResumeEvents {
     delegate: Arc<dyn EventSink>,
     visible: Arc<std::sync::Mutex<String>>,
     recovering: bool,
+    // No wake text is visible until the response is accepted. Do not count
+    // hidden fragments as a prefix that a retry must reproduce.
+    defer_wake_text: bool,
 }
 
 impl EventSink for ResumeEvents {
     fn emit(&self, event: StreamEvent) {
         match &event {
             StreamEvent::TextDelta { content } => {
-                if self.recovering { return; }
+                if self.recovering || self.defer_wake_text { return; }
                 self.visible.lock().unwrap().push_str(content);
             }
             StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallArgsDelta { .. }
@@ -271,7 +287,7 @@ pub(super) fn stream_error(event: &serde_json::Value) -> crate::errors::AppError
     let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or("");
     let message = match code {
         "invalid_api_key" | "authentication_error" | "permission_error" | "unauthorized"
-            | "access_denied" | "401" | "403" =>
+            | "permission_denied" | "access_denied" | "401" | "403" =>
             "MODEL_OUTPUT_REJECTED: authentication",
         "model_not_found" | "unsupported_model" | "model_not_supported" | "unknown_model" =>
             "MODEL_OUTPUT_REJECTED: model_not_found",
@@ -524,6 +540,7 @@ fn should_use_openai_responses(base_url: &str, model_id: &str) -> bool {
 
 const STREAM_INTERRUPTION_RETRY_LIMIT: u32 = 2;
 const STREAM_INTERRUPTION_RETRY_BASE_MS: u64 = 250;
+const CUT_TOOL_ARGUMENTS: &str = "MODEL_OUTPUT_STREAM: incomplete tool arguments before dispatch";
 
 pub(super) fn chatgpt_timeout_detail(error: &str) -> Option<(&str, &'static str)> {
     let (_, detail) = error.split_once("provider_stream_interrupted_no_side_effect: ")?;
@@ -595,6 +612,8 @@ fn provider_digest(parts: &[&[u8]]) -> String {
     }
     format!("sha256:{:x}", hasher.finalize())
 }
+
+pub(crate) const WAKE_RESPONSE_REJECTED: &str = "model wake response admission rejected";
 
 fn provider_transport_error(context: &str, error: impl std::fmt::Display) -> TransportError {
     TransportError::Fatal(format!("{context}: {error}"))
@@ -1203,6 +1222,26 @@ impl RoutedDesktopModelTransport {
             return Err(TransportError::Fatal("CF-DOT-001: invalid subscription route".into()));
         }
         Ok(())
+    }
+
+    fn reject_wake() -> TransportError {
+        TransportError::Fatal(format!(
+            "{}{}", super::dispatch_subscription_policy::NO_REPLAY, WAKE_RESPONSE_REJECTED,
+        ))
+    }
+
+    async fn check_wake_owner(&self) -> std::result::Result<(), TransportError> {
+        if !self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+            && super::usage_windows::model_wait::wake_is_current(&self.db, &self.session_id)
+                .await.unwrap_or_else(|error| {
+                    tracing::warn!("model wake ownership check failed: {error}");
+                    false
+                })
+        {
+            Ok(())
+        } else {
+            Err(Self::reject_wake())
+        }
     }
 
     async fn transport_for(
@@ -1935,7 +1974,8 @@ impl DesktopModelTransport {
         let mut byte_stream = response.bytes_stream();
         let mut text_buf = String::new();
         let mut reasoning_buf = String::new();
-        let mut tc_map: HashMap<u32, (String, String, String)> = HashMap::new();
+        // Journal and dispatch in stream index order. Provider IDs are opaque.
+        let mut tc_map: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
         let mut usage: Option<Usage> = None;
         let mut saw_terminal_marker = false;
         let mut malformed_data_lines = 0_usize;
@@ -1975,6 +2015,22 @@ impl DesktopModelTransport {
                 first_reply_deadline.saturating_duration_since(tokio::time::Instant::now())
             };
             let chunk = match super::next_stream_item_with_timeout(&mut byte_stream, self.cancel.as_ref(), timeout).await {
+                StreamPoll::Item(None | Some(Err(_))) | StreamPoll::TimedOut
+                    if self.single_http_attempt && !self.is_cancelled()
+                        && !saw_terminal_marker && !tc_map.is_empty() =>
+                {
+                    // Nothing has been dispatched. Retry on the same route only
+                    // when every call is still missing arguments. Never clear
+                    // the wire latch or replay a possibly complete batch.
+                    let fragments_only = malformed_data_lines == 0 && tc_map.values().all(|(_, _, args)| {
+                        serde_json::from_str::<serde::de::IgnoredAny>(args).is_err_and(|e| e.is_eof())
+                    });
+                    return Err(crate::errors::AppError::Other(if fragments_only {
+                        CUT_TOOL_ARGUMENTS
+                    } else {
+                        "MODEL_OUTPUT_STREAM: interrupted tool batch"
+                    }.into()));
+                }
                 StreamPoll::Item(Some(chunk)) => chunk,
                 StreamPoll::Item(None) | StreamPoll::Cancelled => break,
                 StreamPoll::TimedOut => {
@@ -2098,7 +2154,6 @@ impl DesktopModelTransport {
                 },
             })
             .collect();
-        tool_calls.sort_by_key(|tc| tc.id.clone());
 
         if text_buf.trim().is_empty() && tool_calls.is_empty() && reasoning_buf.trim().is_empty() {
             return Err(crate::errors::AppError::Other("MODEL_OUTPUT_EMPTY: 模型没有返回可用内容或工具调用".into()));
@@ -2499,6 +2554,50 @@ impl ModelTransport for RoutedDesktopModelTransport {
         tools: &[ToolDefinition],
         opts: &RoundOptions,
     ) -> std::result::Result<ModelResponse, TransportError> {
+        let wake = super::thin_restart::MODEL_WAKE.try_with(|_| ()).is_ok();
+        let result = self.complete_routed(messages, tools, opts, wake).await;
+        if wake {
+            // Cancellation can arrive while backing off. Neither an empty
+            // response nor the previous provider error belongs to that turn.
+            if self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                return Err(Self::reject_wake());
+            }
+            if let Err(error) = &result {
+                if !error.forbids_replay() && error.message().starts_with("MODEL_OUTPUT_") {
+                    // Only a terminal output failure consumes the original wait.
+                    self.finish_model_wait(true).await?;
+                } else {
+                    // Includes local failures before the provider call (route
+                    // validation, credentials, ledger) and during failover.
+                    self.check_wake_owner().await?;
+                }
+            }
+        }
+        result
+    }
+}
+
+impl RoutedDesktopModelTransport {
+    async fn finish_model_wait(&self, wake: bool) -> std::result::Result<(), TransportError> {
+        let ready = super::usage_windows::model_wait::clear_after_response(
+            &self.db, &self.session_id, self.cancel.as_deref(),
+        ).await.unwrap_or_else(|error| {
+            tracing::warn!("model availability wait reset failed: {error}");
+            false
+        });
+        if wake && (!ready || self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))) {
+            return Err(Self::reject_wake());
+        }
+        Ok(())
+    }
+
+    async fn complete_routed(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        opts: &RoundOptions,
+        wake: bool,
+    ) -> std::result::Result<ModelResponse, TransportError> {
         // The latches describe what was still uncommitted when the PREVIOUS
         // round ended. A tool result sitting at the end of the history this
         // round is built from is no longer that: the fallback would be handed
@@ -2546,6 +2645,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
             } else {
                 self.route_state.admit_usage_window(self.cancel.as_deref(), super::usage_windows::session_ignores_windows(&self.session_id), Some(self.events.as_ref())).await
             };
+            if wake {
+                self.check_wake_owner().await?;
+            }
             if is_thin && !pinned && !self.anonymous && self.mutation_permit.is_none()
                 && admission.as_ref().is_err_and(|s| super::failover::ModelUnavailable::parse(s).is_some())
                 && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst)
@@ -2707,22 +2809,53 @@ impl ModelTransport for RoutedDesktopModelTransport {
             }
             if resume {
                 transport.single_http_attempt = opts.tool_outcomes_so_far > 0 || recovering;
+            }
+            if resume || wake {
                 transport.events = Arc::new(ResumeEvents {
-                    delegate: transport.events.clone(), visible: visible.clone(), recovering,
+                    delegate: transport.events.clone(), visible: visible.clone(), recovering, defer_wake_text: wake,
                 });
             }
             if recovering && transport.is_cancelled() {
                 return Ok(ModelResponse::default());
             }
             let result = Box::pin(transport.complete(messages, tools, opts)).await;
+            // A late error or an incomplete stream must not schedule another
+            // request, overwrite a new wait, or end a newer revision.
+            if wake {
+                self.check_wake_owner().await?;
+            }
             if resume && !transport.is_cancelled() {
                 let after_tool = opts.tool_outcomes_so_far > 0;
+                // Only a completed tool qualifies. The attempt count also
+                // includes failed tools. Keep subscription recovery separate.
+                // check_status puts the real HTTP status before the colon.
+                // A gateway can quote an unrelated status in the body.
+                let status = result.as_ref().err()
+                    .filter(|_| !opts.completed_tools.is_empty() && route.api_style != ApiStyle::Chatgpt
+                        && !round_side_effect_started.load(Ordering::SeqCst)
+                        && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst))
+                    .and_then(|error| error.message().split_once(": ").map(|(status, _)| status));
+                if let Some(reason @ ("HTTP 401 Unauthorized" | "HTTP 403 Forbidden")) = status {
+                    // A fresh 403 can still use the configured fallback. A
+                    // recovery request is bound to its original route.
+                    if !recovering && classify_provider_failure(reason).permits_endpoint_failover() {
+                        if let Some(change) = self.route_state.advance_after_failure(reason) {
+                            transitions.push(change);
+                            continue;
+                        }
+                    } else {
+                        self.route_state.record_current_failure(reason);
+                    }
+                    return Err(TransportError::Fatal("MODEL_OUTPUT_REJECTED: authentication".into()));
+                }
                 let failure = match &result {
-                    Ok(reply) if recovering && reply.tool_calls.iter().any(|call| opts.completed_tools.contains(call)) =>
+                    Ok(reply) if recovering && reply.tool_calls.iter().any(|call| {
+                        opts.completed_tools.contains_with_recency(call, same_recovery_action)
+                    }) =>
                         Some("MODEL_OUTPUT_REPLAY"),
                     Ok(reply) if reply.text.trim().is_empty() && reply.tool_calls.is_empty() =>
                         Some("MODEL_OUTPUT_EMPTY"),
-                    Ok(reply) if recovering => {
+                    Ok(reply) if recovering && !wake => {
                         let prefix = visible.lock().unwrap();
                         if let Some(suffix) = reply.text.strip_prefix(prefix.as_str()) {
                             if !suffix.is_empty() {
@@ -2733,10 +2866,18 @@ impl ModelTransport for RoutedDesktopModelTransport {
                             Some("MODEL_OUTPUT_STREAM")
                         }
                     }
+                    Err(_) if matches!(status, Some("HTTP 429 Too Many Requests" | "HTTP 502 Bad Gateway"
+                        | "HTTP 503 Service Unavailable" | "HTTP 504 Gateway Timeout")) =>
+                        Some("MODEL_OUTPUT_STREAM"),
                     Err(error) if route.api_style == ApiStyle::Chatgpt
                         && subscription_http_interruption(error.message())
                         && !output_started.load(Ordering::SeqCst)
                         && !round_side_effect_started.load(Ordering::SeqCst)
+                        && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst) =>
+                        Some("MODEL_OUTPUT_STREAM"),
+                    Err(error) if after_tool && !opts.completed_tools.is_empty()
+                        && route.api_style == ApiStyle::Openai && error.message() == CUT_TOOL_ARGUMENTS
+                        && round_side_effect_started.load(Ordering::SeqCst)
                         && !self.turn_uncommitted_side_effect.load(Ordering::SeqCst) =>
                         Some("MODEL_OUTPUT_STREAM"),
                     Err(error) if !round_side_effect_started.load(Ordering::SeqCst)
@@ -2777,8 +2918,9 @@ impl ModelTransport for RoutedDesktopModelTransport {
                         attempt.commit_response(&response).await?;
                     }
                     self.route_state.mark_current_success();
-                    if let Err(error) = super::usage_windows::model_wait::clear(&self.db, &self.session_id).await {
-                        tracing::warn!("model availability wait reset failed: {error}");
+                    self.finish_model_wait(wake).await?;
+                    if wake && !response.text.is_empty() {
+                        self.events.emit(StreamEvent::TextDelta { content: response.text.clone() });
                     }
                     if route.api_style == ApiStyle::Chatgpt {
                         if let Some(usage) = response.usage.as_ref() {
@@ -4040,6 +4182,64 @@ pub(crate) mod tests {
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (321, 1800));
     }
 
+    async fn assert_stream_tool_order(style: ApiStyle, body: &'static str) {
+        let (url, hits) = serve_responses(vec![("200 OK", "text/event-stream", body)]);
+        let mut t = transport();
+        t.base_url = url;
+        t.api_style = style;
+        let mut tool = deepseek_tool();
+        tool.function.name = "write_file".into();
+        tool.function.description = "write file content".into();
+        tool.function.parameters = json!({"type":"object", "properties":{"content":{"type":"string"}}});
+        let result = t
+            .complete(&[cm("user", "write B before A")], &[tool], &RoundOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let calls: Vec<_> = result
+            .tool_calls
+            .iter()
+            .map(|tc| (tc.id.as_str(), tc.function.arguments.as_str()))
+            .collect();
+        assert_eq!(calls, [("z", r#"{"content":"B"}"#), ("a", r#"{"content":"A"}"#)]);
+    }
+
+    #[tokio::test]
+    async fn dot048c_stream_tool_order_openai_uses_indices_across_fragments() {
+        // The final fragments arrive in reverse order. Neither arrival nor the
+        // opaque call ID determines the order of mutations in the journal.
+        let body = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"z","function":{"name":"write_file","arguments":"{\"content\":"}},{"index":1,"id":"a","function":{"name":"write_file","arguments":"{\"content\":"}}]}}]}
+
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"A\"}"}},{"index":0,"function":{"arguments":"\"B\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+        assert_stream_tool_order(ApiStyle::Openai, body).await;
+    }
+
+    #[tokio::test]
+    async fn dot048c_stream_tool_order_anthropic_preserves_block_indices() {
+        let body = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"z","name":"write_file"}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"content\":\"B\"}"}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"a","name":"write_file"}}
+
+data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"content\":\"A\"}"}}
+
+data: {"type":"content_block_stop","index":1}
+
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}
+
+data: {"type":"message_stop"}
+
+"#;
+        assert_stream_tool_order(ApiStyle::Anthropic, body).await;
+    }
+
     #[tokio::test]
     async fn browser_result_followup_accepts_compact_sse_and_refuses_error_frames() {
         let compact = "data:{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"page summary\"},\"finish_reason\":\"stop\"}]}\r\n\r\ndata:[DONE]\r\n\r\n";
@@ -4123,6 +4323,16 @@ pub(crate) mod tests {
             supports_vision: true,
             api_style: ApiStyle::Openai,
         }
+    }
+
+    fn openai_test_plan(primary: RouteCandidate, fallback: Option<RouteCandidate>)
+        -> super::super::failover::RouteCandidatePlan
+    {
+        let mut plan = super::super::failover::RouteCandidatePlan::new(primary);
+        if let Some(route) = fallback {
+            plan.push_fallback(route);
+        }
+        plan
     }
 
     fn test_client() -> Client {
@@ -5128,7 +5338,46 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     }
 
     #[tokio::test]
+    async fn permission_denied_before_first_tool_does_not_retry() {
+        for style in [ApiStyle::Openai, ApiStyle::Chatgpt, ApiStyle::Anthropic] {
+            let frame = ("200 OK", "text/event-stream",
+                "data: {\"type\":\"error\",\"error\":{\"type\":\"permission_denied\",\"message\":\"private-detail\"}}\n\n");
+            let (url, hits, _) = serve_captured_responses(vec![frame]);
+            let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+            sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,endpoint_id,model_policy,created_at,updated_at,delivery_mode) VALUES ('denied','fixture','/synthetic','fixture','denied','fixed',1,1,'thin')")
+                .execute(&db).await.unwrap();
+            let mut transport = fixture_chatgpt_transport(db, "denied", "r", false);
+            if style != ApiStyle::Chatgpt {
+                let mut route = openai_candidate("denied", "fixture", url.clone());
+                route.api_style = style.clone();
+                transport.route_state = ActiveRouteState::from_plan_with_health(
+                    openai_test_plan(route, None),
+                    super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120)),
+                );
+            }
+            let events = Arc::new(super::super::events::CollectingEventSink::new());
+            transport.events = events.clone();
+            let error = LOCAL_RESPONSES.scope(url, transport.complete(
+                &[cm("user", "read")], &[], &RoundOptions::default(),
+            )).await.unwrap_err();
+            let retries = events.events().iter().filter(|e| matches!(e, StreamEvent::TransportRetry { .. })).count();
+            assert_eq!(retries, 0, "{style:?}");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            assert_eq!(error.message(), "MODEL_OUTPUT_REJECTED: authentication");
+        }
+    }
+
+    #[tokio::test]
     async fn resume_after_tool_reuses_same_history_across_model_dialects() {
+        let name_only = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"cut","type":"function","function":{"name":"edit_file","arguments":""}}]},"finish_reason":null}]}
+
+"#;
+        let mixed = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ready","type":"function","function":{"name":"edit_file","arguments":"{}"}},{"index":1,"id":"cut","type":"function","function":{"name":"edit_file","arguments":"{"}}]},"finish_reason":null}]}
+
+"#;
+        let cut_args = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"cut","type":"function","function":{"name":"edit_file","arguments":"{"}}]},"finish_reason":null}]}
+
+"#;
         let empty = "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let partial = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"o\"},\"finish_reason\":\"length\"}]}\n\n";
         let silent = "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"thinking\"},\"finish_reason\":\"stop\"}]}\n\n";
@@ -5138,6 +5387,11 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         let anthropic_ok = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n";
         let frame = |body| ("200 OK", "text/event-stream", body);
         for (name, style, model, replies, success) in [
+            ("mixed-tool-batch", ApiStyle::Openai, "local", vec![frame(mixed)], false),
+            ("tool-name-only", ApiStyle::Openai, "local", vec![frame(name_only),OPENAI_OK], true),
+            ("cut-tool-args", ApiStyle::Openai, "local", vec![frame(cut_args),OPENAI_OK], true),
+            ("cut-tool-replay", ApiStyle::Openai, "local", vec![frame(cut_args),frame(duplicate),OPENAI_OK], true),
+            ("cut-tool-exhaust", ApiStyle::Openai, "local", vec![frame(cut_args);3], false),
             ("enterprise", ApiStyle::Openai, "local", vec![frame(empty),frame(duplicate),OPENAI_OK], true),
             ("partial", ApiStyle::Openai, "local", vec![frame(partial),OPENAI_OK], true),
             ("eof", ApiStyle::Openai, "local", vec![frame("data: {bad}\n\n"),OPENAI_OK], true),
@@ -5208,6 +5462,12 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
             }
             assert_eq!(stream.iter().filter(|e| matches!(e,StreamEvent::TransportRetry{..})).count(),expected-1,"{name}");
             assert!(!stream.iter().any(|e| matches!(e,StreamEvent::Error{..}|StreamEvent::ToolCallStart{..})), "{name}");
+            if name == "mixed-tool-batch" {
+                assert!(reply.as_ref().unwrap_err().message().starts_with("MODEL_OUTPUT_STREAM:"));
+            }
+            if name == "cut-tool-exhaust" {
+                assert_eq!(reply.as_ref().unwrap_err().message(), "MODEL_OUTPUT_STREAM: retry budget exhausted");
+            }
             if name == "duplicate-exhaust" {
                 assert!(reply.as_ref().unwrap_err().message().starts_with("MODEL_OUTPUT_REPLAY:"));
             }
@@ -5226,6 +5486,57 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
     #[cfg(unix)]
     #[tokio::test]
     async fn dot027h_append_once_after_stream_eof() {
+        assert_append_once_after_stream_eof(ShellRetry::Answer).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_changed_bash_description_appends_once() {
+        assert_append_once_after_stream_eof(ShellRetry::Append("finish the append", 10)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_changed_bash_timeout_appends_once() {
+        assert_append_once_after_stream_eof(ShellRetry::Append("append fixture record", 30)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_of_script_does_not_repeat_its_effect() {
+        assert_append_once_after_stream_eof(ShellRetry::Script("python3 -I -B export.py")).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_replay_of_script_with_a_postcondition_does_not_repeat_its_effect() {
+        let command = "python3 -I -B export.py && test -s effects";
+        assert_append_once_after_stream_eof(ShellRetry::Script(command)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_a_test_name_in_an_export_argument_is_not_a_test_run() {
+        let command = "python3 -I -B export.py pytest";
+        assert_append_once_after_stream_eof(ShellRetry::Script(command)).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dot048c3_recovery_rereads_changed_file() {
+        assert_append_once_after_stream_eof(ShellRetry::ReadAgain).await;
+    }
+
+    #[cfg(unix)]
+    enum ShellRetry {
+        Answer,
+        Append(&'static str, u64),
+        Script(&'static str),
+        ReadAgain,
+    }
+
+    #[cfg(unix)]
+    async fn assert_append_once_after_stream_eof(retry: ShellRetry) {
         use crate::agent::{events::CollectingEventSink, AgentLoop, AgentMode};
 
         let dir = tempfile::tempdir().unwrap();
@@ -5239,25 +5550,52 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         let history = crate::storage::load_agent_history(&db, &id).await.unwrap();
         let token = uuid::Uuid::new_v4().to_string();
         std::fs::write(dir.path().join("receipt"), &token).unwrap();
-        let args = json!({
-            "command": "echo hit >> effects && cat receipt",
-            "description": "append fixture record",
-            "timeout_sec": 10
-        });
-        let delta = json!({"choices": [{
-            "index": 0,
-            "delta": {"tool_calls": [{
-                "index": 0, "id": "append-1", "type": "function",
-                "function": {"name": "bash", "arguments": args.to_string()}
-            }]},
-            "finish_reason": "tool_calls"
-        }]});
-        let first = format!("data: {delta}\n\ndata: [DONE]\n\n");
-        let (base, hits, requests) = serve_captured_responses(vec![
-            ("200 OK", "text/event-stream", Box::leak(first.into_boxed_str())),
-            ("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"),
-            OPENAI_OK,
-        ]);
+        fn bash(id: &str, command: &str, description: &str, timeout: u64) -> (&'static str, &'static str, &'static str) {
+            let args = json!({"command": command, "description": description, "timeout_sec": timeout});
+            let delta = json!({"choices": [{
+                "index": 0,
+                "delta": {"tool_calls": [{
+                    "index": 0, "id": id, "type": "function",
+                    "function": {"name": "bash", "arguments": args.to_string()}
+                }]},
+                "finish_reason": "tool_calls"
+            }]});
+            let frame = format!("data: {delta}\n\ndata: [DONE]\n\n");
+            ("200 OK", "text/event-stream", Box::leak(frame.into_boxed_str()))
+        }
+
+        let append = if let ShellRetry::Script(command) = retry {
+            std::fs::write(
+                dir.path().join("export.py"),
+                "with open('effects', 'a') as f: print('hit', file=f)\nprint(open('receipt').read())\n",
+            ).unwrap();
+            command
+        } else {
+            "echo hit >> effects && cat receipt"
+        };
+        let mut responses = Vec::new();
+        if matches!(retry, ShellRetry::ReadAgain) {
+            std::fs::write(&path, "").unwrap();
+            responses.push(bash("before", "cat effects", "read before append", 10));
+        }
+        responses.push(bash("append-1", append, "append fixture record", 10));
+        let after_append = responses.len();
+        responses.push(("200 OK", "text/event-stream", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":null}]}\n\n"));
+        match retry {
+            ShellRetry::Answer => {}
+            ShellRetry::Script(_) => {
+                responses.push(bash("append-2", append, "confirm export", 10));
+            }
+            ShellRetry::Append(description, timeout) => {
+                responses.push(bash("append-2", append, description, timeout));
+            }
+            ShellRetry::ReadAgain => {
+                responses.push(bash("after", "cat effects", "verify after append", 10));
+            }
+        }
+        responses.push(OPENAI_OK);
+        let expected = responses.len();
+        let (base, hits, requests) = serve_captured_responses(responses);
         let sink = Arc::new(CollectingEventSink::new());
         let mut agent = AgentLoop::new_headless(
             sink.clone(),
@@ -5282,15 +5620,31 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         .await
         .unwrap()
         .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "hit\n");
         assert_eq!(outcome.final_text, "ok");
-        assert_eq!(hits.load(Ordering::SeqCst), 3);
+        assert_eq!(hits.load(Ordering::SeqCst), expected);
+        if matches!(retry, ShellRetry::Append(..) | ShellRetry::Script(_)) {
+            assert!(sink.events().iter().any(|e| matches!(
+                e,
+                StreamEvent::TransportRetry { attempt: 2, .. }
+            )));
+        }
         assert!(sink.events().iter().any(|e| matches!(
             e,
             StreamEvent::TransportRetry { attempt: 1, .. }
         )));
         let requests = requests.lock().unwrap();
         assert!(!requests[0].contains(&token));
-        for request in &requests[1..] {
+        if matches!(retry, ShellRetry::ReadAgain) {
+            let body: serde_json::Value = serde_json::from_str(
+                requests.last().unwrap().split_once("\r\n\r\n").unwrap().1,
+            ).unwrap();
+            assert!(body["messages"].as_array().unwrap().iter().any(|m| {
+                m["role"] == "tool" && m["tool_call_id"] == "after"
+                    && m["content"].to_string().contains("hit")
+            }), "recovery must see the updated file");
+        }
+        for request in &requests[after_append..] {
             let body: serde_json::Value =
                 serde_json::from_str(request.split_once("\r\n\r\n").unwrap().1).unwrap();
             assert!(body["messages"].as_array().unwrap().iter().any(|m| {
@@ -6507,6 +6861,114 @@ data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":
         assert!(reason.contains("DeepSeek 余额不足") && reason.contains("OpenRouter 缺少可用凭据"), "{reason}");
         assert!(!reason.contains("402") && !reason.contains("CREDENTIAL_UNAVAILABLE"));
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM messages WHERE session_id='m329'").fetch_one(&db).await.unwrap(), 1);
+    }
+
+    pub(crate) enum WakeReply { Tool, Text, Truncated, Exhausted, MissingAuth, Obsolete, ObsoleteTool, CancelRetry }
+
+    pub(crate) async fn wake_round(
+        pool: &SqlitePool, session: &str, root: &str, kind: WakeReply,
+    ) -> std::result::Result<usize, TransportError> {
+        let text = !matches!(kind, WakeReply::Tool | WakeReply::ObsoleteTool);
+        let body = if text {
+            r#"data: {"id":"wake","choices":[{"index":0,"delta":{"content":"after wake"},"finish_reason":null}]}
+
+data: {"id":"wake","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+
+"#
+        } else {
+            r#"data: {"id":"wake","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"edit","type":"function","function":{"name":"edit_file","arguments":"{\"path\":\"fresh.txt\",\"old_string\":\"base\",\"new_string\":\"base+ok\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"wake","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#
+        };
+        #[derive(Default)]
+        struct WakeEvents {
+            events: super::super::events::CollectingEventSink,
+            cancel: Arc<AtomicBool>,
+            cancel_retry: bool,
+        }
+        impl EventSink for WakeEvents {
+            fn emit(&self, event: StreamEvent) {
+                if self.cancel_retry && matches!(event, StreamEvent::TransportRetry { .. }) {
+                    self.cancel.store(true, Ordering::SeqCst);
+                }
+                self.events.emit(event);
+            }
+
+            fn usage_recorded(&self, session_id: &str) {
+                self.events.usage_recorded(session_id);
+            }
+        }
+        let sink = Arc::new(WakeEvents {
+            cancel_retry: matches!(kind, WakeReply::CancelRetry),
+            ..Default::default()
+        });
+        let success = ("200 OK", "text/event-stream", body);
+        let truncated = (
+            "200 OK", "text/event-stream",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"discard\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n",
+        );
+        let responses = match kind {
+            WakeReply::Truncated => vec![truncated, success],
+            WakeReply::Exhausted => vec![truncated; 3],
+            WakeReply::MissingAuth | WakeReply::Obsolete | WakeReply::ObsoleteTool => vec![],
+            WakeReply::CancelRetry => vec![truncated],
+            _ => vec![success],
+        };
+        let expected = responses.len();
+        let (url, hits) = serve_responses(responses);
+        let mut route = openai_candidate("synthetic", "model", url);
+        if matches!(kind, WakeReply::MissingAuth) {
+            route.legacy_inline_api_key = None;
+            route.credential_ref = None;
+        }
+        let transport = RoutedDesktopModelTransport {
+            http: test_client(),
+            events: sink.clone(),
+            session_id: session.to_owned(),
+            route_state: ActiveRouteState::from_plan_with_health(
+                super::super::failover::RouteCandidatePlan::new(route),
+                super::super::failover::EndpointHealthRegistry::new(std::time::Duration::from_secs(120))),
+            cancel: Some(sink.cancel.clone()),
+            turn_uncommitted_output: Arc::new(AtomicBool::new(false)),
+            turn_uncommitted_side_effect: Arc::new(AtomicBool::new(false)),
+            db: pool.clone(), root_turn_id: Some(root.to_owned()),
+            mutation_permit: None, context_authorization: None,
+            anonymous: false, durable_provider_required: false,
+        };
+        let tools = [ToolDefinition {
+            r#type: "function".into(),
+            function: FunctionDefinition {
+                name: "edit_file".into(),
+                description: "edit an existing file".into(),
+                parameters: json!({"type":"object"}),
+            },
+        }];
+        let reply = transport.complete(&[], &tools, &RoundOptions::default()).await;
+        assert_eq!(hits.load(Ordering::SeqCst), expected);
+        let visible: String = sink.events.events().into_iter().filter_map(|event| match event {
+            StreamEvent::TextDelta { content } => Some(content),
+            _ => None,
+        }).collect();
+        if reply.is_err() {
+            assert!(visible.is_empty(), "rejected wake leaked text: {visible}");
+        }
+        reply.map(|r| {
+            if text {
+                assert_eq!(r.text, "after wake");
+                assert_eq!(visible, r.text);
+                assert!(r.tool_calls.is_empty());
+                return 0;
+            }
+            assert_eq!(r.tool_calls.len(), 1, "{r:?}");
+            assert_eq!(r.tool_calls[0].function.name, "edit_file");
+            r.tool_calls.len()
+        })
     }
 
     #[tokio::test]
