@@ -2388,6 +2388,43 @@ fn chat_settlement_status(objective: &crate::agent::objective::ObjectiveSnapshot
     }
 }
 
+// LegacyOrphan retires the old objective, but only a committed PR receipt
+// proves that this particular turn also ended. Keep every other legacy wait.
+pub(crate) async fn committed_chat_settlement_status(
+    db: &sqlx::SqlitePool,
+    session: &str,
+    root: &str,
+    objective: &crate::agent::objective::ObjectiveSnapshot,
+) -> &'static str {
+    if objective.status != crate::agent::objective::ObjectiveStatus::LegacyOrphan
+        || objective.session_id.as_deref() != Some(session)
+        || objective.root_turn_id.as_deref() != Some(root)
+    {
+        return chat_settlement_status(objective);
+    }
+    let status = sqlx::query_scalar::<_, String>(
+        "SELECT t.status FROM chat_turn_state t
+         JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id AND o.root_turn_id=t.root_turn_id
+         JOIN messages m ON m.id=t.visible_final_message_id AND m.session_id=t.session_id AND m.role='assistant'
+         JOIN delivery_run_events e ON e.id='settled:'||substr(m.id,length('pr-observed:')+1)
+         JOIN delivery_runs r ON r.id=e.run_id AND r.session_id=t.session_id
+            AND r.root_turn_id=t.root_turn_id AND r.objective_id=t.objective_id
+         WHERE t.session_id=?1 AND t.root_turn_id=?2 AND t.objective_id=?3
+           AND o.status='legacy_orphan' AND o.revision=?4
+           AND t.objective_revision=?4 AND t.terminal_revision=?4 AND t.completed_at IS NOT NULL
+           AND t.recent_activity_kind='thin_ended' AND t.visible_final_kind='assistant_final'
+           AND m.id GLOB 'pr-observed:?*' AND e.event_kind='thin_pr_settled'
+           AND r.run_kind='thin_pr_read_only' AND r.status=t.status AND e.status=t.status AND e.stage=r.stage",
+    )
+    .bind(session).bind(root).bind(&objective.id).bind(objective.revision)
+    .fetch_optional(db).await;
+    match status.as_ref().map(|value| value.as_deref()) {
+        Ok(Some("completed")) => "completed",
+        Ok(Some("failed")) => "system_incident",
+        _ => chat_settlement_status(objective),
+    }
+}
+
 fn emit_chat_turn_settled(
     app: &AppHandle,
     event_name: &str,
@@ -2474,7 +2511,8 @@ pub(crate) async fn publish_committed_objective_transition(
             ),
             root_turn_id: Some(root_turn_id.to_string()),
             objective_id: Some(objective.id.clone()),
-            status: chat_settlement_status(objective).to_string(),
+            status: committed_chat_settlement_status(&pool, session_id, root_turn_id, objective)
+                .await.to_string(),
         },
     )
     .map_err(|error| {
@@ -2659,6 +2697,19 @@ fn chat_turn_projection(
     }
 }
 
+// The thin authority has already committed the projection. Read the
+// original revision for the desktop event without rewriting a newer turn.
+pub(crate) async fn persisted_pr_wait(
+    db: &sqlx::SqlitePool, root: &str, objective: &str, revision: i64,
+) -> sqlx::Result<Option<(i64,String,String,i64)>> {
+    sqlx::query_as(
+        "SELECT revision,recent_activity_label,waiting_reason,updated_at FROM chat_turn_state
+         WHERE root_turn_id=? AND objective_id=? AND objective_revision=?
+           AND terminal_revision IS NULL AND status='waiting'
+           AND recent_activity_kind='thin_waiting_wake' AND terminal_reason='thin_pr_observation'"
+    ).bind(root).bind(objective).bind(revision).fetch_optional(db).await
+}
+
 async fn project_chat_objective(
     db: &sqlx::SqlitePool,
     app: &AppHandle,
@@ -2672,7 +2723,7 @@ async fn project_chat_objective(
     Ok(())
 }
 
-async fn persist_chat_objective_projection(
+pub(crate) async fn persist_chat_objective_projection(
     db: &sqlx::SqlitePool,
     root_turn_id: &str,
     objective: &crate::agent::objective::ObjectiveSnapshot,
@@ -2687,6 +2738,27 @@ async fn persist_chat_objective_projection(
     if let Some(session) = objective.session_id.as_deref() {
         if crate::agent::thin::is_thin(db, session).await {
             use crate::agent::objective::ObjectiveStatus;
+            if objective.status == ObjectiveStatus::WaitingSystem {
+                let parked = persisted_pr_wait(db, root_turn_id, &objective.id, objective.revision).await?;
+                let (kind, wait) = if parked.is_none() && objective.root_turn_id.as_deref() == Some(root_turn_id) {
+                    // The observer still needs the loop's pre-park marker to close a revoked wait.
+                    ("tool_recovery_waiting", crate::tools::delivery::PrObservationChange::deferred_pr_wait(
+                        db, session, root_turn_id, &objective.id, objective.revision,
+                    ).await?)
+                } else {
+                    ("thin_waiting_wake", parked)
+                };
+                if let Some((revision, label, reason, updated_at)) = wait {
+                    return Ok(Some(StreamEvent::TurnActivityUpdated {
+                        root_turn_id: root_turn_id.into(), revision, phase: "waiting".into(),
+                        status: "waiting".into(), recent_activity_kind: kind.into(),
+                        recent_activity_label: label, waiting_reason: Some(reason), updated_at,
+                        terminal_reason: Some("thin_pr_observation".into()),
+                        objective_id: Some(objective.id.clone()), objective_status: Some(objective.status.as_str().into()),
+                        recovery_owner: None, next_observation_at: None, last_progress_at: objective.last_progress_at,
+                    }));
+                }
+            }
             let projected = match objective.status {
                 ObjectiveStatus::Active => ("working", "thin_running", "运行中"),
                 ObjectiveStatus::WaitingSystem => ("waiting", "thin_waiting_wake", "等唤醒"),
@@ -2753,8 +2825,11 @@ async fn persist_chat_objective_projection(
     .await?;
     let revision = if let Some(revision) = revision {
         revision
-    } else if let Some(revision) = sqlx::query_scalar::<_, i64>(
-        "SELECT turn.revision FROM chat_turn_state turn
+    } else if let Some((revision, status, kind, label, reason, updated_at, is_pr)) =
+        sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<String>, i64, bool)>(
+        "SELECT turn.revision,turn.status,turn.recent_activity_kind,turn.recent_activity_label,
+                turn.terminal_reason,turn.updated_at,coalesce(turn.visible_final_message_id LIKE 'pr-observed:%',0)
+         FROM chat_turn_state turn
          WHERE turn.root_turn_id=? AND turn.objective_id=?
            AND turn.terminal_revision=?
            AND EXISTS (
@@ -2776,6 +2851,16 @@ async fn persist_chat_objective_projection(
             objective_revision = objective.revision,
             "published an already-persisted terminal projection without rewriting it"
         );
+        // The objective records legacy closeout. The turn owns the PR outcome.
+        if is_pr && kind.as_deref() == Some("thin_ended") && matches!(status.as_str(), "failed" | "completed") {
+            return Ok(Some(StreamEvent::TurnActivityUpdated {
+                root_turn_id: root_turn_id.into(), revision, phase: "finalizing".into(), status,
+                recent_activity_kind: "thin_ended".into(), recent_activity_label: label.unwrap_or_default(),
+                waiting_reason: None, updated_at, terminal_reason: reason,
+                objective_id: Some(objective.id.clone()), objective_status: Some(objective.status.as_str().into()),
+                recovery_owner: None, next_observation_at: None, last_progress_at: objective.last_progress_at,
+            }));
+        }
         revision
     } else {
         tracing::debug!(
@@ -2827,7 +2912,7 @@ async fn settle_chat_objective_from_outcome(
     Ok(revised)
 }
 
-async fn apply_chat_objective_outcome(
+pub(crate) async fn apply_chat_objective_outcome(
     db: &sqlx::SqlitePool,
     objective_id: &str,
     expected_revision: i64,
@@ -2843,6 +2928,26 @@ async fn apply_chat_objective_outcome(
         .ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")))?;
     if current.status.is_terminal() {
         return Ok(current);
+    }
+    // A persisted, owner-bound PR observation is a wait, not a technical
+    // interruption. Never infer this from text, a PR link or the model.
+    if outcome.stop_reason == codefactory_agent_loop::run::StopReason::PlatformIncident
+        && current.revision == expected_revision && mutation_permit.is_none()
+        && current.root_turn_id.as_deref() == Some(root_turn_id)
+    {
+        if let Some(phase) = crate::tools::delivery::park_pr_observation(db, &current)
+            .await.map_err(|e| AppError::Other(e.to_string()))?
+        {
+            if phase == crate::tools::delivery::PrObservationPhase::Waiting {
+                let mut view = current;
+                view.status = crate::agent::objective::ObjectiveStatus::WaitingSystem;
+                return Ok(view);
+            }
+            // A revoked registration was already closed in the same transaction.
+            return store.get(objective_id).await
+                .map_err(|e| AppError::Other(e.to_string()))?
+                .ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")));
+        }
     }
     // R1/R2/R7: a thin final answer settles the four-state authority directly.
     // No legacy decision, remediation or recovery row is written, and the
@@ -5368,7 +5473,9 @@ async fn send_message_with_origin(
                 &tracked_run_control,
                 Some(&root_turn_for_error),
                 Some(&settled.id),
-                chat_settlement_status(settled),
+                committed_chat_settlement_status(
+                    &db_for_error, &session_for_error, &root_turn_for_error, settled,
+                ).await,
             );
         }
         if let Some((title_route, title_user_message, assistant_summary)) = deferred_title_job {
@@ -8355,7 +8462,7 @@ pub(crate) async fn resume_thin_running_session(
             &tracked_run_control,
             Some(&root_turn_id),
             Some(&settled.id),
-            chat_settlement_status(settled),
+            committed_chat_settlement_status(&db, &session_id, &root_turn_id, settled).await,
         );
     }
     crate::commands::interjections::drain_for_session(&interjections_cleanup, &session_for_error)
@@ -8925,7 +9032,7 @@ async fn resume_chat_objective_inner(
             &tracked_run_control,
             Some(&root_turn_id),
             Some(&settled.id),
-            chat_settlement_status(settled),
+            committed_chat_settlement_status(&db, &session_id, &root_turn_id, settled).await,
         );
     }
     let reclaimed = crate::tools::browser_session::close_for_session(&session_id).await;

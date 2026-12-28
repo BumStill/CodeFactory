@@ -338,6 +338,20 @@ fn remote_error_is_retryable(detail: &str) -> bool {
     .any(|marker| lower.contains(marker))
 }
 
+/// Only transient, read-only failures may advance a PR observation lease.
+/// Access failures and unavailable repository features need a separate decision.
+pub(crate) fn retryable_pr_read(detail: &str) -> bool {
+    // Only read-only PR observation may retry a truncated response. Never
+    // replay an ambiguous create, edit or push on an EOF.
+    let lower = detail.trim().to_ascii_lowercase();
+    let truncated = lower == "eof" || lower == "unexpected eof"
+        || lower.ends_with(": eof") || lower.ends_with(": unexpected eof");
+    (remote_error_is_retryable(detail) || truncated)
+        && !["401", "403", "404"].iter().any(|code| has_http_status(&lower, code))
+        && !remote_error_requires_core_input(detail)
+        && !github_rules_capability_unavailable(detail) && !remote_error_is_rate_limited(detail)
+}
+
 fn github_rules_capability_unavailable(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
     lower.contains("upgrade to github pro or make this repository public")
@@ -13655,6 +13669,13 @@ mod tests {
             "HTTP 429: API rate limit exceeded"
         ));
         assert!(remote_error_is_retryable("HTTP 503 Service Unavailable"));
+        for error in ["EOF", "unexpected EOF", "Post https://api.github.com/graphql: unexpected EOF"] {
+            assert!(retryable_pr_read(error));
+            assert!(!remote_error_is_retryable(error));
+        }
+        for error in ["HTTP 403: unexpected EOF", "HTTP 404: EOF", "authentication: EOF", "HTTP 429: EOF", "invalid response"] {
+            assert!(!retryable_pr_read(error));
+        }
         assert!(!remote_error_is_retryable("HTTP 401: bad credentials"));
         assert!(remote_error_requires_core_input(
             "HTTP 403: authentication required"
