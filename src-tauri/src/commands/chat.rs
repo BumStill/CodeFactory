@@ -3603,6 +3603,9 @@ struct ChatRunningSetupGuard {
     session_id: String,
     control: Arc<crate::ChatRunControl>,
     durable_db: Option<sqlx::SqlitePool>,
+    // Only a known attachment rejection may be retried with its original
+    // diagnosis and lease. Never retain arbitrary error text across Drop.
+    document_retry: Option<(&'static str, Option<codefactory_agent_loop::tool::MutationPermit>)>,
     #[cfg(not(test))]
     event_app: Option<AppHandle>,
     armed: bool,
@@ -3618,11 +3621,22 @@ struct ChatSetupConvergence {
 /// derives identity from the durable run receipt instead of values captured by
 /// the dropping future: a cancel racing setup and a restart both observe the
 /// same root/Objective/revision tuple.
+#[cfg(test)]
 async fn converge_aborted_chat_setup(
     pool: &sqlx::SqlitePool,
     control: &crate::ChatRunControl,
     session_id: &str,
     failure_text: Option<&str>,
+) -> Result<Option<ChatSetupConvergence>, AppError> {
+    converge_setup_with_claim(pool, control, session_id, failure_text, None).await
+}
+
+async fn converge_setup_with_claim(
+    pool: &sqlx::SqlitePool,
+    control: &crate::ChatRunControl,
+    session_id: &str,
+    failure_text: Option<&str>,
+    permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
 ) -> Result<Option<ChatSetupConvergence>, AppError> {
     use crate::agent::objective::{DecisionRouter, ObjectiveStatus, RecoveryDomain, RouteSignal};
 
@@ -3746,7 +3760,22 @@ async fn converge_aborted_chat_setup(
         return Ok(Some(ChatSetupConvergence { root_turn_id, objective }));
     }
 
-    if objective.status == ObjectiveStatus::Active && objective.revision == objective_revision {
+    if failure_text == Some(attachment_staging::UNVERIFIED) && objective.status.is_system_owned() {
+        // A resume cannot create a missing original receipt. Do not schedule
+        // technical recovery for an attachment that requires a new upload.
+        let stopped = objective.revision == objective_revision
+            && crate::agent::persistence::stop_legacy_document_setup(
+                pool, session_id, &root_turn_id, &control.run_instance_id, &objective, permit,
+            ).await.map_err(|error| AppError::Other(error.to_string()))?;
+        if !stopped {
+            // Retire only this stale transport. A newer turn or claim owns
+            // the projection; a racing cancellation still takes precedence.
+            return Ok(settle_chat_run_control(pool, &control.run_instance_id).await?
+                .map(|objective| ChatSetupConvergence { root_turn_id, objective }));
+        }
+        objective = store.get(&objective_id).await.map_err(|error| AppError::Other(error.to_string()))?
+            .ok_or_else(|| AppError::Other("settled attachment objective missing".into()))?;
+    } else if objective.status == ObjectiveStatus::Active && objective.revision == objective_revision {
         // Only the exact admitted revision may be transferred. If another
         // actor already advanced the Objective, this stale setup guard merely
         // retires its own transport receipt and projects the durable winner.
@@ -3829,8 +3858,9 @@ async fn converge_and_project_aborted_chat_setup(
     session_id: &str,
     event_app: Option<&AppHandle>,
     failure_text: Option<&str>,
+    permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
 ) -> Result<(), AppError> {
-    let settlement = converge_aborted_chat_setup(pool, control, session_id, failure_text).await?;
+    let settlement = converge_setup_with_claim(pool, control, session_id, failure_text, permit).await?;
     if let (Some(app), Some(settlement)) = (event_app, settlement) {
         let event_name = format!("stream:{session_id}");
         if crate::agent::thin::is_thin(pool, session_id).await {
@@ -4855,6 +4885,7 @@ impl ChatRunningSetupGuard {
             session_id,
             control,
             durable_db: None,
+            document_retry: None,
             #[cfg(not(test))]
             event_app: None,
             armed: true,
@@ -4875,6 +4906,13 @@ impl ChatRunningSetupGuard {
     /// setup errors await their durable recovery receipt before the command
     /// reports success to the frontend.
     async fn settle_now(&mut self, failure_text: Option<&str>) -> Result<(), AppError> {
+        self.settle_with_claim(failure_text, None).await
+    }
+
+    async fn settle_with_claim(
+        &mut self, failure_text: Option<&str>,
+        permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
+    ) -> Result<(), AppError> {
         if !self.armed {
             return Ok(());
         }
@@ -4883,6 +4921,11 @@ impl ChatRunningSetupGuard {
                 "admitted chat setup has no durable database handle".into(),
             ));
         };
+        if failure_text == Some(attachment_staging::UNVERIFIED)
+            && !crate::agent::thin::is_thin(db, &self.session_id).await
+        {
+            self.document_retry = Some((attachment_staging::UNVERIFIED, permit.cloned()));
+        }
         #[cfg(not(test))]
         converge_and_project_aborted_chat_setup(
             db,
@@ -4891,11 +4934,12 @@ impl ChatRunningSetupGuard {
             &self.session_id,
             self.event_app.as_ref(),
             failure_text,
+            permit,
         )
         .await?;
         #[cfg(test)]
         {
-            converge_aborted_chat_setup(db, &self.control, &self.session_id, failure_text).await?;
+            converge_setup_with_claim(db, &self.control, &self.session_id, failure_text, permit).await?;
             clear_chat_running_if_current(&self.chat_cancels, &self.session_id, &self.control)
                 .await;
         }
@@ -4917,6 +4961,10 @@ impl Drop for ChatRunningSetupGuard {
         let session_id = self.session_id.clone();
         let control = self.control.clone();
         let durable_db = self.durable_db.clone();
+        let (reason, permit) = match self.document_retry.take() {
+            Some((reason, permit)) => (Some(reason), permit),
+            None => (None, None),
+        };
         #[cfg(not(test))]
         let event_app = self.event_app.clone();
         tokio::spawn(async move {
@@ -4931,15 +4979,13 @@ impl Drop for ChatRunningSetupGuard {
                             &control,
                             &session_id,
                             event_app.as_ref(),
-                            // Drop is the panic/cancellation fallback: it has no
-                            // error text to hand down, and inventing one would
-                            // put a made-up reason in the durable diagnosis.
-                            None,
+                            reason,
+                            permit.as_ref(),
                         )
                         .await;
                         #[cfg(test)]
                         let convergence = async {
-                            converge_aborted_chat_setup(&db, &control, &session_id, None).await?;
+                            converge_setup_with_claim(&db, &control, &session_id, reason, permit.as_ref()).await?;
                             clear_chat_running_if_current(&chat_cancels, &session_id, &control)
                                 .await;
                             Ok::<(), AppError>(())
@@ -9031,7 +9077,7 @@ async fn resume_chat_objective_inner(
         ).await {
             Ok(limit) => limit,
             Err(error) => {
-                running_guard.settle_now(Some(&setup_failure_reason(&error))).await?;
+                running_guard.settle_with_claim(Some(&setup_failure_reason(&error)), Some(&mutation_permit)).await?;
                 return Err(error);
             }
         };
@@ -9139,7 +9185,7 @@ async fn resume_chat_objective_inner(
     ).await {
         Ok(history) => history,
         Err(error) => {
-            running_guard.settle_now(Some(&setup_failure_reason(&error))).await?;
+            running_guard.settle_with_claim(Some(&setup_failure_reason(&error)), Some(&mutation_permit)).await?;
             return Err(error);
         }
     };
@@ -14436,6 +14482,156 @@ mod tests {
         assert_eq!(chat_run_status(&cancelled, true, chat_settlement_status(&cancelled)), "cancelled");
         let waiting = projection_objective(ObjectiveStatus::WaitingAuthorization, DecisionType::Waiting, None);
         assert_eq!(chat_run_status(&waiting, true, chat_settlement_status(&waiting)), "waiting_user");
+    }
+
+    async fn legacy_document_setup_case(case: &str) {
+        use crate::agent::{objective::{ObjectiveStatus, ObjectiveStore}, TurnCapability::Implement};
+        use crate::storage::{db::connect_startup, load_agent_history};
+        use attachment_staging::{Handoff, UNVERIFIED};
+        use turn_directory::{identity, Entry, Turn};
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let work = tmp.path().join("work");
+        let input = src.join(".codefactory/attachments/input file.txt");
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        std::fs::create_dir(&work).unwrap();
+        let path = tmp.path().join("fixture.sqlite");
+        let url = path.to_str().unwrap();
+        let db = connect_startup(url).await.unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES ('s','fixture',?,'fixture',1,1,'legacy')")
+            .bind(src.to_str().unwrap()).execute(&db).await.unwrap();
+        let control = crate::ChatRunControl::pending();
+        let line = format!("请修改项目代码\n- [input](<file://{0}>) (0.1 KB) — 本地路径: {0}", input.display());
+        let admission = admit_persisted_chat_turn(&db,&control,"s",Some("root"),&line).await.unwrap();
+        assert_eq!(admission.contract.capability, Implement);
+        let objective = &admission.objective.id;
+        let turn = Turn { session: "s", root: "root", objective };
+        let binding = serde_json::json!({
+            "source": identity(&src).unwrap(), "execution": identity(&work).unwrap(), "objective": objective
+        });
+        sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,created_at)
+            VALUES ('turn-directory:root','s','turn_directory',?,1)")
+            .bind(binding.to_string()).execute(&db).await.unwrap();
+        let resume = matches!(case, "resume" | "reclaimed" | "resume_rollback");
+        if resume { std::fs::write(&input, "before").unwrap(); }
+        let first = stage_chat_documents(load_agent_history(&db, "s").await.unwrap(),
+            src.to_str().unwrap(), &work, Implement,
+            Handoff { db: &db, turn, run: &control.run_instance_id, entry: admission.directory_entry, outputs: None }).await;
+        let (db,control,reason,permit) = if resume {
+            let prepared = first.unwrap();
+            let rel = prepared[0].content.split_once(" — 本地路径: ").unwrap().1;
+            let waiting = converge_aborted_chat_setup(&db,&control,"s",Some("ordinary transient setup failure"))
+                .await.unwrap().unwrap().objective;
+            assert_eq!(waiting.status, ObjectiveStatus::WaitingSystem);
+            persist_chat_objective_projection(&db,"root",&waiting).await.unwrap().unwrap();
+            db.close().await;
+            std::fs::write(work.join(rel), "change").unwrap();
+            let db = connect_startup(url).await.unwrap();
+            let stale = Utc::now().timestamp_millis()-31*60_000;
+            sqlx::query("UPDATE objective_remediations SET status='claimed', lease_owner='previous',
+                lease_expires_at=?1, created_at=?1, updated_at=?1, next_observation_at=?1 WHERE objective_id=?2")
+                .bind(stale).bind(objective).execute(&db).await.unwrap();
+            let claims = ObjectiveStore::new(db.clone()).claim_due_remediations("fixture-worker",1,60_000)
+                .await.unwrap();
+            assert_eq!(claims.len(),1);
+            assert_eq!(claims[0].objective.id,*objective);
+            let control = crate::ChatRunControl::pending();
+            register_chat_run_control(&db,&control,"s").await.unwrap();
+            bind_chat_run_root(&db,&control.run_instance_id,"s","root").await.unwrap();
+            assert!(bind_chat_run_objective(&db,&control.run_instance_id,"s","root",objective,claims[0].objective.revision)
+                .await.unwrap().is_none());
+            let err = stage_chat_documents(load_agent_history(&db,"s").await.unwrap(),src.to_str().unwrap(),
+                &work,Implement,Handoff { db:&db,turn,run:&control.run_instance_id,entry:Entry::Resume,outputs:None })
+                .await.unwrap_err();
+            let claim = &claims[0];
+            let permit = codefactory_agent_loop::tool::MutationPermit {
+                objective_id: claim.objective.id.clone(),
+                remediation_id: claim.remediation_id.clone(),
+                owner: "fixture-worker".into(),
+                claim_epoch: claim.claim_epoch,
+                binding_id: claim.binding_id.clone(),
+                resource_generation: claim.resource_generation,
+            };
+            (db,control,setup_failure_reason(&err),Some(permit))
+        } else {
+            (db,control,first.unwrap_err().to_string(),None)
+        };
+        assert_eq!(reason,UNVERIFIED);
+        let control = Arc::new(control);
+        match case {
+            "cancel" => control.cancel.store(true, Ordering::SeqCst),
+            "newer" => { sqlx::query("UPDATE objectives SET revision=revision+1 WHERE id=?")
+                .bind(objective).execute(&db).await.unwrap(); }
+            "reclaimed" => { sqlx::query("UPDATE objective_remediations SET attempt_index=attempt_index+1 WHERE objective_id=?")
+                .bind(objective).execute(&db).await.unwrap(); }
+            "other" => { sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                VALUES ('other','s','running','running',2,2)").execute(&db).await.unwrap(); }
+            "rollback" | "resume_rollback" => {
+                sqlx::query("CREATE TRIGGER reject_stop BEFORE UPDATE OF terminal_revision ON chat_turn_state
+                    BEGIN SELECT RAISE(ABORT,'fixture'); END").execute(&db).await.unwrap();
+                let flags: crate::ChatCancelMap = Default::default();
+                flags.lock().await.insert("s".into(),control.clone());
+                let mut guard = ChatRunningSetupGuard::new(flags.clone(),"s".into(),control.clone());
+                guard.attach_durable_db(db.clone());
+                assert!(guard.settle_with_claim(Some(&reason),permit.as_ref()).await.is_err());
+                assert!(sqlx::query_scalar::<_,bool>("SELECT o.status=? AND r.status='active'
+                    AND NOT EXISTS(SELECT 1 FROM objective_events WHERE objective_id=o.id AND status='failed')
+                    FROM objectives o JOIN chat_run_controls r ON r.objective_id=o.id WHERE o.id=? AND r.run_instance_id=?")
+                    .bind(if resume {"waiting_system"} else {"active"}).bind(objective)
+                    .bind(&control.run_instance_id).fetch_one(&db).await.unwrap());
+                sqlx::query("DROP TRIGGER reject_stop").execute(&db).await.unwrap();
+                drop(guard);
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while flags.lock().await.contains_key("s") { tokio::task::yield_now().await; }
+                }).await.unwrap();
+                assert_eq!(ObjectiveStore::new(db.clone()).get(objective).await.unwrap().unwrap().status,
+                           ObjectiveStatus::Failed,"case={case}");
+            }
+            _ => {}
+        }
+        let result = converge_setup_with_claim(&db,&control,"s",Some(&reason),permit.as_ref()).await.unwrap();
+        if matches!(case,"newer"|"other"|"reclaimed") {
+            assert!(result.is_none());
+            let current = ObjectiveStore::new(db.clone()).get(objective).await.unwrap().unwrap();
+            assert_eq!(current.status,if resume {ObjectiveStatus::WaitingSystem} else {ObjectiveStatus::Active});
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM chat_turn_state WHERE completed_at IS NOT NULL")
+                .fetch_one(&db).await.unwrap(),0);
+            return;
+        }
+        let settled = result.unwrap();
+        if case=="cancel" { assert_eq!(settled.objective.status,ObjectiveStatus::Cancelled); return; }
+        assert_eq!(settled.objective.status,ObjectiveStatus::Failed,"case={case}");
+        persist_chat_objective_projection(&db,"root",&settled.objective).await.unwrap().unwrap();
+        let again = converge_aborted_chat_setup(&db,&control,"s",Some(&reason)).await.unwrap().unwrap();
+        assert_eq!(again.objective.revision,settled.objective.revision);
+        assert!(sqlx::query_scalar::<_,bool>(
+            "SELECT t.completed_at IS NOT NULL AND t.terminal_reason=? AND t.terminal_revision=o.revision
+               AND o.completed_at IS NOT NULL AND o.next_observation_at IS NULL AND o.remediation_id IS NULL
+               AND r.status='completed' AND r.settled_at IS NOT NULL AND m.content=?
+               AND (SELECT count(*) FROM objective_events WHERE objective_id=o.id AND status='failed')=1
+               AND NOT EXISTS(SELECT 1 FROM objective_remediations WHERE objective_id=o.id
+                    AND status NOT IN ('superseded','completed','cancelled'))
+             FROM chat_turn_state t JOIN objectives o ON o.id=t.objective_id JOIN messages m ON m.id=t.root_turn_id
+             JOIN chat_run_controls r ON r.objective_id=t.objective_id AND r.root_turn_id=t.root_turn_id
+             WHERE t.root_turn_id='root' AND r.run_instance_id=?")
+            .bind(UNVERIFIED).bind(&line).bind(&control.run_instance_id).fetch_one(&db).await.unwrap());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_legacy_setup_missing_document_stops_first_attempt() {
+        legacy_document_setup_case("first").await;
+    }
+    #[tokio::test]
+    async fn dot010r_legacy_setup_replaced_copy_stops_resumed_wait() {
+        legacy_document_setup_case("resume").await;
+    }
+    #[tokio::test]
+    async fn dot010r_legacy_setup_document_stop_is_atomic_and_fenced() {
+        for case in ["cancel","newer","other","reclaimed","rollback","resume_rollback"] {
+            legacy_document_setup_case(case).await;
+        }
     }
 
     #[tokio::test]

@@ -336,10 +336,58 @@ impl SqlitePersistence {
     }
 }
 
-// Called only after SteerBatch::publish has checked the current grant, run,
-// directory and cancellation under this same writer. Legacy recovery follows
-// the objective, so ending only the turn would wake the rejected input again.
-async fn stop_legacy_document_steer(
+// Setup has no pending steer to claim. Fence it against the exact live
+// executor and, on a scheduled resume, the original claim generation.
+pub(crate) async fn stop_legacy_document_setup(
+    db: &sqlx::SqlitePool, session: &str, root: &str, run: &str,
+    objective: &super::objective::ObjectiveSnapshot,
+    permit: Option<&codefactory_agent_loop::tool::MutationPermit>,
+) -> anyhow::Result<bool> {
+    use super::objective::{ObjectiveStatus, ObjectiveStore};
+    let mut tx = crate::storage::db::begin_write(db).await?;
+    let owns = match (objective.status, permit) {
+        (ObjectiveStatus::Active, None) => true,
+        (ObjectiveStatus::WaitingSystem, Some(permit)) if permit.objective_id == objective.id =>
+            ObjectiveStore::claim_is_current_in(&mut tx, permit).await?,
+        _ => false,
+    };
+    if !owns || !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM chat_run_controls r
+         JOIN sessions s ON s.id=r.session_id AND s.delivery_mode='legacy'
+         JOIN chat_turn_state t USING(session_id,root_turn_id,objective_id)
+         JOIN objectives o ON o.id=r.objective_id AND o.session_id=r.session_id
+         JOIN gate_events d ON d.id='turn-directory:'||r.root_turn_id AND d.session_id=r.session_id
+         WHERE r.session_id=? AND r.root_turn_id=? AND r.run_instance_id=? AND r.objective_id=?
+           AND r.created_process_instance=? AND r.objective_revision=? AND o.revision=r.objective_revision
+           AND o.status=? AND COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)=r.root_turn_id
+           AND r.status='active' AND r.settled_at IS NULL AND r.cancel_requested_at IS NULL
+           AND d.kind='turn_directory' AND json_extract(d.content,'$.objective')=o.id
+           AND json_extract(d.content,'$.source')<>json_extract(d.content,'$.execution')
+           AND t.completed_at IS NULL AND t.terminal_reason IS NULL AND t.terminal_revision IS NULL
+           AND t.visible_final_message_id IS NULL
+           AND NOT EXISTS(SELECT 1 FROM chat_turn_state n WHERE n.session_id=t.session_id AND n.rowid>t.rowid)
+           AND NOT EXISTS(SELECT 1 FROM chat_run_controls n WHERE n.session_id=r.session_id AND n.rowid>r.rowid)
+           AND NOT EXISTS(SELECT 1 FROM chat_session_cancel_intents c WHERE c.session_id=r.session_id AND c.status='requested'))"
+    ).bind(session).bind(root).bind(run).bind(&objective.id).bind(super::objective::current_process_instance())
+        .bind(objective.revision).bind(objective.status.as_str()).fetch_one(&mut *tx).await? {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+    let now = Utc::now().timestamp_millis();
+    stop_legacy_document(&mut tx, session, root, run, now).await?;
+    let closed = sqlx::query("UPDATE chat_run_controls SET status='completed', settled_at=?, updated_at=?
+        WHERE run_instance_id=? AND status='active' AND settled_at IS NULL AND cancel_requested_at IS NULL")
+        .bind(now).bind(now).bind(run).execute(&mut *tx).await?;
+    anyhow::ensure!(closed.rows_affected()==1, "attachment setup control changed");
+    tx.commit().await?;
+    super::turn_view::changed(session);
+    Ok(true)
+}
+
+// Both callers check ownership and cancellation under this same writer.
+// Legacy recovery follows the objective, so ending only the turn would
+// wake the unverified input again.
+async fn stop_legacy_document(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str, root: &str, run: &str, now: i64,
 ) -> sqlx::Result<()> {
     use crate::commands::chat::attachment_staging::{LEGACY_STEER_REJECTED, UNVERIFIED};
@@ -930,7 +978,7 @@ impl Persistence for SqlitePersistence {
                 ).bind(session).bind(key).fetch_one(&mut *tx).await.map_err(perr)?;
                 if mode == "legacy" {
                     let (_, run) = binding.ok_or_else(|| perr("missing steer owner"))?;
-                    stop_legacy_document_steer(&mut tx, session, root, run, now).await.map_err(perr)?;
+                    stop_legacy_document(&mut tx, session, root, run, now).await.map_err(perr)?;
                     tx.commit().await.map_err(perr)?;
                     super::turn_view::changed(session);
                 } else if let Err(error) = super::thin_state::stop_interrupted_restart(
