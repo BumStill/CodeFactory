@@ -74,7 +74,30 @@ async fn stage_chat_documents(
     Ok(history)
 }
 
+#[cfg(test)]
+pub(crate) async fn check_legacy_resume_fixture(
+    db: &sqlx::SqlitePool, objective: &str, src: &std::path::Path, work: &std::path::Path,
+) -> Result<String, AppError> {
+    use crate::agent::TurnCapability::{Deliver, Implement};
+    let mut history = crate::storage::load_agent_history(db, "s").await?;
+    let turn = turn_directory::Turn { session: "s", root: "turn", objective };
+    let limit = restore_legacy_document_limits(db, "s", "turn", &mut history, Deliver).await?;
+    assert_eq!(limit, Implement);
+    let history = stage_chat_documents(history, src.to_str().unwrap(), work, limit,
+        attachment_staging::Handoff { db, turn, run: "next", entry: turn_directory::Entry::Resume, outputs: None }
+    ).await?;
+    Ok(history.last().unwrap().content.clone())
+}
+
 const REVIEW_UNVERIFIED: &str = "复查目标不可验证，未改用主目录。";
+
+#[cfg(test)]
+pub(crate) async fn check_legacy_stop_fixture(db: &sqlx::SqlitePool, id: &str) -> bool {
+    let objective = crate::agent::objective::ObjectiveStore::new(db.clone()).get(id).await.unwrap().unwrap();
+    let error = ChatFailure { text: attachment_staging::UNVERIFIED.into(), dispatch: false };
+    assert!(!error.committed_legacy_steer_stop(db, "other", &objective).await.unwrap());
+    error.committed_legacy_steer_stop(db, "turn", &objective).await.unwrap()
+}
 
 // CF-DOT-048-D. A path is not proof that the same project survived a restart.
 // Store opaque fingerprints with the original user turn. A new turn may reuse
@@ -2545,6 +2568,23 @@ impl ChatFailure {
         .bind(turn.root).bind(turn.session).bind(turn.objective).bind(&self.text)
         .fetch_one(db).await
     }
+
+    async fn committed_legacy_steer_stop(
+        &self, db: &sqlx::SqlitePool, root: &str, objective: &crate::agent::objective::ObjectiveSnapshot,
+    ) -> sqlx::Result<bool> {
+        if self.text != attachment_staging::UNVERIFIED
+            || objective.status != crate::agent::objective::ObjectiveStatus::Failed
+            || objective.failure_code.as_deref() != Some(attachment_staging::LEGACY_STEER_REJECTED)
+        {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chat_turn_state t JOIN sessions s ON s.id=t.session_id
+             WHERE s.delivery_mode='legacy' AND t.session_id=? AND t.root_turn_id=? AND t.objective_id=?
+               AND t.terminal_revision=? AND t.completed_at IS NOT NULL AND t.terminal_reason=?)"
+        ).bind(objective.session_id.as_deref()).bind(root).bind(&objective.id)
+            .bind(objective.revision).bind(&self.text).fetch_one(db).await
+    }
 }
 impl std::ops::Deref for ChatFailure {
     type Target = str;
@@ -3204,6 +3244,11 @@ async fn settle_chat_objective_from_error(
         .map_err(|error| AppError::Other(error.to_string()))?
         .ok_or_else(|| AppError::Other(format!("objective {objective_id} missing")))?;
     if current.status.is_terminal() {
+        // This exact transaction already projected the rejection. A generic
+        // terminal projection would replace its actionable attachment reason.
+        if failure.committed_legacy_steer_stop(db, root_turn_id, &current).await? {
+            return Ok((current, true));
+        }
         project_chat_objective(db, app, event_name, root_turn_id, &current).await?;
         return Ok((current, false));
     }
@@ -5650,7 +5695,28 @@ async fn restore_steer_limits(
     session: &str,
     root: &str,
     history: &mut [crate::storage::Message],
-    mut limit: crate::agent::TurnCapability,
+    limit: crate::agent::TurnCapability,
+) -> sqlx::Result<Option<crate::agent::TurnCapability>> {
+    restore_marked_steers(db, session, root, history, limit, false).await
+}
+
+async fn restore_legacy_document_limits(
+    db: &sqlx::SqlitePool, session: &str, root: &str, history: &mut [crate::storage::Message],
+    limit: crate::agent::TurnCapability,
+) -> Result<crate::agent::TurnCapability, AppError> {
+    if limit == crate::agent::TurnCapability::ReviewOnly || !history.iter()
+        .skip_while(|m| m.id != root).skip(1)
+        .any(|m| m.role == "user" && attachment_staging::has_document_records(&m.content))
+    {
+        return Ok(limit);
+    }
+    restore_marked_steers(db, session, root, history, limit, true).await?
+        .ok_or_else(|| AppError::Other(attachment_staging::UNVERIFIED.into()))
+}
+
+async fn restore_marked_steers(
+    db: &sqlx::SqlitePool, session: &str, root: &str, history: &mut [crate::storage::Message],
+    mut limit: crate::agent::TurnCapability, legacy_documents: bool,
 ) -> sqlx::Result<Option<crate::agent::TurnCapability>> {
     use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
     let Some(start) = history
@@ -5664,6 +5730,7 @@ async fn restore_steer_limits(
     for steer in history[start + 1..]
         .iter_mut()
         .filter(|m| m.role == "user" && matches!(m.completion_state.as_deref(), None | Some("applied_steer")))
+        .filter(|m| !legacy_documents || attachment_staging::has_document_records(&m.content))
     {
         let markers: Vec<String> = sqlx::query_scalar(
             "SELECT e.kind FROM gate_events e
@@ -5684,7 +5751,7 @@ async fn restore_steer_limits(
             return Ok(None);
         };
         match kind.as_str() {
-            "applied_steer_review" => limit = ReviewOnly,
+            "applied_steer_review" if !legacy_documents => limit = ReviewOnly,
             "applied_steer_local" if limit == Deliver => limit = Implement,
             "applied_steer_local" | "applied_steer_delivery" => {}
             _ => return Ok(None),
@@ -8987,6 +9054,20 @@ async fn resume_chat_objective_inner(
         }
     };
 
+    // Unmanaged legacy sessions never copied files or marked plain text.
+    let capability = if !thin_mode && std::path::Path::new(&session.cwd) != effective_cwd {
+        match restore_legacy_document_limits(
+            &db, &session_id, &root_turn_id, &mut history, capability,
+        ).await {
+            Ok(limit) => limit,
+            Err(error) => {
+                running_guard.settle_now(Some(&setup_failure_reason(&error))).await?;
+                return Err(error);
+            }
+        }
+    } else {
+        capability
+    };
     let history = match stage_chat_documents(
         history, &session.cwd, &effective_cwd, capability,
         attachment_staging::Handoff {

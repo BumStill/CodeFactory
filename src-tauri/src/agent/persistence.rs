@@ -336,6 +336,54 @@ impl SqlitePersistence {
     }
 }
 
+// Called only after SteerBatch::publish has checked the current grant, run,
+// directory and cancellation under this same writer. Legacy recovery follows
+// the objective, so ending only the turn would wake the rejected input again.
+async fn stop_legacy_document_steer(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>, session: &str, root: &str, run: &str, now: i64,
+) -> sqlx::Result<()> {
+    use crate::commands::chat::attachment_staging::{LEGACY_STEER_REJECTED, UNVERIFIED};
+    let (objective, revision, claim): (String, i64, Option<String>) = sqlx::query_as(
+        "SELECT r.objective_id,r.objective_revision,o.remediation_id
+         FROM chat_run_controls r JOIN objectives o ON o.id=r.objective_id AND o.session_id=r.session_id
+         WHERE r.run_instance_id=? AND r.session_id=? AND r.root_turn_id=?
+           AND r.status='active' AND r.settled_at IS NULL AND r.cancel_requested_at IS NULL"
+    ).bind(run).bind(session).bind(root).fetch_one(&mut **tx).await?;
+    let changed = super::objective::transition_objective_in_tx(
+        tx, &objective, "chat_command", LEGACY_STEER_REJECTED, now,
+        sqlx::query(
+            "UPDATE objectives SET status='failed', decision_type='failed_internal', revision=revision+1,
+               requires_user_action=0, request_key=NULL, decision_key=NULL, attention_request_json=NULL,
+               failure_code=?, failure_signature=NULL, recovery_owner=NULL, remediation_id=NULL,
+               next_observation_at=NULL, lease_owner=NULL, lease_expires_at=NULL, completed_at=?, updated_at=?
+             WHERE id=? AND session_id=? AND revision=? AND status IN ('active','waiting_system')
+               AND COALESCE(NULLIF(resume_cursor,''),root_turn_id)=?"
+        ).bind(LEGACY_STEER_REJECTED).bind(now).bind(now).bind(&objective).bind(session).bind(revision).bind(root)
+    ).await?;
+    if changed != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    if let Some(claim) = claim {
+        sqlx::query(
+            "UPDATE objective_remediations SET status='superseded', lease_owner=NULL, lease_expires_at=NULL,
+               last_progress_at=?, updated_at=? WHERE objective_id=? AND id=?
+               AND status NOT IN ('completed','cancelled','superseded')"
+        ).bind(now).bind(now).bind(&objective).bind(claim).execute(&mut **tx).await?;
+    }
+    let stopped = sqlx::query(
+        "UPDATE chat_turn_state SET revision=revision+1, phase='finalizing', status='failed_internal',
+           recent_activity_kind='failed_internal', recent_activity_label=?, waiting_reason=NULL,
+           objective_revision=?, terminal_revision=?, terminal_reason=?, completed_at=?, updated_at=?
+         WHERE session_id=? AND root_turn_id=? AND objective_id=? AND completed_at IS NULL
+           AND terminal_revision IS NULL AND terminal_reason IS NULL AND visible_final_message_id IS NULL"
+    ).bind(UNVERIFIED).bind(revision + 1).bind(revision + 1).bind(UNVERIFIED).bind(now).bind(now)
+        .bind(session).bind(root).bind(&objective).execute(&mut **tx).await?;
+    if stopped.rows_affected() != 1 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Persistence for SqlitePersistence {
     async fn record_recovery_attempt(&self, attempt: &RecoveryAttemptRow) -> PersistResult<()> {
@@ -850,9 +898,9 @@ impl Persistence for SqlitePersistence {
         .execute(&mut *tx)
         .await
         .map_err(perr)?;
-        // Legacy sessions need the same atomic acknowledgement but may have
-        // no run control. Thin sessions must prove current ownership.
-        if mode != "legacy" {
+        // Legacy plain text can be unbound. Any staged document, in either
+        // mode, must carry the original live executor and its capability.
+        if mode != "legacy" || documents.is_some() {
             let (root, run) = binding.ok_or_else(|| perr("steer requires a bound executor"))?;
             let kind = match capability {
                 super::TurnCapability::ReviewOnly => "applied_steer_review",
@@ -885,7 +933,12 @@ impl Persistence for SqlitePersistence {
                     "SELECT client_message_id FROM pending_steer_messages
                      WHERE session_id=? AND id=? AND status='delivered'"
                 ).bind(session).bind(key).fetch_one(&mut *tx).await.map_err(perr)?;
-                if let Err(error) = super::thin_state::stop_interrupted_restart(
+                if mode == "legacy" {
+                    let (_, run) = binding.ok_or_else(|| perr("missing steer owner"))?;
+                    stop_legacy_document_steer(&mut tx, session, root, run, now).await.map_err(perr)?;
+                    tx.commit().await.map_err(perr)?;
+                    super::turn_view::changed(session);
+                } else if let Err(error) = super::thin_state::stop_interrupted_restart(
                     &self.db, tx, session, root, attachment_staging::UNVERIFIED,
                 ).await {
                     // A worker notification can fail after commit. Never
@@ -1695,6 +1748,138 @@ mod tests {
             .bind(&job.id).bind(job.revision).bind(crate::agent::objective::current_process_instance())
             .execute(&p.db).await.unwrap();
         (p, owner, job.id)
+    }
+
+    async fn legacy_git_steer(tmp: &std::path::Path) -> (SqlitePersistence, Owner, String, std::path::PathBuf, String) {
+        use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
+        use crate::commands::chat::turn_directory::identity;
+        use crate::util::no_window::NoWindow;
+        let (p, owner, objective) = steer_fixture().await;
+        let src = tmp.join("src");
+        std::fs::create_dir(&src).unwrap();
+        for args in [&["init", "-b", "main"][..], &["commit", "--allow-empty", "-m", "test"]] {
+            let out = std::process::Command::new("git").no_window()
+                .args(["-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"])
+                .args(args).current_dir(&src).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        }
+        sqlx::query("UPDATE sessions SET cwd=?,delivery_mode='legacy' WHERE id='s'")
+            .bind(src.to_str().unwrap()).execute(&p.db).await.unwrap();
+        let work = allocate_or_attach(&p.db, ExecutionWorkspaceRequest {
+            objective_id: objective.clone(),
+            session_id: Some("s".into()),
+            source_cwd: src.clone(),
+            workspace_container: tmp.join("managed"),
+            process_instance: crate::agent::objective::current_process_instance(),
+        }).await.unwrap().worktree_path;
+        let binding = serde_json::json!({
+            "source": identity(&src).unwrap(), "execution": identity(&work).unwrap(), "objective": objective
+        });
+        sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,created_at)
+                     VALUES ('turn-directory:turn','s','turn_directory',?,1)")
+            .bind(binding.to_string()).execute(&p.db).await.unwrap();
+        let input = src.join(".codefactory/attachments/extra file.txt");
+        std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+        let path = input.to_str().unwrap();
+        let text = format!("- [extra](<file://{path}>) (0.1 KB) — 本地路径: {path}");
+        crate::commands::interjections::persist_steer(&p.db, "s", "one", &text, Some("client")).await.unwrap();
+        (p, owner, objective, work, text)
+    }
+
+    #[tokio::test]
+    async fn dot010r_legacy_git_steer_resumes_the_same_copy() {
+        use crate::agent::TurnCapability::Implement;
+        let tmp = tempfile::tempdir().unwrap();
+        let (p, owner, objective, work, text) = legacy_git_steer(tmp.path()).await;
+        let src = tmp.path().join("src");
+        let input = src.join(".codefactory/attachments/extra file.txt");
+        std::fs::write(&input, "first").unwrap();
+        OWNER.scope(owner, async {
+            let apply = |cwd| p.persist_steer_for_model(Some("turn"), Implement, &text, Some("one"), Some(cwd));
+            assert!(apply(&src).await.is_err(), "redirected workspace consumed the instruction");
+            sqlx::query("CREATE TRIGGER fail_documents BEFORE INSERT ON gate_events WHEN NEW.kind='chat_documents'
+                         BEGIN SELECT RAISE(ABORT, 'fixture'); END").execute(&p.db).await.unwrap();
+            assert!(apply(&work).await.is_err());
+            sqlx::query("DROP TRIGGER fail_documents").execute(&p.db).await.unwrap();
+            let SteerResult::Continue { message_id: Some(id), model_text: Some(model) } = apply(&work).await.unwrap()
+                else { panic!("missing verified legacy document") };
+            assert!(matches!(apply(&work).await.unwrap(),
+                SteerResult::Continue { message_id: None, model_text: None }));
+            assert!(!model.contains("file://"));
+            assert_eq!(sqlx::query_scalar::<_, String>("SELECT content FROM messages WHERE id=?")
+                .bind(&id).fetch_one(&p.db).await.unwrap(), text);
+            std::fs::write(&input, "later").unwrap();
+            let target = work.join(model.split_once(" — 本地路径: ").unwrap().1);
+            assert_eq!(std::fs::read(&target).unwrap(), b"first");
+            sqlx::raw_sql(
+                "UPDATE chat_run_controls SET status='completed',settled_at=3 WHERE run_instance_id='r';
+                 UPDATE objectives SET status='waiting_system' WHERE session_id='s';
+                 INSERT INTO chat_run_controls(run_instance_id,session_id,status,created_process_instance,
+                     created_at,updated_at,root_turn_id,objective_id,objective_revision)
+                 SELECT 'next',session_id,'active',created_process_instance,4,4,root_turn_id,objective_id,objective_revision
+                 FROM chat_run_controls WHERE run_instance_id='r';"
+            ).execute(&p.db).await.unwrap();
+            let resume = || crate::commands::chat::check_legacy_resume_fixture(&p.db, &objective, &src, &work);
+            assert_eq!(resume().await.unwrap(), model);
+            sqlx::query("DELETE FROM gate_events WHERE kind='applied_steer_local'").execute(&p.db).await.unwrap();
+            assert!(resume().await.is_err());
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_legacy_rejection_settles_only_the_bound_turn_atomically() {
+        use crate::agent::TurnCapability::Implement;
+        use crate::commands::interjections::{persist_steer, unrecovered_steers};
+        use crate::commands::chat::attachment_staging::UNVERIFIED;
+        let tmp = tempfile::tempdir().unwrap();
+        let (p, owner, objective, work, text) = legacy_git_steer(tmp.path()).await;
+        persist_steer(&p.db, "s", "two", &text, Some("other")).await.unwrap();
+        OWNER.scope(owner, async {
+            let reject = || p.persist_steer_for_model(Some("turn"), Implement, &text, Some("one"), Some(&work));
+            sqlx::query("INSERT INTO objective_remediations(id,objective_id,domain,status,failure_code,
+                failure_signature,strategy,next_observation_at,lease_owner,lease_expires_at,created_at,updated_at)
+                VALUES ('retry',?,'chat','claimed','retry','test','resume',1,'worker',9999999999999,1,1)")
+                .bind(&objective).execute(&p.db).await.unwrap();
+            sqlx::query("UPDATE objectives SET status='waiting_system',remediation_id='retry',next_observation_at=1,
+                lease_owner='worker',lease_expires_at=9999999999999 WHERE session_id='s'").execute(&p.db).await.unwrap();
+            sqlx::query("UPDATE chat_run_controls SET cancel_requested_at=3 WHERE run_instance_id='r'").execute(&p.db).await.unwrap();
+            assert!(reject().await.is_err());
+            sqlx::query("UPDATE chat_run_controls SET cancel_requested_at=NULL WHERE run_instance_id='r'").execute(&p.db).await.unwrap();
+            sqlx::query("CREATE TRIGGER fail_stop BEFORE UPDATE OF completed_at ON chat_turn_state
+                         BEGIN SELECT RAISE(ABORT, 'fixture'); END").execute(&p.db).await.unwrap();
+            assert!(reject().await.is_err(), "unverified legacy input was accepted");
+            assert_eq!(unrecovered_steers(&p.db, "s").await.unwrap().len(), 2);
+            assert_eq!(sqlx::query_scalar::<_, String>("SELECT status FROM objectives WHERE id=?")
+                .bind(&objective).fetch_one(&p.db).await.unwrap(), "waiting_system");
+            assert!(!crate::commands::chat::check_legacy_stop_fixture(&p.db, &objective).await);
+            assert!(sqlx::query_scalar::<_, bool>("SELECT status='claimed' AND lease_owner='worker'
+                FROM objective_remediations WHERE id='retry'").fetch_one(&p.db).await.unwrap());
+            sqlx::query("DROP TRIGGER fail_stop").execute(&p.db).await.unwrap();
+            let SteerResult::Rejected { message_id, client_message_id, root_turn_id, error } = reject().await.unwrap()
+                else { panic!("missing committed rejection") };
+            assert_eq!(client_message_id.as_deref(), Some("client"));
+            assert_eq!(root_turn_id, "turn");
+            assert_eq!(error.message, UNVERIFIED);
+            assert!(crate::commands::chat::check_legacy_stop_fixture(&p.db, &objective).await);
+            assert!(sqlx::query_scalar::<_, bool>("SELECT status='superseded' AND lease_owner IS NULL
+                AND lease_expires_at IS NULL FROM objective_remediations WHERE id='retry'")
+                .fetch_one(&p.db).await.unwrap(), "stopped turn retained its active recovery claim");
+            let pending = unrecovered_steers(&p.db, "s").await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].id, "two");
+            assert!(sqlx::query_scalar::<_, bool>(
+                "SELECT t.completed_at IS NOT NULL AND t.terminal_reason=? AND o.status='failed'
+                    AND o.completed_at IS NOT NULL AND o.next_observation_at IS NULL
+                    AND o.remediation_id IS NULL AND o.lease_owner IS NULL AND o.lease_expires_at IS NULL
+                    AND t.terminal_revision=o.revision AND t.objective_revision=o.revision
+                    AND (SELECT count(*) FROM objective_events WHERE objective_id=o.id AND status='failed')=1
+                    AND (SELECT count(*) FROM messages WHERE role='user')=2
+                    AND EXISTS (SELECT 1 FROM messages WHERE id=? AND content=?)
+                    AND NOT EXISTS (SELECT 1 FROM gate_events WHERE kind='chat_documents')
+                 FROM chat_turn_state t JOIN objectives o ON o.id=t.objective_id
+                 WHERE t.root_turn_id='turn' AND o.id=?")
+                .bind(UNVERIFIED).bind(message_id).bind(&text).bind(&objective).fetch_one(&p.db).await.unwrap());
+        }).await;
     }
 
     #[tokio::test]

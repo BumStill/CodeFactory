@@ -252,6 +252,7 @@ fn render(content: &str, workspace: &Path, receipt: Option<&Batch>, outputs: &Re
 }
 
 pub(crate) const UNVERIFIED: &str = "无法核验本轮原始附件，已停止执行，请重新上传";
+pub(crate) const LEGACY_STEER_REJECTED: &str = "unverified_steer_document";
 
 fn receipt_id(session: &str, objective: &str, id: &str, source: &str, workspace: &str)
     -> serde_json::Result<String>
@@ -273,6 +274,7 @@ pub(crate) struct SteerBatch {
     staged: Option<(tempfile::TempDir, Batch, String)>,
     directory: String,
     source: String,
+    legacy_worktree: Option<String>,
 }
 
 impl SteerBatch {
@@ -282,7 +284,13 @@ impl SteerBatch {
     ) -> anyhow::Result<Option<Self>> {
         let (source, mode): (String, String) = sqlx::query_as("SELECT cwd,delivery_mode FROM sessions WHERE id=?")
             .bind(session).fetch_one(db).await?;
-        if mode == "legacy" {
+        // Older text-only sessions may have neither a turn binding nor a
+        // workspace. A bound executor must never fall back to that route.
+        if mode == "legacy" && !sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM gate_events WHERE id='turn-directory:'||?)
+                 OR EXISTS(SELECT 1 FROM chat_run_controls r JOIN execution_workspaces w
+                           ON w.objective_id=r.objective_id WHERE r.session_id=? AND r.run_instance_id=?)"
+        ).bind(root).bind(session).bind(run).fetch_one(db).await? {
             return Ok(None);
         }
         let (directory, pending): (String, bool) = sqlx::query_as(
@@ -303,6 +311,16 @@ impl SteerBatch {
         if !pending || src == cwd {
             return Ok(None);
         }
+        let legacy_worktree = if mode == "legacy" {
+            let path: String = sqlx::query_scalar(
+                "SELECT worktree_path FROM execution_workspaces WHERE objective_id=? AND session_id=?
+                 AND state IN ('active','delivering')"
+            ).bind(&binding.objective).bind(session).fetch_one(db).await?;
+            anyhow::ensure!(turn_directory::identity(Path::new(&path))? == binding.execution);
+            Some(path)
+        } else {
+            None
+        };
         let dst = cwd.to_owned();
         let text = content.to_owned();
         let staged = tokio::task::spawn_blocking(move || -> io::Result<_> {
@@ -314,7 +332,7 @@ impl SteerBatch {
         // workspace, owner, task or DB transaction must never consume it.
         anyhow::ensure!(turn_directory::identity(Path::new(&source))? == binding.source);
         anyhow::ensure!(turn_directory::identity(cwd)? == binding.execution);
-        Ok(Some(Self { staged: staged.ok(), directory, source }))
+        Ok(Some(Self { staged: staged.ok(), directory, source, legacy_worktree }))
     }
 
     pub(crate) async fn publish(self, tx: &mut sqlx::SqliteConnection, id: &str)
@@ -331,6 +349,10 @@ impl SteerBatch {
              JOIN gate_events d ON d.id='turn-directory:'||r.root_turn_id AND d.session_id=r.session_id
              JOIN messages root ON root.session_id=m.session_id AND root.id=r.root_turn_id
              WHERE m.id=? AND m.role='user' AND m.seq>root.seq AND s.cwd=? AND d.content=?
+               AND ((s.delivery_mode!='legacy' AND ?4 IS NULL) OR
+                    (s.delivery_mode='legacy' AND COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)=r.root_turn_id
+                     AND EXISTS(SELECT 1 FROM execution_workspaces w WHERE w.objective_id=o.id
+                        AND w.session_id=s.id AND w.state IN ('active','delivering') AND w.worktree_path=?4)))
                AND d.kind='turn_directory' AND json_extract(d.content,'$.objective')=o.id
                AND e.kind IN ('applied_steer_local','applied_steer_delivery') AND o.revision=r.objective_revision
                AND o.status IN ('active','waiting_system') AND t.terminal_revision IS NULL
@@ -338,7 +360,8 @@ impl SteerBatch {
                AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=m.session_id AND n.rowid>t.rowid)
                AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
                                WHERE c.session_id=r.session_id AND c.status='requested')"
-        ).bind(id).bind(&self.source).bind(&self.directory).fetch_one(&mut *tx).await?;
+        ).bind(id).bind(&self.source).bind(&self.directory).bind(&self.legacy_worktree)
+            .fetch_one(&mut *tx).await?;
         let Some((temp, mut batch, model)) = self.staged else { return Ok(None) };
         let binding: turn_directory::Binding = serde_json::from_str(&self.directory)?;
         let key = receipt_id(&message.session_id, &binding.objective, id, &binding.source, &binding.execution)?;
