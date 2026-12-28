@@ -2829,9 +2829,12 @@ pub async fn run_agent_loop(
                     cwd = std::path::PathBuf::from(next);
                 }
                 let previous_failures = project_test.as_ref().map(|_| completion_gate.failed_project_test_keys());
-                // Bind the live bridge result to the command and directory at
-                // dispatch. A directory refresh must not retarget a relative log.
-                let sidecar_command = (sidecar_shell && cwd == tool_ctx.working_directory)
+                // Compare the bridge spelling too: a POSIX container path may
+                // be ignored by the host's absolute-path filter on Windows.
+                let sidecar_command = (sidecar_shell
+                    && cwd == tool_ctx.working_directory
+                    && output.next_working_directory.as_deref()
+                        .is_none_or(|next| tool_ctx.working_directory.to_str() == Some(next)))
                     .then_some(classified_command.as_str());
                 let completion_record = crate::policy::record_dispatched_completion(
                     &tc.function.name,
@@ -5059,9 +5062,13 @@ mod tests {
                     output.is_error = true;
                     output.return_code = (self.1 != "missing").then_some(101);
                     output.error = (self.1 == "error").then(|| "tool failed".to_string());
-                    if self.1 == "moved" {
-                        output.next_working_directory = Some("/elsewhere".into());
-                    }
+                    output.next_working_directory = match self.1 {
+                        "same" => Some(ctx.working_directory.to_string_lossy().into_owned()),
+                        "moved" => Some("/elsewhere".into()),
+                        "native_moved" => Some(ctx.working_directory.join("elsewhere").to_string_lossy().into_owned()),
+                        "relative" => Some("elsewhere".into()),
+                        _ => None,
+                    };
                     if self.1 == "other" {
                         output.command = "cargo test other > migration.log 2>&1".into();
                     }
@@ -5070,7 +5077,7 @@ mod tests {
                 Ok(output)
             }
         }
-        for case in ["live", "desktop", "error", "missing", "other", "moved"] {
+        for case in ["live", "same", "desktop", "error", "missing", "other", "moved", "native_moved", "relative"] {
             let tools = Arc::new(Bridge(CountingTools::default(), case));
             let shell = |id, cmd| call(id, "run_shell", json!({"command":cmd}));
             let transport = Arc::new(ScriptedTransport::new(vec![
@@ -5093,6 +5100,10 @@ mod tests {
             let mut input = inputs();
             input.completion_instruction = "source compatibility".into();
             let mut cfg = config();
+            if case == "native_moved" {
+                cfg.cwd = std::env::temp_dir();
+                assert!(cfg.cwd.is_absolute());
+            }
             cfg.max_iterations = 6;
             if case != "desktop" {
                 cfg.finalization = FinalizationPolicy::Benchmark;
@@ -5100,7 +5111,7 @@ mod tests {
             }
             let result = run_agent_loop(input, cfg, svc).await.unwrap();
             let mut expected = vec!["edit_file src/input.rs", CHECK];
-            if case == "live" {
+            if matches!(case, "live" | "same") {
                 expected.push(READ);
             }
             assert_eq!(tools.0.executed(), expected, "{case}");
