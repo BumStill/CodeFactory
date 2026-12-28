@@ -17,6 +17,8 @@ import type {
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { turnPlanFromEvent } from "../lib/chatPlan";
 import {
+  type QueueClaim,
+  QueuedListenerUnavailable,
   drainQueuedSends,
   enqueueDurableQueuedSend,
   tauriQueuedSendPort,
@@ -43,6 +45,8 @@ export type { PendingPermission, ToolCallState, UIMessage };
  *  prevent runaway accidental enqueue. */
 export interface QueuedMessage {
   id: string;
+  /** Only persisted rows may be retired by a backend queue snapshot. */
+  durable?: true;
   /** Stable client identity used for durable enqueue idempotency. */
   clientMessageId?: string;
   content: string;
@@ -191,7 +195,7 @@ interface ChatStore {
   renameSession: (id: string, title: string) => Promise<void>;
   /** Send to `sessionId` (default: the active session). Targeting lets the
    *  queue-drain fire the next message into a background session too. */
-  sendMessage: (content: string, sessionId?: string, rootTurnId?: string) => Promise<void>;
+  sendMessage: (content: string, sessionId?: string, rootTurnId?: string, queueClaim?: QueueClaim) => Promise<void>;
   /** Send right now if idle, enqueue if streaming, or materialize an active draft. */
   sendOrQueue: (content: string) => Promise<"sent" | "queued" | "full" | "failed">;
   /** CF-HDE-R0/R8: queue a message for ONE named session (no UI switch). */
@@ -671,7 +675,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
     }));
   },
 
-  sendMessage: async (content, sessionId, rootTurnId) => {
+  sendMessage: async (content, sessionId, rootTurnId, queueClaim) => {
     const target = sessionId ? findSession(get(), sessionId) : get().activeSession;
     if (!target) return;
     const id = target.id;
@@ -698,6 +702,10 @@ export const useChatStore = create<ChatStore>((set, get) => ({
 
     const isAnon = target.kind === "anonymous";
 
+    const listenerFailed = (error: unknown): never => {
+      if (!queueClaim) throw error;
+      throw new QueuedListenerUnavailable(error instanceof Error ? error.message : String(error));
+    };
     // Re-subscribe THIS session's listeners (tear down any stale ones first).
     get()._unlisten[id]?.();
     get()._unlistenSessionUpdated[id]?.();
@@ -710,7 +718,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           activeModel: s.activeSession?.id === session.id ? session.model_id : s.activeModel,
           sessions: s.sessions.map((existing) => (existing.id === session.id ? session : existing)),
         }));
-      });
+      }).catch(listenerFailed);
       set((s) => ({
         _unlistenSessionUpdated: { ...s._unlistenSessionUpdated, [id]: unlistenSessionUpdated },
       }));
@@ -764,11 +772,36 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       };
     });
 
+    // Recovered messages can share a root with this provisional send. Only
+    // remove the two objects we inserted, never a later committed copy.
+    const discardPendingSend = () => set((s) => {
+      const prev = s.runtime[id];
+      if (!prev) return {};
+      const ownsSlot = s._streamingMsgId[id] === assistantMsgId;
+      const _streamingMsgId = { ...s._streamingMsgId };
+      if (ownsSlot) delete _streamingMsgId[id];
+      return {
+        _streamingMsgId,
+        runtime: {
+          ...s.runtime,
+          [id]: {
+            ...prev,
+            messages: prev.messages.filter((m) => m !== userMsg && m !== assistantMsg),
+            streaming: ownsSlot ? false : prev.streaming,
+            revision: prev.revision + 1,
+          },
+        },
+      };
+    });
+
     const unlisten = await onStream(id, (event: StreamEvent) => {
       // Read the open bubble per event rather than closing over it: a steer
       // splits the turn mid-flight, and a captured id would keep feeding the
       // bubble that was closed at the split.
       handleStreamEvent(event, id, get()._streamingMsgId[id] ?? assistantMsgId, set, get);
+    }).catch((error) => {
+      if (queueClaim) discardPendingSend();
+      return listenerFailed(error);
     });
     set((s) => ({ _unlisten: { ...s._unlisten, [id]: unlisten } }));
 
@@ -788,6 +821,7 @@ export const useChatStore = create<ChatStore>((set, get) => ({
           sessionId: id,
           content,
           rootTurnId: exactRootTurnId,
+          ...(queueClaim && { queueClaim }),
         });
         set((s) => {
           const runtime = s.runtime[id];
@@ -800,6 +834,12 @@ export const useChatStore = create<ChatStore>((set, get) => ({
       }
     } catch (e) {
       if (isChatRunBusyError(e)) {
+        const terminal = /CHAT_RUN_BUSY: (queued user message was already delivered|stopped worker dispatch)/.test(String(e));
+        if (terminal || String(e).includes("CHAT_RUN_BUSY: queued dispatch claim expired")) {
+          discardPendingSend();
+          if (terminal && queueClaim) forgetQueuedMirror(id, queueClaim.id);
+          return;
+        }
         set((s) => {
           const prev = s.runtime[id];
           if (!prev) return {};
@@ -818,12 +858,11 @@ export const useChatStore = create<ChatStore>((set, get) => ({
                 localMessages: prev.localMessages.filter(
                   (message) => message.id !== userMsg.id && message.id !== assistantMsgId,
                 ),
-                // The optimistic bubbles were rejected, but CHAT_RUN_BUSY is
-                // positive evidence that another run still owns the session.
-                // Its turn_settled event remains the only terminal authority.
+                // A live owner still owes turn_settled. A durable claim
+                // already has its own queue row, so don't add a second one.
                 streaming: true,
                 transportDoneSucceeded: false,
-                queue: [
+                queue: queueClaim ? prev.queue : [
                   {
                     id: userMsg.id,
                     clientMessageId: userMsg.id,
@@ -1496,11 +1535,25 @@ async function persistQueuedSend(
   sessionId: string,
   content: string,
 ): Promise<"queued" | "full" | "unknown"> {
+  const receipt = await enqueueWithPosition(sessionId, content);
+  return typeof receipt === "string" ? receipt : "queued";
+}
+
+export async function enqueueWithPosition(
+  sessionId: string,
+  content: string,
+): Promise<{ position: number | null } | "full" | "unknown"> {
   const text = content.trim();
   if (!text) return "unknown";
   const stored = useChatStore.getState();
   if (!findSession(stored, sessionId)) return "unknown";
-  if ((stored.runtime[sessionId]?.queue.length ?? 0) >= QUEUE_MAX) return "full";
+  // Background admission can free a slot without waking this renderer.
+  // Only local drafts need a client-side limit. SQLite counts committed rows.
+  if ((stored.runtime[sessionId]?.queue.length ?? 0) >= QUEUE_MAX) {
+    await resumeQueuedDelivery(sessionId);
+    const queue = useChatStore.getState().runtime[sessionId]?.queue ?? [];
+    if (queue.length >= QUEUE_MAX && queue.some((item) => !item.durable)) return "full";
+  }
 
   // The root turn identity is minted here and persisted with the row, so a
   // restart re-sends the *same* message identity instead of inventing a new one.
@@ -1519,6 +1572,7 @@ async function persistQueuedSend(
   const record = outcome.record;
   useChatStore.setState((s) => {
     const prev = s.runtime[sessionId] ?? freshRuntime();
+    if (prev.queue.some((item) => item.id === record.id)) return {};
     return {
       runtime: {
         ...s.runtime,
@@ -1528,6 +1582,7 @@ async function persistQueuedSend(
             ...prev.queue,
             {
               id: record.id,
+              durable: true,
               clientMessageId: record.clientMessageId,
               content: record.content,
               enqueuedAt: record.createdAt,
@@ -1539,7 +1594,7 @@ async function persistQueuedSend(
       },
     };
   });
-  return "queued";
+  return { position: record.position };
 }
 
 /// Drop a delivered/failed row from the UI mirror.
@@ -1569,8 +1624,8 @@ async function drainNextQueuedMessage(sessionId: string): Promise<boolean> {
     const result = await drainQueuedSends(
       tauriQueuedSendPort,
       sessionId,
-      async (content, rootTurnId) => {
-        await useChatStore.getState().sendMessage(content, sessionId, rootTurnId);
+      async (content, rootTurnId, claim) => {
+        await useChatStore.getState().sendMessage(content, sessionId, rootTurnId, claim);
       },
     );
     for (const record of result.delivered) forgetQueuedMirror(sessionId, record.id);
@@ -1596,37 +1651,63 @@ function reportQueuedRecoveryFailure(sessionId: string, error: unknown) {
   );
 }
 
-/// App start / session open: restore the durable backlog into the UI and hand
-/// the first message over when the session is idle.
-async function resumeQueuedDelivery(sessionId: string): Promise<number> {
-  let rows: Awaited<ReturnType<typeof tauriQueuedSendPort.list>> = [];
+// Session open, capacity checks and the periodic scan must agree on the
+// same in-flight snapshot instead of invalidating one another's results.
+const queueReads = new Map<string, Promise<number>>();
+
+function resumeQueuedDelivery(sessionId: string): Promise<number> {
+  const pending = queueReads.get(sessionId);
+  if (pending) return pending;
+  const read = reconcileQueue(sessionId).finally(() => queueReads.delete(sessionId));
+  queueReads.set(sessionId, read);
+  return read;
+}
+
+async function reconcileQueue(sessionId: string): Promise<number> {
+  const before = useChatStore.getState().runtime[sessionId]?.queue;
+  let rows: Awaited<ReturnType<typeof tauriQueuedSendPort.list>>;
   try {
     rows = await tauriQueuedSendPort.list(sessionId);
   } catch {
     return 0;
   }
-  // A host that does not answer with rows (older backend, mocked bridge) means
-  // "nothing durable to restore", not a crash on the way into the session.
-  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  // Missing or mixed replies are not proof that a row was consumed.
+  if (!Array.isArray(rows) || rows.some((row) => !row?.id || row.sessionId !== sessionId)) return 0;
+  const pending = new Set(rows.map((row) => row.id));
+  if (pending.size !== rows.length) return 0;
   useChatStore.setState((s) => {
-    const prev = s.runtime[sessionId] ?? freshRuntime();
-    const known = new Set(prev.queue.map((item) => item.id));
-    const restored = rows
-      .filter((row) => !known.has(row.id))
-      .map((row) => ({
-        id: row.id,
-        clientMessageId: row.clientMessageId,
-        content: row.content,
-        enqueuedAt: row.createdAt,
-        rootTurnId: row.rootTurnId,
-      }));
-    if (restored.length === 0) return {};
+    const current = s.runtime[sessionId];
+    const prev = current ?? freshRuntime();
+    // A late read may retire only entries it actually observed. Never
+    // resurrect an entry removed locally while that read was in flight.
+    let queue: QueuedMessage[];
+    if (before !== current?.queue) {
+      queue = prev.queue.filter((m) => !m.durable || pending.has(m.id) || !before?.includes(m));
+    } else {
+      // The backend orders ties by rowid. A newly observed row can be
+      // younger than one already on screen. Keep local drafts independent.
+      const byId = new Map(prev.queue.map((m) => [m.id, m]));
+      queue = prev.queue.filter((m) => !m.durable);
+      for (const row of rows) {
+        const existing = byId.get(row.id);
+        if (existing && !existing.durable) continue;
+        queue.push(existing ?? {
+          id: row.id,
+          durable: true,
+          clientMessageId: row.clientMessageId,
+          content: row.content,
+          enqueuedAt: row.createdAt,
+          rootTurnId: row.rootTurnId,
+        });
+      }
+    }
+    if (queue.length === prev.queue.length && queue.every((m, i) => m === prev.queue[i])) return {};
     return {
       runtime: {
         ...s.runtime,
         [sessionId]: {
           ...prev,
-          queue: [...restored, ...prev.queue],
+          queue,
           revision: prev.revision + 1,
         },
       },
@@ -1638,6 +1719,13 @@ async function resumeQueuedDelivery(sessionId: string): Promise<number> {
 export async function superviseQueuedDeliveryCycle(): Promise<void> {
   const sessionIds = await sessionsOwingDelivery(tauriQueuedSendPort);
   if (!Array.isArray(sessionIds)) return;
+  // A lost final acknowledgement leaves no pending session to wake us.
+  const owing = new Set(sessionIds);
+  for (const [id, runtime] of Object.entries(useChatStore.getState().runtime)) {
+    if (!owing.has(id) && runtime.queue.some((item) => item.durable)) {
+      await resumeQueuedDelivery(id);
+    }
+  }
   for (const sessionId of sessionIds) {
     let session = findSession(useChatStore.getState(), sessionId);
     if (!session) {

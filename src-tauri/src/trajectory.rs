@@ -6,11 +6,12 @@ use regex::Regex;
 use serde_json::Value;
 use sqlx::SqlitePool;
 
+use crate::agent::persistence::{check_tool_owner, ToolWrite};
 use crate::errors::AppError;
 use crate::openrouter::types::ToolCall;
 
 const MAX_ARGUMENT_CHARS: usize = 8_000;
-const MAX_RESULT_CHARS: usize = 4_000;
+pub(crate) const MAX_RESULT_CHARS: usize = 4_000;
 const MAX_ERROR_CHARS: usize = 1_000;
 
 static SENSITIVE_TEXT_PATTERNS: Lazy<Vec<Regex>> = Lazy::new(|| {
@@ -131,7 +132,7 @@ pub(crate) fn redact_derived_message_for_storage(message: &str) -> String {
     }
 }
 
-fn redacted_arguments(arguments: &Value) -> String {
+pub(crate) fn redacted_arguments(arguments: &Value) -> String {
     let serialized = serde_json::to_string(&redact_json(arguments)).unwrap_or_else(|_| "{}".into());
     if serialized.chars().count() <= MAX_ARGUMENT_CHARS {
         serialized
@@ -161,6 +162,8 @@ pub(crate) async fn record_bound_start(
 ) -> Result<bool, AppError> {
     let id = trace_record_id(session_id, provider_tool_call_id);
     let mut tx = crate::storage::db::begin_write(pool).await?;
+    check_tool_owner(&mut tx, session_id, &id, ToolWrite::Declare(message_id)).await?;
+    let bound = metadata.is_some();
     let inserted = sqlx::query(
         "INSERT OR IGNORE INTO tool_calls \
          (id, message_id, tool_name, arguments, status, created_at, metadata) \
@@ -174,6 +177,9 @@ pub(crate) async fn record_bound_start(
     .bind(metadata)
     .execute(&mut *tx)
     .await?;
+    if bound && inserted.rows_affected() != 1 {
+        return Err(AppError::Other("tool declaration already belongs to another attempt".into()));
+    }
     tx.commit().await?;
     Ok(inserted.rows_affected() == 1)
 }
@@ -228,6 +234,22 @@ pub(crate) async fn record_terminal_tool_outcome(
     error: Option<&str>,
     duration_ms: i64,
 ) -> Result<(), AppError> {
+    record_terminal_tool_receipt(
+        pool, session_id, provider_tool_call_id, status, result, error, duration_ms, None,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_terminal_tool_receipt(
+    pool: &SqlitePool,
+    session_id: &str,
+    provider_tool_call_id: &str,
+    status: &str,
+    result: Option<&str>,
+    error: Option<&str>,
+    duration_ms: i64,
+    metadata: Option<&Value>,
+) -> Result<(), AppError> {
     if !matches!(
         status,
         "done" | "waiting" | "blocked" | "error" | "denied" | "cancelled"
@@ -239,15 +261,35 @@ pub(crate) async fn record_terminal_tool_outcome(
 
     let mut transaction = crate::storage::db::begin_write(pool).await?;
     let trace_id = trace_record_id(session_id, provider_tool_call_id);
-    let redacted_result = result.map(|text| redact_text(text, MAX_RESULT_CHARS));
+    check_tool_owner(&mut transaction, session_id, &trace_id, ToolWrite::Receipt).await?;
+    // Match the replay envelope even when JSON redaction changes formatting or
+    // removes fields. Bind the entire sanitized result, including the hidden tail.
+    let replay_text = redact_tool_result_for_storage(result.or(error).unwrap_or(""));
+    let redacted_result = result.map(|text| {
+        redact_text(
+            if status == "done" { &replay_text } else { text },
+            MAX_RESULT_CHARS,
+        )
+    });
+    let replay_sha256 = (status == "done" && result.is_some()).then(|| {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(replay_text.as_bytes()))
+    });
     let redacted_error = error.map(|text| redact_text(text, MAX_ERROR_CHARS));
     let updated = sqlx::query(
-        "UPDATE tool_calls SET result = ?, status = ?, error = ?, duration_ms = ?, metadata=CASE WHEN json_valid(metadata) THEN json_remove(metadata,'$.native_process_exit') ELSE metadata END WHERE id = ?",
+        "UPDATE tool_calls SET result = ?, status = ?, error = ?, duration_ms = ?, metadata=CASE
+            WHEN NOT json_valid(metadata) THEN metadata
+            WHEN json_type(metadata, '$.write_owner')='object' AND ? IS NOT NULL
+            THEN json_set(json_remove(metadata,'$.native_process_exit'), '$.write_owner.replay_sha256', ?)
+            ELSE json_remove(metadata,'$.native_process_exit','$.write_owner.replay_sha256')
+         END WHERE id = ?",
     )
     .bind(redacted_result)
     .bind(status)
     .bind(redacted_error)
     .bind(duration_ms.max(0))
+    .bind(&replay_sha256)
+    .bind(&replay_sha256)
     .bind(&trace_id)
     .execute(&mut *transaction)
     .await?;
@@ -262,7 +304,6 @@ pub(crate) async fn record_terminal_tool_outcome(
     // dispatch failures. Use a stable id and update its content together with
     // the normalized row so a terminal-state retry cannot leave stale replay.
     let replay_message_id = format!("{trace_id}:result");
-    let replay_text = redact_tool_result_for_storage(result.or(error).unwrap_or(""));
     let content = serde_json::json!({
         "tool_call_id": provider_tool_call_id,
         "content": replay_text,
@@ -281,6 +322,11 @@ pub(crate) async fn record_terminal_tool_outcome(
     .bind(Utc::now().timestamp_millis())
     .execute(&mut *transaction)
     .await?;
+    // A restart may consume a done result immediately. The proof of the
+    // original bytes and the replay marker must be visible at that same point.
+    if let Some(metadata) = metadata {
+        write_tool_metadata(&mut transaction, &trace_id, metadata).await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -292,8 +338,25 @@ pub(crate) async fn record_tool_call_metadata(
     metadata: &Value,
 ) -> Result<(), AppError> {
     let id = trace_record_id(session_id, provider_tool_call_id);
+    let mut transaction = crate::storage::db::begin_write(pool).await?;
+    check_tool_owner(&mut transaction, session_id, &id, ToolWrite::Receipt).await?;
+    write_tool_metadata(&mut transaction, &id, metadata).await?;
+    transaction.commit().await?;
+    Ok(())
+}
+
+// The caller holds the write transaction and has checked the tool attempt.
+async fn write_tool_metadata(
+    transaction: &mut sqlx::SqliteConnection,
+    id: &str,
+    metadata: &Value,
+) -> Result<(), AppError> {
     let mut redacted = redact_json(metadata);
-    if let Some(fields) = redacted.as_object_mut() { fields.remove("native_process_exit"); }
+    if let Some(fields) = redacted.as_object_mut() {
+        fields.remove("native_process_exit");
+        fields.remove("write_owner");
+        fields.remove("execution_started_at_ms");
+    }
     let serialized = serde_json::to_string(&redacted)
         .map_err(|error| AppError::Other(format!("serialize tool metadata: {error}")))?;
     let compact_metadata = if serialized.chars().count() <= MAX_RESULT_CHARS {
@@ -329,23 +392,26 @@ pub(crate) async fn record_tool_call_metadata(
         "trace_id": id, "code": exit["code"], "risk": exit["risk"], "duration_ms": exit["duration_ms"],
         "unreceipted_root": exit.get("unreceipted_root").and_then(Value::as_str)
     }).to_string());
-    let mut transaction = crate::storage::db::begin_write(pool).await?;
+    // json_set on a scalar would silently discard the internal binding.
+    let object_metadata = if compact_metadata.starts_with('{') { &compact_metadata[..] } else { "{}" };
     let updated = sqlx::query("UPDATE tool_calls SET metadata = CASE \
         WHEN json_type(metadata, '$.write_owner')='object' AND json_extract(metadata, '$.execution_started_at_ms') IS NOT NULL \
         THEN json_set(?, '$.execution_started_at_ms', json_extract(metadata, '$.execution_started_at_ms'), '$.write_owner', json_extract(metadata, '$.write_owner')) \
+        WHEN json_type(metadata, '$.write_owner')='object' THEN json_set(?, '$.write_owner', json_extract(metadata, '$.write_owner')) \
         WHEN json_extract(metadata, '$.execution_started_at_ms') IS NOT NULL \
         THEN json_set(?, '$.execution_started_at_ms', json_extract(metadata, '$.execution_started_at_ms')) \
         ELSE ? END WHERE id = ?")
+        .bind(object_metadata)
+        .bind(object_metadata)
+        .bind(object_metadata)
         .bind(&compact_metadata)
-        .bind(&compact_metadata)
-        .bind(&compact_metadata)
-        .bind(&id)
+        .bind(id)
         .execute(&mut *transaction)
         .await?;
     if let Some(exit) = exit {
         sqlx::query("UPDATE tool_calls SET metadata=json_set(metadata,'$.native_process_exit',json(?))
             WHERE id=? AND tool_name='bash' AND status='error' AND duration_ms>=0")
-            .bind(exit).bind(&id).execute(&mut *transaction).await?;
+            .bind(exit).bind(id).execute(&mut *transaction).await?;
     }
     if updated.rows_affected() != 1 {
         return Err(AppError::Other(format!(
@@ -376,7 +442,6 @@ pub(crate) async fn record_tool_call_metadata(
             }
         }
     }
-    transaction.commit().await?;
     Ok(())
 }
 
@@ -437,6 +502,83 @@ mod tests {
         let replay: String = sqlx::query_scalar("SELECT content FROM messages WHERE id='m231:call:result'").fetch_one(&db).await.unwrap();
         assert_eq!(serde_json::from_str::<Value>(&replay).unwrap()["content"], "synthetic effect committed");
         assert!(!replay.contains("database is locked"));
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn done_preview_and_owner_digest_match_the_stored_redacted_result() {
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::storage::db::connect(&format!(
+            "sqlite://{}?mode=rwc",
+            dir.path().join("receipt.db").display()
+        ))
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','synthetic','/synthetic','model',1,1)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('m','s','assistant','',1)").execute(&db).await.unwrap();
+        let owner = json!({"write_owner":{"run":"r","attempt":"a"},"execution_started_at_ms":7});
+        record_bound_start(
+            &db,
+            "s",
+            "m",
+            "c",
+            "bash",
+            &json!({}),
+            Some(owner.to_string()),
+        )
+        .await
+        .unwrap();
+        let mut previous = None;
+        for tail in ["first", "second"] {
+            let body = format!("{}{tail}", "文".repeat(MAX_RESULT_CHARS));
+            let result = json!({"auth":{"private_token":"synthetic marker"},"body":body});
+            let pretty = serde_json::to_string_pretty(&result).unwrap();
+            record_terminal_tool_outcome(&db, "s", "c", "done", Some(&pretty), None, 1)
+                .await
+                .unwrap();
+            record_tool_call_metadata(
+                &db,
+                "s",
+                "c",
+                &json!({"write_owner":{"replay_sha256":"fake"}}),
+            )
+            .await
+            .unwrap();
+            let (preview, metadata, envelope): (String, String, String) = sqlx::query_as(
+                "SELECT t.result,t.metadata,m.content FROM tool_calls t JOIN messages m ON m.id=t.id||':result' WHERE t.id='s:c'"
+            ).fetch_one(&db).await.unwrap();
+            let message: Value = serde_json::from_str(&envelope).unwrap();
+            let stored = message["content"].as_str().unwrap();
+            assert!(!envelope.contains("synthetic marker") && !envelope.contains("write_owner"));
+            assert!(
+                stored == json!({"auth":{"private_token":"<redacted>"},"body":body}).to_string()
+            );
+            let expected =
+                stored.chars().take(MAX_RESULT_CHARS).collect::<String>() + "…<truncated>";
+            assert!(
+                preview == expected,
+                "preview must match the sanitized replay prefix"
+            );
+            let meta: Value = serde_json::from_str(&metadata).unwrap();
+            let hash = format!("{:x}", Sha256::digest(stored.as_bytes()));
+            assert_eq!(meta["write_owner"]["replay_sha256"], hash);
+            if let Some((prior, digest)) = previous {
+                assert!(prior == preview);
+                assert_ne!(digest, hash);
+            }
+            previous = Some((preview, hash));
+        }
+        for (status, result) in [("error", Some("failed")), ("done", None)] {
+            record_terminal_tool_outcome(&db, "s", "c", status, result, None, 1)
+                .await
+                .unwrap();
+            let meta: String = sqlx::query_scalar("SELECT metadata FROM tool_calls WHERE id='s:c'")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+            assert_eq!(serde_json::from_str::<Value>(&meta).unwrap(), owner);
+        }
         db.close().await;
     }
 
@@ -919,6 +1061,12 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(terminal_count, 4);
+        let metadata: Option<String> =
+            sqlx::query_scalar("SELECT metadata FROM tool_calls WHERE id='session-1:call-done'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(metadata.is_none());
     }
 
     #[tokio::test]

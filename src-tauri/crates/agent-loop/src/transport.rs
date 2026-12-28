@@ -50,6 +50,10 @@ impl std::fmt::Debug for CompletedTools {
 }
 
 impl CompletedTools {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub fn remember(&mut self, call: &ToolCall, args: &serde_json::Value) {
         std::sync::Arc::make_mut(&mut self.0).push((
             call.id.clone(), call.function.name.clone(), args.clone(),
@@ -57,10 +61,37 @@ impl CompletedTools {
     }
 
     pub fn contains(&self, call: &ToolCall) -> bool {
+        self.contains_with(call, |_, _, _| false)
+    }
+
+    /// Allow a backend to recognize equivalent operations in addition to
+    /// the provider ID and exact argument checks. Never weakens either check.
+    pub fn contains_with(
+        &self,
+        call: &ToolCall,
+        same_action: impl Fn(&str, &serde_json::Value, &serde_json::Value) -> bool,
+    ) -> bool {
+        self.contains_with_recency(call, |name, old, new, _| same_action(name, old, new))
+    }
+
+    /// Extra comparisons may depend on whether this was the most recent
+    /// success for that tool. IDs and exact arguments still cover the whole run.
+    pub fn contains_with_recency(
+        &self,
+        call: &ToolCall,
+        same_action: impl Fn(&str, &serde_json::Value, &serde_json::Value, bool) -> bool,
+    ) -> bool {
         let args = serde_json::from_str::<serde_json::Value>(&call.function.arguments)
             .unwrap_or_default();
-        self.0.iter().any(|(id, name, completed)| {
-            (!id.is_empty() && id == &call.id) || (name == &call.function.name && completed == &args)
+        let mut latest = true;
+        self.0.iter().rev().any(|(id, name, completed)| {
+            if !id.is_empty() && id == &call.id {
+                return true;
+            }
+            if name != &call.function.name {
+                return false;
+            }
+            completed == &args || same_action(name, completed, &args, std::mem::take(&mut latest))
         })
     }
 }

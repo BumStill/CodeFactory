@@ -24,17 +24,19 @@ import { reduceChatStreamEvent } from "./chatEvents";
 const streamMock = vi.hoisted(() => ({
   handler: undefined as ((event: unknown) => void) | undefined,
   onStream: vi.fn(),
+  onSessionUpdated: vi.fn(async () => () => {}),
 }));
 const invokeMock = vi.hoisted(() => vi.fn());
 import {
   installQueuedDispatch,
+  queuedDispatchCommand,
   resetQueuedDispatch,
   queuedRows,
 } from "../lib/queuedDispatchTestBackend";
 vi.mock("../lib/tauri", () => ({
   invoke: invokeMock,
   onStream: streamMock.onStream,
-  onSessionUpdated: vi.fn(async () => () => {}),
+  onSessionUpdated: streamMock.onSessionUpdated,
   sendMessageAnonymous: vi.fn(async () => {}),
 }));
 
@@ -131,6 +133,110 @@ describe("chat message queue (per-session)", () => {
     expect(q()).toHaveLength(QUEUE_MAX);
   });
 
+  it("048-B: after background acceptance the sixth send uses the freed slot exactly once", async () => {
+    seed({ streaming: true });
+    const send = useChatStore.getState().sendOrQueue;
+    for (let i = 0; i < QUEUE_MAX; i++) await send(`m${i}`);
+    const [head] = q();
+    queuedDispatchCommand("mark_queued_dispatch_message_delivered", { sessionId: SID, id: head.id });
+    expect(await send("sixth")).toBe("queued");
+    expect(q().map((m) => m.content)).toEqual(["m1", "m2", "m3", "m4", "sixth"]);
+    expect(queuedRows().filter((r) => r.content === "sixth")).toHaveLength(1);
+    expect(await send("seventh")).toBe("full");
+  });
+
+  it("048-B: a restored row and its late enqueue receipt share one slot", async () => {
+    seed({ streaming: true });
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    invokeMock.mockImplementationOnce(async (cmd, args) => {
+      const saved = queuedDispatchCommand(cmd, args).value;
+      await gate;
+      return saved;
+    });
+    const pending = useChatStore.getState().enqueueMessage(SID, "same");
+    await superviseQueuedDeliveryCycle();
+    expect(q().map((m) => m.id)).toEqual([queuedRows()[0].id]);
+    finish();
+    expect(await pending).toBe("queued");
+    expect(q().map((m) => m.id)).toEqual([queuedRows()[0].id]);
+  });
+
+  it("048-B: an empty durable queue retires only persisted entries after a lost ack", async () => {
+    const local = { id: "draft", content: "same", enqueuedAt: 0, rootTurnId: "local" };
+    seed({ streaming: true, queue: [local] });
+    await useChatStore.getState().enqueueMessage(SID, "same");
+    queuedDispatchCommand("mark_queued_dispatch_message_delivered", { sessionId: SID, id: queuedRows()[0].id });
+    await superviseQueuedDeliveryCycle();
+    expect(q()).toEqual([local]);
+    expect(invokeMock).not.toHaveBeenCalledWith("send_message", expect.anything());
+  });
+
+  it("048-B: a concurrent refresh cannot mask a freed slot alongside a local draft", async () => {
+    const local = { id: "draft", content: "same", enqueuedAt: 0 };
+    seed({ streaming: true, queue: [local] });
+    const enqueue = useChatStore.getState().enqueueMessage;
+    for (let i = 0; i < 4; i++) await enqueue(SID, "same");
+    queuedDispatchCommand("mark_queued_dispatch_message_delivered", { sessionId: SID, id: queuedRows()[0].id });
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    invokeMock.mockImplementation(async (cmd, args) => {
+      const result = queuedDispatchCommand(cmd, args);
+      if (cmd === "list_queued_dispatch_messages") await gate;
+      return result.value;
+    });
+    const pending = enqueue(SID, "last");
+    const scan = superviseQueuedDeliveryCycle();
+    await vi.waitFor(() => expect(invokeMock.mock.calls.some(([cmd]) => cmd === "list_sessions_with_queued_dispatch_messages")).toBe(true));
+    finish();
+    await scan;
+    expect(await pending).toBe("queued");
+    expect(q()).toContain(local);
+    expect(q()).toHaveLength(QUEUE_MAX);
+  });
+
+  it("048-B: a late background enqueue stays behind the older visible row", async () => {
+    seed({ streaming: true });
+    await useChatStore.getState().enqueueMessage(SID, "first");
+    queuedDispatchCommand("enqueue_queued_dispatch_message", { sessionId: SID, content: "second" });
+    await superviseQueuedDeliveryCycle();
+    expect(q().map((m) => m.content)).toEqual(["first", "second"]);
+  });
+
+  it("048-B: a failed read is not an empty queue", async () => {
+    seed({ streaming: true });
+    await useChatStore.getState().enqueueMessage(SID, "keep");
+    invokeMock.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error("read interrupted"));
+    await superviseQueuedDeliveryCycle();
+    expect(q().map((m) => m.content)).toEqual(["keep"]);
+  });
+
+  it("048-B: a stale empty read cannot drop a later enqueue", async () => {
+    seed({ streaming: true });
+    const enqueue = useChatStore.getState().enqueueMessage;
+    await enqueue(SID, "original");
+    const [row] = queuedRows();
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => { finish = resolve; });
+    invokeMock.mockImplementation(async (cmd, args) => {
+      if (cmd === "list_queued_dispatch_messages") {
+        queuedDispatchCommand("mark_queued_dispatch_message_delivered", { sessionId: SID, id: row.id });
+        start();
+        await gate;
+        return [];
+      }
+      return queuedDispatchCommand(cmd, args).value;
+    });
+    const scan = superviseQueuedDeliveryCycle();
+    await started;
+    await enqueue(SID, "next");
+    finish();
+    await scan;
+    expect(q().map((m) => m.content)).toEqual(["next"]);
+  });
+
   it("ignores empty/whitespace input without enqueueing", async () => {
     seed({ streaming: true });
     await useChatStore.getState().sendOrQueue("   ");
@@ -212,6 +318,106 @@ describe("chat message queue (per-session)", () => {
       command === "send_message" && (args as { content?: string })?.content === "after restart",
     )).toHaveLength(1);
     expect(queuedRows()[0].status).toBe("delivered");
+  });
+
+  it.each(["onStream", "onSessionUpdated"] as const)(
+    "048-B retries the same unsent row after %s rejects before invocation",
+    async (listener) => {
+      await useChatStore.getState().enqueueMessage(SID, "result-ready");
+      const { id, rootTurnId } = queuedRows()[0];
+      streamMock[listener].mockRejectedValueOnce(new Error("listener unavailable"));
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        await superviseQueuedDeliveryCycle();
+        expect(invokeMock).not.toHaveBeenCalledWith("send_message", expect.anything());
+        expect(invokeMock).toHaveBeenCalledWith("mark_queued_dispatch_message_failed",
+          expect.objectContaining({ sessionId: SID, id, attempts: 1, beforeSend: true }));
+        expect(queuedRows()[0]).toMatchObject({ id, status: "queued", attempts: 1, failureReason: null });
+        expect(q().map((m) => m.id)).toEqual([id]);
+        expect(useChatStore.getState().runtime[SID]).toMatchObject({ streaming: false, messages: [] });
+        resetStore();
+        await superviseQueuedDeliveryCycle();
+        await superviseQueuedDeliveryCycle();
+        const sends = invokeMock.mock.calls.filter(([command]) => command === "send_message");
+        expect(sends).toHaveLength(1);
+        expect(sends[0][1]).toMatchObject({ rootTurnId, content: "result-ready", queueClaim: { id, attempts: 2 } });
+        expect(queuedRows()[0]).toMatchObject({ status: "delivered", attempts: 2 });
+        expect(q()).toEqual([]);
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it.each([false, true])("048-B carries the original claim through listener failure=%s", async (fail) => {
+    await useChatStore.getState().enqueueMessage(SID, "after handoff");
+    const held = { id: queuedRows()[0].id, attempts: 2 };
+    queuedDispatchCommand("claim_next_queued_dispatch_message", { sessionId: SID });
+    queuedDispatchCommand("mark_queued_dispatch_message_failed", {
+      sessionId: SID, id: held.id, attempts: 1, beforeSend: true,
+    });
+    if (fail) streamMock.onStream.mockRejectedValueOnce(new Error("listener closed"));
+    resetStore();
+    await superviseQueuedDeliveryCycle();
+    if (fail) {
+      expect(useChatStore.getState().runtime[SID].streaming).toBe(false);
+      expect(useChatStore.getState().runtime[SID].messages).toEqual([]);
+      expect(invokeMock).toHaveBeenCalledWith("mark_queued_dispatch_message_failed",
+        expect.objectContaining({ sessionId: SID, ...held, reason: expect.stringContaining("listener closed") }));
+      expect(queuedRows()[0]).toMatchObject({ ...held, status: "queued" });
+    } else {
+      expect(invokeMock).toHaveBeenCalledWith("send_message",
+        expect.objectContaining({ sessionId: SID, queueClaim: held, content: "after handoff" }));
+      expect(invokeMock).toHaveBeenCalledWith("mark_queued_dispatch_message_delivered",
+        { sessionId: SID, ...held });
+    }
+  });
+
+  it.each([
+    "queued dispatch claim expired",
+    "queued user message was already delivered",
+    "stopped worker dispatch",
+  ])("048-B avoids a phantom turn on %s", async (reason) => {
+    await useChatStore.getState().enqueueMessage(SID, "existing");
+    const id = queuedRows()[0].id;
+    const installed = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "send_message") throw new Error("CHAT_RUN_BUSY: " + reason);
+      if (command === "mark_queued_dispatch_message_delivered" && reason !== "queued user message was already delivered") {
+        throw new Error("queued dispatch claim expired");
+      }
+      return installed(command, args);
+    });
+    resetStore();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await superviseQueuedDeliveryCycle();
+      expect(q().map((row) => row.id)).toEqual(reason === "queued dispatch claim expired" ? [id] : []);
+      expect(useChatStore.getState().runtime[SID].streaming).toBe(false);
+      expect(useChatStore.getState().runtime[SID].messages).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("048-B keeps a committed message and a newer stream if a direct send loses the claim", async () => {
+    const saved = { id: "root", role: "user" as const, content: "saved", createdAt: 1 };
+    const next = { id: "next", role: "assistant" as const, content: "answering", createdAt: 2 };
+    const installed = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === "send_message") {
+        seed({ messages: [saved, next], streaming: true });
+        useChatStore.setState({ _streamingMsgId: { [SID]: next.id } });
+        throw new Error("CHAT_RUN_BUSY: queued dispatch claim expired");
+      }
+      return installed(command, args);
+    });
+    await useChatStore.getState().sendMessage("saved", SID, "root");
+    const state = useChatStore.getState();
+    expect(state.runtime[SID].messages).toEqual([saved, next]);
+    expect(state._streamingMsgId[SID]).toBe(next.id);
+    expect(state.runtime[SID].streaming).toBe(true);
+    expect(q()).toEqual([]);
   });
 
   it("M291: one supervision cycle starts an idle queued message", async () => {

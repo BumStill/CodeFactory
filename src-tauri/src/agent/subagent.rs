@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::AppHandle;
 use tokio::sync::RwLock;
@@ -25,6 +26,7 @@ use uuid::Uuid;
 
 use crate::agent::{AgentExecutionContext, AgentLoop};
 use crate::ai_text::{run_one_shot_text, AiMessage};
+use crate::commands::interjections::{self, Interjection, InterjectionQueue};
 use crate::config::settings::{ApiStyle, Settings};
 use crate::errors::{AppError, Result};
 use crate::mcp::McpManager;
@@ -215,6 +217,231 @@ fn resolved_subagent_model(settings: &Settings) -> Result<String> {
     })
 }
 
+// A delegated worker can overlap the chat loop that created it. A captured
+// interruption keeps that chat's place until its root is no longer resumable.
+async fn parent_owns_steers(
+    conn: &mut sqlx::SqliteConnection,
+    session: &str,
+) -> sqlx::Result<bool> {
+    if crate::session_executor_run(session).is_some() || sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM chat_run_controls WHERE session_id=? AND settled_at IS NULL
+                          AND status IN ('active','cancel_requested'))
+             OR EXISTS (SELECT 1 FROM model_availability_waits WHERE session_id=?)",
+    ).bind(session).bind(session).fetch_one(&mut *conn).await? {
+        return Ok(true);
+    }
+    if !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_restart_interruptions')",
+    ).fetch_one(&mut *conn).await? {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM thin_restart_interruptions i
+         JOIN chat_turn_state t USING(session_id,root_turn_id)
+         JOIN sessions s ON s.id=t.session_id AND s.delivery_mode='thin'
+         JOIN objectives o ON o.id=t.objective_id AND o.session_id=t.session_id
+         WHERE t.session_id=? AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+           AND t.terminal_revision IS NULL AND t.visible_final_message_id IS NULL
+           AND o.status IN ('active','waiting_system')
+           AND (o.root_turn_id=t.root_turn_id OR o.resume_cursor=t.root_turn_id)
+           AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=t.session_id AND n.rowid>t.rowid))",
+    ).bind(session).fetch_one(conn).await
+}
+
+struct ChildAdmission<'a> {
+    permit: Option<&'a codefactory_agent_loop::tool::MutationPermit>,
+    cancelled: &'a AtomicBool,
+}
+
+fn ensure_child_requested(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Err(AppError::Other("subagent dispatch cancelled".into()));
+    }
+    Ok(())
+}
+
+// A retry gets only the corrections claimed by this task and objective.
+// Store no second transcript in the ledger and never replay prior tool calls.
+async fn previous_corrections(
+    conn: &mut sqlx::SqliteConnection,
+    parent: &str,
+    attempt: &str,
+) -> sqlx::Result<Vec<String>> {
+    let ids = sqlx::query_scalar::<_, String>(
+        "SELECT e.content FROM task_attempts current
+         JOIN task_attempts prior ON prior.task_id=current.task_id
+           AND prior.objective_id=current.objective_id AND prior.attempt_index<current.attempt_index
+         JOIN sessions child ON child.id=prior.sub_session_id AND child.parent_session_id=?
+         JOIN gate_events e ON e.session_id=child.id AND e.kind='task_steer'
+         JOIN messages m ON m.id=e.message_id AND m.session_id=child.id AND m.role='user'
+         WHERE current.id=? ORDER BY prior.attempt_index,e.rowid",
+    )
+    .bind(parent)
+    .bind(attempt)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut notes = Vec::with_capacity(ids.len());
+    for id in ids {
+        // The queue table is installed lazily. A missing receipt after a
+        // known handoff must fail closed instead of dropping its instruction.
+        let text: String = sqlx::query_scalar(
+            "SELECT content FROM pending_steer_messages
+             WHERE id=? AND session_id=? AND status='delivered'",
+        )
+        .bind(id)
+        .bind(parent)
+        .fetch_one(&mut *conn)
+        .await?;
+        notes.push(format!("- {text}"));
+    }
+    Ok(notes)
+}
+
+async fn persist_child_brief(
+    pool: &SqlitePool,
+    parent_session_id: &str,
+    attempt_id: &str,
+    mut brief: SubagentBrief,
+    pending: &[Interjection],
+    (endpoint_name, model): (&str, &str),
+    ChildAdmission { permit, cancelled }: ChildAdmission<'_>,
+) -> Result<(SubagentBrief, Message)> {
+    ensure_child_requested(cancelled)?;
+    // Don't hold SQLite's writer lock across filesystem or model I/O.
+    let shared = read_shared_brief(&brief);
+    let token = crate::storage::db::current_process_start_token();
+    let sub_session_id = Uuid::new_v4().to_string();
+    let sub_title = format!("Subtask: {}", truncate(&brief.title, 60));
+    let now = Utc::now().timestamp_millis();
+
+    let mut tx = crate::storage::db::begin_write(pool).await?;
+    ensure_child_requested(cancelled)?;
+    if let Some(permit) = permit {
+        if !super::objective::ObjectiveStore::claim_is_current_in(&mut tx, permit)
+            .await
+            .map_err(|err| AppError::Other(err.to_string()))?
+        {
+            return Err(AppError::Other("subagent recovery claim expired".into()));
+        }
+    }
+    sqlx::query(
+        "INSERT INTO sessions (id, title, cwd, endpoint_id, model_id, model_policy,
+         created_at, updated_at, total_input_tokens, total_output_tokens, parent_session_id) \
+         VALUES (?,?,?,?,?,?,?, ?,0,0,?)",
+    )
+    .bind(&sub_session_id)
+    .bind(&sub_title)
+    .bind(&brief.cwd)
+    .bind(endpoint_name)
+    .bind(model)
+    .bind("auto")
+    .bind(now)
+    .bind(now)
+    .bind(parent_session_id)
+    .execute(&mut *tx)
+    .await?;
+    // One live attempt owns exactly one child. A stale task or scheduler
+    // must not consume a correction or overwrite another attempt's child.
+    let attached = sqlx::query(
+        "UPDATE task_attempts SET sub_session_id=?
+         WHERE id=? AND task_id=? AND status='running' AND sub_session_id IS NULL
+           AND EXISTS (SELECT 1 FROM task_runs t JOIN objectives o ON o.id=t.objective_id
+               WHERE t.id=task_attempts.task_id AND t.session_id=? AND t.status='running'
+                 AND t.owner_pid=? AND t.owner_start_token IS ?
+                 AND t.attempt_count=task_attempts.attempt_index
+                 AND o.id=task_attempts.objective_id AND o.task_id=t.id AND o.session_id=t.session_id
+                 AND ((o.status='active' AND ?7 IS NULL) OR (o.status='waiting_system' AND o.id=?7)))",
+    )
+    .bind(&sub_session_id).bind(attempt_id).bind(&brief.task_id)
+    .bind(parent_session_id).bind(i64::from(std::process::id())).bind(token)
+    .bind(permit.map(|p| p.objective_id.as_str()))
+    .execute(&mut *tx).await?;
+    if attached.rows_affected() != 1 {
+        return Err(AppError::Other(
+            "subagent attempt no longer owns this task".into(),
+        ));
+    }
+
+    let mut notes = previous_corrections(&mut tx, parent_session_id, attempt_id).await?;
+    let mut newly_claimed = Vec::new();
+    if !pending.is_empty() && !parent_owns_steers(&mut tx, parent_session_id).await? {
+        for item in pending {
+            if !interjections::claim_steer_tx(&mut tx, parent_session_id, item).await? {
+                continue;
+            }
+            if super::dispatch::steer_capability_override(&item.message)
+                == Some(crate::agent::TurnCapability::ReviewOnly)
+            {
+                brief.read_only = true;
+            }
+            if !item.id.is_empty() {
+                newly_claimed.push(&item.id);
+            }
+            notes.push(format!("- {}", item.message));
+        }
+    }
+    if !notes.is_empty() {
+        brief.parent_summary = Some(format!(
+            "User redirections received before this task started:\n{}",
+            notes.join("\n")
+        ));
+    }
+    brief.read_only = sqlx::query_scalar(
+        "UPDATE task_runs SET sub_session_id=?, read_only=(read_only OR ?)
+         WHERE id=? RETURNING read_only",
+    )
+    .bind(&sub_session_id)
+    .bind(brief.read_only)
+    .bind(&brief.task_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    let brief_text = render_brief(&brief, shared.as_deref());
+    let msg_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?,?,?,?,?)",
+    )
+    .bind(&msg_id)
+    .bind(&sub_session_id)
+    .bind("user")
+    .bind(&brief_text)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    for id in newly_claimed {
+        sqlx::query(
+            "INSERT INTO gate_events(id,session_id,kind,content,message_id,created_at)
+             VALUES (?,?,'task_steer',?,?,?)",
+        )
+        .bind(format!("task-steer:{id}"))
+        .bind(&sub_session_id)
+        .bind(id)
+        .bind(&msg_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    ensure_child_requested(cancelled)?;
+    tx.commit().await?;
+    let message = Message {
+        seq: None,
+        revision: 1,
+        id: msg_id,
+        session_id: sub_session_id,
+        role: "user".into(),
+        content: brief_text,
+        endpoint_id: None,
+        model_id: None,
+        input_tokens: None,
+        output_tokens: None,
+        tool_calls: None,
+        reasoning_content: None,
+        completion_state: None,
+        created_at: now,
+    };
+    Ok((brief, message))
+}
+
 /// Run a single subagent end-to-end.
 ///
 /// 1. Creates a child session row (`parent_session_id` set so it stays out of
@@ -227,11 +454,14 @@ pub async fn run_subagent(
     attempt_id: &str,
     pool: &SqlitePool,
     parent_session_id: &str,
+    queue: &InterjectionQueue,
+    cancelled: &AtomicBool,
     settings: &Settings,
     app_handle: &AppHandle,
     pending_perms: &PendingPermissionMap,
     mutation_permit: Option<codefactory_agent_loop::tool::MutationPermit>,
 ) -> std::result::Result<SubagentResult, AppError> {
+    ensure_child_requested(cancelled)?;
     let requested_model = resolved_subagent_model(settings)?;
     // Resolve before creating the child session so its stored model reflects
     // the route that will actually execute, including a cooled-down-primary
@@ -252,60 +482,27 @@ pub async fn run_subagent(
     let api_style = primary_route.api_style.clone();
     let endpoint_name = primary_route.endpoint_name.clone();
 
-    // 1. Create the sub-session.
-    let sub_session_id = Uuid::new_v4().to_string();
-    let sub_title = format!("Subtask: {}", truncate(&brief.title, 60));
-    let now = Utc::now().timestamp_millis();
-
-    sqlx::query(
-        "INSERT INTO sessions (id, title, cwd, endpoint_id, model_id, model_policy,
-         created_at, updated_at, total_input_tokens, total_output_tokens, parent_session_id) \
-         VALUES (?,?,?,?,?,?,?, ?,0,0,?)",
+    ensure_child_requested(cancelled)?;
+    let pending = if crate::session_executor_run(parent_session_id).is_some() {
+        Vec::new()
+    } else {
+        interjections::pending_steers(pool, queue, parent_session_id).await?
+    };
+    let (brief, message) = persist_child_brief(
+        pool,
+        parent_session_id,
+        attempt_id,
+        brief,
+        &pending,
+        (&endpoint_name, &model),
+        ChildAdmission {
+            permit: mutation_permit.as_ref(),
+            cancelled,
+        },
     )
-    .bind(&sub_session_id)
-    .bind(&sub_title)
-    .bind(&brief.cwd)
-    .bind(&endpoint_name)
-    .bind(&model)
-    .bind("auto")
-    .bind(now)
-    .bind(now)
-    .bind(parent_session_id)
-    .execute(pool)
     .await?;
-    crate::storage::tasks::attach_attempt_sub_session(pool, attempt_id, &sub_session_id).await?;
-
-    // 2. Persist the brief as the first user message of the sub-session.
-    let brief_text = render_brief(&brief);
-    let msg_id = Uuid::new_v4().to_string();
-    sqlx::query(
-        "INSERT INTO messages (id, session_id, role, content, created_at) VALUES (?,?,?,?,?)",
-    )
-    .bind(&msg_id)
-    .bind(&sub_session_id)
-    .bind("user")
-    .bind(&brief_text)
-    .bind(now)
-    .execute(pool)
-    .await?;
-
-    // 3. Build the AgentLoop with the sub-session id and a one-message history.
-    let history = vec![Message {
-        seq: None,
-        revision: 1,
-        id: msg_id.clone(),
-        session_id: sub_session_id.clone(),
-        role: "user".into(),
-        content: brief_text.clone(),
-        endpoint_id: None,
-        model_id: None,
-        input_tokens: None,
-        output_tokens: None,
-        tool_calls: None,
-        reasoning_content: None,
-        completion_state: None,
-        created_at: now,
-    }];
+    let sub_session_id = message.session_id.clone();
+    let history = vec![message];
 
     // We wrap settings in an RwLock to satisfy AgentLoop's signature without
     // sharing it with the caller's live config.
@@ -357,6 +554,7 @@ pub async fn run_subagent(
     // A subtask stops on its terminal result or explicit cancellation, not an
     // arbitrary wall-clock deadline. Long builds and CI waits are legitimate
     // work; time alone must not turn them into unexplained interruptions.
+    ensure_child_requested(cancelled)?;
     let run_outcome = agent.run(history).await?;
     let completed = run_outcome_is_completed(&run_outcome);
 
@@ -446,6 +644,358 @@ mod model_routing_tests {
 mod outcome_integrity_tests {
     use super::*;
 
+    static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
+    const LIVE: ChildAdmission<'static> = ChildAdmission {
+        permit: None,
+        cancelled: &NOT_CANCELLED,
+    };
+
+    async fn task_attempt(db: &SqlitePool, id: &str) -> SubagentBrief {
+        sqlx::query(
+            "INSERT INTO task_runs(id,session_id,title,description,status,cwd,created_at)
+                     VALUES (?,'parent','title','test','pending','/synthetic','1')",
+        )
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+        let job = crate::agent::objective::ObjectiveStore::new(db.clone())
+            .ensure_task_objective("parent", id, "verified")
+            .await
+            .unwrap();
+        assert!(crate::agent::journal::claim_task(db, id).await.unwrap());
+        crate::storage::tasks::start_task_objective_attempt(db, id, id, &job.id, 1)
+            .await
+            .unwrap();
+        SubagentBrief {
+            task_id: id.into(),
+            title: "child".into(),
+            description: "inspect".into(),
+            cwd: "/synthetic".into(),
+            parent_summary: None,
+            allowed_tools: Vec::new(),
+            acceptance_criteria: None,
+            read_only: false,
+            connector_context: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn child_retry_inherits_only_its_own_corrections_in_delivery_order() {
+        use crate::commands::interjections::{enqueue_durable_steer, pending_steers};
+        use crate::storage::tasks;
+        let db = crate::storage::db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at)
+                     VALUES ('parent','test','/synthetic','model',1,1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let task = task_attempt(&db, "owner").await;
+        let objective = tasks::task_objective_id(&db, "owner")
+            .await
+            .unwrap()
+            .unwrap();
+        let queue = InterjectionQueue::default();
+        let first = "先系统分析，不要修改代码";
+        enqueue_durable_steer(&db, &queue, "parent", first, Some("first"))
+            .await
+            .unwrap();
+        let items = pending_steers(&db, &queue, "parent").await.unwrap();
+        let (_, previous) = persist_child_brief(
+            &db,
+            "parent",
+            "owner",
+            task.clone(),
+            &items,
+            ("ep", "m"),
+            LIVE,
+        )
+        .await
+        .unwrap();
+        assert!(previous.content.contains(first));
+        tasks::finish_task_attempt(
+            &db,
+            "owner",
+            "failed",
+            Some("subagent_error"),
+            Some("HTTP 503"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(pending_steers(&db, &queue, "parent")
+            .await
+            .unwrap()
+            .is_empty());
+        let rival = task_attempt(&db, "sibling").await;
+        let (_, sibling) =
+            persist_child_brief(&db, "parent", "sibling", rival, &[], ("ep", "m"), LIVE)
+                .await
+                .unwrap();
+        assert!(!sibling.content.contains(first));
+
+        let second = "再补充影响范围";
+        enqueue_durable_steer(&db, &queue, "parent", second, Some("second"))
+            .await
+            .unwrap();
+        for index in 2..=3 {
+            let attempt = format!("retry-{index}");
+            tasks::increment_attempt(&db, "owner").await.unwrap();
+            tasks::start_task_objective_attempt(&db, &attempt, "owner", &objective, index)
+                .await
+                .unwrap();
+            let fresh = pending_steers(&db, &InterjectionQueue::default(), "parent")
+                .await
+                .unwrap();
+            let (restored, message) = persist_child_brief(
+                &db,
+                "parent",
+                &attempt,
+                task.clone(),
+                &fresh,
+                ("ep", "m"),
+                LIVE,
+            )
+            .await
+            .unwrap();
+            assert!(restored.read_only);
+            assert_eq!(
+                message.content.matches(first).count(),
+                1,
+                "lost correction on attempt {index}"
+            );
+            assert_eq!(message.content.matches(second).count(), 1);
+            assert!(message.content.find(first) < message.content.find(second));
+            assert_eq!(message.content.matches("## Parent context").count(), 1);
+            assert!(pending_steers(&db, &queue, "parent")
+                .await
+                .unwrap()
+                .is_empty());
+            tasks::finish_task_attempt(
+                &db,
+                &attempt,
+                "failed",
+                Some("subagent_error"),
+                Some("HTTP 503"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn child_cancelled_while_waiting_for_writer_keeps_correction_pending() {
+        use crate::commands::interjections::{enqueue_durable_steer, pending_steers};
+        let db = crate::storage::db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at)
+                     VALUES ('parent','test','/synthetic','model',1,1)",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let scheduler = crate::agent::scheduler::TaskScheduler::new(db.clone());
+        let task = task_attempt(&db, "cancelled").await;
+        let queue = InterjectionQueue::default();
+        enqueue_durable_steer(&db, &queue, "parent", "leave pending", Some("one"))
+            .await
+            .unwrap();
+        let items = pending_steers(&db, &queue, "parent").await.unwrap();
+        let lock = crate::storage::db::begin_write(&db).await.unwrap();
+        let mut launch = Box::pin(persist_child_brief(
+            &scheduler.pool,
+            "parent",
+            "cancelled",
+            task,
+            &items,
+            ("ep", "m"),
+            ChildAdmission {
+                permit: None,
+                cancelled: &scheduler.cancel_flag,
+            },
+        ));
+        tokio::select! {
+            biased;
+            outcome = &mut launch => panic!("dispatch completed while writer held: {}", outcome.is_ok()),
+            _ = tokio::task::yield_now() => {}
+        }
+        scheduler.cancel();
+        lock.rollback().await.unwrap();
+        let rejected = launch.await.is_err();
+        let state: (i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM sessions WHERE parent_session_id='parent'),
+                    (SELECT count(*) FROM task_attempts WHERE sub_session_id IS NOT NULL),
+                    (SELECT count(*) FROM pending_steer_messages WHERE status='pending')",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((rejected, state), (true, (0, 0, 1)));
+    }
+
+    #[tokio::test]
+    async fn failed_child_brief_rolls_back_steer_and_retry_claims_it_once() {
+        use crate::commands::interjections::{enqueue_durable_steer, pending_steers};
+        let db = crate::storage::db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                     VALUES ('parent','test','/synthetic','model',1,1,'thin')",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let queue = InterjectionQueue::default();
+        let correction = "先系统分析，不要修改代码";
+        assert!(
+            enqueue_durable_steer(&db, &queue, "parent", correction, Some("client"))
+                .await
+                .unwrap()
+        );
+        let items = pending_steers(&db, &queue, "parent").await.unwrap();
+        let task = task_attempt(&db, "first").await;
+        sqlx::query(
+            "CREATE TRIGGER reject_brief BEFORE INSERT ON messages
+                     BEGIN SELECT RAISE(ABORT,'brief unavailable'); END",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        assert!(persist_child_brief(
+            &db,
+            "parent",
+            "first",
+            task.clone(),
+            &items,
+            ("ep", "m"),
+            LIVE
+        )
+        .await
+        .is_err());
+        let state: (i64, i64, i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM sessions WHERE parent_session_id='parent'),
+                    (SELECT count(*) FROM task_attempts WHERE sub_session_id IS NOT NULL),
+                    (SELECT count(*) FROM task_runs WHERE sub_session_id IS NOT NULL OR read_only<>0),
+                    (SELECT count(*) FROM pending_steer_messages WHERE status='pending')",
+        ).fetch_one(&db).await.unwrap();
+        assert_eq!(state, (0, 0, 0, 1));
+        sqlx::query("DROP TRIGGER reject_brief")
+            .execute(&db)
+            .await
+            .unwrap();
+        let fresh = pending_steers(&db, &InterjectionQueue::default(), "parent")
+            .await
+            .unwrap();
+        let (applied, message) = persist_child_brief(
+            &db,
+            "parent",
+            "first",
+            task.clone(),
+            &fresh,
+            ("ep", "m"),
+            LIVE,
+        )
+        .await
+        .unwrap();
+        assert!(applied.read_only && message.content.contains(correction));
+        let stored: String = sqlx::query_scalar(
+            "SELECT m.content FROM messages m JOIN task_runs t ON t.sub_session_id=m.session_id
+             JOIN task_attempts a ON a.task_id=t.id AND a.sub_session_id=m.session_id
+             WHERE a.id='first' AND t.read_only=1 AND m.role='user'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!(stored, message.content);
+        assert!(
+            persist_child_brief(&db, "parent", "first", task, &items, ("ep", "m"), LIVE)
+                .await
+                .is_err()
+        );
+        let rival = task_attempt(&db, "rival").await;
+        let (other, other_message) =
+            persist_child_brief(&db, "parent", "rival", rival, &items, ("ep", "m"), LIVE)
+                .await
+                .unwrap();
+        assert!(!other.read_only && !other_message.content.contains(correction));
+        assert!(
+            !enqueue_durable_steer(&db, &queue, "parent", correction, Some("client"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn child_leaves_live_and_interrupted_parent_steers_pending() {
+        use crate::commands::interjections::{enqueue_durable_steer, pending_steers};
+        let db = crate::storage::db::connect("sqlite::memory:")
+            .await
+            .unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                        VALUES ('parent','test','/synthetic','model',1,1,'thin');
+                       INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('root','parent','user','parent',1);
+                       INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,started_at,updated_at)
+                        VALUES ('root','parent','running','running',1,1);
+                       INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,status,created_process_instance,created_at,updated_at)
+                        VALUES ('owner','parent','root','active','2147483647:unknown-process-start',1,1);")
+            .execute(&db).await.unwrap();
+        let store = crate::agent::objective::ObjectiveStore::new(db.clone());
+        let job = store
+            .ensure_chat_objective(
+                "parent",
+                "root",
+                crate::agent::objective::ObjectiveKind::LocalMutation,
+                "checked",
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE chat_turn_state SET objective_id=? WHERE root_turn_id='root'")
+            .bind(&job.id)
+            .execute(&db)
+            .await
+            .unwrap();
+        let queue = InterjectionQueue::default();
+        assert!(
+            enqueue_durable_steer(&db, &queue, "parent", "parent-only", Some("one"))
+                .await
+                .unwrap()
+        );
+        for id in ["live", "interrupted"] {
+            if id == "interrupted" {
+                crate::agent::thin_restart::capture_restart_interruptions(&db)
+                    .await
+                    .unwrap();
+                store
+                    .reconcile_stale_chat_run_controls(
+                        &crate::agent::objective::current_process_instance(),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let task = task_attempt(&db, id).await;
+            let items = pending_steers(&db, &queue, "parent").await.unwrap();
+            let (_, message) =
+                persist_child_brief(&db, "parent", id, task, &items, ("ep", "m"), LIVE)
+                    .await
+                    .unwrap();
+            assert!(!message.content.contains("parent-only"));
+            assert_eq!(
+                pending_steers(&db, &queue, "parent").await.unwrap().len(),
+                1
+            );
+        }
+    }
+
     #[test]
     fn m323_shared_project_brief_does_not_split_unicode() {
         let directory = std::env::temp_dir().join(format!("cf-m323-{}", uuid::Uuid::new_v4()));
@@ -464,7 +1014,8 @@ mod outcome_integrity_tests {
             read_only: true,
             connector_context: None,
         };
-        let result = std::panic::catch_unwind(|| render_brief(&brief));
+        let result =
+            std::panic::catch_unwind(|| render_brief(&brief, read_shared_brief(&brief).as_deref()));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(directory).unwrap();
         let prompt = result.unwrap();
@@ -634,7 +1185,11 @@ async fn summarize_run(pool: &SqlitePool, sub_session_id: &str) -> Result<RunSum
     })
 }
 
-fn render_brief(brief: &SubagentBrief) -> String {
+fn read_shared_brief(brief: &SubagentBrief) -> Option<String> {
+    std::fs::read_to_string(format!("{}/_codefactory_brief.md", brief.cwd)).ok()
+}
+
+fn render_brief(brief: &SubagentBrief, shared: Option<&str>) -> String {
     let mut out = String::new();
     out.push_str("You are a focused subagent inside CodeFactory. ");
     out.push_str(
@@ -674,11 +1229,10 @@ fn render_brief(brief: &SubagentBrief) -> String {
     }
 
     // Include shared context from the brief file if it exists
-    let brief_file = format!("{}/_codefactory_brief.md", brief.cwd);
-    if let Ok(content) = std::fs::read_to_string(&brief_file) {
+    if let Some(content) = shared {
         if content.len() > 100 {
             // Keep the byte budget without splitting a UTF-8 scalar.
-            let capped = truncate(&content, 3000);
+            let capped = truncate(content, 3000);
             out.push_str("\n## Shared Project Brief\n");
             out.push_str(capped);
             out.push_str(
