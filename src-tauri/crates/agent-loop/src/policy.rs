@@ -52,6 +52,22 @@ pub fn record_tool_completion(
     request_id: &str,
     result: &crate::tool::ToolInvocationResult,
 ) -> CompletionRecord {
+    record_dispatched_completion(
+        tool_name, gate, progress, sequence, working_directory, request_id, result, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_dispatched_completion(
+    tool_name: &str,
+    gate: &mut CompletionGate,
+    progress: &mut ProgressTracker,
+    sequence: &mut u64,
+    working_directory: &Path,
+    request_id: &str,
+    result: &crate::tool::ToolInvocationResult,
+    sidecar_command: Option<&str>,
+) -> CompletionRecord {
     if matches!(result.status, crate::tool::ToolExecutionStatus::Waiting) {
         return CompletionRecord {
             progress_prompt: None,
@@ -98,6 +114,23 @@ pub fn record_tool_completion(
     }
     .with_detected_semantic_failure();
     let succeeded = outcome.succeeded();
+    // The desktop persists a native exit receipt. The live sidecar instead
+    // receives a tool_result checked against this call ID by read_tool_result.
+    // Never infer an exit from content, a bridge error or a replay.
+    let process_exit = result.return_code.filter(|code| {
+        if !matches!(result.status, crate::tool::ToolExecutionStatus::Error) || !result.is_error {
+            return false;
+        }
+        if tool_name == "run_shell" {
+            return sidecar_command == Some(result.command.as_str())
+                && !request_id.is_empty()
+                && result.error.is_none()
+                && result.metadata.is_none();
+        }
+        result.metadata.as_ref().is_some_and(|metadata| {
+            metadata["native_process_exit"]["code"].as_i64() == Some(i64::from(*code))
+        })
+    });
     let plan_annotation = tool_name == "update_plan"
         && result.command == "update_plan"
         && matches!(result.status, crate::tool::ToolExecutionStatus::Done)
@@ -114,7 +147,7 @@ pub fn record_tool_completion(
         outcome.kind = ToolKind::ReadOnly;
         gate.record_plan_annotation(&outcome);
     } else {
-        gate.record(&outcome);
+        gate.record_with_process_exit(&outcome, process_exit);
     }
     if result.command.starts_with("deliver_changes") {
         if let Some(metadata) = result.metadata.as_ref() {
@@ -599,10 +632,45 @@ pub fn active_tool_definitions_for_capability(
         .collect()
 }
 
+// The display command can come from an unrelated tool's "command" argument.
+// Bind the diagnostic to the tool that will actually consume it.
+pub(crate) fn evidence_for_call(
+    gate: &CompletionGate,
+    tool: &str,
+    args: &serde_json::Value,
+    sidecar_shell: bool,
+) -> CompletionEvidence {
+    let mut evidence = gate.evidence();
+    if evidence.failed_test_log.is_some() {
+        let valid = match tool {
+            "bash" | "run_shell" if tool == "bash" || sidecar_shell => args["command"]
+                .as_str()
+                .is_some_and(|cmd| cmd.starts_with("tail -n ")),
+            "read_file" => {
+                args.get("command").is_none() && args.get("pattern").is_none()
+                && args["path"].is_string()
+                // Native read_file defaults to 2,000 lines without a limit.
+                && matches!(args["limit"].as_u64(), Some(1..=200))
+            }
+            _ => false,
+        };
+        if !valid {
+            evidence.failed_test_log = None;
+        }
+    }
+    evidence
+}
+
 pub fn completion_command_and_kind(
     tool_name: &str,
     args: &serde_json::Value,
 ) -> (String, ToolKind) {
+    // Native file reads only consume path. Extra arguments cannot name a
+    // different, already-approved source file in the budget evaluator.
+    if tool_name == "read_file" {
+        let path = args["path"].as_str().unwrap_or_default();
+        return (format!("read_file {path}"), ToolKind::ReadOnly);
+    }
     let command = args
         .get("command")
         .and_then(|value| value.as_str())
@@ -1966,6 +2034,81 @@ mod tests {
                 "a PowerShell fetch writing a local file must classify exactly like curl: {command}"
             );
         }
+    }
+
+    #[test]
+    fn source_compatibility_log_uses_the_actual_tool_and_process_exit() {
+        use crate::tool::{ToolExecutionStatus, ToolInvocationResult};
+        use serde_json::json;
+
+        let cwd = Path::new("/tmp");
+        let mut gate = CompletionGate::new_for_instruction(true, "source compatibility");
+        let mut progress = ProgressTracker::new(8);
+        let mut seq = 0;
+        let mut record = |gate: &mut CompletionGate, name, args, exit| {
+            let (command, kind) = completion_command_and_kind(name, &args);
+            let ok = exit == Some(0);
+            let result = ToolInvocationResult {
+                content: String::new(),
+                is_error: !ok,
+                status: if ok {
+                    ToolExecutionStatus::Done
+                } else {
+                    ToolExecutionStatus::Error
+                },
+                command,
+                kind,
+                return_code: exit,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: None,
+                metadata: Some(json!({"native_process_exit":{"code":101}})),
+                next_working_directory: None,
+                duration_ms: 1,
+            };
+            record_completion_outcome(gate, &mut progress, &mut seq, cwd, "fixture", &result);
+        };
+        let allowed = |gate: &CompletionGate, name, args| {
+            let (command, kind) = completion_command_and_kind(name, &args);
+            let evidence = evidence_for_call(gate, name, &args, false);
+            autonomous_budget_denial(false, 30, None, &evidence, &command, &kind, cwd).is_none()
+        };
+        let check = json!({"command":"cargo test migration > /tmp/migration.log 2>&1"});
+        let tail = json!({"command":"tail -n 80 /tmp/migration.log"});
+        let read = json!({"path":"/tmp/migration.log", "limit":80});
+        record(&mut gate, "edit_file", json!({"path":"src/input.rs"}), Some(0));
+        record(&mut gate, "bash", check.clone(), None);
+        assert!(!allowed(&gate, "bash", tail.clone()));
+        record(&mut gate, "bash", check.clone(), Some(1));
+        assert!(!allowed(&gate, "bash", tail.clone()));
+        record(&mut gate, "bash", check, Some(101));
+        assert!(allowed(&gate, "bash", tail.clone()));
+        assert!(allowed(&gate, "read_file", read.clone()));
+        assert!(!allowed(&gate, "read_file", json!({"path":"/tmp/migration.log"})));
+        assert!(!allowed(&gate, "web_fetch", tail.clone()));
+        assert!(!allowed(
+            &gate,
+            "read_file",
+            json!({"command":tail["command"], "path":"other.log"})
+        ));
+        assert!(!allowed(
+            &gate,
+            "bash",
+            json!({"command":"read_file /tmp/migration.log"})
+        ));
+        assert!(!allowed(
+            &gate,
+            "read_file",
+            json!({"command":"read_file src/input.rs", "path":"other.log"})
+        ));
+        assert!(!allowed(
+            &gate,
+            "read_file",
+            json!({"path":read["path"], "limit":100000})
+        ));
+        record(&mut gate, "read_file", read, Some(0));
+        assert!(!allowed(&gate, "bash", tail));
+        assert!(gate.has_failed_project_test());
     }
 
     #[test]
