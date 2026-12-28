@@ -5755,10 +5755,19 @@ async fn restore_legacy_document_limits(
     db: &sqlx::SqlitePool, session: &str, root: &str, history: &mut [crate::storage::Message],
     limit: crate::agent::TurnCapability,
 ) -> Result<crate::agent::TurnCapability, AppError> {
-    if !history.iter().skip_while(|m| m.id != root)
-        .any(|m| m.role == "user" && attachment_staging::has_document_records(&m.content))
-        || !turn_directory::load(db, session, root).await?.is_some_and(|b| b.source != b.execution)
-    {
+    if !turn_directory::load(db, session, root).await?.is_some_and(|b| b.source != b.execution) {
+        return Ok(limit);
+    }
+    // A verified text correction may have made this workspace read-only
+    // before its first upload. Never infer a grant from unmarked old prose.
+    let has_documents = history.iter().skip_while(|m| m.id != root)
+        .any(|m| m.role == "user" && attachment_staging::has_document_records(&m.content));
+    if !has_documents && !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM gate_events e
+         JOIN chat_run_controls r ON r.session_id=e.session_id AND r.run_instance_id=e.content
+         WHERE r.session_id=? AND r.root_turn_id=?
+           AND e.kind IN ('applied_steer_review','applied_steer_local','applied_steer_delivery'))"
+    ).bind(session).bind(root).fetch_one(db).await? {
         return Ok(limit);
     }
     restore_steer_limits(db, session, root, history, limit).await?

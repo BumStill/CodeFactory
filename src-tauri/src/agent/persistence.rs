@@ -860,10 +860,8 @@ impl Persistence for SqlitePersistence {
         // Prepare before taking the writer. The winning claim, message,
         // capability marker and document receipt commit together below.
         let prepared = match (workspace, binding, queue_id) {
-            (Some(cwd), Some((root, run)), Some(queue))
-                if capability != super::TurnCapability::ReviewOnly
-                    || !attachment_staging::has_document_records(content) => {
-                SteerBatch::prepare(&self.db, session, root, run, queue, content, cwd)
+            (Some(cwd), Some((root, run)), Some(queue)) => {
+                SteerBatch::prepare(&self.db, session, root, run, queue, content, cwd, capability)
                     .await.map_err(|_| perr(attachment_staging::UNVERIFIED))?
             }
             _ => None,
@@ -902,11 +900,7 @@ impl Persistence for SqlitePersistence {
         // mode, must carry the original live executor and its capability.
         if mode != "legacy" || prepared.is_some() {
             let (root, run) = binding.ok_or_else(|| perr("steer requires a bound executor"))?;
-            let kind = match capability {
-                super::TurnCapability::ReviewOnly => "applied_steer_review",
-                super::TurnCapability::Implement => "applied_steer_local",
-                super::TurnCapability::Deliver => "applied_steer_delivery",
-            };
+            let kind = attachment_staging::steer_marker(capability);
             let linked = sqlx::query(
                 "INSERT INTO gate_events(id,session_id,kind,content,message_id,created_at)
                  SELECT ?,r.session_id,?,r.run_instance_id,?,?
@@ -1750,7 +1744,7 @@ mod tests {
         (p, owner, job.id)
     }
 
-    async fn legacy_git_steer(tmp: &std::path::Path) -> (SqlitePersistence, Owner, String, std::path::PathBuf, String) {
+    async fn git_steer_fixture(tmp: &std::path::Path) -> (SqlitePersistence, Owner, String, std::path::PathBuf, String) {
         use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
         use crate::commands::chat::turn_directory::identity;
         use crate::util::no_window::NoWindow;
@@ -1782,8 +1776,176 @@ mod tests {
         std::fs::create_dir_all(input.parent().unwrap()).unwrap();
         let path = input.to_str().unwrap();
         let text = format!("- [extra](<file://{path}>) (0.1 KB) — 本地路径: {path}");
+        (p, owner, objective, work, text)
+    }
+
+    async fn legacy_git_steer(tmp: &std::path::Path) -> (SqlitePersistence, Owner, String, std::path::PathBuf, String) {
+        let (p, owner, objective, work, text) = git_steer_fixture(tmp).await;
         crate::commands::interjections::persist_steer(&p.db, "s", "one", &text, Some("client")).await.unwrap();
         (p, owner, objective, work, text)
+    }
+
+    // Exercise the durable inbox in the order used by the agent loop. A
+    // read-only correction can accompany an upload or precede a later one.
+    async fn review_steer_sequence(
+        thin: bool, managed: bool, mut capability: crate::agent::TurnCapability, steps: &[&str],
+    ) {
+        use crate::agent::TurnCapability::{Deliver, ReviewOnly};
+        use crate::commands::chat::{attachment_staging::UNVERIFIED, turn_directory::identity};
+        use crate::commands::interjections::{persist_steer, SessionSteerInbox};
+        use codefactory_agent_loop::services::SteerInbox;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let input = src.join(".codefactory/attachments/extra file.txt");
+        let (p, owner, objective, work, doc) = if managed {
+            git_steer_fixture(tmp.path()).await
+        } else {
+            let (p, owner, objective) = steer_fixture().await;
+            std::fs::create_dir_all(input.parent().unwrap()).unwrap();
+            let binding = serde_json::json!({
+                "source": identity(&src).unwrap(), "execution": identity(&src).unwrap(), "objective": objective
+            });
+            sqlx::query("INSERT INTO gate_events(id,session_id,kind,content,created_at)
+                         VALUES ('turn-directory:turn','s','turn_directory',?,1)")
+                .bind(binding.to_string()).execute(&p.db).await.unwrap();
+            let doc = format!("- [extra](<file://{0}>) (0.1 KB) — 本地路径: {0}", input.display());
+            (p, owner, objective, src.clone(), doc)
+        };
+        sqlx::query("UPDATE sessions SET delivery_mode=?,cwd=? WHERE id='s'")
+            .bind(if thin { "thin" } else { "legacy" }).bind(src.to_str().unwrap()).execute(&p.db).await.unwrap();
+        if thin {
+            crate::agent::thin_state::ensure(&p.db).await.unwrap();
+            crate::agent::usage_windows::model_wait::ensure(&p.db).await.unwrap();
+        }
+        std::fs::write(&input, "first").unwrap();
+        let inbox = SessionSteerInbox { session_id: "s".into(), queue: Default::default(),
+            delivery_authorized: capability == Deliver, db: Some(p.db.clone()) };
+        let cache = work.join(".codefactory-cache");
+        OWNER.scope(owner, async {
+            let mut copies = 0;
+            let mut rejected = false;
+            for (i, step) in steps.iter().enumerate() {
+                let id = format!("steer-{i}");
+                let review = "只分析，不要修改任何文件。";
+                let text = match *step {
+                    "review" => review.to_owned(),
+                    "combined" => format!("{review}\n{doc}"),
+                    "document" | "rollback" => doc.clone(),
+                    "text" => "继续".to_owned(),
+                    "revoke" => "取消交付授权".to_owned(),
+                    _ => unreachable!(),
+                };
+                persist_steer(&p.db, "s", &id, &text, Some(&id)).await.unwrap();
+                let items = inbox.pending().await.unwrap();
+                assert_eq!(items.len(), 1);
+                let item = &items[0];
+                assert_eq!(item.queue_id.as_deref(), Some(id.as_str()));
+                capability = inbox.capability_override(&item.content)
+                    .filter(|_| capability != ReviewOnly).unwrap_or(capability);
+                if matches!(*step, "review" | "combined") { assert_eq!(capability, ReviewOnly); }
+                let apply = |cwd| p.persist_steer_for_model(Some("turn"), capability, &item.content,
+                    item.queue_id.as_deref(), Some(cwd));
+                if *step == "rollback" {
+                    assert!(apply(&src).await.is_err(), "redirected workspace accepted");
+                    sqlx::query("CREATE TRIGGER fail_review BEFORE UPDATE OF completed_at ON chat_turn_state
+                        BEGIN SELECT RAISE(ABORT, 'fixture'); END").execute(&p.db).await.unwrap();
+                    assert!(apply(&work).await.is_err());
+                    assert_eq!(inbox.pending().await.unwrap().len(), 1);
+                    sqlx::query("DROP TRIGGER fail_review").execute(&p.db).await.unwrap();
+                }
+                let result = apply(&work).await.unwrap();
+                let document = matches!(*step, "document" | "combined" | "rollback");
+                if document && managed && capability == ReviewOnly {
+                    let SteerResult::Rejected { message_id, client_message_id, root_turn_id, error } = result
+                        else { panic!("read-only upload forwarded to the model: {steps:?}, thin={thin}") };
+                    assert_eq!(client_message_id.as_deref(), Some(id.as_str()));
+                    assert_eq!(root_turn_id, "turn");
+                    assert_eq!(error.message, UNVERIFIED);
+                    assert!(sqlx::query_scalar::<_,bool>(
+                        "SELECT t.completed_at IS NOT NULL AND t.terminal_reason=?
+                         AND EXISTS(SELECT 1 FROM gate_events e JOIN messages m ON m.id=e.message_id
+                           WHERE e.kind='applied_steer_review' AND e.content='r' AND m.id=? AND m.content=?)
+                         FROM chat_turn_state t WHERE t.session_id='s' AND t.root_turn_id='turn' AND t.objective_id=?")
+                        .bind(UNVERIFIED).bind(message_id).bind(&text).bind(&objective).fetch_one(&p.db).await.unwrap());
+                    if thin {
+                        assert!(sqlx::query_scalar::<_,bool>("SELECT state='ended' AND reason=?
+                            FROM thin_session_state WHERE session_id='s'").bind(UNVERIFIED).fetch_one(&p.db).await.unwrap());
+                    } else {
+                        assert!(crate::commands::chat::check_legacy_stop_fixture(&p.db, &objective).await);
+                    }
+                    assert_eq!(i+1, steps.len());
+                    rejected = true;
+                } else {
+                    let SteerResult::Continue { message_id: Some(_), model_text } = result
+                        else { panic!("valid instruction not committed") };
+                    if document && managed {
+                        let model = model_text.unwrap();
+                        assert!(!model.contains("file://"));
+                        assert_eq!(std::fs::read(work.join(model.split_once(" — 本地路径: ").unwrap().1)).unwrap(), b"first");
+                        copies += 1;
+                        std::fs::write(&input, "later").unwrap();
+                    } else {
+                        assert!(model_text.is_none());
+                    }
+                }
+                assert!(inbox.pending().await.unwrap().is_empty());
+                assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM gate_events WHERE kind='chat_documents'")
+                    .fetch_one(&p.db).await.unwrap(), copies);
+                if copies == 0 { assert!(!cache.exists()); }
+                else { assert_eq!(std::fs::read_dir(&cache).unwrap().count(), copies as usize); }
+            }
+            assert_eq!(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM messages WHERE role='user'")
+                .fetch_one(&p.db).await.unwrap(), 1 + steps.len() as i64);
+            if !rejected && managed && steps==["review","text"] {
+                sqlx::raw_sql(
+                    "UPDATE chat_run_controls SET status='completed',settled_at=3 WHERE run_instance_id='r';
+                     INSERT INTO chat_run_controls(run_instance_id,session_id,status,created_process_instance,
+                         created_at,updated_at,root_turn_id,objective_id,objective_revision)
+                     SELECT 'next',session_id,'active',created_process_instance,4,4,root_turn_id,objective_id,objective_revision
+                     FROM chat_run_controls WHERE run_instance_id='r';"
+                ).execute(&p.db).await.unwrap();
+                crate::commands::chat::check_mixed_resume_fixture(&p.db,&objective,&src,&work,thin,true).await.unwrap();
+            }
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_review_inline_thin() {
+        review_steer_sequence(true,true,crate::agent::TurnCapability::Implement,&["combined"]).await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_review_inline_legacy() {
+        review_steer_sequence(false,true,crate::agent::TurnCapability::Implement,&["combined"]).await;
+    }
+
+    #[tokio::test]
+    async fn dot010r_review_after_text_and_verified_document() {
+        use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+        for thin in [false,true] {
+            review_steer_sequence(thin,true,Implement,&["document","review","text","document"]).await;
+            review_steer_sequence(thin,true,Deliver,&["review","text","document"]).await;
+            review_steer_sequence(thin,true,ReviewOnly,&["text","revoke","document"]).await;
+            review_steer_sequence(thin,true,ReviewOnly,&["rollback"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dot010r_review_plain_only_remains_restricted() {
+        for thin in [false,true] {
+            review_steer_sequence(thin,true,crate::agent::TurnCapability::Implement,&["review","text"]).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dot010r_review_normal_and_unisolated_controls() {
+        use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
+        for thin in [false,true] {
+            review_steer_sequence(thin,false,ReviewOnly,&["text","document","combined"]).await;
+            review_steer_sequence(thin,false,Implement,&["text","document"]).await;
+            review_steer_sequence(thin,true,Implement,&["text","document","text"]).await;
+            review_steer_sequence(thin,true,Deliver,&["text","document","text"]).await;
+        }
     }
 
     #[tokio::test]

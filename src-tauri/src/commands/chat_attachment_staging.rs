@@ -272,6 +272,7 @@ fn message_binding(key: &str, message: &Message) -> serde_json::Result<String> {
 // its staged files temporary until its existing queue claim commits.
 pub(crate) struct SteerBatch {
     staged: SteerInput,
+    capability: crate::agent::TurnCapability,
     directory: String,
     source: String,
     legacy_worktree: Option<String>,
@@ -289,10 +290,19 @@ pub(crate) enum PublishedSteer {
     Document(tempfile::TempDir, String),
 }
 
+pub(crate) fn steer_marker(capability: crate::agent::TurnCapability) -> &'static str {
+    use crate::agent::TurnCapability::{ReviewOnly, Implement, Deliver};
+    match capability {
+        ReviewOnly => "applied_steer_review",
+        Implement => "applied_steer_local",
+        Deliver => "applied_steer_delivery",
+    }
+}
+
 impl SteerBatch {
     pub(crate) async fn prepare(
         db: &sqlx::SqlitePool, session: &str, root: &str, run: &str, queue: &str,
-        content: &str, cwd: &Path,
+        content: &str, cwd: &Path, capability: crate::agent::TurnCapability,
     ) -> anyhow::Result<Option<Self>> {
         let (source, mode): (String, String) = sqlx::query_as("SELECT cwd,delivery_mode FROM sessions WHERE id=?")
             .bind(session).fetch_one(db).await?;
@@ -314,6 +324,7 @@ impl SteerBatch {
                  OR EXISTS(SELECT 1 FROM chat_run_controls r JOIN execution_workspaces w
                            ON w.objective_id=r.objective_id WHERE r.session_id=? AND r.run_instance_id=?)"
         ).bind(root).bind(session).bind(run).fetch_one(db).await? {
+            anyhow::ensure!(Path::new(&source) == cwd);
             return Ok(None);
         }
         let (directory, pending): (String, bool) = sqlx::query_as(
@@ -344,8 +355,12 @@ impl SteerBatch {
         } else {
             None
         };
-        if text_only {
-            return Ok(Some(Self { staged: SteerInput::Text, directory, source, legacy_worktree }));
+        if text_only || capability == crate::agent::TurnCapability::ReviewOnly {
+            // A fresh message has no receipt of its own. Never borrow an
+            // older message's copy by path or open a new upload in review.
+            // Keep the verified owner for the atomic rejection transaction.
+            let staged = if text_only { SteerInput::Text } else { SteerInput::Failed };
+            return Ok(Some(Self { staged, capability, directory, source, legacy_worktree }));
         }
         let dst = cwd.to_owned();
         let text = content.to_owned();
@@ -362,7 +377,7 @@ impl SteerBatch {
             Ok((temp,batch,model)) => SteerInput::Document(temp,batch,model),
             Err(_) => SteerInput::Failed,
         };
-        Ok(Some(Self { staged, directory, source, legacy_worktree }))
+        Ok(Some(Self { staged, capability, directory, source, legacy_worktree }))
     }
 
     pub(crate) async fn publish(self, tx: &mut sqlx::SqliteConnection, id: &str)
@@ -384,15 +399,14 @@ impl SteerBatch {
                      AND EXISTS(SELECT 1 FROM execution_workspaces w WHERE w.objective_id=o.id
                         AND w.session_id=s.id AND w.state IN ('active','delivering') AND w.worktree_path=?4)))
                AND d.kind='turn_directory' AND json_extract(d.content,'$.objective')=o.id
-               AND (e.kind IN ('applied_steer_local','applied_steer_delivery')
-                    OR (?5 AND e.kind='applied_steer_review')) AND o.revision=r.objective_revision
+               AND e.kind=?5 AND o.revision=r.objective_revision
                AND o.status IN ('active','waiting_system') AND t.terminal_revision IS NULL
                AND t.visible_final_message_id IS NULL
                AND NOT EXISTS (SELECT 1 FROM chat_turn_state n WHERE n.session_id=m.session_id AND n.rowid>t.rowid)
                AND NOT EXISTS (SELECT 1 FROM chat_session_cancel_intents c
                                WHERE c.session_id=r.session_id AND c.status='requested')"
         ).bind(id).bind(&self.source).bind(&self.directory).bind(&self.legacy_worktree)
-            .bind(matches!(&self.staged, SteerInput::Text)).fetch_one(&mut *tx).await?;
+            .bind(steer_marker(self.capability)).fetch_one(&mut *tx).await?;
         let (temp, mut batch, model) = match self.staged {
             SteerInput::Text => return Ok(PublishedSteer::Text),
             SteerInput::Failed => return Ok(PublishedSteer::Failed),
