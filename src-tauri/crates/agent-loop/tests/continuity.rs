@@ -137,6 +137,19 @@ fn repeat_and_rebuild_from_original_history_keep_latest_correction_and_sources()
 }
 
 #[test]
+fn update_plan_note_keeps_wait_and_owner_without_private_text() {
+    for owner in ["system", "user", "external"] {
+        let mut rows = history();
+        let args = serde_json::json!({"next_action_owner":owner,"waiting_reason":"waiting on job 203","explanation":"private synthetic note"});
+        rows.splice(4..4, exchange("note-a", "update_plan", &args.to_string(), "Plan revision 9: explanation recorded; no work progress. Wait for the indicated action before resuming. Please do not repeat update_plan just to rephrase the explanation."));
+        let result = DefaultCompressor.compact(rows, "sys", 4096, &[]);
+        let text = note(&result.messages);
+        assert!(text.contains(&format!("Plan revision 9: explanation recorded; no work progress. waiting on job 203; owner={owner}")), "{text}");
+        assert!(!text.contains("private synthetic note"));
+    }
+}
+
+#[test]
 fn saved_wait_boundary_and_unknown_call_are_data_not_actions() {
     let mut rows = history();
     rows.splice(
