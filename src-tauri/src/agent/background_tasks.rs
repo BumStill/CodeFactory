@@ -864,7 +864,8 @@ pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourc
     let task_present: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='background_tasks')")
         .fetch_one(pool).await.unwrap_or(false);
     if !task_present {
-        return WakeSourceCover { running_tasks: 0, pending_wakeups, external_observations: 0 };
+        let external_observations = usize::from(crate::tools::delivery::pr_observation_pending(pool, session_id).await.unwrap_or(false));
+        return WakeSourceCover { running_tasks: 0, pending_wakeups, external_observations };
     }
     let running_tasks: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM background_tasks WHERE session_id = ? AND status = 'running'",
@@ -873,17 +874,22 @@ pub async fn wake_source_cover(pool: &SqlitePool, session_id: &str) -> WakeSourc
     .fetch_one(pool)
     .await
     .unwrap_or(0);
-    let external_observations: i64 = if ensure_external_table(pool).await.is_ok() {
-        sqlx::query_scalar(
-            "SELECT COUNT(*) FROM thin_external_observations WHERE session_id = ? AND completed_reason IS NULL",
-        )
-        .bind(session_id)
-        .fetch_one(pool)
-        .await
-        .unwrap_or(0)
-    } else {
-        0
-    };
+    // A receipt for another PR cannot keep a wait alive. A read-only
+    // observation also needs its current objective and owner, even on a
+    // machine that already has background tasks.
+    let external_observations = if ensure_external_table(pool).await.is_ok() {
+        let current = crate::tools::delivery::pr_observation_pending(pool,session_id).await.unwrap_or(false);
+        let has_deadline:bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('thin_external_observations') WHERE name='next_check_at')"
+        ).fetch_one(pool).await.unwrap_or(false);
+        let legacy = if has_deadline {" AND x.next_check_at=0"} else {""};
+        let covered:bool = current || sqlx::query_scalar(&format!(
+            "SELECT EXISTS(SELECT 1 FROM thin_external_observations x JOIN thin_delivery_refs f
+             ON x.session_id=f.session_id AND x.pr_number=f.pr_number AND x.ceiling=f.ceiling
+             WHERE x.session_id=? AND x.completed_reason IS NULL{legacy})"
+        )).bind(session_id).fetch_one(pool).await.unwrap_or(false);
+        i64::from(covered)
+    } else {0};
     WakeSourceCover {
         running_tasks: running_tasks.max(0) as usize,
         pending_wakeups,

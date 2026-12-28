@@ -58,7 +58,11 @@ ARMED=$(cat "$A"); DRAFT=$(cat "$D"); HOLD=$(cat "$H"); BLOCKED=$(cat "$B"); BLO
 if [ -f "$BASE.fail_list_once" ] && [ "$1 $2" = "pr list" ] && [ ! -f "$BASE.failed_once" ]; then touch "$BASE.failed_once"; exit 2; fi
 case "$1 $2" in
  "pr list") echo "$@" >> "$L"; LABELS='[]'; [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]'; [ "$BLOCKED" = true ] && LABELS='[{{"name":"merge-queue: blocked"}}]'; [ "$HOLD" = true ] && LABELS='[{{"name":"merge-queue: hold"}}]'; COMMENTS='[]'; [ "$BLOCKED_HEAD" != none ] && COMMENTS='[{{"body":"<!-- merge-queue:blocked head='"$BLOCKED_HEAD"' at=2026-11-27T00:00:00Z -->"}}]'; echo "[{{\"number\":101,\"url\":\"https://forge.invalid/pr/101\",\"title\":\"fix: remote\",\"body\":\"R | 是否完成 | 证据\",\"state\":\"OPEN\",\"headRefOid\":\"$BLOCKED_HEAD\",\"isDraft\":$DRAFT,\"labels\":$LABELS,\"comments\":$COMMENTS}}]";;
- "pr view") echo "$@" >> "$L"; if echo "$@" | grep -q labels; then [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]' || LABELS='[]'; echo "{{\"labels\":$LABELS}}"; elif echo "$@" | grep -q number,url; then echo '{{"number":101,"url":"https://forge.invalid/pr/101"}}'; else echo '{{"state":"MERGED","statusCheckRollup":[{{"status":"COMPLETED","conclusion":"SUCCESS"}}]}}'; fi;;
+ "pr view") echo "$@" >> "$L"
+ if echo "$@" | grep -q statusCheckRollup; then
+   HEAD_SHA=$(git rev-parse HEAD)
+   printf '{{"number":101,"url":"https://forge.invalid/pr/101","state":"MERGED","headRefName":"feature","baseRefName":"main","headRefOid":"%s","isCrossRepository":false,"isDraft":false,"labels":[],"statusCheckRollup":[{{"status":"COMPLETED","conclusion":"SUCCESS"}}]}}\n' "$HEAD_SHA"
+ elif echo "$@" | grep -q labels; then [ "$ARMED" = true ] && LABELS='[{{"name":"merge-queue: armed"}}]' || LABELS='[]'; echo "{{\"labels\":$LABELS}}"; elif echo "$@" | grep -q number,url; then echo '{{"number":101,"url":"https://forge.invalid/pr/101","baseRefName":"main"}}'; else echo '{{"state":"MERGED","statusCheckRollup":[{{"status":"COMPLETED","conclusion":"SUCCESS"}}]}}'; fi;;
  "pr edit") echo "$@" >> "$L"; echo "$@" | grep -q -- --add-label && echo true > "$A" || :; echo "$@" | grep -q -- --remove-label && echo false > "$B" || :;;
  "pr ready") echo "$@" >> "$L";;
  "pr create") echo "$@" >> "$L";;
@@ -101,8 +105,14 @@ if "%1 %2"=="pr list" (
 )
 if "%1 %2"=="pr view" (
   echo %*>>"!L!"
+  echo %*| findstr /C:"statusCheckRollup" >nul
+  if not errorlevel 1 (
+    for /f %%i in ('git rev-parse HEAD') do set "HEAD_SHA=%%i"
+    echo {"number":101,"url":"https://forge.invalid/pr/101","state":"MERGED","headRefName":"feature","baseRefName":"main","headRefOid":"!HEAD_SHA!","isCrossRepository":false,"isDraft":false,"labels":[],"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
+    exit /b 0
+  )
   echo %*| findstr /C:"labels" >nul && (set "LABELS=[]" & if "!ARMED!"=="true" set "LABELS=[{""name"":""merge-queue: armed""}]" & echo {"labels":!LABELS!} & exit /b 0)
-  echo %*| findstr /C:"number,url" >nul && (echo {"number":101,"url":"https://forge.invalid/pr/101"} & exit /b 0)
+  echo %*| findstr /C:"number,url" >nul && (echo {"number":101,"url":"https://forge.invalid/pr/101","baseRefName":"main"} & exit /b 0)
   echo {"state":"MERGED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}
   exit /b 0
 )
@@ -175,25 +185,22 @@ exit /b 3
             fs::set_permissions(&gh, p).unwrap();
         }
         crate::agent::delivery::register_test_gh(dir.path(), gh);
-        let db = sqlx::sqlite::SqlitePoolOptions::new()
-            .max_connections(1)
-            .connect("sqlite::memory:")
-            .await
-            .unwrap();
-        sqlx::query("CREATE TABLE sessions(id TEXT PRIMARY KEY,delivery_authorized INTEGER NOT NULL,release_urgency TEXT NOT NULL,delivery_mode TEXT NOT NULL)").execute(&db).await.unwrap();
-        sqlx::query("INSERT INTO sessions VALUES('s',1,'default','thin')")
-            .execute(&db)
-            .await
-            .unwrap();
-        sqlx::query("CREATE TABLE thin_delivery_refs(session_id TEXT PRIMARY KEY,branch TEXT,pr_number INTEGER,ceiling TEXT)").execute(&db).await.unwrap();
-        sqlx::query("CREATE TABLE task_runs(id TEXT PRIMARY KEY,objective_id TEXT)")
-            .execute(&db)
-            .await
-            .unwrap();
-        sqlx::query("INSERT INTO task_runs VALUES('task','objective')")
-            .execute(&db)
-            .await
-            .unwrap();
+        // Install the same policy epochs and stop fences used by the host.
+        // The previous four-column session fixture could not detect revocation.
+        let db = crate::storage::db::connect("sqlite::memory:").await.unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+                VALUES ('s','test','/synthetic','model',1,1,'thin');
+             UPDATE sessions SET delivery_authorized=1 WHERE id='s';
+             INSERT INTO task_runs(id,session_id,title,description,status,cwd,created_at,objective_id)
+                VALUES ('task','s','test','test','running','/synthetic','1','objective');",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let epoch: i64 = sqlx::query_scalar("SELECT delivery_auth_epoch FROM sessions WHERE id='s'")
+            .fetch_one(&db).await.unwrap();
+        assert!(epoch > 0);
         (dir, bare, db, state)
     }
     fn context(dir: &std::path::Path, db: sqlx::SqlitePool) -> crate::tools::ExecCtx {
