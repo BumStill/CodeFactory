@@ -216,6 +216,25 @@ pub trait Persistence: Send + Sync {
         duration_ms: u64,
     ) -> PersistResult<()>;
 
+    /// Save a result together with the metadata needed to recover it. Durable
+    /// implementations can commit both atomically. Other journals keep their
+    /// existing result and metadata callbacks.
+    async fn record_tool_call_receipt(
+        &self,
+        tool_call: &ToolCall,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        duration_ms: u64,
+        metadata: Option<&serde_json::Value>,
+    ) -> PersistResult<()> {
+        self.record_tool_call_outcome(tool_call, status, result, error, duration_ms).await?;
+        if let Some(metadata) = metadata {
+            self.record_tool_call_metadata(tool_call, metadata).await?;
+        }
+        Ok(())
+    }
+
     /// Persist machine-readable tool metadata separately from the model-facing
     /// result text. Default no-op keeps headless/anonymous surfaces compatible.
     async fn record_tool_call_metadata(

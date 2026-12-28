@@ -2787,7 +2787,7 @@ pub async fn run_agent_loop(
                     }
                 }
                 persistence
-                    .record_tool_call_outcome(
+                    .record_tool_call_receipt(
                         tc,
                         match output.status {
                             crate::tool::ToolExecutionStatus::Done => "done",
@@ -2800,11 +2800,9 @@ pub async fn run_agent_loop(
                         matches!(output.status, crate::tool::ToolExecutionStatus::Error)
                             .then_some(output.content.as_str()),
                         duration_ms,
+                        output.metadata.as_ref(),
                     )
                     .await?;
-                if let Some(metadata) = output.metadata.as_ref() {
-                    persistence.record_tool_call_metadata(tc, metadata).await?;
-                }
 
                 // b6: the backend may report where the shell ended up (the
                 // sidecar's Harbor container tracks `cd`). Absolute paths only —

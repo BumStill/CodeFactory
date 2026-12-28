@@ -1157,12 +1157,24 @@ impl Persistence for SqlitePersistence {
         error: Option<&str>,
         duration_ms: u64,
     ) -> PersistResult<()> {
+        self.record_tool_call_receipt(tool_call, status, result, error, duration_ms, None).await
+    }
+
+    async fn record_tool_call_receipt(
+        &self,
+        tool_call: &ToolCall,
+        status: &str,
+        result: Option<&str>,
+        error: Option<&str>,
+        duration_ms: u64,
+        metadata: Option<&serde_json::Value>,
+    ) -> PersistResult<()> {
         if self.anonymous {
             return Ok(());
         }
         // Only completed tool outputs reach this boundary. Their text is data,
         // never evidence of a local storage failure.
-        let write = crate::trajectory::record_terminal_tool_outcome(
+        let write = crate::trajectory::record_terminal_tool_receipt(
             &self.db,
             &self.session_id,
             &tool_call.id,
@@ -1170,10 +1182,11 @@ impl Persistence for SqlitePersistence {
             result,
             error,
             duration_ms.min(i64::MAX as u64) as i64,
+            metadata,
         ).await;
         let _ = OWNER.try_with(|owner| {
             let trace = crate::trajectory::trace_record_id(&self.session_id, &tool_call.id);
-            // Metadata follows the terminal receipt and must still match this attempt.
+            // Keep the binding for any later annotation of this same attempt.
             if write.is_ok() { return; }
             if let Some(item) = owner.fresh.borrow_mut().remove(&trace) {
                 if item.started > 0 && matches!(status, "done" | "error" | "blocked" | "waiting")
@@ -1768,6 +1781,68 @@ mod tests {
                             (SELECT count(*) FROM tool_calls WHERE message_id<>'m')")
                     .fetch_one(&p.db).await.unwrap();
                 assert_eq!(counts, (0, 0), "prior={prior}");
+            }).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_receipt_cannot_publish_done_without_the_file_proof() {
+        let (p, mut call, owner) = receipt_fixture().await;
+        call.function.name = "edit_file".into();
+        OWNER.scope(owner, async {
+            p.record_tool_call_started("m", &call).await.unwrap();
+            p.tool_execution_started_at_ms(&call, 42).await.unwrap();
+            let before = || sqlx::query_as::<_, (String, Option<String>, String, i64)>(
+                "SELECT status,result,metadata,(SELECT count(*) FROM messages WHERE role='tool')
+                 FROM tool_calls WHERE id='s:one'").fetch_one(&p.db);
+            let initial = before().await.unwrap();
+            let meta = serde_json::json!({
+                "native_file": {"expected": "a".repeat(64), "target": "b".repeat(64)},
+                "write_owner": {"run":"fake"}, "execution_started_at_ms":1
+            });
+            // Abort at the last write, after both the result and file proof
+            // have been prepared. A restart must see the original attempt.
+            sqlx::query("CREATE TRIGGER reject_replay BEFORE UPDATE OF content ON messages
+                         WHEN NEW.id='s:one:result' AND json_type(NEW.content,'$.metadata')='object'
+                         BEGIN SELECT RAISE(ABORT,'receipt interrupted'); END")
+                .execute(&p.db).await.unwrap();
+            let failed = p.record_tool_call_receipt(&call, "done", Some("edited"), None, 7, Some(&meta)).await;
+            assert!(failed.is_err());
+            assert_eq!(before().await.unwrap(), initial, "partial file receipt survived");
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn owned_receipt_binds_recovery_metadata_to_the_original_attempt() {
+        for replay in [false, true] {
+            let (p, mut call, owner) = receipt_fixture().await;
+            call.function.name = "edit_file".into();
+            OWNER.scope(owner, async {
+                p.record_tool_call_started("m", &call).await.unwrap();
+                p.tool_execution_started_at_ms(&call, 42).await.unwrap();
+                let mut meta = if replay {
+                    serde_json::json!({"receipt_replayed":true})
+                } else {
+                    serde_json::json!({"native_file":{"target":"t","expected":"e"}})
+                };
+                let expected = meta.clone();
+                meta["write_owner"] = serde_json::json!({"run":"fake"});
+                meta["execution_started_at_ms"] = serde_json::json!(0);
+                p.record_tool_call_receipt(&call, "done", Some("edited"), None, 7, Some(&meta))
+                    .await.unwrap();
+                let (stored, content): (String, String) = sqlx::query_as(
+                    "SELECT t.metadata,m.content FROM tool_calls t JOIN messages m ON m.id=t.id||':result'
+                     WHERE t.id='s:one' AND t.status='done' AND t.duration_ms=7")
+                    .fetch_one(&p.db).await.unwrap();
+                let stored: serde_json::Value = serde_json::from_str(&stored).unwrap();
+                let envelope: serde_json::Value = serde_json::from_str(&content).unwrap();
+                assert_eq!(stored["write_owner"]["run"], "r");
+                assert_eq!(stored["write_owner"]["replay_sha256"].as_str().unwrap().len(), 64);
+                assert_eq!(stored["execution_started_at_ms"], 42);
+                assert_eq!(stored["native_file"], expected["native_file"]);
+                assert_eq!(stored["receipt_replayed"], expected["receipt_replayed"]);
+                assert_eq!(envelope["metadata"], expected);
+                assert_eq!(envelope["content"], "edited");
             }).await;
         }
     }
