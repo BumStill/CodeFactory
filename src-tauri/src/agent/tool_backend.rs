@@ -384,7 +384,7 @@ fn bound_file_target(
     // canonical workspace without storing an absolute path.
     if locator.get("workspace_digest").is_some_and(|digest| {
         digest != &bytes_digest(workspace.as_os_str().as_encoded_bytes())
-    }) || target != workspace.join(relative) {
+    }) || target.strip_prefix(&workspace).ok() != Some(relative) {
         return Err(ObservationState::Conflict);
     }
     Ok(target)
@@ -1070,8 +1070,43 @@ async fn mutation_identity(
     .bind(objective)
     .bind(binding)
     .bind(serde_json::json!(variants).to_string())
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?;
+    if existing.is_none() && args["edits"].as_array().is_some_and(|ops| ops.len() > 1) {
+        // An older provider could mix explicit and implicit defaults in one
+        // batch. Recover that spelling from the linked call instead of trying
+        // 2^N combinations. Never trust an incomplete or redacted preview:
+        // both original hashes must match the receipt before comparing edits.
+        let old = sqlx::query_as::<_, (String, String, String)>(
+            "SELECT r.action_fingerprint, r.idempotency_key,
+                    COALESCE(json_extract(decl.value,'$.function.arguments'), t.arguments)
+             FROM side_effect_receipts r
+             JOIN side_effect_observation_contracts c ON c.receipt_id=r.id
+             JOIN tool_recovery_call_links l ON l.receipt_id=r.id
+             JOIN tool_calls t ON t.id=l.tool_call_id AND t.action_signature=r.action_fingerprint
+             JOIN messages m ON m.id=t.message_id
+             LEFT JOIN json_each(CASE WHEN json_valid(m.tool_calls) THEN m.tool_calls END) decl
+                ON t.id=m.session_id||':'||json_extract(decl.value,'$.id')
+               AND t.tool_name=json_extract(decl.value,'$.function.name')
+             WHERE r.objective_id=? AND r.binding_id=? AND t.tool_name='edit_file'
+               AND json_extract(c.safe_locator_json,'$.workspace_digest') IS NULL
+             ORDER BY r.observed_at DESC, r.id DESC",
+        )
+        .bind(objective)
+        .bind(binding)
+        .fetch_all(&mut *db)
+        .await?;
+        for (action, key, raw) in old {
+            let Ok(prior) = serde_json::from_str::<serde_json::Value>(&raw) else { continue };
+            let stored = (action, key);
+            if prior["edits"].as_array().map(Vec::len) == args["edits"].as_array().map(Vec::len)
+                && keys(&prior) == stored && crate::tools::edit::plan_from_args(&prior).is_ok()
+                && batch_edit_keys(&prior, &keys)[0] == fallback
+            {
+                return Ok(stored);
+            }
+        }
+    }
     Ok(existing.unwrap_or(fallback))
 }
 
@@ -4021,6 +4056,7 @@ mod tests {
                  session_id TEXT NOT NULL,
                  role TEXT NOT NULL,
                  content TEXT NOT NULL,
+                 tool_calls TEXT,
                  created_at INTEGER NOT NULL
              );
              CREATE TABLE task_runs (
@@ -7476,6 +7512,60 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             .await
             .unwrap();
         assert_eq!(receipts, 0);
+    }
+
+    #[tokio::test]
+    async fn dot048c4_reuses_a_legacy_mixed_batch_after_upgrade() {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = objective_ctx(dir.path());
+        let file = dir.path().join("batch.txt");
+        std::fs::write(&file, "A B").unwrap();
+        let original = serde_json::json!({
+            "path":"batch.txt", "edits":[
+                {"old_string":"A","new_string":"A!","replace_all":false},
+                {"old_string":"B","new_string":"B?"}
+            ]
+        });
+        let first = call_with_args("old-batch", "edit_file", &original);
+        register_tool_call(&backend, &first, &original).await;
+        assert!(!backend.execute(&first, &original, &ctx).await.unwrap().is_error);
+        // Before upgrade the stored fingerprint was over the unmodified arguments.
+        let action = opaque_digest(&[
+            "edit_file", &canonical_json(&original), &dir.path().to_string_lossy(), TEST_BINDING_ID, "1",
+        ]);
+        let key = opaque_digest(&[TEST_OBJECTIVE_ID, &action, TEST_BINDING_ID, "1"]);
+        let receipt = opaque_digest(&["side_effect_receipt", &key]);
+        sqlx::query("INSERT INTO side_effect_receipts
+                     (id, objective_id, binding_id, revision, action_fingerprint, idempotency_key,
+                      status, summary_json, created_at, observed_at)
+                     SELECT ?, objective_id, binding_id, revision, ?, ?, status, summary_json,
+                            created_at, observed_at FROM side_effect_receipts")
+            .bind(&receipt).bind(&action).bind(key).execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE side_effect_observation_contracts SET receipt_id=?, action_fingerprint=?,
+                     safe_locator_json=json_remove(safe_locator_json, '$.workspace_digest')")
+            .bind(&receipt).bind(&action).execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE tool_recovery_call_links SET receipt_id=?")
+            .bind(&receipt).execute(&backend.db).await.unwrap();
+        sqlx::query("DELETE FROM side_effect_receipts WHERE id<>?")
+            .bind(&receipt).execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE tool_calls SET action_signature=?")
+            .bind(action).execute(&backend.db).await.unwrap();
+        let declarations = serde_json::json!([{
+            "id": "old-batch",
+            "function": {"name":"edit_file", "arguments":original.to_string()}
+        }]);
+        sqlx::query("UPDATE messages SET tool_calls=? WHERE id='assistant-message'")
+            .bind(declarations.to_string()).execute(&backend.db).await.unwrap();
+        sqlx::query("UPDATE tool_calls SET arguments='{}'")
+            .execute(&backend.db).await.unwrap();
+        let mut retry = original;
+        retry["edits"][0].as_object_mut().unwrap().remove("replace_all");
+        let call = call_with_args("new-batch", "edit_file", &retry);
+        register_tool_call(&backend, &call, &retry).await;
+        let out = backend.execute(&call, &retry, &ctx).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "A! B?");
+        assert_eq!(out.metadata.unwrap()["receipt_replayed"], true);
     }
 
     #[tokio::test]
