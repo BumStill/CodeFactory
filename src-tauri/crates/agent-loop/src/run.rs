@@ -2046,7 +2046,8 @@ pub async fn run_agent_loop(
                 .await?;
 
                 let remaining = max_iterations.saturating_sub(segment_iteration + 1) as u32;
-                let completion_evidence = completion_gate.evidence();
+                let completion_evidence =
+                    crate::policy::evidence_for_call(&completion_gate, &tc.function.name, &args);
                 // Classify ONCE, via the backend (slice 4.8c b5): the default
                 // rule is bash-only, so a surface whose shell tool has another
                 // name must override it or every call reads as ReadOnly.
@@ -5009,6 +5010,139 @@ mod tests {
         cfg.max_iterations = 6;
         run_agent_loop(inputs(), cfg, svc).await.unwrap();
         tools.executed()
+    }
+
+    #[tokio::test]
+    async fn source_compatibility_diagnoses_redirected_exit_in_live_loop() {
+        run_redirected_test_log_fixture(false).await;
+    }
+
+    #[tokio::test]
+    async fn verified_plan_notes_preserve_exactly_one_failed_test_log_read() {
+        run_redirected_test_log_fixture(true).await;
+    }
+
+    async fn run_redirected_test_log_fixture(with_notes: bool) {
+        use crate::tool::ToolExecutionStatus;
+        use serde_json::json;
+
+        // A workspace redirect is classified as a mutation before dispatch.
+        // Keep the native classifier and the loop's real admission order.
+        const CHECK: &str = "cargo test migration > migration.log 2>&1";
+        struct Migration(CountingTools);
+        #[async_trait::async_trait]
+        impl ToolBackend for Migration {
+            // Match the desktop's pre-dispatch classification for update_plan.
+            fn classify(&self, tc: &ToolCall, args: &serde_json::Value) -> (String, ToolKind) {
+                self.0.classify(tc, args)
+            }
+
+            async fn list_schemas(&self) -> Vec<ToolDefinition> {
+                self.0.list_schemas().await
+            }
+
+            async fn execute(
+                &self,
+                tc: &ToolCall,
+                args: &serde_json::Value,
+                ctx: &ToolCtx,
+            ) -> Result<ToolInvocationResult, ToolError> {
+                let mut result = self.0.execute(tc, args, ctx).await?;
+                if result.command == CHECK {
+                    assert_eq!(result.kind, ToolKind::Mutation);
+                    result.status = ToolExecutionStatus::Error;
+                    result.is_error = true;
+                    result.return_code = Some(101);
+                    result.metadata = Some(json!({"native_process_exit":{"code":101}}));
+                }
+                if tc.function.name == "read_file" {
+                    // Command text alone omits the limit; the 201-line call must not pass.
+                    assert_eq!(tc.id, "diagnose");
+                    assert_eq!(args["limit"], 80);
+                }
+                if tc.id == "saved-again" {
+                    result.metadata = Some(json!({"plan_change": "unchanged"}));
+                }
+                Ok(result)
+            }
+        }
+
+        let tools = Arc::new(Migration(CountingTools::default()));
+        let note = |id: &str| call(id, "update_plan", json!({
+            "steps":[
+                {"id":"a","title":"a","kind":"implementation","status":"completed"},
+                {"id":"b","title":"b","kind":"implementation","status":"in_progress"}
+            ],
+            "explanation":"checking"
+        }));
+        let mut rounds = vec![
+            response(
+                "",
+                vec![call("edit", "edit_file", json!({"path":"src/input.rs"}))],
+                0,
+            ),
+            response("", vec![call("test", "bash", json!({"command":CHECK}))], 1),
+        ];
+        let mut reads = vec![
+            call("unbounded", "read_file", json!({"path":"migration.log"})),
+            call("wrong", "read_file", json!({"path":"other.log","limit":80})),
+            call("too-many", "read_file", json!({"path":"migration.log","limit":201})),
+            call("diagnose", "read_file", json!({"path":"migration.log","limit":80})),
+        ];
+        let blocked = vec![
+            call("repeat", "bash", json!({"command":"tail -n 80 migration.log"})),
+            call("build", "bash", json!({"command":"cargo build"})),
+        ];
+        if with_notes {
+            rounds.extend([
+                response("", vec![note("annotate")], 2),
+                response("", reads, 3),
+                response("", vec![note("saved-again")], 4),
+                response("", blocked, 5),
+                response("done", vec![], 6),
+            ]);
+        } else {
+            reads.extend(blocked);
+            rounds.extend([response("", reads, 2), response("done", vec![], 3)]);
+        }
+        let transport = Arc::new(ScriptedTransport::new(rounds));
+        let mut svc = services(
+            transport,
+            Arc::new(RecordingPersistence::default()),
+            Arc::new(CollectingEventSink::new()),
+        );
+        svc.tools = tools.clone();
+        let mut input = inputs();
+        input.completion_instruction = "source compatibility".into();
+        let mut cfg = config();
+        cfg.max_iterations = if with_notes { 10 } else { 6 };
+        let result = run_agent_loop(input, cfg, svc).await.unwrap();
+        if with_notes {
+            assert_eq!(
+                tools.0.executed(),
+                ["edit_file src/input.rs", CHECK, "update_plan", "read_file migration.log", "update_plan"]
+            );
+            let evidence = &result.completion_evidence;
+            assert_eq!(evidence.outcome_count, 5);
+            assert_eq!(evidence.last_failure_diagnostic_sequence, Some(4));
+            assert!(evidence.failed_test_log.is_none());
+            assert!(evidence.delivery_artifact.is_none());
+        } else {
+            assert_eq!(
+                tools.0.executed(),
+                ["edit_file src/input.rs", CHECK, "read_file migration.log"]
+            );
+        }
+        assert!(!result.completion_evidence.completed);
+        assert!(result
+            .completion_evidence
+            .last_successful_verification_sequence
+            .is_none());
+        assert!(result
+            .completion_evidence
+            .blockers
+            .iter()
+            .any(|b| b.contains("source compatibility")));
     }
 
     #[tokio::test]
