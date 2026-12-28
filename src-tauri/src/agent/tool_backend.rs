@@ -2540,7 +2540,7 @@ impl DesktopToolBackend {
                         tx.commit().await.map_err(dispatch_db_error)?;
                         return Ok(MutationAdmission::Refused(mutation_refusal_result(
                             command, kind, "tool_receipt_stale",
-                            "无法核实当前文件仍是上次写入的结果，本次未重复执行。请先读取当前文件再决定下一步。".into(),
+                            "无法核实当前文件仍是上次写入的结果，已拒绝本次写入。请先读取当前文件再决定下一步。".into(),
                         )));
                     }
                 }
@@ -7618,6 +7618,9 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
                 } else {
                     assert_eq!(meta["code"], "tool_receipt_stale");
                     assert_ne!(meta["receipt_replayed"], true);
+                    assert!(out.content.contains("已拒绝本次写入"));
+                    assert!(!out.content.contains("未重复执行"));
+                    assert!(!out.content.contains("持久化回执确认完成"));
                 }
                 let evidence: (i64, i64) = sqlx::query_as(
                     "SELECT (SELECT COUNT(*) FROM side_effect_receipts WHERE status IN ('committed','reconciled')),
