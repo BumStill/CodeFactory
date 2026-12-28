@@ -212,10 +212,12 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     .fetch_optional(&mut *tx)
     .await?;
     let mut explanation_only = false;
+    let mut progress = false;
     if let Some(last) = &previous {
         let previous_steps: Vec<PlanStep> =
             serde_json::from_str(&last.plan_json).unwrap_or_default();
-        if structure_changed(&previous_steps, &args.steps) && !non_empty(&args.change_reason) {
+        let changed = structure_changed(&previous_steps, &args.steps);
+        if changed && !non_empty(&args.change_reason) {
             return Ok(ToolOutput::err(
                 "change_reason is required when plan steps or order change",
             ));
@@ -225,6 +227,14 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
         explanation_only = previous_steps == args.steps
             && last.waiting_reason == args.waiting_reason
             && last.next_action_owner == args.next_action_owner.as_str();
+        // Only changes to step status within the same active plan qualify.
+        // A new plan, a handoff or a wait is a different boundary.
+        progress = !changed
+            && previous_steps != args.steps
+            && last.waiting_reason.is_none()
+            && args.waiting_reason.is_none()
+            && last.next_action_owner == "system"
+            && args.next_action_owner.as_str() == "system";
         if explanation_only
             && last.explanation == args.explanation
             && last.change_reason == args.change_reason
@@ -303,7 +313,12 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
             "Plan revision {revision}: explanation recorded; no work progress. {next} Please do not repeat update_plan just to rephrase the explanation."
         )).with_metadata(json!({"plan_change":"explanation_only"})));
     }
-    Ok(ToolOutput::ok(format!("Plan revision {revision} saved.")))
+    let saved = ToolOutput::ok(format!("Plan revision {revision} saved."));
+    Ok(if progress {
+        saved.with_metadata(json!({"plan_change": "progress"}))
+    } else {
+        saved
+    })
 }
 
 #[cfg(test)]
@@ -332,6 +347,39 @@ mod tests {
         sqlx::query_scalar("SELECT revision FROM chat_plan_events WHERE session_id=? AND root_turn_id=? ORDER BY revision")
             .bind(ctx.session_id.as_deref()).bind(ctx.root_turn_id.as_deref())
             .fetch_all(ctx.db.as_ref().unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn plan_progress_receipt_requires_same_steps_and_active_system_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = context(&dir, "progress").await;
+        let mut p = json!({"steps": [
+            step("a", "completed"), step("b", "in_progress"), step("c", "pending")
+        ]});
+        let first = execute(p.clone(), &ctx).await.unwrap();
+        assert!(!first.is_error && first.metadata.is_none());
+        p["steps"][1]["status"] = json!("completed");
+        p["steps"][2]["status"] = json!("in_progress");
+        p["explanation"] = json!("Inspect the failed test log");
+        let advanced = execute(p.clone(), &ctx).await.unwrap();
+        assert!(!advanced.is_error);
+        assert_eq!(advanced.metadata, Some(json!({"plan_change": "progress"})));
+        assert_eq!(revisions(&ctx).await, [1, 2]);
+
+        p["steps"][2]["title"] = json!("different work");
+        p["change_reason"] = json!("replace the last step");
+        let changed = execute(p.clone(), &ctx).await.unwrap();
+        assert!(!changed.is_error && changed.metadata.is_none());
+        p["waiting_reason"] = json!("waiting for input");
+        p["next_action_owner"] = json!("user");
+        p["steps"][2]["status"] = json!("pending");
+        let waiting = execute(p.clone(), &ctx).await.unwrap();
+        assert!(!waiting.is_error && waiting.metadata.is_none());
+        p["steps"][2]["status"] = json!("in_progress");
+        let still_waiting = execute(p, &ctx).await.unwrap();
+        assert!(!still_waiting.is_error && still_waiting.metadata.is_none());
+        assert_eq!(revisions(&ctx).await, [1, 2, 3, 4, 5]);
+        ctx.db.as_ref().unwrap().close().await;
     }
 
     #[tokio::test]

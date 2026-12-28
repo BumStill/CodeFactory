@@ -131,21 +131,26 @@ pub(crate) fn record_dispatched_completion(
             metadata["native_process_exit"]["code"].as_i64() == Some(i64::from(*code))
         })
     });
-    let plan_annotation = tool_name == "update_plan"
+    let native_plan = tool_name == "update_plan"
         && result.command == "update_plan"
         && matches!(result.status, crate::tool::ToolExecutionStatus::Done)
         && !result.is_error
         && succeeded
         && result.next_working_directory.is_none()
-        && matches!(result.kind, ToolKind::Mutation)
-        && matches!(
-            result.metadata.as_ref().and_then(|m| m.get("plan_change")).and_then(|v| v.as_str()),
-            Some("explanation_only" | "unchanged")
-        );
+        && matches!(result.kind, ToolKind::Mutation);
+    let plan_change = result
+        .metadata
+        .as_ref()
+        .filter(|_| native_plan)
+        .and_then(|m| m.get("plan_change"))
+        .and_then(|v| v.as_str());
+    let plan_annotation = matches!(plan_change, Some("explanation_only" | "unchanged"));
     if plan_annotation {
         // Evidence only: keep the native mutation classification for authorization.
         outcome.kind = ToolKind::ReadOnly;
         gate.record_plan_annotation(&outcome);
+    } else if plan_change == Some("progress") {
+        gate.record_plan_progress(&outcome);
     } else {
         gate.record_with_process_exit(&outcome, process_exit);
     }
@@ -2084,6 +2089,44 @@ mod tests {
         record(&mut gate, "bash", check, Some(101));
         assert!(allowed(&gate, "bash", tail.clone()));
         assert!(allowed(&gate, "read_file", read.clone()));
+
+        // A status receipt is scoped to a successful native plan save. A
+        // same-name command or a change of workspace cannot carry it over.
+        for (tool, command, ok, moved, keep) in [
+            ("update_plan", "update_plan", true, false, true),
+            ("bash", "update_plan", true, false, false),
+            ("update_plan", "mcp:update_plan", true, false, false),
+            ("update_plan", "update_plan", false, false, false),
+            ("update_plan", "update_plan", true, true, false),
+        ] {
+            let mut copy = gate.clone();
+            let mut tracker = ProgressTracker::new(8);
+            let mut call_seq = copy.evidence().outcome_count as u64;
+            let result = ToolInvocationResult {
+                content: String::new(),
+                is_error: !ok,
+                status: if ok { ToolExecutionStatus::Done } else { ToolExecutionStatus::Error },
+                command: command.into(),
+                kind: ToolKind::Mutation,
+                return_code: None,
+                stdout: String::new(),
+                stderr: String::new(),
+                error: None,
+                metadata: Some(json!({"plan_change": "progress"})),
+                next_working_directory: moved.then(|| "/other".into()),
+                duration_ms: 1,
+            };
+            let saved = record_tool_completion(
+                tool, &mut copy, &mut tracker, &mut call_seq, cwd, "plan", &result,
+            );
+            assert!(!saved.plan_annotation);
+            assert_eq!(saved.succeeded, ok);
+            assert_eq!(allowed(&copy, "read_file", read.clone()), keep);
+            assert!(copy.has_failed_project_test());
+            if keep {
+                assert!(tracker.mutation_seen());
+            }
+        }
         assert!(!allowed(&gate, "read_file", json!({"path":"/tmp/migration.log"})));
         assert!(!allowed(&gate, "web_fetch", tail.clone()));
         assert!(!allowed(

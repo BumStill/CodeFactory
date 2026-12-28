@@ -3881,6 +3881,19 @@ impl CompletionGate {
         self.record_with_process_exit(outcome, None);
     }
 
+    /// An authenticated native status update is real progress, but does
+    /// not touch workspace files. Preserve only an existing diagnostic.
+    pub fn record_plan_progress(&mut self, outcome: &ToolOutcome) {
+        let previous = self.failed_test_log;
+        self.record_with_process_exit(outcome, None);
+        if outcome.succeeded()
+            && outcome.command == "update_plan"
+            && matches!(outcome.kind, ToolKind::Mutation)
+        {
+            self.failed_test_log = previous;
+        }
+    }
+
     /// Some adapters synthesize an error code even when no child ran.
     pub fn record_with_process_exit(&mut self, outcome: &ToolOutcome, process_exit: Option<i32>) {
         self.outcome_count += 1;
