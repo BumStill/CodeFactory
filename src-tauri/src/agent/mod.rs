@@ -3208,6 +3208,11 @@ fn decide_permission(
             // Allow verdict, so even standard/trusted mode must fail closed.
             return PermissionDecision::Ask;
         };
+        // The desktop gateway checks this before grants or replay. Direct
+        // policy callers must observe the same non-overridable denial.
+        if let Some(reason) = crate::command_sandbox::gate_bypass(command) {
+            return PermissionDecision::Deny(reason);
+        }
         match crate::tools::shell_policy::classify_command(command) {
             crate::tools::shell_policy::ShellCommandPolicy::Deny { reason } => {
                 return PermissionDecision::Deny(format!(

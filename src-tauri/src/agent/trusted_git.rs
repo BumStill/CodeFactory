@@ -301,6 +301,25 @@ fn python_heredoc_proof_with_sandbox(
         if base.is_none() {
             return Err(format!("没有工作区根目录，无法证明 {verb} 的数据 heredoc"));
         }
+        // M302: a local loop before a Git message is still a shell program,
+        // not part of the message. Keep the sandbox's normal shell decision
+        // only after checking explicit repository targets. An interpreter in
+        // the prefix still requires the original proof below.
+        if sandboxed
+            && matches!(standalone_shell_policy::classify_command(command),
+                standalone_shell_policy::ShellCommandPolicy::Allow { .. })
+            && executable_segments(&header).is_some_and(|segments| segments.iter().all(|words| {
+                let Some((binary, args)) = segment_command_words(words) else { return false };
+                if command_name(&binary) == "git" {
+                    let args: Vec<_> = args.iter().map(String::as_str).collect();
+                    git_subcommand(base, &args).is_ok()
+                } else {
+                    standalone_shell_policy::inline_interpreter::interpreter_name(&binary).is_none()
+                }
+            }))
+        {
+            return Ok(());
+        }
         for segment in prefix {
             prefix_segment_is_local(base, segment)?;
         }
