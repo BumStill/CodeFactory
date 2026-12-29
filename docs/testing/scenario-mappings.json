@@ -125,6 +125,8 @@
     { "pattern": "src-tauri/src/tools/delivery_m285_policy.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/tools/delivery_m285_tests.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/tools/delivery_thin_m285.rs", "scenario_id": "CXD-002" },
+    { "pattern": "src/components/MessageOutputs.css", "scenario_id": "UI-007" },
+    { "pattern": "src/components/MessageOutputs.css", "scenario_id": "UI-008" },
     { "pattern": "src/components/MessageInput.tsx", "scenario_id": "UI-007" },
     { "pattern": "src/components/MessageInput.drop.test.tsx", "scenario_id": "UI-007" },
     { "pattern": "src/acceptance/file-drop-attachments.tsx", "scenario_id": "UI-007" },

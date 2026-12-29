@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronDown, ChevronRight,
   AlertCircle, Ban, CheckCircle, Clock3, ShieldQuestion,
@@ -9,7 +9,8 @@ import {
 import type { LucideIcon } from "lucide-react";
 import { useChatStore } from "../stores/chat";
 import type { ToolCallState } from "../stores/chat";
-import { openFileLinkVisible } from "./MessageFileLinks";
+import { useToolOutput, openOutput } from "./MessageOutputs";
+import { FileLinkScope, openFileLinkVisible } from "./MessageFileLinks";
 import { DiffViewer, parseUnifiedDiffResult } from "./DiffViewer";
 import { ToolLineStatsBadge } from "./LineChangeStats";
 import { toolCallLineStats, toolLineStatsLabel } from "../lib/editLineStats";
@@ -287,7 +288,8 @@ function generatedFilePath(tc: ToolCallState): string | null {
   if (!FILE_WRITE_TOOLS.has(tc.name)) return null;
   if (tc.status !== "done" || tc.isError) return null;
   try {
-    const p = (JSON.parse(tc.args ?? "{}") as { path?: string }).path;
+    const { path, out_path } = JSON.parse(tc.args ?? "{}");
+    const p = tc.name === "edit_pptx" || tc.name === "format_pptx" ? out_path || path : path;
     return typeof p === "string" && p.trim() ? p : null;
   } catch {
     return null;
@@ -393,8 +395,17 @@ export const ToolCallCard = memo(function ToolCallCard({ tc }: Props) {
     () => (open ? parseKnowledgeSources(tc.name, tc.result) : []),
     [open, tc.name, tc.result],
   );
-  const cwd = useChatStore((s) => s.activeSession?.cwd);
-  const filePath = generatedFilePath(tc);
+  const scope = useContext(FileLinkScope);
+  const activeCwd = useChatStore((s) => s.activeSession?.cwd);
+  const cwd = scope.sessionId !== undefined ? scope.cwd : activeCwd;
+  const { managed, output } = useToolOutput(tc.id);
+  const generated = generatedFilePath(tc);
+  // Never fall back to a tool argument while a document receipt is loading,
+  // missing or invalid. Source edits retain their existing project links.
+  const document = generated && (tc.name.endsWith("_pptx") || tc.name.endsWith("_docx") ||
+    tc.name.endsWith("_xlsx") || /\.(?:pptx?|docx?|xlsx?|pdf|rtf|md|markdown|txt|csv|tsv|html?|zip|7z|od[pts]|png|jpe?g|gif|webp|svg|bmp|tiff?|mp3|wav|m4a|mp4|mov|webm)$/i.test(generated));
+  const filePath = generated && output ? (output.status === "available" ? output.relativePath : null)
+    : managed && document ? null : generated;
   const reviewItems = useMemo(() => skillReviewItems(tc), [tc]);
   const requestSkillReview = useAppNavigationStore((state) => state.requestSkillReview);
   const returnFocusToolCallId = useAppNavigationStore((state) => state.returnFocusToolCallId);
@@ -495,7 +506,8 @@ export const ToolCallCard = memo(function ToolCallCard({ tc }: Props) {
       {filePath && (
         <button
           onClick={() =>
-            openFileLinkVisible(filePath, cwd, activeSessionId)
+            output ? void openOutput(output.id) :
+              openFileLinkVisible(filePath, cwd, scope.sessionId === undefined ? activeSessionId : scope.sessionId)
           }
           title={`打开 ${filePath}`}
           className="ml-7 flex max-w-[calc(100%-1.75rem)] items-center gap-1.5 rounded px-1.5 py-0.5 text-left text-label text-accent transition-colors hover:bg-surface-3"

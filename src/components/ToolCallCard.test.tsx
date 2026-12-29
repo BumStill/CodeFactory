@@ -20,6 +20,7 @@ vi.mock("../lib/tauri", async (orig) => {
   return { ...real, invoke: mocks.invoke };
 });
 
+import { OutputRoot, OutputScope } from "./MessageOutputs";
 import { ToolCallCard } from "./ToolCallCard";
 import type { ToolCallState } from "../stores/chatEvents";
 import { useAppNavigationStore } from "../stores/appNavigation";
@@ -101,6 +102,25 @@ describe("ToolCallCard — open generated file", () => {
     render(<ToolCallCard tc={tc({ args: JSON.stringify({ path: "/tmp/out.docx" }), name: "write_docx" })} />);
     fireEvent.click(screen.getByTitle("打开 /tmp/out.docx"));
     expect(mocks.invoke).toHaveBeenCalledWith("open_chat_link", { target: "/tmp/out.docx", cwd: "/proj", sessionId: "session-1" });
+  });
+
+  it("opens the exported copy instead of the input deck", () => {
+    render(<ToolCallCard tc={tc({name:"edit_pptx",args:JSON.stringify({path:"input.pptx",out_path:"copy.pptx"})})} />);
+    fireEvent.click(screen.getByTitle("打开 copy.pptx"));
+    expect(mocks.invoke).toHaveBeenCalledWith("open_chat_link",{target:"copy.pptx",cwd:"/proj",sessionId:"session-1"});
+  });
+
+  it("uses a native receipt in the message, never the active project's arguments", async () => {
+    mocks.invoke.mockResolvedValueOnce({items:[{
+      id:"opaque", rootTurnId:"turn", toolCallId:"t", sessionId:"s", relativePath:"copy.pptx", status:"available"
+    }],nextCursor:null}).mockResolvedValue(undefined);
+    render(<OutputScope sessionId="s" settled answers={new Map([["turn","answer"]])}>
+      <OutputRoot value="turn"><ToolCallCard tc={tc({})}/></OutputRoot>
+    </OutputScope>);
+    expect(screen.queryByTitle("打开 decks/q3.pptx")).toBeNull();
+    fireEvent.click(await screen.findByTitle("打开 copy.pptx"));
+    expect(mocks.invoke).toHaveBeenCalledWith("open_output_file",{id:"opaque",reveal:false});
+    expect(mocks.invoke).not.toHaveBeenCalledWith("open_chat_link",expect.anything());
   });
 
   it("does not offer open for a non-writing tool", () => {
