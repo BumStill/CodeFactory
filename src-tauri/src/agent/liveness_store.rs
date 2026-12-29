@@ -286,14 +286,18 @@ pub async fn project_unfinished_objectives(
     pool: &SqlitePool,
     now_ms: i64,
 ) -> anyhow::Result<u64> {
-    let rows = sqlx::query(
+    // Filter before Git probes and lease creation. Stopped local work is
+    // awaiting the user, not a live executor with a 60-second deadline.
+    let owners = crate::agent::thin_state::stopped_owner_query(&mut *pool.acquire().await?).await?;
+    let rows = sqlx::query(&format!(
         "SELECT id, session_id, root_turn_id, status, domain, recovery_owner,
                 lease_owner, lease_expires_at, next_observation_at, updated_at
          FROM objectives
          WHERE session_id IS NOT NULL
            AND status NOT IN ('completed','cancelled','failed','legacy_orphan')
+           AND NOT EXISTS (SELECT 1 FROM ({owners}) stopped WHERE stopped.objective_id=objectives.id)
          ORDER BY session_id, updated_at DESC",
-    )
+    ))
     .fetch_all(pool)
     .await?;
     let has_background_tasks = table_exists(pool, "background_tasks").await?;
@@ -323,15 +327,29 @@ pub async fn project_unfinished_objectives(
             continue;
         }
         if now_ms.saturating_sub(updated_at) > stale_age_ms {
-            if let Some(reason) = unfinished_work_reason(pool, &objective_id).await? {
-                let mut tx = pool.begin().await?;
+            let revision: Option<i64> = sqlx::query_scalar(
+                "SELECT revision FROM objectives WHERE id=? AND updated_at=? AND status=?",
+            ).bind(&objective_id).bind(updated_at).bind(&status).fetch_optional(pool).await?;
+            let Some(revision) = revision else { continue };
+            let reason = unfinished_work_reason(pool, &objective_id).await?;
+            let mut tx = crate::storage::db::begin_write(pool).await?;
+            // A clean worktree can still contain unpushed commits. Do not
+            // retire a stopped owner or manufacture new continuation activity.
+            // The user can resume a different turn while Git is being inspected.
+            let unchanged: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM objectives WHERE id=? AND revision=? AND updated_at=? AND status=?)",
+            ).bind(&objective_id).bind(revision).bind(updated_at).bind(&status).fetch_one(&mut *tx).await?;
+            if !unchanged || crate::agent::thin_state::owns_stopped_round(&mut tx, &objective_id).await? {
+                tx.rollback().await?;
+                continue;
+            }
+            if let Some(reason) = reason {
                 preserve_for_continuation(
                     &mut tx, &objective_id, &session_id, row.get::<Option<String>, _>("root_turn_id").as_deref(), "liveness_supervisor", reason, now_ms,
                 ).await?;
                 tx.commit().await?;
                 continue;
             }
-            let mut tx = crate::storage::db::begin_write(pool).await?;
             let settled = crate::agent::objective::transition_objective_in_tx(
                 &mut tx, &objective_id, "liveness_supervisor", "stale_objective", now_ms,
                 sqlx::query(
@@ -444,11 +462,19 @@ pub async fn scan_liveness_violations(
     pool: &SqlitePool,
     now_ms: i64,
 ) -> anyhow::Result<Vec<LivenessRecovery>> {
-    let rows = sqlx::query(
+    // A lease projected before settlement can survive a restart. Never retire
+    // an unrelated lease or a replacement generation from a user's new turn.
+    let owners = crate::agent::thin_state::stopped_owner_query(&mut *pool.acquire().await?).await?;
+    let stopped = format!(
+        "EXISTS (SELECT 1 FROM ({owners}) stopped
+                 WHERE stopped.session_id=l.session_id AND stopped.objective_id=l.objective_id
+                   AND l.root_turn_id IN (stopped.root,stopped.cursor))"
+    );
+    let rows = sqlx::query(&format!(
         "SELECT session_id, objective_id, owner_kind, owner_id, heartbeat_at,
-                deadline_at, not_before_at, display_summary
-         FROM session_liveness_leases WHERE status='active' ORDER BY session_id",
-    ).fetch_all(pool).await?;
+                deadline_at, not_before_at, display_summary, lease_generation, {stopped} AS stopped
+         FROM session_liveness_leases l WHERE status='active' ORDER BY session_id",
+    )).fetch_all(pool).await?;
     let permission_table: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='permission_intents'",
     ).fetch_one(pool).await?;
@@ -456,6 +482,14 @@ pub async fn scan_liveness_violations(
     for row in rows {
         let session_id: String = row.get("session_id");
         let objective_id: Option<String> = row.get("objective_id");
+        if row.get::<bool, _>("stopped") {
+            sqlx::query(&format!(
+                "UPDATE session_liveness_leases AS l SET status='settled', updated_at=?
+                 WHERE session_id=? AND lease_generation=? AND status='active' AND {stopped}",
+            )).bind(now_ms).bind(&session_id).bind(row.get::<i64, _>("lease_generation"))
+                .execute(pool).await?;
+            continue;
+        }
         let kind_text: String = row.get("owner_kind");
         let kind: LivenessOwnerKind = serde_json::from_value(serde_json::Value::String(kind_text.clone()))?;
         let channel_alive = if kind == LivenessOwnerKind::Permission && permission_table > 0 {
