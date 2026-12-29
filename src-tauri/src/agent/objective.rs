@@ -1528,6 +1528,8 @@ impl CompletionArbiter {
         let mut decision = objective.as_decision();
         decision.decision_type = DecisionType::Complete;
         decision.status = ObjectiveStatus::Completed;
+        decision.failure_code = None;
+        decision.failure_signature = None;
         decision.reached_acceptance = Some(terminal_evidence.reached_acceptance.clone());
         decision.evidence = Some(terminal_evidence);
         decision.recovery_owner = None;
@@ -10684,6 +10686,43 @@ CREATE TABLE objectives (
         let completed = store.apply_decision(3, complete).await.unwrap();
         assert_eq!(completed.status, ObjectiveStatus::Completed);
         assert!(completed.evidence_ref.is_some());
+        assert_eq!(completed.failure_code, None);
+        assert_eq!(completed.failure_signature, None);
+
+        // Both failed attempts must remain available in the decision history.
+        let decisions: Vec<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT failure_code, failure_signature FROM objective_decisions
+             WHERE objective_id=? AND revision >= 2 ORDER BY revision",
+        )
+        .bind(&completed.id)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            decisions,
+            vec![
+                (Some("provider_503".into()), Some("endpoint-a:503".into())),
+                (Some("provider_503".into()), Some("endpoint-b:503".into())),
+                (None, None),
+            ]
+        );
+        let events: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT event_type, failure_code, json_extract(detail_json, '$.reason') FROM objective_events
+             WHERE objective_id=? AND revision=? AND status='completed'
+               AND event_type IN ('decision_applied','status_transition') ORDER BY event_type",
+        )
+        .bind(&completed.id)
+        .bind(completed.revision)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ("decision_applied".into(), None, None),
+                ("status_transition".into(), None, Some("complete".into())),
+            ]
+        );
         let active_remediations: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM objective_remediations
              WHERE objective_id=? AND status NOT IN ('completed','cancelled','superseded')",
