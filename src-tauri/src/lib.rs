@@ -3086,6 +3086,8 @@ pub fn run() {
             commands::chat::get_session_execution_workspace,
             commands::files::list_dir,
             commands::chat::chat_links::open_chat_link,
+            commands::chat::output_files::list_output_files,
+            commands::chat::output_files::open_output_file,
             commands::chat::chat_links::save_session_attachment,
             commands::chat::attachment_staging::bind_draft_documents,
             clipboard_attachments::copy_session_attachments,

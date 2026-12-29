@@ -15612,6 +15612,9 @@ mod tests {
 }
 
 // ── Chat file links and session attachments (M135) ───────────────────────────
+#[path = "chat_output_files.rs"]
+pub(crate) mod output_files;
+
 // Every chat-side opener and attachment write lives here so the messages, tool
 // cards and the composer share one allow-listed route. Scripts and unknown
 // files are revealed in the file manager, never executed.
@@ -15800,7 +15803,6 @@ pub mod chat_links {
         cwd: Option<String>,
         session_id: Option<String>,
     ) -> Result<(), String> {
-        use crate::util::no_window::NoWindow;
         if target.starts_with("https://") || target.starts_with("http://") {
             let url = url::Url::parse(&target).map_err(|e| e.to_string())?;
             if url.host_str().is_none() {
@@ -15823,13 +15825,20 @@ pub mod chat_links {
         }
         let path =
             std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        open_local(&app, &path, false)
+    }
+
+    pub(super) fn open_local(
+        _app: &tauri::AppHandle, path: &Path, force_reveal: bool,
+    ) -> Result<(), String> {
+        use crate::util::no_window::NoWindow;
+        let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
         if metadata.is_file() {
-            std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            std::fs::File::open(path).map_err(|e| e.to_string())?;
         } else {
-            std::fs::read_dir(&path).map_err(|e| e.to_string())?;
+            std::fs::read_dir(path).map_err(|e| e.to_string())?;
         }
-        let reveal = must_reveal(&path, &metadata);
+        let reveal = force_reveal || must_reveal(path, &metadata);
         #[cfg(target_os = "macos")]
         let mut command = {
             let mut c = std::process::Command::new("/usr/bin/open").no_window();
@@ -15839,7 +15848,7 @@ pub mod chat_links {
             {
                 c.arg("-R");
             }
-            c.arg(&path);
+            c.arg(path);
             c
         };
         #[cfg(target_os = "windows")]
@@ -15849,7 +15858,7 @@ pub mod chat_links {
             if !reveal {
                 use tauri_plugin_shell::ShellExt;
                 #[allow(deprecated)]
-                return app
+                return _app
                     .shell()
                     .open(path.to_string_lossy().as_ref(), None)
                     .map_err(|e| e.to_string());
@@ -15858,7 +15867,7 @@ pub mod chat_links {
             if !metadata.is_dir() {
                 c.arg(format!("/select,{}", path.display()));
             } else {
-                c.arg(&path);
+                c.arg(path);
             }
             c
         };
@@ -15866,9 +15875,9 @@ pub mod chat_links {
         let mut command = {
             let mut c = std::process::Command::new("xdg-open");
             c.arg(if reveal && metadata.is_file() {
-                path.parent().unwrap_or(&path)
+                path.parent().unwrap_or(path)
             } else {
-                &path
+                path
             });
             c
         };
