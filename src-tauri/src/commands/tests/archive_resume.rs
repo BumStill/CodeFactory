@@ -47,6 +47,11 @@ async fn dot045d_reopen_guard_staging() {
 }
 
 #[tokio::test]
+async fn dot045d_platform_staging_keeps_readonly_entry() {
+    Box::pin(reopen_case("staging-readonly")).await;
+}
+
+#[tokio::test]
 async fn dot045d_reopen_only_retires_its_own_surviving_ref() {
     Box::pin(reopen_case("leftover")).await;
     Box::pin(reopen_case("recreated")).await;
@@ -143,6 +148,12 @@ async fn reopen_case(mode: &str) {
     git(work, &["commit", "-m", "local only"]);
     let head = git(work, &["rev-parse", "HEAD"]);
     fs::write(work.join("draft.txt"), "unsaved").unwrap();
+    if mode == "staging-readonly" {
+        let path = work.join("local.txt");
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(path, permissions).unwrap();
+    }
     let now = Utc::now().timestamp_millis();
     fs::remove_file(work.join("old.txt")).unwrap();
     if mode == "staged" {
@@ -329,7 +340,7 @@ async fn reopen_case(mode: &str) {
             sqlx::query("UPDATE objective_bindings SET identity_digest=substr(identity_digest,1,length(identity_digest)-1)||CASE substr(identity_digest,-1) WHEN '0' THEN '1' ELSE '0' END WHERE id=?")
                 .bind(&permit.binding_id).execute(&db).await.unwrap();
         }
-        "staging" | "staging-index" => {
+        "staging" | "staging-index" | "staging-readonly" => {
             let slot = work.parent().unwrap().join(".restore-fixture");
             fs::create_dir(&slot).unwrap();
             let checkout = slot.join(work.file_name().unwrap());
@@ -348,6 +359,13 @@ async fn reopen_case(mode: &str) {
                     &head,
                 ],
             );
+            if mode == "staging-readonly" {
+                let path = checkout.join("local.txt");
+                fs::write(&path, "unpublished").unwrap();
+                let mut permissions = fs::metadata(&path).unwrap().permissions();
+                permissions.set_readonly(true);
+                fs::set_permissions(path, permissions).unwrap();
+            }
             if mode == "staging-index" {
                 git(&checkout, &["read-tree", "HEAD"]);
                 fs::write(checkout.join("local.txt"), "index only").unwrap();
@@ -454,7 +472,7 @@ async fn reopen_case(mode: &str) {
     let resumed = resume().await;
     if !matches!(
         mode,
-        "current" | "pending" | "staging" | "leftover" | "before-remove"
+        "current" | "pending" | "staging" | "staging-readonly" | "leftover" | "before-remove"
     ) {
         assert!(resumed.is_err(), "unexpected recovery in {mode}");
         assert_eq!(
@@ -537,6 +555,11 @@ async fn reopen_case(mode: &str) {
     .unwrap()
     .unwrap();
     assert_eq!(&attached.worktree_path, work);
+    if mode == "staging-readonly" {
+        let path = work.join("local.txt");
+        assert_eq!(fs::read(&path).unwrap(), b"unpublished");
+        assert!(fs::metadata(path).unwrap().permissions().readonly());
+    }
     assert_eq!(git(work, &["rev-parse", "HEAD"]), head);
     assert_eq!(
         fs::read_to_string(work.join("draft.txt")).unwrap(),

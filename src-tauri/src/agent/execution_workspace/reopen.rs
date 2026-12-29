@@ -459,6 +459,30 @@ fn verify_checkout(row: &WorkspaceRow, path: &Path, head: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+#[test]
+fn dot045d_platform_git_child_uses_external_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap();
+    let repo = git2::Repository::init(&path).unwrap();
+    let author = git2::Signature::now("Test", "test@example.com").unwrap();
+    let tree = repo
+        .find_tree(repo.treebuilder(None).unwrap().write().unwrap())
+        .unwrap();
+    let head = repo
+        .commit(Some("HEAD"), &author, &author, "base", &tree, &[])
+        .unwrap();
+    repo.set_head_detached(head).unwrap();
+    // Exercise the same prefix conversion on non-Windows hosts.
+    #[cfg(not(windows))]
+    let path = PathBuf::from(format!(r"\\?\{}", path.display()));
+    let branch = "refs/heads/codefactory/objective-test";
+    attach_ref(&path, branch, &head.to_string()).unwrap();
+    assert_eq!(repo.head().unwrap().name(), Some(branch));
+    let common = repo.path().canonicalize().unwrap();
+    assert!(archive::branch_file(&common, branch).is_some());
+}
+
 fn package_path(container: &Path, id: &str, receipt: &str) -> Result<PathBuf> {
     let root = container
         .parent()
@@ -575,10 +599,12 @@ impl Staged {
             artifact_digest(&copy)? == seal.fingerprint,
             "wrong archive generation"
         );
-        let files = scratch.path().join("files");
-        fs::create_dir(&files)?;
-        let extract = || archive::run_tar(&["-x", "-f", &external_path_str(&copy)?], &files);
-        extract()?;
+        let extract = || -> Result<tempfile::TempDir> {
+            let files = archive::archive_tempdir(scratch.path())?;
+            archive::run_tar(&["-x", "-f", &external_path_str(&copy)?], files.path())?;
+            Ok(files)
+        };
+        let files = extract()?;
         let path = &self.path;
         if !worktree_is_registered(&self.root, path)? {
             ensure!(
@@ -619,7 +645,7 @@ impl Staged {
                 )?;
             }
         }
-        for item in fs::read_dir(&files)? {
+        for item in fs::read_dir(files.path())? {
             let item = item?;
             let dst = path.join(item.file_name());
             match fs::symlink_metadata(&dst) {
@@ -636,9 +662,11 @@ impl Staged {
         if self.fresh.is_none() {
             // Interrupted staging may already contain some top-level entries.
             // Prove exact contents rather than overwriting or trusting them.
-            extract()?;
+            // Leftover files from the first extraction may be read-only.
+            drop(files);
+            let comparison = extract()?;
             ensure!(
-                archive::verify_archived_files(path, true, &files)?,
+                archive::verify_archived_files(path, true, comparison.path())?,
                 "partial restore changed"
             );
         }
@@ -682,7 +710,7 @@ fn attach_ref(path: &Path, branch: &str, head: &str) -> Result<()> {
     use std::process::Stdio;
     let mut child = Command::new("git")
         .no_window()
-        .current_dir(path)
+        .current_dir(external_path(path))
         .args(["update-ref", "--stdin"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

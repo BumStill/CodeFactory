@@ -275,6 +275,12 @@ fn sync_artifact(path: &Path) -> Result<()> {
 }
 
 pub(super) fn run_tar(args: &[&str], path: &Path) -> Result<()> {
+    // Some tar implementations replace read-only entries, others fail.
+    // Check the extraction boundary independently of the host tar's policy.
+    #[cfg(test)]
+    if args.first() == Some(&"-x") {
+        assert!(fs::read_dir(path)?.next().is_none(), "extract into an empty directory");
+    }
     let status = Command::new("tar")
         .no_window()
         .current_dir(path)
@@ -588,24 +594,72 @@ async fn needs_seal(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<bool>
 // A ref re-created at the same commit is not the ref we closed. No loose
 // file proof (e.g. packed refs) means no delayed deletion of a surviving ref.
 pub(super) fn branch_file(common: &Path, reference: &str) -> Option<String> {
-    use cap_fs_ext::MetadataExt;
     let path = common.join(reference);
     if !fs::symlink_metadata(&path).ok()?.is_file() || path.canonicalize().ok()? != path {
         return None;
     }
     let file = cap_std::fs::File::open_ambient(path, cap_std::ambient_authority()).ok()?;
     let meta = file.metadata().ok()?;
+    branch_generation(&meta, meta.created().ok())
+}
+
+fn branch_generation(
+    meta: &cap_std::fs::Metadata,
+    created: Option<cap_std::time::SystemTime>,
+) -> Option<String> {
+    use cap_fs_ext::MetadataExt;
     let mut hash = Sha256::new();
     hash.update(meta.dev().to_le_bytes());
     hash.update(meta.ino().to_le_bytes());
-    for stamp in [meta.created().ok()?, meta.modified().ok()?] {
-        let time = stamp
+    let nanos = |stamp: cap_std::time::SystemTime| {
+        stamp
             .into_std()
             .duration_since(std::time::UNIX_EPOCH)
-            .ok()?;
-        hash.update(time.as_nanos().to_le_bytes());
+            .ok()
+            .map(|time| time.as_nanos().to_le_bytes())
+    };
+    match created {
+        // Keep existing birth-time receipts byte-compatible.
+        Some(stamp) => hash.update(nanos(stamp)?),
+        // Unix filesystems without birth time still expose inode change
+        // time. Domain-separate it from birth time and retain dev + inode.
+        #[cfg(unix)]
+        None if meta.ino() != 0 => {
+            hash.update(b"unix-ctime-v1");
+            hash.update(cap_std::fs::MetadataExt::ctime(meta).to_le_bytes());
+            hash.update(cap_std::fs::MetadataExt::ctime_nsec(meta).to_le_bytes());
+        }
+        None => return None,
     }
+    hash.update(nanos(meta.modified().ok()?)?);
     Some(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn dot045d_platform_ref_generation_without_birthtime() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("ref");
+    let replacement = tmp.path().join("other");
+    let generation = || {
+        let file = cap_std::fs::File::open_ambient(&path, cap_std::ambient_authority()).unwrap();
+        branch_generation(&file.metadata().unwrap(), None).expect("Unix ref without birth time")
+    };
+    for name in [&path, &replacement] {
+        fs::write(name, b"same tip").unwrap();
+        fs::File::open(name)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+    }
+    let old = generation();
+    assert_eq!(generation(), old);
+    fs::rename(&replacement, &path).unwrap();
+    assert_ne!(
+        generation(),
+        old,
+        "same name, contents and mtime must not transfer ownership"
+    );
 }
 
 // Called only by the authorized resume while holding the repository lock.
