@@ -2846,7 +2846,13 @@ pub(crate) async fn run_cleanup_smoke() -> Result<CleanupSmokeReceipt> {
         &["config", "user.email", "smoke@codefactory.invalid"],
     )?;
     std::fs::write(root.join("base.txt"), "base\n")?;
-    git(&root, &["add", "base.txt"])?;
+    // The archived branch is materialized by a fresh clone. Keep this
+    // fixture byte-exact even when Git for Windows checks text out as CRLF.
+    std::fs::write(
+        root.join(".gitattributes"),
+        "dirty-delivery.txt text eol=lf\n",
+    )?;
+    git(&root, &["add", "base.txt", ".gitattributes"])?;
     git(&root, &["commit", "-m", "synthetic base"])?;
     git(
         &root,
@@ -2951,12 +2957,32 @@ pub(crate) async fn run_cleanup_smoke() -> Result<CleanupSmokeReceipt> {
     let extracted = Command::new("tar").no_window().args(["-xOf", tar_path, "uncommitted-preservation.txt"]).output()?;
     let bundle_path = Path::new(tar_path).with_extension("").with_extension("bundle");
     let restored = temp.path().join("restored-dirty");
-    git(temp.path(), &["clone", "--branch", &dirty.branch_name, &external_path_str(&bundle_path)?, &external_path_str(&restored)?])?;
+    // Exercise the Windows checkout policy on every host without touching
+    // global configuration. Compare the blob as well as the materialized file.
+    git(
+        temp.path(),
+        &[
+            "-c",
+            "core.autocrlf=true",
+            "clone",
+            "--branch",
+            &dirty.branch_name,
+            &external_path_str(&bundle_path)?,
+            &external_path_str(&restored)?,
+        ],
+    )?;
+    let delivered_blob = Command::new("git")
+        .no_window()
+        .current_dir(&restored)
+        .args(["cat-file", "blob", "HEAD:dirty-delivery.txt"])
+        .output()?;
     // Preserve the existing smoke receipt interface: these fields now assert
     // that the contents and branch history survived in recoverable archives.
     let dirty_workspace_preserved = dirty_state.0 == "closed" && !dirty.worktree_path.exists()
         && extracted.status.success() && extracted.stdout == b"must remain\n";
     let dirty_branch_preserved = !branch_exists(&root, &dirty.branch_name)
+        && delivered_blob.status.success()
+        && delivered_blob.stdout == b"dirty\n"
         && std::fs::read(restored.join("dirty-delivery.txt"))? == b"dirty\n";
     let root_checkout_unchanged = root_before == root_after;
     if outcome.closed != 2
@@ -2967,7 +2993,13 @@ pub(crate) async fn run_cleanup_smoke() -> Result<CleanupSmokeReceipt> {
         || !dirty_branch_preserved
         || !root_checkout_unchanged
     {
-        bail!("managed workspace cleanup smoke did not satisfy every closeout oracle");
+        bail!(
+            "managed workspace cleanup smoke did not satisfy every closeout oracle: \
+             closed={} preserved={} clean={clean_workspace_closed}/{clean_branch_deleted} \
+             dirty={dirty_workspace_preserved}/{dirty_branch_preserved} root={root_checkout_unchanged}",
+            outcome.closed,
+            outcome.preserved,
+        );
     }
     let archive_resume = crate::commands::chat::archive_resume_smoke::run(git).await?;
     Ok(CleanupSmokeReceipt {
