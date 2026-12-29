@@ -19,6 +19,8 @@ struct ArchiveCandidate {
     worktree_path: String,
     branch_name: String,
     canonical_pr_number: Option<i64>,
+    removing: bool,
+    worktree_identity: Option<String>,
     updated_at: i64,
 }
 
@@ -518,6 +520,46 @@ fn archive_workspace(
     Ok((format!("工作区归档： {}", external_path_str(&tar_path)?), checkout))
 }
 
+// A parked PR has a scheduled observation, not an objective remediation.
+// The delivery supervisor can still reclaim the original managed worktree.
+async fn delivery_wait_guard(pool: &SqlitePool) -> Result<String> {
+    let supported: bool = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM pragma_table_info('objectives')
+                    WHERE name IN ('delivery_run_id','decision_type','requires_user_action',
+                                   'next_observation_at'))=4
+         AND (SELECT COUNT(*) FROM pragma_table_info('delivery_runs')
+              WHERE name IN ('id','objective_id','session_id','root_turn_id','task_id',
+                             'repo_identity','worktree_identity','workspace_path','base_branch',
+                             'head_branch','change_set_digest','expected_head_sha','status',
+                             'next_action_authorized','canonical_pr_number'))=15",
+    )
+    .fetch_one(pool)
+    .await?;
+    if !supported {
+        return Ok(String::new());
+    }
+    let has_conclusion: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('delivery_runs')
+                       WHERE name='pr_observation_concluded_at')",
+    )
+    .fetch_one(pool)
+    .await?;
+    let recoverable = crate::agent::delivery_run::recovery_predicate(has_conclusion);
+    Ok(format!(
+        "OR (o.remediation_id IS NULL AND o.decision_type='waiting'
+             AND o.requires_user_action=0 AND o.next_observation_at IS NOT NULL
+             AND EXISTS (
+                 SELECT 1 FROM delivery_runs d
+                 WHERE d.id=o.delivery_run_id AND d.objective_id=o.id
+                   AND d.session_id=o.session_id
+                   AND d.canonical_pr_number IS NOT NULL
+                   AND d.repo_identity=other.repo_identity
+                   AND d.worktree_identity=other.worktree_identity
+                   AND d.head_branch=other.branch_name AND {recoverable}
+             ))"
+    ))
+}
+
 pub(super) async fn sweep(
     pool: &SqlitePool,
     container: &Path,
@@ -551,7 +593,60 @@ pub(super) async fn sweep(
         0 => String::new(),
         _ => "AND session_id IS NULL".into(),
     };
-    let candidate_scope = format!("state IN ('active','cleanup_pending','incident','delivering','allocating') AND COALESCE(lease_expires_at,0)<=? {live_guard}
+    // A legacy turn can be waiting for recovery without a thin projection.
+    // Match the current remediation (including future wakes and expired claims)
+    // on any owner of this directory. Old databases may predate recovery.
+    let has_recovery: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions')
+            AND (SELECT COUNT(*) FROM pragma_table_info('objectives')
+                 WHERE name IN ('id','session_id','status','remediation_id'))=4
+            AND (SELECT COUNT(*) FROM pragma_table_info('objective_remediations')
+                 WHERE name IN ('id','objective_id','status'))=3",
+    )
+    .fetch_one(pool)
+    .await?;
+    let recovery_guard = if has_recovery {
+        // A transport probe reserves the recovery ID, but the supervisor only
+        // creates its queued row once the connection is back. Match the same
+        // durable wait as ObjectiveStore::reobserve_transport_probe_waits.
+        let has_probe_fields: bool = sqlx::query_scalar(
+            "SELECT COUNT(*)=2 FROM pragma_table_info('objectives')
+             WHERE name IN ('failure_code','next_observation_at')",
+        )
+        .fetch_one(pool)
+        .await?;
+        let probe = if has_probe_fields {
+            format!(
+                "OR (r.id IS NULL AND o.remediation_id IS NOT NULL
+                     AND o.next_observation_at IS NOT NULL AND o.failure_code='{}')",
+                crate::agent::objective::PROVIDER_TRANSPORT_UNREACHABLE
+            )
+        } else {
+            String::new()
+        };
+        let delivery = delivery_wait_guard(pool).await?;
+        format!(
+            "AND NOT EXISTS (
+                SELECT 1 FROM execution_workspaces other
+                JOIN sessions s ON s.id=other.session_id
+                JOIN objectives o ON o.id=other.objective_id AND o.session_id=s.id
+                LEFT JOIN objective_remediations r ON r.id=o.remediation_id
+                WHERE other.worktree_path=execution_workspaces.worktree_path
+                  AND o.status='waiting_system'
+                  AND ((r.objective_id=o.id AND r.status IN ('queued','waiting','claimed'))
+                       {probe} {delivery})
+            )"
+        )
+    } else {
+        String::new()
+    };
+    let removing = "state='closed' AND failure_code='archive_remove_pending'";
+    let candidate_scope = format!("(state IN ('active','cleanup_pending','incident','delivering','allocating')
+        OR ({removing} AND NOT EXISTS (
+            SELECT 1 FROM execution_workspaces successor
+            WHERE successor.worktree_path=execution_workspaces.worktree_path
+              AND successor.id<>execution_workspaces.id AND successor.state<>'closed')))
+        AND COALESCE(lease_expires_at,0)<=? {live_guard} {recovery_guard}
         AND NOT EXISTS (SELECT 1 FROM execution_workspaces other WHERE other.id<>execution_workspaces.id AND other.worktree_path=execution_workspaces.worktree_path AND other.state<>'closed' AND COALESCE(other.lease_expires_at,0)>?)");
     let cutoff = now.timestamp_millis() - STALE_MS;
     let pr_column = if sqlx::query_scalar::<_, i64>(
@@ -565,7 +660,7 @@ pub(super) async fn sweep(
     } else {
         "canonical_pr_number"
     };
-    let candidates: Vec<ArchiveCandidate> = sqlx::query_as(&format!("SELECT id, repo_identity, repo_root, git_common_dir, worktree_path, branch_name, {pr_column} AS canonical_pr_number, updated_at FROM execution_workspaces WHERE {candidate_scope} ORDER BY updated_at, id"))
+    let candidates: Vec<ArchiveCandidate> = sqlx::query_as(&format!("SELECT id, repo_identity, repo_root, git_common_dir, worktree_path, branch_name, {pr_column} AS canonical_pr_number, COALESCE(({removing}),0) AS removing, worktree_identity, updated_at FROM execution_workspaces WHERE {candidate_scope} ORDER BY updated_at, id"))
         .bind(now.timestamp_millis()).bind(now.timestamp_millis()).fetch_all(pool).await?;
     let mut outcome = CleanupPassOutcome {
         scanned: candidates.len(),
@@ -592,12 +687,38 @@ pub(super) async fn sweep(
             let root = Path::new(&candidate.repo_root);
             anyhow::ensure!(!root.starts_with(path) && !root.canonicalize().is_ok_and(|root| root.starts_with(path)), "workspace contains the source repository");
             if !eligible().await? { return Ok(false); }
-            let receipt = match fs::symlink_metadata(path) {
-                Err(error) if error.kind() == ErrorKind::NotFound => "工作区目录已不存在。".into(),
+            let close_sql = format!("UPDATE execution_workspaces
+                SET state='closed', failure_code=?, failure_detail=COALESCE(?,failure_detail),
+                    lease_owner=NULL, lease_expires_at=NULL, updated_at=?, closed_at=?
+                WHERE id=? AND updated_at=? AND {candidate_scope}");
+            let close = |receipt: Option<String>, pending: bool, now: i64| {
+                sqlx::query(&close_sql)
+                    .bind(pending.then_some("archive_remove_pending"))
+                    .bind(receipt).bind(now).bind(now).bind(&candidate.id)
+                    .bind(candidate.updated_at).bind(now).bind(now)
+            };
+            match fs::symlink_metadata(path) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
+                    let receipt = (!candidate.removing).then(|| "工作区目录已不存在。".into());
+                    let closed = close(receipt, false, Utc::now().timestamp_millis()).execute(pool).await?;
+                    Ok(closed.rows_affected() == 1)
+                }
                 Err(error) => return Err(error.into()),
                 Ok(meta) => {
                     anyhow::ensure!(meta.file_type().is_dir(), "workspace path is not a directory");
-                    if candidate.updated_at > cutoff || build_in_use(path)? { return Ok(false); }
+                    if (!candidate.removing && candidate.updated_at > cutoff) || build_in_use(path)? {
+                        return Ok(false);
+                    }
+                    if candidate.removing {
+                        // A crash can leave a committed close with a directory on disk.
+                        // Never treat a replacement at that path as the old checkout.
+                        let (repo, tree, _) = workspace_identity(path)?;
+                        if repo != candidate.repo_identity
+                            || candidate.worktree_identity.as_deref() != Some(tree.as_str())
+                            || git(path, &["symbolic-ref", "--short", "HEAD"])? != candidate.branch_name {
+                            return Ok(false);
+                        }
+                    }
                     for entry in walkdir::WalkDir::new(path).follow_links(false).into_iter()
                         .filter_entry(|entry| entry.file_name() != ".git") {
                         let entry = entry?;
@@ -652,28 +773,42 @@ pub(super) async fn sweep(
                     {
                         return Ok(false);
                     }
-                    if linked && registered_repo == Some(Path::new(&candidate.git_common_dir))
-                        && worktree_is_registered(root, path)? {
+                    let registered = linked && registered_repo == Some(Path::new(&candidate.git_common_dir))
+                        && worktree_is_registered(root, path)?;
+                    // Recovery does not take the allocation lock. Commit the guarded
+                    // close first. Keep the archive receipt across interruption and
+                    // never hold SQLite's writer while Git removes a large checkout.
+                    let closed_at = Utc::now().timestamp_millis();
+                    if close(Some(receipt), true, closed_at).execute(pool).await?.rows_affected() != 1 {
+                        return Ok(false);
+                    }
+                    if registered {
                         git(root, &["worktree", "remove", "--force", &external_path_str(path)?])?;
                     } else {
                         fs::remove_dir_all(path)?;
                     }
                     anyhow::ensure!(!path.try_exists()?, "workspace directory remains after deletion");
-                    if let Some(tip) = original_tip {
-                        let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
-                        if !worktrees.split('\0').any(|field| field.strip_prefix("branch ") == Some(branch_ref.as_str()))
-                            && verified_tip()?.as_ref() == Some(&tip)
-                        {
-                            git(root, &["branch", "-D", "--", &candidate.branch_name])?;
+                    sqlx::query("UPDATE execution_workspaces SET failure_code=NULL
+                                 WHERE id=? AND closed_at=? AND state='closed'
+                                   AND failure_code='archive_remove_pending'")
+                        .bind(&candidate.id).bind(closed_at).execute(pool).await?;
+                    let retire_branch = || -> Result<()> {
+                        if let Some(tip) = original_tip {
+                            let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+                            if !worktrees.split('\0').any(|field| field.strip_prefix("branch ") == Some(branch_ref.as_str()))
+                                && verified_tip()?.as_ref() == Some(&tip)
+                            {
+                                git(root, &["branch", "-D", "--", &candidate.branch_name])?;
+                            }
                         }
+                        Ok(())
+                    };
+                    if let Err(error) = retire_branch() {
+                        tracing::warn!(%error, id=%candidate.id, "checkout closed but branch cleanup failed");
                     }
-                    receipt
+                    Ok(true)
                 }
-            };
-            let now = Utc::now().timestamp_millis();
-            let closed = sqlx::query(&format!("UPDATE execution_workspaces SET state='closed', failure_code=NULL, failure_detail=?, lease_owner=NULL, lease_expires_at=NULL, updated_at=?, closed_at=? WHERE id=? AND updated_at=? AND {candidate_scope}"))
-                .bind(receipt).bind(now).bind(now).bind(&candidate.id).bind(candidate.updated_at).bind(now).bind(now).execute(pool).await?;
-            Ok(closed.rows_affected() == 1)
+            }
         }.await;
         release_repo_allocation_lock(pool, &candidate.repo_identity, &owner).await;
         match result {
