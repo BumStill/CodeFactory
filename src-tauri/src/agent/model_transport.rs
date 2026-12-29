@@ -43,7 +43,7 @@ use super::{openai_tool_controls, validate_openai_sse_completion, StreamPoll};
 use crate::config::settings::ApiStyle;
 use crate::errors::Result;
 use crate::openrouter::types::{
-    ChatMessage, ChatRequest, FunctionCall, StreamChunk, StreamEvent, StreamOptions, ToolCall,
+    ArgumentDelta, ChatMessage, ChatRequest, FunctionCall, StreamChunk, StreamEvent, StreamOptions, ToolCall,
     ToolDefinition, Usage,
 };
 
@@ -450,6 +450,18 @@ fn build_chatgpt_responses_body(
     }
     body
 }
+
+fn responses_arguments(item: &serde_json::Value, missing: &str) -> Result<String> {
+    match item.get("arguments") {
+        Some(serde_json::Value::String(text)) => Ok(text.clone()),
+        Some(object @ serde_json::Value::Object(_)) => Ok(object.to_string()),
+        None => Ok(missing.into()),
+        _ => Err(crate::errors::AppError::Other(
+            "MODEL_OUTPUT_STREAM: expected a function arguments object or JSON text".into(),
+        )),
+    }
+}
+
 fn parse_openai_responses_sse(
     payload: &str,
     tool_started: &AtomicBool,
@@ -493,7 +505,7 @@ fn parse_openai_responses_sse(
                         r#type: "function".into(),
                         function: FunctionCall {
                             name: item.get("name").and_then(|v| v.as_str()).unwrap_or("").into(),
-                            arguments: item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}").into(),
+                            arguments: responses_arguments(item, "{}")?,
                         },
                     });
                 }
@@ -1694,11 +1706,7 @@ impl DesktopModelTransport {
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_string();
-                                let arguments = item
-                                    .get("arguments")
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
+                                let arguments = responses_arguments(item, "")?;
                                 if !call_id.is_empty() && !name.is_empty() {
                                     // U33 / CF-PFB-R11: same rule as the
                                     // OpenAI-compatible parser — a function call
@@ -1976,6 +1984,7 @@ impl DesktopModelTransport {
         let mut reasoning_buf = String::new();
         // Journal and dispatch in stream index order. Provider IDs are opaque.
         let mut tc_map: BTreeMap<u32, (String, String, String)> = BTreeMap::new();
+        let mut complete_args = std::collections::BTreeSet::new();
         let mut usage: Option<Usage> = None;
         let mut saw_terminal_marker = false;
         let mut malformed_data_lines = 0_usize;
@@ -2120,8 +2129,19 @@ impl DesktopModelTransport {
                                 if let Some(n) = f.name {
                                     e.1 = n;
                                 }
-                                if let Some(a) = f.arguments {
-                                    e.2.push_str(&a);
+                                match f.arguments {
+                                    None => {}
+                                    Some(ArgumentDelta::Fragment(text)) if text.is_empty() => {}
+                                    Some(ArgumentDelta::Fragment(text)) if !complete_args.contains(&tc.index) => {
+                                        e.2.push_str(&text);
+                                    }
+                                    Some(ArgumentDelta::Complete(object)) if e.2.is_empty() => {
+                                        complete_args.insert(tc.index);
+                                        e.2 = serde_json::Value::Object(object).to_string();
+                                    }
+                                    _ => return Err(crate::errors::AppError::Other(
+                                        "MODEL_OUTPUT_STREAM: conflicting function arguments".into(),
+                                    )),
                                 }
                             }
                         }
@@ -4180,6 +4200,91 @@ pub(crate) mod tests {
         assert_eq!(result.tool_calls[0].function.name, "read_pptx");
         let usage = result.usage.unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (321, 1800));
+    }
+
+    async fn dot010w_tool_sse(
+        style: ApiStyle,
+        body: &'static str,
+    ) -> std::result::Result<Vec<ToolCall>, TransportError> {
+        let (url, hits) = serve_responses(vec![("200 OK", "text/event-stream", body)]);
+        let mut t = transport();
+        t.base_url = url;
+        t.api_style = style;
+        let result = t.complete(
+            &[cm("user", "write synthetic file")], &[crate::tools::write::definition()],
+            &RoundOptions::default(),
+        ).await;
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        result.map(|r| r.tool_calls)
+    }
+
+    async fn dot010w_assert_write(calls: Vec<ToolCall>) {
+        assert_eq!(calls.len(), 1);
+        let call = &calls[0];
+        assert_eq!(call.function.name, "write_file");
+        let args: serde_json::Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args, json!({"path":"out/结果.txt","content":"原样\n\\t"}));
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::ExecCtx::new(tmp.path().to_owned(), None);
+        let out = crate::tools::write::execute(args, &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        assert_eq!(std::fs::read(tmp.path().join("out/结果.txt")).unwrap(), "原样\n\\t".as_bytes());
+    }
+
+    #[tokio::test]
+    async fn dot010w_chat_completions_preserves_complete_argument_objects() {
+        let body = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"write_file","arguments":{"path":"out/结果.txt","content":"原样\n\\t"}}}]},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
+"#;
+        dot010w_assert_write(dot010w_tool_sse(ApiStyle::Openai, body).await.unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn dot010w_anthropic_preserves_complete_initial_input() {
+        let body = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"write_file","input":{"path":"out/结果.txt","content":"原样\n\\t"}}}
+
+data: {"type":"content_block_stop","index":0}
+
+data: {"type":"message_stop"}
+
+"#;
+        dot010w_assert_write(dot010w_tool_sse(ApiStyle::Anthropic, body).await.unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn dot010w_never_mix_a_complete_object_and_fragments() {
+        let chat = r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"write_file","arguments":{"path":"first.txt","content":"a"}}}]}}]}
+data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"path\":\"other.txt\"}"}}]},"finish_reason":"tool_calls"}]}
+data: [DONE]
+
+"#;
+        let anthropic = r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"write_file","input":{"path":"first.txt","content":"a"}}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"other.txt\"}"}}
+data: {"type":"content_block_stop","index":0}
+data: {"type":"message_stop"}
+
+"#;
+        for (style, body) in [(ApiStyle::Openai, chat), (ApiStyle::Anthropic, anthropic)] {
+            let error = dot010w_tool_sse(style, body).await.unwrap_err().to_string();
+            assert!(error.contains("conflicting"), "{error}");
+            assert!(!error.contains("first.txt") && !error.contains("other.txt"));
+        }
+    }
+
+    #[tokio::test]
+    async fn dot010w_responses_preserves_complete_argument_objects() {
+        let body = r#"data: {"type":"response.output_item.done","item":{"type":"function_call","call_id":"a","name":"write_file","arguments":{"path":"out/结果.txt","content":"原样\n\\t"}}}
+
+data: {"type":"response.completed","response":{"status":"completed"}}
+
+"#;
+        let (url, _) = serve_responses(vec![("200 OK", "text/event-stream", body)]);
+        let t = transport();
+        let response = t.http.post(url).body("").send().await.unwrap();
+        dot010w_assert_write(t.parse_chatgpt_response(response, false).await.unwrap().1).await;
+        dot010w_assert_write(parse_openai_responses_sse(body, &AtomicBool::new(false)).unwrap().1).await;
     }
 
     async fn assert_stream_tool_order(style: ApiStyle, body: &'static str) {

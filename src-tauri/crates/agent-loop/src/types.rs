@@ -145,7 +145,16 @@ pub struct ToolCallDelta {
 #[derive(Debug, Deserialize, Default)]
 pub struct FunctionDelta {
     pub name: Option<String>,
-    pub arguments: Option<String>,
+    pub arguments: Option<ArgumentDelta>,
+}
+
+/// Compatible gateways can send a complete object instead of JSON text.
+/// Keep that distinction until the stream has checked for conflicting chunks.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum ArgumentDelta {
+    Fragment(String),
+    Complete(serde_json::Map<String, serde_json::Value>),
 }
 
 #[derive(Debug, Deserialize)]

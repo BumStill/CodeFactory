@@ -39,7 +39,7 @@ impl WorkspacePathError {
 
 pub fn resolve_existing(cwd: &Path, requested: &str) -> Result<PathBuf, WorkspacePathError> {
     let workspace = canonicalize_workspace(cwd)?;
-    let candidate = candidate_path(&workspace, requested);
+    let candidate = candidate_path(cwd, &workspace, requested);
 
     if !is_inside_workspace(&candidate, &workspace) {
         return Err(outside(requested, workspace));
@@ -61,7 +61,7 @@ pub fn resolve_existing(cwd: &Path, requested: &str) -> Result<PathBuf, Workspac
 
 pub fn resolve_writable(cwd: &Path, requested: &str) -> Result<PathBuf, WorkspacePathError> {
     let workspace = canonicalize_workspace(cwd)?;
-    let candidate = candidate_path(&workspace, requested);
+    let candidate = candidate_path(cwd, &workspace, requested);
 
     if !is_inside_workspace(&candidate, &workspace) {
         return Err(outside(requested, workspace));
@@ -110,14 +110,44 @@ fn canonicalize_workspace(cwd: &Path) -> Result<PathBuf, WorkspacePathError> {
     })
 }
 
-fn candidate_path(workspace: &Path, requested: &str) -> PathBuf {
+// Only map alternate spellings of the already selected root. Never probe an
+// arbitrary outside path to decide whether it might alias an allowed target.
+// The physical target (or existing parent) is still checked by both resolvers.
+fn candidate_path(cwd: &Path, workspace: &Path, requested: &str) -> PathBuf {
     let requested = Path::new(requested);
     let absolute = if requested.is_absolute() {
+        let suffix = |root: &Path| {
+            requested.strip_prefix(root).ok().filter(|path| {
+                root.is_absolute()
+                    && path.components().all(|c| matches!(c, Component::Normal(_)))
+            })
+        };
+        if let Some(relative) = suffix(cwd) {
+            return workspace.join(relative);
+        }
+        // Windows canonicalize() returns a verbatim root. A model can pass
+        // the ordinary drive/UNC spelling even if cwd was already canonical.
+        #[cfg(windows)]
+        if let Some(relative) = ordinary_root(workspace).as_deref().and_then(suffix) {
+            return workspace.join(relative);
+        }
         requested.to_path_buf()
     } else {
         workspace.join(requested)
     };
     normalize_lexically(&absolute)
+}
+
+#[cfg(windows)]
+fn ordinary_root(workspace: &Path) -> Option<PathBuf> {
+    use std::path::Prefix;
+    let Component::Prefix(root) = workspace.components().next()? else { return None };
+    let path = workspace.to_str()?.strip_prefix(r"\\?\")?;
+    match root.kind() {
+        Prefix::VerbatimDisk(_) => Some(PathBuf::from(path)),
+        Prefix::VerbatimUNC(..) => Some(PathBuf::from(format!(r"\\{}", path.strip_prefix(r"UNC\")?))),
+        _ => None,
+    }
 }
 
 fn normalize_lexically(path: &Path) -> PathBuf {
