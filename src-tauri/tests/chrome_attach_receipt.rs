@@ -10,7 +10,9 @@ fn formal_chrome_attach_failure_receipt_reports_runtime_scope_not_artifact_prove
     let receipt_path = sandbox.path().join("runtime-receipt.json");
     // A missing fixture fails before browser download, launch, bridge startup,
     // or Tauri initialization. Never use the developer's existing browser.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_codefactory"))
+    let binary = std::env::var_os("NEXTEST_BIN_EXE_codefactory")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_codefactory").into());
+    let mut child = Command::new(binary)
         .arg("--browser-chrome-attach-smoke")
         .arg(&receipt_path)
         .env_remove("CODEFACTORY_BROWSER_CHROME_FIXTURE")

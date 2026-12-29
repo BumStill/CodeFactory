@@ -4,7 +4,9 @@
 fn historical_schema_matrix_preserves_identity() {
     let root = tempfile::tempdir().unwrap();
     let receipt = root.path().join("receipt.json");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_codefactory"))
+    let binary = std::env::var_os("NEXTEST_BIN_EXE_codefactory")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_codefactory").into());
+    let output = std::process::Command::new(binary)
         .arg("--history-session-smoke")
         .arg(&receipt)
         .current_dir(root.path())

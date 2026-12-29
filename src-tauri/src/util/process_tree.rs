@@ -331,13 +331,21 @@ mod tests {
     use std::io::Write;
     use std::time::Instant;
 
-    fn wait_for_parent(child: &mut std::process::Child, timeout: Duration) {
+    fn wait_for_parent(child: &mut std::process::Child, tree: &StdProcessTree, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         loop {
-            if child.try_wait().expect("poll parent").is_some() {
+            if let Some(status) = child.try_wait().expect("poll parent") {
+                if !status.success() {
+                    let _ = tree.terminate(child);
+                    panic!("fixture parent exited unsuccessfully: {status}");
+                }
                 return;
             }
-            assert!(Instant::now() < deadline, "fixture parent did not exit");
+            if Instant::now() >= deadline {
+                let _ = tree.terminate(child);
+                let _ = child.wait();
+                panic!("fixture parent did not exit within {timeout:?}");
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
     }
@@ -405,7 +413,11 @@ mod tests {
             .write_all(b"start\n")
             .expect("release fixture start gate");
 
-        wait_for_parent(&mut child, Duration::from_secs(5));
+        // PowerShell startup and Start-Process can take over five seconds on
+        // hosted Windows runners. This polls, so successful runs don't wait
+        // out the budget. The post-sweep deadline below stays independent.
+        let setup_budget = Duration::from_secs(if cfg!(windows) { 30 } else { 5 });
+        wait_for_parent(&mut child, &tree, setup_budget);
         let descendant_pid = wait_for_pid(&pid_path, Duration::from_secs(5));
         assert_ne!(descendant_pid, child.id());
         assert!(
