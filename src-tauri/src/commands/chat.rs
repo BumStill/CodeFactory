@@ -553,6 +553,17 @@ pub(crate) mod turn_directory {
             }
         }
 
+        #[tokio::test]
+        async fn dot045d_parked_ci_wait_survives_without_a_retry_row() {
+            Box::pin(archive_resume_case("ci")).await;
+            Box::pin(archive_resume_case("ci-next")).await;
+        }
+
+        #[tokio::test]
+        async fn dot045d_rejected_closeout_never_deletes_a_live_directory() {
+            Box::pin(archive_resume_case("reject-close")).await;
+        }
+
         async fn archive_resume_case(mode: &str) {
             use crate::agent::execution_workspace::{
                 allocate_or_attach, run_cleanup_pass, ExecutionWorkspaceRequest,
@@ -611,6 +622,7 @@ pub(crate) mod turn_directory {
             git(work, &["commit", "-m", "local only"]);
             let head = git(work, &["rev-parse", "HEAD"]);
             fs::write(work.join("draft.txt"), "unsaved").unwrap();
+            let ci = matches!(mode, "ci" | "ci-next");
             let transport = mode == "transport";
             let mut probe = None;
             let code = if transport {
@@ -658,6 +670,12 @@ pub(crate) mod turn_directory {
                     },
                 )
                 .unwrap();
+                let waiting = if ci {
+                    use crate::agent::objective::{park_delivered_ci_wait, DELIVERED_CI_FAILED};
+                    park_delivered_ci_wait(waiting, "CI failed".into(), DELIVERED_CI_FAILED, now)
+                } else {
+                    waiting
+                };
                 store
                     .apply_decision(original.revision, waiting)
                     .await
@@ -675,6 +693,173 @@ pub(crate) mod turn_directory {
 
             let managed = tmp.path().join("managed");
             let cleanup = || run_cleanup_pass(&db, &managed, "archive-test");
+            if ci {
+                let parked: bool = sqlx::query_scalar(
+                    "SELECT status='waiting_system' AND decision_type='waiting'
+                     AND failure_code='delivered_ci_failed' AND remediation_id IS NULL
+                     AND next_observation_at IS NOT NULL AND requires_user_action=0
+                     FROM objectives WHERE id=?",
+                )
+                .bind(&original.id)
+                .fetch_one(&db)
+                .await
+                .unwrap();
+                assert!(parked);
+                use crate::agent::delivery_run::{
+                    create_delivery_run, plan_startup_recovery, NewDeliveryRun, ProcessIdentity,
+                };
+                let repo = crate::agent::delivery::resolve_repo(work, None).unwrap();
+                let identity = crate::agent::delivery::capture_delivery_identity(&repo).unwrap();
+                let delivery_turn = if mode == "ci-next" {
+                    // A follow-up turn can deliver on the original objective.
+                    sqlx::query(
+                        "INSERT INTO chat_turn_state(root_turn_id,session_id,objective_id,phase,status,started_at,updated_at)
+                         VALUES ('follow-up','s',?,'working','working',2,2)",
+                    )
+                    .bind(&original.id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                    "follow-up"
+                } else {
+                    "r"
+                };
+                let run = NewDeliveryRun {
+                    id: "ci-repair".into(),
+                    objective_id: original.id.clone(),
+                    run_kind: "deliver_changes".into(),
+                    session_id: Some("s".into()),
+                    root_turn_id: Some(delivery_turn.into()),
+                    task_segment_id: None,
+                    task_id: None,
+                    workspace_path: work.to_string_lossy().into_owned(),
+                    worktree_identity: identity.worktree_identity,
+                    repo_identity: identity.repo_identity,
+                    base_branch: "main".into(),
+                    head_branch: ws.branch_name.clone(),
+                    change_set_digest: identity.change_set_digest,
+                    expected_head_sha: identity.head_sha,
+                    canonical_pr_number: Some(713),
+                    canonical_pr_url: Some("https://github.com/example/demo/pull/713".into()),
+                    canonical_head_sha: Some(head.trim().into()),
+                    requested_ceiling: "through_merge".into(),
+                    reached_ceiling: "pr_open".into(),
+                    stage: "ci".into(),
+                    status: "waiting".into(),
+                    wait_class: Some("ci".into()),
+                    next_action: Some("observe".into()),
+                    next_action_authorized: true,
+                    autonomous_completion: true,
+                };
+                create_delivery_run(
+                    &db,
+                    &run,
+                    &ProcessIdentity::new("previous", "1", "a"),
+                    now - 25 * 3_600_000,
+                    30_000,
+                )
+                .await
+                .unwrap();
+                let outcome = cleanup().await.unwrap();
+                let plan = plan_startup_recovery(
+                    &db,
+                    &ProcessIdentity::new("successor", "1", "b"),
+                    now,
+                    30_000,
+                )
+                .await
+                .unwrap();
+                assert_eq!(plan.claimed.len(), 1);
+                assert_eq!(plan.claimed[0].worktree_identity, ws.worktree_identity);
+                assert_eq!(plan.claimed[0].run_id, run.id);
+                assert_eq!(outcome.closed, 0, "parked CI repair");
+                assert_eq!(git(work, &["rev-parse", "HEAD"]), head);
+                assert_eq!(fs::read(work.join("draft.txt")).unwrap(), b"unsaved");
+                assert_eq!(cleanup().await.unwrap().scanned, 0);
+                // A stale objective alone must not pin a revoked delivery.
+                sqlx::query("UPDATE delivery_runs SET next_action_authorized=0 WHERE id=?")
+                    .bind(&run.id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                assert_eq!(cleanup().await.unwrap().closed, 1);
+                assert!(!work.exists());
+                return;
+            }
+            if mode == "reject-close" {
+                // Refuse the final state transition even though the scan admitted it.
+                sqlx::query("UPDATE objectives SET remediation_id=NULL WHERE id=?")
+                    .bind(&original.id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                sqlx::query(
+                    "CREATE TRIGGER deny_close BEFORE UPDATE OF state ON execution_workspaces
+                     WHEN NEW.state='closed' BEGIN SELECT RAISE(IGNORE); END",
+                )
+                .execute(&db)
+                .await
+                .unwrap();
+                let outcome = cleanup().await.unwrap();
+                assert_eq!((outcome.closed, outcome.preserved), (0, 1));
+                assert!(work.is_dir(), "a rejected closeout must keep the checkout");
+                assert_eq!(git(work, &["rev-parse", "HEAD"]), head);
+                assert_eq!(fs::read(work.join("draft.txt")).unwrap(), b"unsaved");
+                sqlx::query("DROP TRIGGER deny_close")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+
+                // SQLite may accept the update and reject the commit later.
+                sqlx::query("CREATE TABLE deferred_check(id TEXT REFERENCES objectives(id) DEFERRABLE INITIALLY DEFERRED)")
+                    .execute(&db).await.unwrap();
+                sqlx::query(
+                    "CREATE TRIGGER reject_commit AFTER UPDATE OF state ON execution_workspaces
+                     WHEN NEW.state='closed' BEGIN INSERT INTO deferred_check VALUES('absent'); END",
+                )
+                .execute(&db)
+                .await
+                .unwrap();
+                assert_eq!(cleanup().await.unwrap().closed, 0);
+                assert!(
+                    work.is_dir(),
+                    "failed commit must leave the directory intact"
+                );
+                sqlx::query("DROP TRIGGER reject_commit")
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                // Crash after a durable close, before physical removal. The
+                // next sweep must recheck the same checkout and finish once.
+                sqlx::query(
+                    "UPDATE execution_workspaces SET state='closed',closed_at=?,
+                     failure_code='archive_remove_pending' WHERE id=?",
+                )
+                .bind(now)
+                .bind(&ws.id)
+                .execute(&db)
+                .await
+                .unwrap();
+                sqlx::query(
+                    "UPDATE execution_workspaces SET worktree_identity='replaced' WHERE id=?",
+                )
+                .bind(&ws.id)
+                .execute(&db)
+                .await
+                .unwrap();
+                assert_eq!(cleanup().await.unwrap().closed, 0);
+                assert!(work.is_dir());
+                sqlx::query("UPDATE execution_workspaces SET worktree_identity=? WHERE id=?")
+                    .bind(&ws.worktree_identity)
+                    .bind(&ws.id)
+                    .execute(&db)
+                    .await
+                    .unwrap();
+                assert_eq!(cleanup().await.unwrap().closed, 1);
+                assert!(!work.exists());
+                assert_eq!(cleanup().await.unwrap().scanned, 0);
+                return;
+            }
             if mode == "superseded" {
                 // An old retry is not sufficient once the objective no longer points to it.
                 sqlx::query("UPDATE objectives SET remediation_id=NULL WHERE id=?")

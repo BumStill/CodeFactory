@@ -110,6 +110,23 @@ const STABLE_IDENTITY_PREDICATE: &str = "(
     AND workspace_path IS NOT NULL AND workspace_path <> ''
 )";
 
+/// A current, authorized delivery needs its checkout even while another
+/// process owns its lease. Only the startup claimant filters on expiry.
+pub(super) fn recovery_predicate(has_observation_conclusion: bool) -> String {
+    let concluded_filter = if has_observation_conclusion {
+        " AND pr_observation_concluded_at IS NULL"
+    } else {
+        ""
+    };
+    format!(
+        "{NON_TERMINAL_PREDICATE}
+           AND next_action_authorized=1
+           AND status IN ('running','waiting','platform_incident','agent_action_required',
+                          'failed_internal','awaiting_completion_arbitration')
+           AND {STABLE_IDENTITY_PREDICATE}{concluded_filter}"
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessIdentity {
     pub instance_id: String,
@@ -3075,11 +3092,7 @@ pub async fn plan_startup_recovery(
     )
     .fetch_one(&mut *tx)
     .await?;
-    let concluded_filter = if has_observation_conclusion != 0 {
-        " AND pr_observation_concluded_at IS NULL"
-    } else {
-        ""
-    };
+    let recoverable = recovery_predicate(has_observation_conclusion != 0);
     let candidate_sql = format!(
         "SELECT id, objective_id, workspace_path, worktree_identity, repo_identity,
                 base_branch, head_branch, change_set_digest,
@@ -3088,12 +3101,7 @@ pub async fn plan_startup_recovery(
                 stage_attempt, progress_revision, requested_ceiling, reached_ceiling, autonomous_completion,
                 claim_epoch, pr_title_intent, pr_body_intent
          FROM delivery_runs
-         WHERE {NON_TERMINAL_PREDICATE}
-           AND next_action_authorized=1
-           AND status IN ('running','waiting','platform_incident','agent_action_required',
-                          'failed_internal','awaiting_completion_arbitration')
-           AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
-           AND {STABLE_IDENTITY_PREDICATE}{concluded_filter}
+         WHERE {recoverable} AND (lease_expires_at IS NULL OR lease_expires_at <= ?)
          ORDER BY created_at, id"
     );
     let candidates = sqlx::query(&candidate_sql)
