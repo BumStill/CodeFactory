@@ -50,6 +50,10 @@ struct ReadArgs {
     /// warnings. Use before/after format_pptx to catch text that won't fit.
     #[serde(default)]
     check_overflow: bool,
+    /// Read one slide's geometry directly from OOXML. Do not start Office,
+    /// invoke a shell, load linked media or send document bytes off-device.
+    #[serde(default)]
+    preview_page: Option<usize>,
     /// First slide to read (1-based). Defaults to 1.
     #[serde(default)]
     start_slide: Option<usize>,
@@ -75,6 +79,7 @@ uploaded a deck and wants an enriched new version of it."
                     "path": { "type": "string", "description": "Workspace-relative or absolute path to an existing .pptx." },
                     "with_format": { "type": "boolean", "description": "Also report each paragraph's current font/size/color/bold/alignment — use before format_pptx to spot inconsistencies." },
                     "check_overflow": { "type": "boolean", "description": "Also estimate whether any text box overflows its frame (font too big / too much text) and warn. Approximate — there's no render engine." },
+                    "preview_page": { "type": "integer", "minimum": 1, "description": "Inspect one slide by 1-based presentation order with text formatting, object bounds and estimated overflow. Local structural check only. Does not render, write an image or start PowerPoint. Replaces start_slide and slide_limit for this call." },
                     "start_slide": { "type": "integer", "minimum": 1, "description": "First slide to read (1-based; default 1)." },
                     "slide_limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum slides to return (default 50)." }
                 },
@@ -114,7 +119,13 @@ pub async fn execute_read(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     let total_slides = slide_nos.len();
     let start_slide = a.start_slide.unwrap_or(1).max(1);
     let slide_limit = a.slide_limit.unwrap_or(50).clamp(1, 100);
-    let selected: Vec<usize> = slide_nos.into_iter().filter(|n| *n >= start_slide).take(slide_limit).collect();
+    let selected: Vec<usize> = match a.preview_page {
+        Some(page) => match preview_slide_no(&mut archive, &slide_nos, page) {
+            Some(n) => vec![n],
+            None => return Ok(ToolOutput::err("preview_page must identify an existing slide (1-based)")),
+        },
+        None => slide_nos.into_iter().filter(|n| *n >= start_slide).take(slide_limit).collect(),
+    };
 
     let mut out = String::new();
     out.push_str(&format!(
@@ -131,26 +142,56 @@ pub async fn execute_read(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
             .and_then(|mut f| f.read_to_string(&mut xml).map_err(zip::result::ZipError::from))
             .is_err()
         {
+            if a.preview_page.is_some() {
+                return Ok(ToolOutput::err("Cannot inspect the requested slide XML"));
+            }
             continue;
         }
-        outline_for_slide(&xml, n, a.with_format, &mut out);
-        if a.check_overflow {
+        if let Some(page) = a.preview_page {
+            out.push_str(&format!("展示顺序第 {page} 页，编辑定位符 s{n}。\n"));
+            describe_layout(&xml, &mut out);
+        }
+        outline_for_slide(&xml, n, a.with_format || a.preview_page.is_some(), &mut out);
+        if a.check_overflow || a.preview_page.is_some() {
             let geom = resolve_layout_geometry(&mut archive, n);
             let reports = slide_overflow_reports(&xml, &geom);
             overflow_hits += reports.len();
             out.push_str(&render_overflow(n, &reports));
         }
     }
-    if let Some(last) = selected.last() {
+    if let Some(last) = selected.last().filter(|_| a.preview_page.is_none()) {
         let remaining = total_slides.saturating_sub(*last);
         if remaining > 0 {
             out.push_str(&format!("\n还有 {remaining} 张幻灯片，可用 start_slide={} 继续读。\n", last + 1));
         }
     }
-    if a.check_overflow && overflow_hits == 0 {
+    if (a.check_overflow || a.preview_page.is_some()) && overflow_hits == 0 {
         out.push_str("\nNo text-overflow risk detected (estimated — no render engine).\n");
     }
     Ok(ToolOutput::ok(out))
+}
+
+fn describe_layout(xml: &str, out: &mut String) {
+    out.push_str("\n本页为结构检查，未渲染图片。坐标来自文档，组合内为局部坐标，缺少尺寸的对象无法估算溢出。\n");
+    for (tag, label) in [("p:sp", "形状"), ("p:pic", "图片"), ("p:graphicFrame", "图表或表格")] {
+        let shapes = find_simple_elements(xml, tag, (0, xml.len()));
+        for (i, shape) in shapes.iter().take(100).enumerate() {
+            let Some(inner) = shape.inner else { continue };
+            let offset = find_simple_elements(xml, "a:off", inner).first().and_then(|el| {
+                let attr = &xml[el.outer.0..el.outer.1];
+                let x: f64 = attr_value(attr, "x")?.parse().ok()?;
+                let y: f64 = attr_value(attr, "y")?.parse().ok()?;
+                Some(format!("({:.2}, {:.2}) cm", x / EMU_PER_CM, y / EMU_PER_CM))
+            });
+            let size = shape_ext(xml, inner)
+                .map(|(w,h)| format!("{:.2} × {:.2} cm", w / EMU_PER_CM, h / EMU_PER_CM));
+            out.push_str(&format!("{label} {i}  位置 {}  尺寸 {}\n",
+                offset.as_deref().unwrap_or("未知"), size.as_deref().unwrap_or("未知")));
+        }
+        if shapes.len() > 100 {
+            out.push_str(&format!("另有 {} 个{label}未列出。\n", shapes.len() - 100));
+        }
+    }
 }
 
 fn outline_for_slide(xml: &str, slide_no: usize, with_format: bool, out: &mut String) {
@@ -1806,6 +1847,139 @@ fn render_overflow(slide_no: usize, reports: &[OverflowReport]) -> String {
     s
 }
 
+/// A slide's part number is an edit locator, not its display position.
+/// Resolve only the package's own slide relationship. Never open a target
+/// supplied by the XML as a path or URL.
+fn preview_slide_no<R: Read + Seek>(
+    archive: &mut zip::ZipArchive<R>,
+    slide_nos: &[usize],
+    page: usize,
+) -> Option<usize> {
+    use quick_xml::{
+        events::{BytesStart, Event},
+        name::ResolveResult::Bound,
+        NsReader,
+    };
+
+    const DOC: &str = "ppt/presentation.xml";
+    const RELS: &str = "ppt/_rels/presentation.xml.rels";
+    const PRESENTATION: &[&[u8]] = &[
+        b"http://schemas.openxmlformats.org/presentationml/2006/main",
+        b"http://purl.oclc.org/ooxml/presentationml/main",
+    ];
+    const OFFICE: &[&[u8]] = &[
+        b"http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        b"http://purl.oclc.org/ooxml/officeDocument/relationships",
+    ];
+    const PACKAGE: &[&[u8]] = &[b"http://schemas.openxmlformats.org/package/2006/relationships"];
+
+    // Only visit direct descendants on the specified path. Extension data
+    // may itself contain slide references, which must not affect page order.
+    fn visit<'a>(
+        xml: &'a str,
+        path: &[&[u8]],
+        namespaces: &[&[u8]],
+        mut each: impl FnMut(&NsReader<&'a [u8]>, &BytesStart<'a>) -> Option<()>,
+    ) -> Option<()> {
+        let mut reader = NsReader::from_str(xml);
+        reader.config_mut().expand_empty_elements = true;
+        let (mut depth, mut matched, mut root) = (0usize, 0usize, false);
+        loop {
+            match reader.read_event().ok()? {
+                Event::Start(tag) => {
+                    let (namespace, name) = reader.resolver().resolve_element(tag.name());
+                    if depth == matched
+                        && path.get(depth).copied() == Some(name.as_ref())
+                        && matches!(namespace, Bound(ns) if namespaces.contains(&ns.as_ref()))
+                    {
+                        matched += 1;
+                        if matched == path.len() {
+                            each(&reader, &tag)?;
+                        }
+                    }
+                    if depth == 0 {
+                        if root || matched == 0 {
+                            return None;
+                        }
+                        root = true;
+                    }
+                    depth += 1;
+                }
+                Event::End(_) => {
+                    depth = depth.checked_sub(1)?;
+                    matched = matched.min(depth);
+                }
+                Event::DocType(_) => return None,
+                Event::Eof => return (root && depth == 0).then_some(()),
+                _ => {}
+            }
+        }
+    }
+
+    if page == 0 || page > slide_nos.len() {
+        return None;
+    }
+    // Legacy single-part decks have no presentation metadata. Never guess
+    // if a manifest is broken or if the display order could be ambiguous.
+    if archive.index_for_name(DOC).is_none() && archive.index_for_name(RELS).is_none() {
+        return (slide_nos == [1] && archive.index_for_name("ppt/slides/slide1.xml").is_some()).then_some(1);
+    }
+    let mut metadata = |name: &str| {
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        let mut xml = String::new();
+        archive.by_name(name).ok()?.take(LIMIT + 1).read_to_string(&mut xml).ok()?;
+        (xml.len() <= LIMIT as usize).then_some(xml)
+    };
+    let mut position = 0;
+    let mut wanted = None;
+    visit(&metadata(DOC)?, &[b"presentation", b"sldIdLst", b"sldId"], PRESENTATION, |xml, tag| {
+        position += 1;
+        if position == page {
+            for attr in tag.attributes() {
+                let attr = attr.ok()?;
+                let (namespace, name) = xml.resolver().resolve_attribute(attr.key);
+                if name.as_ref() == b"id" && matches!(namespace, Bound(ns) if OFFICE.contains(&ns.as_ref())) {
+                    let id = attr.decode_and_unescape_value(xml.decoder()).ok()?.into_owned();
+                    if id.is_empty() || wanted.replace(id).is_some() {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(())
+    })?;
+    let wanted = wanted?;
+    let mut physical = None;
+    visit(&metadata(RELS)?, &[b"Relationships", b"Relationship"], PACKAGE, |xml, tag| {
+        let mut fields = HashMap::new();
+        for attr in tag.attributes() {
+            let attr = attr.ok()?;
+            fields.insert(attr.key.0, attr.decode_and_unescape_value(xml.decoder()).ok()?);
+        }
+        if fields.get(b"Id".as_slice())?.as_ref() != wanted {
+            return Some(());
+        }
+        let kind = fields.get(b"Type".as_slice())?.strip_suffix("/slide")?;
+        if !OFFICE.contains(&kind.as_bytes())
+            || fields.get(b"TargetMode".as_slice()).is_some_and(|mode| mode != "Internal")
+        {
+            return None;
+        }
+        let target = fields.get(b"Target".as_slice())?;
+        let part = target.strip_prefix("/ppt/").unwrap_or(target);
+        let n = slide_no_from_name(&format!("ppt/{part}"))?;
+        if n == 0
+            || part != format!("slides/slide{n}.xml")
+            || !slide_nos.contains(&n)
+            || physical.replace(n).is_some()
+        {
+            return None;
+        }
+        Some(())
+    })?;
+    physical.filter(|n| archive.index_for_name(&format!("ppt/slides/slide{n}.xml")).is_some())
+}
+
 /// Build `ph_key → (cx, cy)` geometry from slide N's layout placeholders, so a
 /// slide placeholder that omits its own `<a:xfrm>` can inherit the box. Returns
 /// an empty map (→ those frames are skipped) if rels/layout can't be read.
@@ -2376,6 +2550,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dot049_check_rejects_out_of_bounds_preview_and_preserves_source() {
+        let deck = make_deck(SLIDE_TIGHT);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("deck.pptx");
+        std::fs::write(&file, &deck).unwrap();
+        let ctx = ExecCtx::new(dir.path().to_owned(), None);
+        for page in [0, 2] {
+            let result = execute_read(json!({"path":"deck.pptx", "preview_page":page}),&ctx).await.unwrap();
+            assert!(result.is_error && result.content.contains("preview_page"));
+        }
+        let preview = execute_read(json!({"path":"deck.pptx", "preview_page":1}), &ctx).await.unwrap();
+        assert!(!preview.is_error);
+        for expected in ["未渲染图片", "5.08 × 1.27 cm", "very long line", "overflow"] {
+            assert!(preview.content.contains(expected), "{}", preview.content);
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        let bad = execute_read(json!({"path":"../deck.pptx", "preview_page":1}),&ctx).await.unwrap();
+        assert!(bad.is_error);
+        assert_eq!(std::fs::read(file).unwrap(), deck);
+        for native in [true, false] {
+            let defs = crate::tools::definitions_for_capability(native);
+            let read = defs.iter().find(|d| d.function.name=="read_pptx").unwrap();
+            assert!(read.function.parameters["properties"]["preview_page"].is_object());
+        }
+    }
+
+    #[tokio::test]
     async fn read_pptx_check_overflow_flags_tight_box() {
         let deck = make_deck(SLIDE_TIGHT);
         let cwd = std::env::temp_dir().join(format!("cf-pptx-ovf-{}", uuid::Uuid::new_v4()));
@@ -2854,4 +3055,64 @@ mod tests {
         println!("ppt-loop-acceptance: actual_handlers=read_pptx,view_image,read_pptx rounds=4 visible_followup=true complete_description={} synthetic_model=true durable_usage_verified=false", complete_description.is_some());
     }
 
+    fn ordered_preview_fixture(order: &str, rels: &str) -> ZipArchive<Cursor<Vec<u8>>> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let manifest = format!(
+            r#"<p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst>{order}</p:sldIdLst></p:presentation>"#
+        );
+        let relations = format!(
+            r#"<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">{rels}</Relationships>"#
+        );
+        for (file, value) in [
+            ("ppt/presentation.xml", manifest.as_str()),
+            ("ppt/_rels/presentation.xml.rels", relations.as_str()),
+            ("ppt/slides/slide1.xml", "one"),
+            ("ppt/slides/slide7.xml", "seven"),
+        ] {
+            zip.start_file(file, SimpleFileOptions::default()).unwrap();
+            zip.write_all(value.as_bytes()).unwrap();
+        }
+        ZipArchive::new(zip.finish().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn dot049_preview_follows_display_order_after_move_and_delete() {
+        let order = r#"<p:sldId id="257" r:id="rId7"/><p:sldId r:id="rId1" id="256"/>"#;
+        let rels = r#"<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide1.xml"/>
+                          <Relationship Target="/ppt/slides/slide7.xml" Id="rId7" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" />"#;
+        let mut deck = ordered_preview_fixture(order, rels);
+        for (page, expected) in [(1, Some(7)), (2, Some(1)), (0, None), (3, None), (7, None)] {
+            assert_eq!(preview_slide_no(&mut deck, &[1, 7], page), expected, "page {page}");
+        }
+    }
+
+    #[test]
+    fn dot049_preview_legacy_single_part_only_when_unambiguous() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file("ppt/slides/slide1.xml", SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"one").unwrap();
+        let mut deck = ZipArchive::new(zip.finish().unwrap()).unwrap();
+        assert_eq!(preview_slide_no(&mut deck, &[1], 1), Some(1));
+        assert_eq!(preview_slide_no(&mut deck, &[1], 2), None);
+        assert_eq!(preview_slide_no(&mut deck, &[1, 7], 1), None);
+    }
+
+    #[test]
+    fn dot049_preview_rejects_external_ambiguous_and_broken_references() {
+        let order = r#"<p:sldId id="256" r:id="rId1"/>"#;
+        let good = r#"<Relationship Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Id="rId1" Target="slides/slide1.xml"/>"#;
+        for bad in [
+            good.replace("Target=", "TargetMode='External' Target="),
+            good.replace("slides/", "https://example.invalid/slides/"),
+            good.replace("slides/", "../ppt/slides/"),
+            good.replace("slide1.xml", "slide8.xml"),
+            good.replace("rId1", "missing"),
+            good.replace("/slide\"", "/slideLayout\""),
+            good.repeat(2),
+            format!("{good}<Relationship"),
+        ] {
+            let mut deck = ordered_preview_fixture(order, &bad);
+            assert_eq!(preview_slide_no(&mut deck, &[1, 7], 1), None, "{bad}");
+        }
+    }
 }

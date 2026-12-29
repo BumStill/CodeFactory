@@ -15,6 +15,7 @@ vi.mock("@tauri-apps/api/window", () => ({
   getCurrentWindow: () => ({ onDragDropEvent: async (handler: (event: { payload: unknown }) => void) => { dragDropHandler.current = handler; return () => {}; } }),
 }));
 
+import { registerUpdateEditor } from "../lib/updateWorkspace";
 import { MessageInput } from "./MessageInput";
 
 function renderInput(props: Partial<React.ComponentProps<typeof MessageInput>> = {}) {
@@ -46,6 +47,130 @@ describe("M289 whole-window file drop", () => {
       }
       return [];
     });
+  });
+
+  it.each(["读取附件", ""])("preserves each selected document on live guidance with text %j", async (text) => {
+    const onGuide = vi.fn();
+    const onSend = vi.fn();
+    const first = String.raw`C:\项目 (1)\.codefactory\attachments\a.txt`;
+    const second = String.raw`C:\项目 (1)\.codefactory\attachments\b.txt`;
+    openDialog.mockResolvedValue(["材料.txt"]);
+    const copies = [first, second];
+    invoke.mockImplementation(async (command) => command === "copy_session_attachments"
+      ? [{ path: copies.shift(), name: "材料.txt", size_bytes: 5 }] : []);
+    renderInput({ streaming: true, guidanceActive: true, onGuide, onSend });
+    for (const [i, path] of [first, second].entries()) {
+      fireEvent.click(screen.getByRole("button", { name: "附加文件" }));
+      await screen.findByText("材料.txt");
+      const input = screen.getByRole("textbox");
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.keyDown(input, { key: "Enter" });
+      await waitFor(() => expect(onGuide).toHaveBeenCalledTimes(i + 1));
+      expect(onGuide.mock.calls[i][0]).toContain(` — 本地路径: ${path}`);
+      expect(onGuide.mock.calls[i][0]).not.toContain(i ? first : second);
+      await waitFor(() => expect(screen.queryByText("材料.txt")).not.toBeInTheDocument());
+    }
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("sends selected draft documents to the final project only, including a second upload", async () => {
+    const onSend = vi.fn();
+    const props = { draft: true, sessionId: "draft", onSend, streaming: false, onCancel: vi.fn(), disabled: false };
+    const { rerender } = render(<MessageInput {...props} cwd={null} />);
+    const a = "/app/attachments/draft/123-a1234567.txt";
+    const b = "/app/attachments/draft/124-b1234567.txt";
+    const paths = [a, b];
+    openDialog.mockResolvedValue(["材料.txt"]);
+    invoke.mockImplementation(async (command) => {
+      if (command === "copy_session_attachments") return [{ path: paths.shift(), name: "材料.txt", size_bytes: 5 }];
+      if (command === "bind_draft_documents") return ["/final/.codefactory/attachments/a.txt", "/final/.codefactory/attachments/b.txt"];
+      return [];
+    });
+    fireEvent.click(screen.getByRole("button", { name: "附加文件" }));
+    await screen.findByText("材料.txt");
+    rerender(<MessageInput {...props} cwd="/final" />);
+    fireEvent.click(screen.getByRole("button", { name: "附加文件" }));
+    await waitFor(() => expect(screen.getAllByText("材料.txt")).toHaveLength(2));
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(invoke.mock.calls.filter(([key]) => key === "copy_session_attachments").map(([, args]) => args.cwd)).toEqual([null, null]);
+    expect(invoke).toHaveBeenCalledWith("bind_draft_documents", { sessionId: "draft", cwd: "/final", paths: [a, b] });
+    expect(onSend.mock.calls[0][0]).toContain("/final/.codefactory/attachments/a.txt");
+    expect(onSend.mock.calls[0][0]).toContain("/final/.codefactory/attachments/b.txt");
+    expect(onSend.mock.calls[0][0]).not.toContain("/app/");
+  });
+
+  it("restores an older project upload and binds only the newly added draft document", async () => {
+    const onSend = vi.fn();
+    const cwd = String.raw`C:\旧项目 (1)`;
+    const prior = cwd + String.raw`\.codefactory\attachments\123-a1234567.txt`;
+    const staged = String.raw`C:\AppData\attachments\restored\124-b1234567.txt`;
+    const bound = cwd + String.raw`\.codefactory\attachments\new.txt`;
+    const release = registerUpdateEditor("restored", () => ({
+      text: "", attachments: [{ id: "old", path: prior, name: "已有.txt", sizeBytes: 5 }],
+    }));
+    release();
+    openDialog.mockResolvedValue(["新文件.txt"]);
+    invoke.mockImplementation(async (command) => {
+      if (command === "copy_session_attachments") return [{ path: staged, name: "新文件.txt", size_bytes: 5 }];
+      if (command === "bind_draft_documents") return [bound];
+      return [];
+    });
+    renderInput({ draft: true, sessionId: "restored", cwd, checkpointForUpdate: true, onSend });
+    await screen.findByText("已有.txt");
+    fireEvent.click(screen.getByRole("button", { name: "附加文件" }));
+    await screen.findByText("新文件.txt");
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    expect(invoke).toHaveBeenCalledWith("bind_draft_documents", { sessionId: "restored", cwd, paths: [staged] });
+    await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
+    expect(onSend.mock.calls[0][0]).toContain(prior);
+    expect(onSend.mock.calls[0][0]).toContain(bound);
+  });
+
+  it("keeps the standalone draft if preparing the selected file fails", async () => {
+    const onSend = vi.fn();
+    openDialog.mockResolvedValue(["材料.txt"]);
+    const path = "/app/attachments/draft/123-a1234567.txt";
+    invoke.mockImplementation(async (command) => {
+      if (command === "copy_session_attachments") return [{ path, name: "材料.txt", size_bytes: 5 }];
+      if (command === "bind_draft_documents") throw new Error("文件已不可用");
+      return [];
+    });
+    const props = { draft: true, sessionId: "draft", cwd: null, onSend, streaming: false, onCancel: vi.fn(), disabled: false };
+    render(<MessageInput {...props} />);
+    fireEvent.click(screen.getByRole("button", { name: "附加文件" }));
+    await screen.findByText("材料.txt");
+    fireEvent.keyDown(screen.getByRole("textbox"), { key: "Enter" });
+    await screen.findByText(/文件已不可用/);
+    expect(invoke).toHaveBeenCalledWith("bind_draft_documents", { sessionId: "draft", cwd: null, paths: [path] });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByText("材料.txt")).toBeVisible();
+  });
+
+  it("does not deliver a draft to a new project after the bind starts", async () => {
+    const onSend = vi.fn();
+    const props = { draft: true, sessionId: "draft", onSend, streaming: false, onCancel: vi.fn(), disabled: false };
+    const { rerender } = render(<MessageInput {...props} cwd="/initial" />);
+    const path = "/app/attachments/draft/123-a1234567.txt";
+    let finish!: (value: string[]) => void;
+    const pending = new Promise<string[]>((resolve) => { finish = resolve; });
+    openDialog.mockResolvedValue(["材料.txt"]);
+    invoke.mockImplementation(async (command) => {
+      if (command === "copy_session_attachments") return [{ path, name: "材料.txt", size_bytes: 5 }];
+      if (command === "bind_draft_documents") return pending;
+      return [];
+    });
+    fireEvent.click(screen.getByRole("button", { name: "附加文件" }));
+    await screen.findByText("材料.txt");
+    const input = screen.getByRole("textbox");
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(invoke.mock.calls.filter(([key]) => key === "bind_draft_documents")).toHaveLength(1);
+    rerender(<MessageInput {...props} cwd="/other" />);
+    finish(["/initial/.codefactory/attachments/a.txt"]);
+    await waitFor(() => expect(screen.getByRole("button", { name: "附加文件" })).toBeEnabled());
+    expect(onSend).not.toHaveBeenCalled();
+    expect(screen.getByText("材料.txt")).toBeVisible();
   });
 
   it("uses the native picker and path-copy route without reading browser File bytes", async () => {

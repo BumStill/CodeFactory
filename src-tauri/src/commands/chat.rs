@@ -9987,14 +9987,13 @@ pub async fn send_message_anonymous(
 
     let settings = state.settings.read().await.clone();
 
-    // Anonymous sessions have no project dir; resolve an empty cwd to the shared
-    // scratch dir so tools + the system prompt get a valid working directory.
+    // In-memory chats have no persisted session cwd. Scope tools to the
+    // same isolated upload directory instead of the shared quick-task parent.
     let cwd = if cwd.trim().is_empty() {
-        let home =
-            dirs::home_dir().ok_or_else(|| AppError::Other("home dir not resolvable".into()))?;
-        let dir = home.join(".codefactory").join("quick");
-        std::fs::create_dir_all(&dir).ok();
-        dir.to_string_lossy().to_string()
+        let data = app.path().app_data_dir().map_err(|e| AppError::Other(e.to_string()))?;
+        chat_links::anonymous_workspace(&data, &session_id)
+            .map_err(AppError::Other)?
+            .to_string_lossy().into_owned()
     } else {
         cwd
     };
@@ -15713,6 +15712,9 @@ mod tests {
 }
 
 // ── Chat file links and session attachments (M135) ───────────────────────────
+#[path = "chat_output_files.rs"]
+pub(crate) mod output_files;
+
 // Every chat-side opener and attachment write lives here so the messages, tool
 // cards and the composer share one allow-listed route. Scripts and unknown
 // files are revealed in the file manager, never executed.
@@ -15742,6 +15744,13 @@ pub mod chat_links {
             return Err("invalid attachment session id".into());
         }
         Ok(data.join("attachments").join(session))
+    }
+
+    pub(super) fn anonymous_workspace(data: &Path, id: &str) -> Result<PathBuf, String> {
+        let dir = attachment_dir(data, None, Some(id))?;
+        super::attachment_staging::create_scoped_dir(data, &["attachments", id])
+            .map_err(|error| error.to_string())?;
+        Ok(dir)
     }
 
     fn normalize_local(target: &str) -> Result<String, String> {
@@ -15894,7 +15903,6 @@ pub mod chat_links {
         cwd: Option<String>,
         session_id: Option<String>,
     ) -> Result<(), String> {
-        use crate::util::no_window::NoWindow;
         if target.starts_with("https://") || target.starts_with("http://") {
             let url = url::Url::parse(&target).map_err(|e| e.to_string())?;
             if url.host_str().is_none() {
@@ -15917,13 +15925,20 @@ pub mod chat_links {
         }
         let path =
             std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        open_local(&app, &path, false)
+    }
+
+    pub(super) fn open_local(
+        _app: &tauri::AppHandle, path: &Path, force_reveal: bool,
+    ) -> Result<(), String> {
+        use crate::util::no_window::NoWindow;
+        let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
         if metadata.is_file() {
-            std::fs::File::open(&path).map_err(|e| e.to_string())?;
+            std::fs::File::open(path).map_err(|e| e.to_string())?;
         } else {
-            std::fs::read_dir(&path).map_err(|e| e.to_string())?;
+            std::fs::read_dir(path).map_err(|e| e.to_string())?;
         }
-        let reveal = must_reveal(&path, &metadata);
+        let reveal = force_reveal || must_reveal(path, &metadata);
         #[cfg(target_os = "macos")]
         let mut command = {
             let mut c = std::process::Command::new("/usr/bin/open").no_window();
@@ -15933,7 +15948,7 @@ pub mod chat_links {
             {
                 c.arg("-R");
             }
-            c.arg(&path);
+            c.arg(path);
             c
         };
         #[cfg(target_os = "windows")]
@@ -15943,7 +15958,7 @@ pub mod chat_links {
             if !reveal {
                 use tauri_plugin_shell::ShellExt;
                 #[allow(deprecated)]
-                return app
+                return _app
                     .shell()
                     .open(path.to_string_lossy().as_ref(), None)
                     .map_err(|e| e.to_string());
@@ -15952,7 +15967,7 @@ pub mod chat_links {
             if !metadata.is_dir() {
                 c.arg(format!("/select,{}", path.display()));
             } else {
-                c.arg(&path);
+                c.arg(path);
             }
             c
         };
@@ -15960,9 +15975,9 @@ pub mod chat_links {
         let mut command = {
             let mut c = std::process::Command::new("xdg-open");
             c.arg(if reveal && metadata.is_file() {
-                path.parent().unwrap_or(&path)
+                path.parent().unwrap_or(path)
             } else {
-                &path
+                path
             });
             c
         };
@@ -15983,6 +15998,24 @@ pub mod chat_links {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[tokio::test]
+        async fn dot010w_anonymous_uploads_are_readable_only_inside_their_session() {
+            use crate::tools::{read, ExecCtx};
+            use serde_json::json;
+            let tmp = tempfile::tempdir().unwrap();
+            let one = attachment_dir(tmp.path(), None, Some("one")).unwrap();
+            std::fs::create_dir_all(&one).unwrap();
+            let doc = one.join("note.txt");
+            std::fs::write(&doc, "Own upload").unwrap();
+            for (id, allowed) in [("one", true), ("two", false)] {
+                let cwd = anonymous_workspace(tmp.path(), id).unwrap();
+                let ctx = ExecCtx::new(cwd, None);
+                let out = read::execute(json!({"path": doc}), &ctx).await.unwrap();
+                assert_eq!(!out.is_error && out.content.contains("Own upload"), allowed);
+            }
+            assert!(anonymous_workspace(tmp.path(), "../outside").is_err());
+        }
+
         #[test]
         fn m135_attachment_destinations() {
             assert_eq!(

@@ -100,6 +100,7 @@ pub(super) async fn stream_anthropic(
     // tool call accumulation: index -> (id, name, input_json_buf)
     // Journal and dispatch in stream index order. Provider IDs are opaque.
     let mut tool_map: BTreeMap<usize, (String, String, String)> = BTreeMap::new();
+    let mut complete_inputs = std::collections::BTreeSet::new();
     // current block index and type
     let mut current_block_idx: usize = 0;
     let mut current_block_type: Option<String> = None;
@@ -183,7 +184,20 @@ pub(super) async fn stream_anthropic(
                                 crate::errors::AppError::Other(error.to_string())
                             })?;
                         }
-                        tool_map.insert(idx, (id, name, String::new()));
+                        // Native streams use {} before input_json_delta. A nonempty
+                        // object from a compatible gateway is the complete input.
+                        let initial = match event.pointer("/content_block/input") {
+                            Some(input @ serde_json::Value::Object(fields)) if !fields.is_empty() => {
+                                complete_inputs.insert(idx);
+                                input.to_string()
+                            }
+                            _ => String::new(),
+                        };
+                        if tool_map.insert(idx, (id, name, initial)).is_some() {
+                            return Err(crate::errors::AppError::Other(
+                                "MODEL_OUTPUT_STREAM: duplicate tool block".into(),
+                            ));
+                        }
                     }
                 }
                 "content_block_delta" => {
@@ -220,7 +234,13 @@ pub(super) async fn stream_anthropic(
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("")
                                 .to_string();
-                            if let Some(entry) = tool_map.get_mut(&current_block_idx) {
+                            let idx = event["index"].as_u64().map_or(current_block_idx, |i| i as usize);
+                            if !partial.is_empty() && complete_inputs.contains(&idx) {
+                                return Err(crate::errors::AppError::Other(
+                                    "MODEL_OUTPUT_STREAM: conflicting tool input".into(),
+                                ));
+                            }
+                            if let Some(entry) = tool_map.get_mut(&idx) {
                                 entry.2.push_str(&partial);
                             }
                         }

@@ -835,7 +835,7 @@ async fn file_plan(cwd: &Path, requested: Option<&str>) -> Result<Option<ToolRec
         return Ok(None);
     };
     let workspace = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let path = crate::tools::workspace_path::resolve_writable(&workspace, requested)
+    let path = crate::tools::workspace_path::resolve_writable(cwd, requested)
         .map_err(|error| anyhow!(error.message()))?;
     let relative = path
         .strip_prefix(&workspace)

@@ -154,6 +154,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dot010w_only_rebase_the_selected_workspace_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("项目 (1)");
+        std::fs::create_dir(&real).unwrap();
+        #[cfg(unix)]
+        let selected = {
+            let alias = root.path().join("selected");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            alias
+        };
+        #[cfg(windows)]
+        let selected = {
+            let canonical = real.canonicalize().unwrap();
+            let raw = canonical.to_str().unwrap();
+            std::path::PathBuf::from(raw.strip_prefix(r"\\?\").unwrap_or(raw))
+        };
+        let ctx = ExecCtx::new(selected.clone(), None);
+        let target = selected.join("out").join("结果.txt");
+        for body in ["一", "二"] {
+            let out = execute(json!({"path":target, "content":body}), &ctx).await.unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            let path = workspace_path::resolve_existing(&ctx.cwd, target.to_str().unwrap()).unwrap();
+            assert_eq!(path, real.join("out/结果.txt").canonicalize().unwrap());
+            assert_eq!(std::fs::read_to_string(path).unwrap(), body);
+        }
+        let outside = root.path().join("outside.txt");
+        let bad = selected.join("../outside.txt");
+        for path in [&bad, &outside] {
+            let out = execute(json!({"path":path, "content":"no"}), &ctx).await.unwrap();
+            assert!(out.is_error && out.content.contains("outside the workspace"));
+        }
+        assert!(!outside.exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.path(), real.join("escape")).unwrap();
+            let path = selected.join("escape/outside.txt");
+            let out = execute(json!({"path":path, "content":"no"}), &ctx).await.unwrap();
+            assert!(out.is_error && out.content.contains("outside the workspace"));
+            assert!(!outside.exists());
+        }
+        #[cfg(windows)]
+        {
+            let canonical = real.canonicalize().unwrap();
+            let slashes = target.to_str().unwrap().replace('\\', "/");
+            assert_eq!(
+                workspace_path::resolve_existing(&canonical, &slashes).unwrap(),
+                target.canonicalize().unwrap()
+            );
+            let nested = selected.join("new/report.pptx");
+            assert_eq!(
+                workspace_path::resolve_writable(&canonical, nested.to_str().unwrap()).unwrap(),
+                canonical.join("new/report.pptx")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn m144_write_file_invalid_fields_are_actionable_tool_results() {
         let cwd = temp_dir();
         for args in [json!({"path":"a.txt", "content":null}), json!({"path":"a.txt"}), json!({"path":null,"content":"ok"}), json!(null)] {

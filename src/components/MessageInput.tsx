@@ -49,6 +49,18 @@ function extOf(name: string): string {
   const i = name.lastIndexOf(".");
   return i >= 0 ? name.slice(i + 1).toLowerCase() : "";
 }
+// An update can restore chips from a previous version that saved project
+// drafts directly into the selected project's upload directory. Never
+// accept another project's path or a nested relative path as pre-bound.
+function isExistingProjectUpload(path: string, cwd?: string | null) {
+  if (!cwd) return false;
+  const windows = /^(?:[a-z]:[\\/]|\\\\)/i.test(cwd);
+  const normalize = (value: string) => windows ? value.replace(/\\/g, "/") : value;
+  const prefix = normalize(cwd).replace(/\/+$/, "") + "/.codefactory/attachments/";
+  const normalized = normalize(path);
+  return normalized.startsWith(prefix) && /^\d+-[a-f\d]{8}\.[a-z\d]+$/.test(normalized.slice(prefix.length));
+}
+
 function isImageAttachment(name: string): boolean {
   return IMAGE_EXTS.includes(extOf(name));
 }
@@ -86,6 +98,8 @@ interface Props {
    *  .codefactory/attachments dir. Without a cwd they land under the app
    *  data dir, scoped by sessionId, so projectless chats can attach too. */
   sessionId?: string | null;
+  /** A draft can still switch projects before its first send. */
+  draft?: boolean;
   checkpointForUpdate?: boolean;
   loginSaveReply?: boolean;
   loginSavePromptId?: string;
@@ -130,7 +144,7 @@ export function readComposerText(
   return stateValue.trim();
 }
 
-export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ checkpointForUpdate, loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
+export const MessageInput = forwardRef<MessageInputHandle, Props>(function MessageInput({ draft, checkpointForUpdate, loginSaveReply, loginSavePromptId, onSend, onGuide, onCommand, onCancel, streaming, guidanceActive = false, steeringActive = guidanceActive, hasPendingSteer = false, disabled, pendingInsert, onInsertConsumed, skillSlashCommands = [], cwd, sessionId, initialHistory, toolbar }: Props, handleRef) {
   const [value, setValue] = useState(() => !checkpointForUpdate || loginSaveReply ? "" : updateInput(sessionId)?.text ?? "");
   const stopDescriptionId = useId();
   const shortcutId = useId();
@@ -149,6 +163,12 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
   const [copyProgress, setCopyProgress] = useState<{ copyId: string; name: string; bytesCopied: number; totalBytes: number } | null>(null);
   const activeCopyIdRef = useRef<string | null>(null);
   const uploading = pendingUploads > 0;
+  // Stage a draft under its id until the user commits to a project. Never
+  // infer attachment ownership from paths typed in a message.
+  const uploadCwd = draft ? null : cwd ?? null;
+  const binding = useRef(false);
+  const target = useRef({ sessionId, cwd, draft });
+  useLayoutEffect(() => { target.current = { sessionId, cwd, draft }; }, [sessionId, cwd, draft]);
   const checkpoint = useRef({ text:value, attachments, secret:loginSaveReply, uploading });
   useLayoutEffect(() => {
     checkpoint.current = { text:value, attachments, secret:loginSaveReply, uploading };
@@ -218,7 +238,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
       const b64 = btoa(binary);
       const saved = await invoke<AttachmentChip & { size_bytes: number }>(
         "save_session_attachment",
-        { cwd: cwd ?? null, sessionId: sessionId ?? null, filename, dataBase64: b64 },
+        { cwd: uploadCwd, sessionId: sessionId ?? null, filename, dataBase64: b64 },
       );
       // Display the original filename (the on-disk name is a uuid); the
       // original name's extension is what tells images from documents.
@@ -237,7 +257,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     setPendingUploads((n) => n + 1);
     try {
       const saved = await invoke<{ path: string; name: string; size_bytes: number; error?: string }[]>(
-        "paste_session_attachments", { cwd: cwd ?? null, sessionId: sessionId ?? null, paths: null },
+        "paste_session_attachments", { cwd: uploadCwd, sessionId: sessionId ?? null, paths: null },
       );
       for (const item of saved ?? []) {
         if (item.error) setAttachError((prev) => [prev, item.error].filter(Boolean).join("\n"));
@@ -275,7 +295,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     setPendingUploads((n) => n + 1);
     try {
       const saved = await invoke<{ path: string; name: string; size_bytes: number; error?: string }[]>(
-        "copy_session_attachments", { cwd: cwd ?? null, sessionId: sessionId ?? null, paths, copyId, progress },
+        "copy_session_attachments", { cwd: uploadCwd, sessionId: sessionId ?? null, paths, copyId, progress },
       );
       addSavedAttachments(saved);
     } catch (error) {
@@ -364,7 +384,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
       window.removeEventListener("drop", onWindowDrop);
       window.removeEventListener("blur", onWindowBlur);
     };
-  }, [disabled, cwd, sessionId]);
+  }, [disabled, uploadCwd, sessionId]);
 
   const onPaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     const data = e.clipboardData;
@@ -420,7 +440,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
 
   const retryingSave = useRef(false);
   const submit = async ({ forceQueue = false }: { forceQueue?: boolean } = {}) => {
-    if (uploading) return;
+    if (uploading || binding.current) return;
     // 真实 DOM 值优先:粘贴、无障碍写值、菜单栏剪贴板发送都不经过 React 的
     // onChange,state 可能落后于用户眼前看到的内容。
     const text = readComposerText(ref.current, value);
@@ -461,10 +481,52 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
         retryingSave.current = false;
       }
     }
-    if (guidanceActive && !forceQueue && text && onGuide) {
+    // Append attachments at send time so the user can freely remove chips
+    // before send without text-editing the textarea. Images become vision
+    // markdown links; documents become a labelled path the agent reads with
+    // read_pptx (preserving-edit) or read_file (plain-text extraction).
+    let outgoing = text;
+    if (attachments.length > 0) {
+      const blocks: string[] = [];
+      const images = attachments.filter((a) => isImageAttachment(a.name));
+      const docs = attachments.filter((a) => !isImageAttachment(a.name));
+      for (const a of images) blocks.push(attachmentImageMarkdown(a.name, a.path));
+      if (docs.length > 0) {
+        let paths = docs.map((doc) => doc.path);
+        const pending = draft ? paths.filter((path) => !isExistingProjectUpload(path, cwd)) : [];
+        if (pending.length && sessionId) {
+          const scope = target.current;
+          binding.current = true;
+          setPendingUploads((n) => n + 1);
+          try {
+            const bound = await invoke<string[]>("bind_draft_documents", { sessionId, cwd: cwd || null, paths: pending });
+            // Never deliver to a different draft, or erase edits/removals
+            // made while a large attachment was being prepared.
+            if (target.current !== scope || !ref.current || checkpoint.current.attachments !== attachments
+              || readComposerText(ref.current, value) !== text) return;
+            if (bound.length !== pending.length || bound.some((p) => !p)) throw new Error("附件未就绪");
+            let i = 0;
+            paths = paths.map((path) => isExistingProjectUpload(path, cwd) ? path : bound[i++]);
+          } catch (error) {
+            setAttachError(String(error));
+            return;
+          } finally {
+            binding.current = false;
+            setPendingUploads((n) => n - 1);
+          }
+        }
+        const lines = docs.map((a, i) => `- ${attachmentLink(a.name, paths[i])} (${formatAttachmentSize(a.sizeBytes)}) — 本地路径: ${paths[i]}`).join("\n");
+        blocks.push(
+          `已上传以下文件（.pptx 用 read_pptx 读结构后：edit_pptx 原地增强内容、format_pptx 统一美化排版；.xlsx 用 read_xlsx 读成表格、edit_xlsx 把结果写回单元格（如逐行总结到某列）；要总结/演讲稿就读取后在聊天框回答或 write_docx 生成。.docx/.pdf 用 read_file 提取文本）：\n${lines}`,
+        );
+      }
+      const appendix = blocks.join("\n\n");
+      outgoing = text ? `${text}\n\n${appendix}` : appendix;
+    }
+    if (guidanceActive && !forceQueue && onGuide) {
       setGuidanceState({ kind: "pending" });
       try {
-        const receipt = await onGuide(text);
+        const receipt = await onGuide(outgoing);
         setValue("");
         setAttachments([]);
         setAttachError(null);
@@ -481,25 +543,6 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
     // Record real (non-command) sends for ↑/↓ recall — slash commands run
     // locally and shouldn't pollute message history.
     if (text) setHistory((h) => pushHistory(h, text));
-    // Append attachments at send time so the user can freely remove chips
-    // before send without text-editing the textarea. Images become vision
-    // markdown links; documents become a labelled path the agent reads with
-    // read_pptx (preserving-edit) or read_file (plain-text extraction).
-    let outgoing = text;
-    if (attachments.length > 0) {
-      const blocks: string[] = [];
-      const images = attachments.filter((a) => isImageAttachment(a.name));
-      const docs = attachments.filter((a) => !isImageAttachment(a.name));
-      for (const a of images) blocks.push(attachmentImageMarkdown(a.name, a.path));
-      if (docs.length > 0) {
-        const lines = docs.map((a) => `- ${attachmentLink(a.name, a.path)} (${formatAttachmentSize(a.sizeBytes)}) — 本地路径: ${a.path}`).join("\n");
-        blocks.push(
-          `已上传以下文件（.pptx 用 read_pptx 读结构后：edit_pptx 原地增强内容、format_pptx 统一美化排版；.xlsx 用 read_xlsx 读成表格、edit_xlsx 把结果写回单元格（如逐行总结到某列）；要总结/演讲稿就读取后在聊天框回答或 write_docx 生成。.docx/.pdf 用 read_file 提取文本）：\n${lines}`,
-        );
-      }
-      const appendix = blocks.join("\n\n");
-      outgoing = text ? `${text}\n\n${appendix}` : appendix;
-    }
     setValue("");
     setAttachments([]);
     setAttachError(null);
@@ -615,7 +658,7 @@ export const MessageInput = forwardRef<MessageInputHandle, Props>(function Messa
   // canSubmit recomputes with attachments too — a chip-only message is valid.
   const hasContent = Boolean(value.trim()) || attachments.length > 0;
   const submitReady = guidanceActive
-    ? Boolean(value.trim()) && guidanceState.kind !== "pending"
+    ? hasContent && guidanceState.kind !== "pending"
     : hasContent && (!disabled || Boolean(commandCandidate));
 
   return (

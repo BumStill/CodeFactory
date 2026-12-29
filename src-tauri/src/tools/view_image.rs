@@ -114,22 +114,28 @@ async fn execute_with_routes(args: Value, ctx: &ExecCtx, routes: Vec<crate::agen
         .unwrap_or("image")
         .to_string();
 
+    // Keep each page alive through the OCR fallback. Sharing a directory per
+    // process lets simultaneous requests overwrite each other's page-1.png.
+    let scratch;
+    let ocr_path;
     let (bytes, mime) = if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        ocr_path = path.clone();
         match std::fs::read(&path) {
             Ok(bytes) => (bytes, mime_for_extension(&extension)),
             Err(error) => return ToolOutput::err(format!("IMAGE_READ_FAILED: {error}")),
         }
     } else if matches!(extension.as_str(), "pptx" | "ppt" | "pdf") {
-        let out_dir = std::env::temp_dir().join(format!(
-            "codefactory-vision-{}",
-            std::process::id()
-        ));
-        match render::render_page(&path, page, &out_dir).await {
+        scratch = match tempfile::Builder::new().prefix("codefactory-vision-").tempdir() {
+            Ok(dir) => dir,
+            Err(_) => return ToolOutput::err("无法创建独立的预览目录"),
+        };
+        match render::render_page(&path, page, scratch.path()).await {
             Ok(rendered) => {
                 renderer = Some(rendered.renderer);
                 render_note = rendered.note;
                 label = format!("{label} 第 {page} 页");
-                match std::fs::read(&rendered.png_path) {
+                ocr_path = rendered.png_path;
+                match std::fs::read(&ocr_path) {
                     Ok(bytes) => (bytes, "image/png"),
                     Err(error) => return ToolOutput::err(format!("RENDER_READ_FAILED: {error}")),
                 }
@@ -179,7 +185,7 @@ async fn execute_with_routes(args: Value, ctx: &ExecCtx, routes: Vec<crate::agen
     }
 
     // 没有视觉端点（或全部失败）：退到本地 OCR。
-    let ocr_error = match local_ocr(&path, &extension, page).await {
+    let ocr_error = match ocr::recognize(&ocr_path).await {
         Ok(result) => {
             let answer = vision::local_ocr_answer(result, &question);
             return finish(answer, &image, &question, renderer, render_note, false, attempts);
@@ -188,20 +194,6 @@ async fn execute_with_routes(args: Value, ctx: &ExecCtx, routes: Vec<crate::agen
     };
     let answer = vision::no_backend_answer(&image, &question, ocr_error);
     finish(answer, &image, &question, renderer, render_note, false, attempts)
-}
-
-/// 文档走"渲染后的 PNG 再 OCR"，图片直接 OCR；这样两条路径看到的是同一张图。
-async fn local_ocr(
-    path: &std::path::Path,
-    extension: &str,
-    page: u32,
-) -> Result<ocr::OcrResult, String> {
-    if IMAGE_EXTENSIONS.contains(&extension) {
-        return ocr::recognize(path).await;
-    }
-    let out_dir = std::env::temp_dir().join(format!("codefactory-vision-ocr-{}", std::process::id()));
-    let rendered = render::render_page(path, page, &out_dir).await?;
-    ocr::recognize(&rendered.png_path).await
 }
 
 #[allow(clippy::too_many_arguments)]
