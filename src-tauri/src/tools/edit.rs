@@ -39,6 +39,12 @@ pub(crate) struct EditPlan {
 }
 
 impl EditPlan {
+    // A recovery without a trusted pre-edit body may only insert text.
+    // This holds for the whole batch if every replacement retains its match.
+    pub(crate) fn preserves_text(&self) -> bool {
+        self.ops.iter().all(|op| !op.old_string.is_empty() && op.new_string.contains(&op.old_string))
+    }
+
     pub(crate) fn change_count(&self) -> usize {
         self.ops.len()
     }
@@ -244,6 +250,9 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     };
 
     let expected_bytes = updated.as_bytes();
+    if let Some(refusal) = crate::agent::recovery_file_refusal(ctx, &path).await? {
+        return Ok(refusal);
+    }
     file_lock::atomic_write(&path, expected_bytes).await?;
 
     // Read-back integrity check (see write.rs for rationale).

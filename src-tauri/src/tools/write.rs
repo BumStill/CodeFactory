@@ -82,6 +82,9 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     // atomic_write handles mkdir, write to temp file, and atomic rename with
     // Windows sharing-violation retry.
     let expected_bytes = a.content.as_bytes();
+    if let Some(refusal) = crate::agent::recovery_file_refusal(ctx, &path).await? {
+        return Ok(refusal);
+    }
     file_lock::atomic_write(&path, expected_bytes).await?;
 
     // Read back and verify byte-for-byte. The user reported a class of bugs
