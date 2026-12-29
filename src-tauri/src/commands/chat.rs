@@ -162,6 +162,8 @@ pub(crate) async fn check_legacy_stop_fixture(db: &sqlx::SqlitePool, id: &str) -
     error.committed_legacy_steer_stop(db, "turn", &objective).await.unwrap()
 }
 
+pub(crate) mod archive_resume_smoke;
+
 #[cfg(not(test))]
 pub(crate) mod restart_smoke;
 

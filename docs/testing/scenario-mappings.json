@@ -249,6 +249,7 @@
     { "pattern": "src-tauri/src/browser/page.js", "scenario_id": "RTE-001" },
     { "pattern": "src-tauri/src/browser/page.js", "scenario_id": "RTE-002" },
     { "pattern": "src-tauri/src/agent/execution_workspace/reopen.rs", "scenario_id": "RTE-004" },
+    { "pattern": "src-tauri/src/commands/chat/archive_resume_smoke.rs", "scenario_id": "RTE-004" },
     { "pattern": "src-tauri/src/agent/history_session_smoke/ownership.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/agent/history_session_smoke/restart.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/commands/chat/restart_smoke.rs", "scenario_id": "HLT-001" }

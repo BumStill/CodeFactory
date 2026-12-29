@@ -40,6 +40,40 @@ fn control() -> Arc<ChatRunControl> {
     Arc::new(ChatRunControl::pending())
 }
 
+// Use the same credential-blind candidate resolution as chat. Only the
+// isolated loopback fixture exists here. Never resolve a key or open a route.
+pub(crate) fn loopback_route(
+    address: std::net::SocketAddr,
+) -> Result<crate::agent::failover::ActiveRouteState> {
+    use crate::agent::failover::{ActiveRouteState, EndpointHealthRegistry, RouteCandidatePlan};
+    use crate::config::settings::{ApiStyle, Endpoint, Settings};
+    ensure!(address.ip().is_loopback() && address.port() != 0);
+    let name = "m1-loopback";
+    let model = "synthetic-model";
+    let base_url = format!("http://{address}");
+    let endpoint = Endpoint {
+        base_url: base_url.clone(),
+        key_ref: Some("synthetic-loopback-only".into()),
+        api_style: ApiStyle::Openai,
+        custom_models: Vec::new(),
+        active_model: Some(model.into()),
+    };
+    let settings = Settings {
+        default_endpoint: name.into(),
+        default_model: model.into(),
+        endpoints: [(name.to_owned(), endpoint)].into(),
+        ..Settings::default()
+    };
+    let mut resolved = super::resolve_route_candidates(&settings, model);
+    ensure!(resolved.candidates.len() == 1);
+    let route = resolved.candidates.pop().context("loopback candidate missing")?;
+    ensure!(route.base_url == base_url && route.endpoint_name == name && route.model_id == model);
+    Ok(ActiveRouteState::from_plan_with_health(
+        RouteCandidatePlan::new(route),
+        EndpointHealthRegistry::new(Duration::from_secs(60)),
+    ))
+}
+
 pub(crate) struct First {
     startup: Value,
     seed_pid: u32,

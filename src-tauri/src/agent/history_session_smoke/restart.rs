@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Supplement to the executable-only history-session smoke, never an input-driven tool.
 use crate::agent::{
-    failover::{ActiveRouteState, EndpointHealthRegistry, RouteCandidate, RouteCandidatePlan},
     permission_gateway::DesktopPermissionGateway,
     persistence::{self, SqlitePersistence},
     tool_backend::DesktopToolBackend,
@@ -130,7 +129,8 @@ pub(crate) async fn offline_error() -> Result<String> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let socket = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
-    let base = format!("http://{}", socket.local_addr()?);
+    let address = socket.local_addr()?;
+    let base = format!("http://{address}");
     let path = format!("/{}", Uuid::new_v4());
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -173,18 +173,7 @@ pub(crate) async fn offline_error() -> Result<String> {
     let failure = crate::agent::model_transport::classify_adapter_error(err.into());
     let reason = failure.message();
     ensure!(reason.starts_with(crate::agent::failover::TRANSIENT_IO));
-    let route = ActiveRouteState::from_plan_with_health(
-        RouteCandidatePlan::new(RouteCandidate {
-            endpoint_name: "m1-loopback".into(),
-            model_id: "synthetic-model".into(),
-            base_url: base,
-            credential_ref: None,
-            legacy_inline_api_key: Some("synthetic".into()),
-            supports_vision: false,
-            api_style: crate::config::settings::ApiStyle::Openai,
-        }),
-        EndpointHealthRegistry::new(Duration::from_secs(60)),
-    );
+    let route = chat::loopback_route(address)?;
     ensure!(!route
         .model_wait_error("unexpected EOF")
         .contains("transient_endpoints"));
