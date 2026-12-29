@@ -207,6 +207,11 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     let path = match workspace_path::resolve_existing(&ctx.cwd, &requested_path) {
         Ok(path) => path,
         Err(err) => {
+            if let Some(refusal) =
+                crate::agent::recovery_file_refusal(ctx, std::path::Path::new(&requested_path), None).await?
+            {
+                return Ok(refusal);
+            }
             if let Some(path) = err.path() {
                 if let Some(s) = path_sanity::check(path) {
                     return Ok(ToolOutput::err(path_sanity::format_error(
@@ -228,6 +233,9 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     let original = match tokio::fs::read_to_string(&path).await {
         Ok(s) => s,
         Err(e) => {
+            if let Some(refusal) = crate::agent::recovery_file_refusal(ctx, &path, None).await? {
+                return Ok(refusal);
+            }
             // Typo-detection: catch hallucinated paths early with a useful
             // correction instead of a bare "file not found".
             if let Some(s) = path_sanity::check(&path) {
@@ -246,11 +254,16 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
 
     let updated = match apply_plan(&original, &plan) {
         Ok(updated) => updated,
-        Err(message) => return Ok(ToolOutput::err(message)),
+        Err(message) => {
+            if let Some(refusal) = crate::agent::recovery_file_refusal(ctx, &path, None).await? {
+                return Ok(refusal);
+            }
+            return Ok(ToolOutput::err(message));
+        }
     };
 
     let expected_bytes = updated.as_bytes();
-    if let Some(refusal) = crate::agent::recovery_file_refusal(ctx, &path).await? {
+    if let Some(refusal) = crate::agent::recovery_file_refusal(ctx, &path, Some(expected_bytes)).await? {
         return Ok(refusal);
     }
     file_lock::atomic_write(&path, expected_bytes).await?;
