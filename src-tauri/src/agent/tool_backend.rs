@@ -3468,21 +3468,36 @@ impl DesktopToolBackend {
                     && matches!(meta["code"].as_str(), Some("tool_receipt_stale" | "mutation_permit_lost"))
             })
         }) {
-            sqlx::query(
+            // A retry reuses the old unknown receipt. Unlike a fresh start,
+            // it needs the observer's positive preimage match and the exact
+            // dispatch and binding generations, even if the lease just expired.
+            let settled = sqlx::query(
                 "UPDATE side_effect_receipts SET status='cancelled', observed_at=?
-                 WHERE id=? AND objective_id=? AND binding_id=? AND status='started'
+                 WHERE id=? AND objective_id=? AND binding_id=? AND status IN ('started','unknown')
                    AND EXISTS(SELECT 1 FROM side_effect_observation_contracts c
+                       JOIN objective_bindings b ON b.id=c.binding_id AND b.objective_id=c.objective_id
                        WHERE c.receipt_id=side_effect_receipts.id AND c.operation_domain='tool_file'
-                         AND c.state='definitely_not_applied' AND c.last_dispatch_epoch=?)",
+                         AND c.observer_kind='file_content_sha256_v1'
+                         AND c.objective_id=side_effect_receipts.objective_id
+                         AND c.binding_id=side_effect_receipts.binding_id
+                         AND c.action_fingerprint=side_effect_receipts.action_fingerprint
+                         AND c.state='definitely_not_applied' AND c.last_dispatch_epoch=?
+                         AND b.resource_generation=?
+                         AND (side_effect_receipts.status='started'
+                              OR (c.observation_count>0 AND c.observed_digest=c.precondition_digest)))",
             )
             .bind(chrono::Utc::now().timestamp_millis())
             .bind(receipt_id)
             .bind(&permit.objective_id)
             .bind(&permit.binding_id)
             .bind(permit.claim_epoch)
+            .bind(permit.resource_generation)
             .execute(&self.db)
             .await
             .map_err(|error| ToolError { message: format!("settle fenced file write: {error}") })?;
+            if settled.rows_affected() == 0 {
+                tracing::debug!("file refusal left receipt intact: retry proof changed or already settled");
+            }
             return Ok(());
         }
         let recovery = super::tool_recovery::ToolRecoveryStore::new(self.db.clone());
@@ -7981,6 +7996,87 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
             let states: Vec<String> = sqlx::query_scalar("SELECT status FROM side_effect_receipts ORDER BY rowid")
                 .fetch_all(&backend.db).await.unwrap();
             assert_eq!(states, ["committed","cancelled"]);
+        }
+    }
+
+    // An earlier native call ended without a result. Only the recovery
+    // observer can establish that it never changed this file.
+    async fn refused_unknown_retry(name: &str, race: &str, expected: &str) {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tracked.txt");
+        std::fs::write(&file, "before").unwrap();
+        let mut ctx = objective_ctx(dir.path());
+        let args = if name == "write_file" {
+            serde_json::json!({"path":"tracked.txt","content":"after"})
+        } else {
+            serde_json::json!({"path":"tracked.txt","old_string":"before","new_string":"after"})
+        };
+        let id = prime_file_receipt_without_dispatch(&backend, &ctx, "old", name, &args).await;
+        backend.settle_mutation_receipt(&id, None, &ctx).await.unwrap();
+        let status = || sqlx::query_scalar::<_, String>("SELECT status FROM side_effect_receipts WHERE id=?")
+            .bind(&id).fetch_one(&backend.db);
+        assert_eq!(status().await.unwrap(), "unknown");
+        claim_file_recovery(&backend, 2).await;
+        ctx.mutation_permit = Some(current_permit(2));
+        let retry = call_with_args("retry", name, &args);
+        register_tool_call(&backend, &retry, &args).await;
+        let held = crate::tools::file_lock::acquire(&file).await;
+        let change = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM side_effect_observation_contracts
+                 WHERE receipt_id=? AND last_dispatch_epoch=2 AND state='definitely_not_applied'
+                   AND observed_digest=precondition_digest AND observation_count>0)",
+            ).bind(&id).fetch_one(&backend.db).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+            if !race.is_empty() {
+                assert_eq!(sqlx::query(race).execute(&backend.db).await.unwrap().rows_affected(), 1);
+            }
+            if name == "edit_file" {
+                std::fs::write(&file, "external").unwrap();
+            }
+            drop(held);
+        };
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(change, backend.execute(&retry, &args, &ctx))
+        }).await.unwrap();
+        let result = result.unwrap();
+        assert_ne!(result.status, ToolExecutionStatus::Done);
+        let meta = result.metadata.unwrap();
+        assert_eq!(meta["not_executed"], true);
+        if name == "write_file" {
+            assert_eq!(meta["code"], "mutation_permit_lost");
+            assert_eq!(std::fs::read(&file).unwrap(), b"before");
+        } else {
+            assert_eq!(meta["code"], "tool_receipt_stale");
+            assert_eq!(std::fs::read(&file).unwrap(), b"external");
+        }
+        assert_eq!(status().await.unwrap(), expected, "{name}: {race}");
+    }
+
+    #[tokio::test]
+    async fn dot048c4_unknown_retry_refused_after_external_edit() {
+        refused_unknown_retry("edit_file", "", "cancelled").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c4_unknown_retry_refused_after_expiry() {
+        refused_unknown_retry("write_file", "UPDATE objective_remediations SET lease_expires_at=1", "cancelled").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c4_unknown_retry_requires_its_own_proof_at_settlement() {
+        for (change, expected) in [
+            ("UPDATE side_effect_observation_contracts SET state='still_unknown'", "unknown"),
+            ("UPDATE side_effect_observation_contracts SET observed_digest=NULL", "unknown"),
+            ("UPDATE side_effect_observation_contracts SET last_dispatch_epoch=3", "unknown"),
+            ("UPDATE objective_bindings SET resource_generation=2", "unknown"),
+            ("UPDATE side_effect_receipts SET status='committed'", "committed"),
+            ("UPDATE side_effect_receipts SET status='reconciled'", "reconciled"),
+        ] {
+            let lost = change.contains("epoch") || change.contains("generation");
+            refused_unknown_retry(if lost { "write_file" } else { "edit_file" }, change, expected).await;
         }
     }
 
