@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::io::{self, Read};
 use std::ops::RangeInclusive;
 use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 pub(super) const LIMIT: usize = 8;
 const TOTAL_BYTES: u64 = 256 * 1024 * 1024;
@@ -20,6 +20,21 @@ type Identity = (u64, u64, Option<SystemTime>);
 fn identity(meta: &Metadata) -> Identity {
     // On Windows dev/ino must come from a handle, not a path lookup.
     (meta.dev(), meta.ino(), meta.created().ok().map(|t| t.into_std()))
+}
+
+fn timestamps_match(
+    window: &RangeInclusive<SystemTime>,
+    created: Option<SystemTime>,
+    modified: SystemTime,
+) -> bool {
+    // Filesystem timestamps can round down by one clock tick. Only allow
+    // slack at start: a timestamp past process exit must never earn a link.
+    let earliest = window
+        .start()
+        .checked_sub(Duration::from_millis(20))
+        .unwrap_or(*window.start());
+    let allowed = earliest..=*window.end();
+    !window.is_empty() && allowed.contains(&modified) && created.is_none_or(|t| allowed.contains(&t))
 }
 
 fn relative(raw: &str) -> Option<String> {
@@ -119,12 +134,9 @@ impl Declared {
             }
             Some((identity(&m), m.len(), m.modified().ok()?.into_std()))
         };
-        let before @ ((_, _, Some(created)), size, modified) = stamp(&file)? else {
-            return None;
-        };
+        let before @ ((_, _, created), size, modified) = stamp(&file)?;
         if size > crate::clipboard_attachments::MAX_ATTACHMENT_BYTES as u64
-            || !window.contains(&created)
-            || !window.contains(&modified)
+            || !timestamps_match(window, created, modified)
         {
             return None;
         }
@@ -196,6 +208,54 @@ pub(super) async fn finish(declared: Vec<Declared>, window: RangeInclusive<Syste
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn dot049l_missing_creation_time_still_requires_fresh_modification_and_strict_cutoff() {
+        let opened = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let closed = opened + Duration::from_millis(5);
+        let window = opened..=closed;
+        let rounded = opened - Duration::from_millis(20);
+        let stale = opened - Duration::from_millis(21);
+        let later = closed + Duration::from_millis(1);
+        assert!(timestamps_match(&window, None, opened));
+        assert!(timestamps_match(&window, None, rounded));
+        assert!(timestamps_match(&window, Some(rounded), closed));
+        for invalid in [stale, later] {
+            assert!(!timestamps_match(&window, None, invalid));
+            assert!(!timestamps_match(&window, Some(opened), invalid));
+            assert!(!timestamps_match(&window, Some(invalid), closed));
+        }
+        assert!(!timestamps_match(&(closed..=opened), None, opened));
+    }
+
+    #[test]
+    fn dot049l_receipt_accepts_a_rounded_down_clock_only_for_new_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = "report.pdf";
+        let pending = Declared::before(tmp.path(), name.into()).unwrap();
+        fs::write(tmp.path().join(name), b"report").unwrap();
+        assert!(Declared::before(tmp.path(), name.into()).is_none());
+
+        // Fix the command window relative to the actual file, without sleeps
+        // or depending on the precision of the volume running this test.
+        let meta = pending.open().unwrap().metadata().unwrap();
+        let modified = meta.modified().unwrap().into_std();
+        let created = identity(&meta).2.unwrap_or(modified);
+        let first = created.min(modified);
+        let last = created.max(modified);
+        let opened = first + Duration::from_millis(16);
+        let mut left = 128;
+        let receipt = pending.receipt(&(opened..=opened.max(last)), &mut left).unwrap();
+        assert_eq!(receipt["path"], name);
+        assert_eq!(
+            receipt["expected"],
+            format!("sha256:{:x}", Sha256::digest(b"report"))
+        );
+        let stale = last + Duration::from_secs(1);
+        assert!(pending.receipt(&(stale..=stale), &mut left).is_none());
+        let before = first - Duration::from_millis(1);
+        assert!(pending.receipt(&(before..=before), &mut left).is_none());
+    }
 
     #[tokio::test]
     async fn dot049l_no_probes_for_undeclared_invalid_or_oversized_lists() {
