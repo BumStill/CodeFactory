@@ -162,6 +162,8 @@ pub(crate) async fn check_legacy_stop_fixture(db: &sqlx::SqlitePool, id: &str) -
     error.committed_legacy_steer_stop(db, "turn", &objective).await.unwrap()
 }
 
+pub(crate) mod archive_resume_smoke;
+
 // CF-DOT-048-D. A path is not proof that the same project survived a restart.
 // Store opaque fingerprints with the original user turn. A new turn may reuse
 // the path, but a continuation must never replace an existing binding.
