@@ -791,9 +791,14 @@ impl ObjectiveSnapshot {
     fn is_active_chat_only(&self) -> bool {
         self.status == ObjectiveStatus::Active
             && self.domain == RecoveryDomain::Chat
+            // Delivery and Live describe the requested outcome. Until a
+            // task or delivery run owns the work, Chat still owns the turn.
             && matches!(
                 self.kind,
-                ObjectiveKind::Informational | ObjectiveKind::LocalMutation
+                ObjectiveKind::Informational
+                    | ObjectiveKind::LocalMutation
+                    | ObjectiveKind::Delivery
+                    | ObjectiveKind::Live
             )
             && self.session_id.is_some()
             && self.root_turn_id.is_some()

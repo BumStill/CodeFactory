@@ -350,3 +350,121 @@ async fn dot045d_chat_domain_with_task_or_delivery_uses_its_existing_restart_pat
         assert_eq!(claim.objective.resume_cursor.as_deref(), Some("A"));
     }
 }
+
+// Delivery and Live are acceptance goals before they have a delivery run.
+// Use the real admission transaction: it keeps the stronger goal even when
+// the follow-up revokes the session's delivery grant.
+async fn restart_before_delivery_run(kind: ObjectiveKind, revoke: bool) {
+    use crate::commands::chat::admit_headless_chat_turn;
+
+    let db = crate::storage::db::connect("sqlite::memory:")
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+         VALUES ('s','synthetic','/synthetic','test',1,1,'legacy')",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    crate::agent::set_session_delivery_authorized(&db, "s", true).await;
+    let store = ObjectiveStore::new(db.clone());
+    let first = if kind == ObjectiveKind::Live {
+        "修复测试失败，本任务要求真机验收"
+    } else {
+        "修复测试失败"
+    };
+    let follow_up = if revoke {
+        "取消交付，先别发布。"
+    } else {
+        "继续修复。"
+    };
+    let mut turns = Vec::new();
+    for content in [first, follow_up] {
+        let turn = admit_headless_chat_turn(&db, "s", content).await.unwrap();
+        assert_eq!(turn.objective.kind, kind);
+        assert_eq!(turn.objective.domain, super::RecoveryDomain::Chat);
+        assert!(turn.objective.delivery_run_id.is_none() && turn.objective.task_id.is_none());
+        // Simulate only the vanished executor, keeping the original bindings.
+        sqlx::query("UPDATE chat_run_controls SET created_process_instance='2147483647:fixture' WHERE root_turn_id=?")
+            .bind(&turn.root_turn_id).execute(&db).await.unwrap();
+        assert_eq!(
+            store
+                .reconcile_stale_chat_run_controls("restart")
+                .await
+                .unwrap(),
+            1
+        );
+        turns.push(turn);
+    }
+    let (a, b) = (&turns[0], &turns[1]);
+    assert_eq!(a.objective.id, b.objective.id);
+    assert_eq!(b.objective.resume_cursor.as_ref(), Some(&b.root_turn_id));
+    let grant = || {
+        sqlx::query_as::<_, (bool, i64)>(
+            "SELECT delivery_authorized,delivery_auth_epoch FROM sessions WHERE id='s'",
+        )
+        .fetch_one(&db)
+    };
+    let before = grant().await.unwrap();
+    assert_eq!(before.0, !revoke);
+    assert_eq!(
+        store
+            .reconcile_stale_active_objectives("restart")
+            .await
+            .unwrap(),
+        1
+    );
+    let closed = store.reconcile_stale_chat_turns().await.unwrap();
+    let mut claims = store
+        .claim_due_remediations("worker", 2, 60_000)
+        .await
+        .unwrap();
+    assert_eq!(claims.len(), 1);
+    let claim = claims.pop().unwrap();
+    assert_eq!(claim.domain, super::RecoveryDomain::Chat);
+    assert_eq!(claim.objective.id, b.objective.id);
+    assert_eq!(claim.objective.root_turn_id.as_ref(), Some(&a.root_turn_id));
+    assert_eq!(grant().await.unwrap(), before);
+    let (cursor, binding, live) = sqlx::query_as::<_, (String, String, bool)>(
+        "SELECT r.resume_cursor,b.resource_id,t.completed_at IS NULL AND t.terminal_reason IS NULL
+         FROM objective_remediations r JOIN objective_bindings b ON r.binding_id=b.id
+         JOIN chat_turn_state t ON t.objective_id=r.objective_id AND t.root_turn_id=?
+         WHERE r.id=? AND b.id=? AND b.resource_generation=? AND b.resource_kind='chat_root_turn'",
+    )
+    .bind(&b.root_turn_id)
+    .bind(claim.remediation_id)
+    .bind(claim.binding_id)
+    .bind(claim.resource_generation)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            closed,
+            live,
+            cursor == b.root_turn_id,
+            binding == b.root_turn_id,
+            claim.objective.resume_cursor.as_ref() == Some(&b.root_turn_id)
+        ),
+        (0, true, true, true, true),
+        "{kind:?} revoked={revoke}: cursor_on_A={} binding_on_A={}",
+        cursor == a.root_turn_id,
+        binding == a.root_turn_id,
+    );
+}
+
+#[tokio::test]
+async fn dot045d_pre_run_delivery_keeps_the_chat_turn() {
+    restart_before_delivery_run(ObjectiveKind::Delivery, false).await;
+}
+
+#[tokio::test]
+async fn dot045d_pre_run_live_keeps_the_chat_turn() {
+    restart_before_delivery_run(ObjectiveKind::Live, false).await;
+}
+
+#[tokio::test]
+async fn dot045d_pre_run_revocation_stays_on_the_new_chat_turn() {
+    restart_before_delivery_run(ObjectiveKind::Delivery, true).await;
+}
