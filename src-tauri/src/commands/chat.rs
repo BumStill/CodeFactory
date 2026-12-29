@@ -564,6 +564,8 @@ pub(crate) mod turn_directory {
 
         include!("tests/archive_resume.rs");
 
+        include!("tests/stopped_round.rs");
+
         #[tokio::test]
         async fn dot045d_keep_workspace_until_recovery_settles() {
             for mode in [
@@ -6494,8 +6496,9 @@ async fn adopt_restart_preparation(
     // is still bound to the preceding revision. Only an already exhausted
     // run can cross such revisions, and only to report the stop below.
     // One unambiguous preservation event per revision is required.
-    let pending: Option<(String, i64, bool, i64)> = sqlx::query_as(
-        "SELECT p.claim_key,p.transfers,p.phase='uncertain',c.claimed_at FROM thin_restart_preparations p
+    let pending: Option<(String, i64, bool, i64, bool)> = sqlx::query_as(
+        "SELECT p.claim_key,p.transfers,p.phase='uncertain',c.claimed_at,
+                r.objective_revision<o.revision FROM thin_restart_preparations p
          JOIN thin_restart_claims c ON c.claim_key=p.claim_key
          JOIN chat_run_controls r ON r.run_instance_id=p.run_instance_id
               AND r.session_id=c.session_id AND r.root_turn_id=c.root_turn_id
@@ -6546,7 +6549,7 @@ async fn adopt_restart_preparation(
     .bind(target.1)
     .fetch_optional(&mut *tx)
     .await?;
-    let Some((key, transfers, uncertain, claimed_at)) = pending else {
+    let Some((key, transfers, uncertain, claimed_at, preserved_revision)) = pending else {
         return Ok(None);
     };
     if !restart_still_current(&mut tx, session, root).await? {
@@ -6581,6 +6584,11 @@ async fn adopt_restart_preparation(
         } else {
             "自动恢复在启动前再次中断，已停止重试。已有记录保留在本会话。"
         };
+        if preserved_revision {
+            // Only the exhausted claim with a complete preservation chain
+            // above can reach this branch. No worker owns the older revision.
+            crate::agent::thin_state::retire_exhausted_restart(&mut tx, target.0, reason).await?;
+        }
         crate::agent::thin_state::stop_interrupted_restart(db, tx, session, root, reason).await?;
         return Ok(None);
     }
@@ -7194,13 +7202,49 @@ mod restart_admission_tests {
         assert!(state.waiting_for.is_none() && state.wake_source.is_none() && state.reason.is_none());
     }
 
+    async fn managed_restart_artifact(
+        db: &sqlx::SqlitePool,
+        job: &str,
+        session: &str,
+        repo: &std::path::Path,
+        container: &std::path::Path,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        use crate::util::no_window::NoWindow;
+        use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
+        for args in [
+            &["symbolic-ref", "HEAD", "refs/heads/main"][..],
+            &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+              "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "base"],
+        ] {
+            let out = std::process::Command::new("git").no_window()
+                .current_dir(repo).args(args).output()?;
+            assert!(out.status.success(), "failed to initialize managed repository");
+        }
+        let ws = Box::pin(allocate_or_attach(db, ExecutionWorkspaceRequest {
+            objective_id: job.to_owned(),
+            session_id: Some(session.to_owned()),
+            source_cwd: repo.to_path_buf(),
+            workspace_container: container.to_path_buf(),
+            process_instance: crate::agent::objective::current_process_instance(),
+        })).await?;
+        Ok(ws.worktree_path.join("artifact.txt"))
+    }
+
     #[tokio::test]
-    async fn dot048d_conflict_during_waiting_system_restart_must_end_the_owned_turn() {
+    async fn dot048d_conflict_during_waiting_system_restart_must_end_the_owned_turn() -> anyhow::Result<()> {
         use crate::agent::thin_state;
         let session = "dot048d-system-restart";
         let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
         sqlx::query("UPDATE objectives SET status='waiting_system' WHERE id=?")
             .bind(&job).execute(&db).await.unwrap();
+        let sandbox = tempfile::tempdir()?;
+        let repo = sandbox.path().join("source");
+        let container = sandbox.path().join("worktrees");
+        use crate::util::no_window::NoWindow;
+        assert!(std::process::Command::new("git").no_window()
+            .args(["init", "-q"]).arg(&repo).output()?.status.success());
+        let file = managed_restart_artifact(&db, &job, session, &repo, &container).await?;
+        std::fs::write(&file, "preserved")?;
         let runs = crate::ChatCancelMap::default();
         let (mut guard, key) = admit_scheduled_resume(
             &db, &runs, &AtomicBool::new(false), session, "root", Some((&job, rev)),
@@ -7209,6 +7253,15 @@ mod restart_admission_tests {
         guard.attach_durable_db(db.clone());
         assert!(prepare_restart_dispatch(&db, &mut guard, &key).await.unwrap());
         assert!(retain_restart(&db, &mut guard, &key, "started").await.unwrap());
+        // A waiting job is still visible until its owner settles the conflict.
+        use crate::commands::liveness_store as live;
+        let now = Utc::now().timestamp_millis();
+        assert_eq!(live::project_unfinished_objectives(&db, now).await?, 1);
+        let wake = || sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM session_liveness_leases
+             WHERE session_id=? AND objective_id=? AND owner_kind='wake' AND status='active'",
+        ).bind(session).bind(&job).fetch_one(&db);
+        assert_eq!(wake().await?, 1);
         guard.settle_now(Some(turn_directory::CONFLICT)).await.unwrap();
         assert!(runs.lock().await.is_empty());
         let stopped: bool = sqlx::query_scalar(
@@ -7218,6 +7271,21 @@ mod restart_admission_tests {
         assert!(stopped, "resumed waiting_system turn lost its directory failure");
         let state = thin_state::load(&db, session).await.unwrap().unwrap();
         assert_eq!(state.failure_signature.as_deref(), Some("round_stopped"));
+        // An ended wait must not fabricate a wake after startup or lose work.
+        let age = live::STALE_OBJECTIVE_AGE_MS + 1;
+        let changed = sqlx::query(
+            "UPDATE execution_workspaces SET updated_at=?,lease_expires_at=? WHERE objective_id=?",
+        ).bind(now - age).bind(now - 1).bind(&job).execute(&db).await?;
+        assert_eq!(changed.rows_affected(), 1);
+        let projected = live::project_unfinished_objectives(&db, now + 5_000).await?;
+        let events = live::run_supervision_cycle(&db, now + 66_000).await?;
+        let cleanup = Box::pin(crate::agent::execution_workspace::run_cleanup_pass(
+            &db, &container, "stopped-waiting-test",
+        )).await?;
+        assert_eq!((projected, events.len(), cleanup.closed, file.is_file()), (0, 0, 0, true));
+        assert_eq!(wake().await?, 0);
+        assert_eq!(std::fs::read_to_string(&file)?, "preserved");
+        Ok(())
     }
 
     #[tokio::test]
@@ -7641,6 +7709,7 @@ mod restart_admission_tests {
     #[tokio::test]
     async fn interrupted_dispatch_cannot_disappear_on_same_root_revision_change() -> anyhow::Result<()> {
         for case in [
+            "managed",
             "preserved",
             "twice",
             "gap",
@@ -7676,12 +7745,19 @@ mod restart_admission_tests {
                 .unwrap()
                 .status
                 .success());
-            let path = repo.path().to_string_lossy();
-            let file = repo.path().join("artifact.txt");
+            let managed = tempfile::tempdir()?;
+            let container = managed.path().join("worktrees");
+            let file = if case == "managed" {
+                managed_restart_artifact(&db, &job, session, repo.path(), &container).await?
+            } else {
+                let path = repo.path().to_string_lossy();
+                let file = repo.path().join("artifact.txt");
+                sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('ws',?,?,'fixture',?,?,?,?,'main','main','base','head','active',1,1)")
+                        .bind(&job).bind(session).bind(path.as_ref()).bind(repo.path().join(".git").to_string_lossy().as_ref())
+                        .bind(path.as_ref()).bind(path.as_ref()).execute(&db).await?;
+                file
+            };
             std::fs::write(&file, "preserved")?;
-            sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('ws',?,?,'fixture',?,?,?,?,'main','main','base','head','active',1,1)")
-                    .bind(&job).bind(session).bind(path.as_ref()).bind(repo.path().join(".git").to_string_lossy().as_ref())
-                    .bind(path.as_ref()).bind(path.as_ref()).execute(&db).await?;
             for attempt in 0..=usize::from(case == "spent") {
                 let owner = Arc::new(crate::ChatRunControl::pending());
                 let (mut guard, key) = admit_thin_resume(
@@ -7744,7 +7820,7 @@ mod restart_admission_tests {
                     sqlx::query("INSERT INTO model_availability_waits(session_id,reason,resume_at_ms,updated_at) VALUES (?,'wait',9999999999999,2)")
                             .bind(session).execute(&db).await?;
                 }
-                "preserved" | "preparing" | "twice" | "spent" => {}
+                "managed" | "preserved" | "preparing" | "twice" | "spent" => {}
                 "gap" => {
                     assert_eq!(sqlx::query("DELETE FROM objective_events WHERE event_type='continuation_preserved' AND revision=?")
                             .bind(rev+1).execute(&db).await?.rows_affected(), 1);
@@ -7787,12 +7863,33 @@ mod restart_admission_tests {
             .fetch_one(&db)
             .await?;
             assert_eq!(std::fs::read_to_string(&file)?, "preserved");
-            if !matches!(case, "preserved" | "twice" | "spent") {
+            if !matches!(case, "managed" | "preserved" | "twice" | "spent") {
                 assert_eq!((db_state.2, db_state.3, db_state.4), (1, 0, 0), "{case}");
                 continue;
             }
             use crate::agent::objective::{DecisionRouter, ObjectiveStatus, ObjectiveStore, RouteSignal};
             let store = ObjectiveStore::new(db.clone());
+            // An exhausted, superseded restart must retire without another
+            // liveness lease. Its dirty directory still belongs to this turn.
+            assert_eq!(store.get(&job).await?.unwrap().status, ObjectiveStatus::LegacyOrphan, "{case}");
+            if case == "managed" {
+                let age = crate::commands::liveness_store::STALE_OBJECTIVE_AGE_MS + 1;
+                let marked = sqlx::query(
+                    "UPDATE execution_workspaces SET updated_at=?,lease_expires_at=? WHERE objective_id=?",
+                ).bind(now - age).bind(now - 1).bind(&job).execute(&db).await?;
+                assert_eq!(marked.rows_affected(), 1);
+                assert!(crate::commands::liveness_store::run_supervision_cycle(&db, now + age).await?.is_empty());
+                let pass = Box::pin(crate::agent::execution_workspace::run_cleanup_pass(
+                    &db, &container, "stopped-restart-test",
+                )).await?;
+                assert_eq!(pass.closed, 0, "archived work after interrupted dispatch");
+                assert_eq!(std::fs::read_to_string(&file)?, "preserved");
+                let audited: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM objective_events WHERE objective_id=?
+                     AND event_type='status_transition' AND status='legacy_orphan'",
+                ).bind(&job).fetch_one(&db).await?;
+                assert_eq!(audited, 1);
+            }
             for at in [now + 5000, now + 120_000] {
                 let recoveries = crate::commands::liveness_store::run_supervision_cycle(&db, at).await?;
 

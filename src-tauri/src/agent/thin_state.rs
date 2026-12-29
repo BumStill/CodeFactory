@@ -195,6 +195,19 @@ pub async fn save(db: &SqlitePool, session_id: &str, state: &ThinState) -> sqlx:
     notify_state(db, session_id, state).await
 }
 
+// The restart admission transaction proved the superseded claim cannot
+// run again. Retire its objective with the turn, never a normal stopped job.
+pub(crate) async fn retire_exhausted_restart(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    objective_id: &str,
+    reason: &str,
+) -> sqlx::Result<()> {
+    if !has_wakeable_task(&mut **tx, objective_id).await? {
+        close_in_tx(tx, objective_id, &ThinState::stopped(reason, "本会话记录")).await?;
+    }
+    Ok(())
+}
+
 // Called under the same write lock that verified the abandoned execution,
 // the original root and all wake/stop fences. Never close only half the turn.
 pub(crate) async fn stop_interrupted_restart(
@@ -1037,6 +1050,52 @@ pub(crate) async fn finish_unowned_timeout(db: &SqlitePool, run: &str) -> sqlx::
         tracing::warn!("failed to report thin timeout to project manager: {error}");
     }
     Ok(Some((root, objective)))
+}
+
+/// A stopped turn is settled for execution but still owns its local result.
+/// Select its exact owner at the point of mutation, never a session-wide flag.
+/// Stores predating thin turns have no such ownership projection.
+pub(crate) async fn stopped_owner_query(
+    db: &mut sqlx::SqliteConnection,
+) -> sqlx::Result<&'static str> {
+    let has_binding: bool = sqlx::query_scalar(
+        "SELECT (SELECT COUNT(*) FROM pragma_table_info('thin_session_state')
+                  WHERE name IN ('session_id','state','failure_signature'))=3
+            AND (SELECT COUNT(*) FROM pragma_table_info('chat_turn_state')
+                  WHERE name IN ('session_id','root_turn_id','objective_id'))=3
+            AND (SELECT COUNT(*) FROM pragma_table_info('objectives')
+                  WHERE name IN ('id','session_id','status','root_turn_id','resume_cursor'))=5",
+    )
+    .fetch_one(db)
+    .await?;
+    if !has_binding {
+        return Ok(
+            "SELECT NULL AS objective_id, NULL AS session_id, NULL AS root, NULL AS cursor WHERE 0",
+        );
+    }
+    // Directory conflicts can end a resumed wait without changing the
+    // objective status. A retired restart can still own the stopped files.
+    // A newer turn releases this protection, even in the same session.
+    Ok("SELECT o.id AS objective_id, o.session_id, o.root_turn_id AS root, t.root_turn_id AS cursor
+          FROM objectives o
+          JOIN thin_session_state s ON s.session_id=o.session_id
+          JOIN chat_turn_state t ON t.session_id=o.session_id AND t.objective_id=o.id
+         WHERE o.status IN ('active','waiting_system','legacy_orphan')
+           AND s.state='ended' AND s.failure_signature='round_stopped'
+           AND t.root_turn_id=COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)
+           AND NOT EXISTS (SELECT 1 FROM chat_turn_state newer
+                            WHERE newer.session_id=t.session_id AND newer.rowid>t.rowid)")
+}
+
+pub(crate) async fn owns_stopped_round(
+    db: &mut sqlx::SqliteConnection,
+    objective_id: &str,
+) -> sqlx::Result<bool> {
+    let owners = stopped_owner_query(db).await?;
+    sqlx::query_scalar(&format!("SELECT EXISTS(SELECT 1 FROM ({owners}) WHERE objective_id=?)"))
+        .bind(objective_id)
+        .fetch_one(db)
+        .await
 }
 
 pub async fn close_objective(db: &SqlitePool, objective_id: &str, state: &ThinState) -> sqlx::Result<()> {
