@@ -783,8 +783,13 @@ pub(super) async fn sweep(
     } else {
         "t.state<>'ended'"
     };
+    // Re-evaluate stopped ownership in every candidate/close query. A new
+    // user turn may take over the workspace while its archive is being built.
+    let owners = crate::agent::thin_state::stopped_owner_query(&mut *pool.acquire().await?).await?;
     let live_guard = match has_sessions {
-        2 => format!("AND NOT EXISTS (SELECT 1 FROM execution_workspaces other JOIN sessions s ON s.id=other.session_id JOIN thin_session_state t ON t.session_id=s.id WHERE other.worktree_path=execution_workspaces.worktree_path AND {live_state})"),
+        2 => format!("AND NOT EXISTS (SELECT 1 FROM execution_workspaces other JOIN sessions s ON s.id=other.session_id JOIN thin_session_state t ON t.session_id=s.id WHERE other.worktree_path=execution_workspaces.worktree_path
+            AND ({live_state} OR EXISTS (SELECT 1 FROM ({owners}) stopped
+                WHERE stopped.session_id=other.session_id AND stopped.objective_id=other.objective_id)))"),
         0 => String::new(),
         _ => "AND session_id IS NULL".into(),
     };
