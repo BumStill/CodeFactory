@@ -22,6 +22,16 @@ async fn dot045d_reopen_guard_staged() {
 }
 
 #[tokio::test]
+async fn dot045d_packed_ref_keeps_unfinished_checkout_for_resume() {
+    Box::pin(reopen_case("packed")).await;
+}
+
+#[tokio::test]
+async fn dot045d_packed_ref_allows_finished_cleanup() {
+    Box::pin(reopen_case("packed-finished")).await;
+}
+
+#[tokio::test]
 async fn dot045d_reopen_guard_pending() {
     Box::pin(reopen_case("pending")).await;
 }
@@ -193,9 +203,27 @@ async fn reopen_case(mode: &str) {
     if locked {
         fs::write(&lock, "busy").unwrap();
     }
+    let packed = mode == "packed";
+    if packed || mode == "packed-finished" {
+        git(&repo, &["pack-refs", "--all", "--prune"]);
+        assert!(!repo.join(".git/refs/heads").join(&ws.branch_name).exists());
+        assert_eq!(git(&repo, &["rev-parse", &ws.branch_name]), head);
+        if !packed {
+            sqlx::query("UPDATE chat_turn_state SET completed_at=2 WHERE root_turn_id='r'")
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    }
     let outcome = run_cleanup_pass(&db, &tmp.path().join("managed"), "archive-test")
         .await
         .unwrap();
+    if mode == "packed-finished" {
+        assert_eq!(outcome.closed, 1);
+        assert!(!work.exists());
+        assert_eq!(git(&repo, &["branch", "--list", &ws.branch_name]), "");
+        return;
+    }
     if mode == "staged" {
         assert!(work.exists(), "lost index-only edits");
         assert_eq!(git(work, &["show", ":local.txt"]), "index only");
@@ -205,7 +233,28 @@ async fn reopen_case(mode: &str) {
         );
         return;
     }
-    if locked {
+    if packed {
+        let branch = git(&repo, &["branch", "--list", &ws.branch_name]);
+        assert_eq!(
+            (
+                outcome.preserved,
+                outcome.closed,
+                work.is_dir(),
+                branch.contains(&ws.branch_name)
+            ),
+            (1, 0, true, true),
+            "no loose ref generation: retain both the checkout and the branch"
+        );
+        assert!(sqlx::query_scalar::<_, bool>(
+            "SELECT state='active' AND closed_at IS NULL AND failure_code IS NULL
+                AND NOT EXISTS(SELECT 1 FROM gate_events WHERE kind='workspace_close')
+             FROM execution_workspaces WHERE id=?"
+        )
+        .bind(&ws.id)
+        .fetch_one(&db)
+        .await
+        .unwrap());
+    } else if locked {
         fs::remove_file(lock).unwrap();
         assert_eq!(git(&repo, &["rev-parse", &ws.branch_name]), head);
         if mode == "recreated" {
@@ -260,10 +309,10 @@ async fn reopen_case(mode: &str) {
         .apply_decision(original.revision, waiting)
         .await
         .unwrap();
-    assert_eq!(work.exists(), before_remove);
+    assert_eq!(work.exists(), before_remove || packed);
     assert_eq!(
         git(&repo, &["branch", "--list", &ws.branch_name]).contains(&ws.branch_name),
-        locked || before_remove
+        locked || before_remove || packed
     );
     db.close().await;
     let db = crate::storage::db::connect(&url).await.unwrap();
@@ -321,14 +370,20 @@ async fn reopen_case(mode: &str) {
         assert!(!store.claim_is_current(&permit).await.unwrap());
     }
     let container = || Ok(tmp.path().join("managed"));
-    let package: String =
+    let package: Option<String> =
         sqlx::query_scalar("SELECT failure_detail FROM execution_workspaces WHERE id=?")
             .bind(&ws.id)
             .fetch_one(&db)
             .await
             .unwrap();
-    let package = Path::new(package.strip_prefix("工作区归档： ").unwrap());
-    assert!(package.is_file());
+    let package = package
+        .as_deref()
+        .map(|s| Path::new(s.strip_prefix("工作区归档： ").unwrap()));
+    if packed {
+        assert!(package.is_none());
+    } else {
+        assert!(package.unwrap().is_file());
+    }
     match mode {
         "terminal-status" => {
             sqlx::query("UPDATE chat_turn_state SET status='cancelled' WHERE root_turn_id='r'")
@@ -384,6 +439,7 @@ async fn reopen_case(mode: &str) {
                 .unwrap();
         }
         "swapped" => {
+            let package = package.unwrap();
             let mut bytes = fs::read(package).unwrap();
             bytes[0] ^= 1;
             fs::write(package, bytes).unwrap();
@@ -470,7 +526,10 @@ async fn reopen_case(mode: &str) {
         )
     };
     let resumed = resume().await;
-    if !matches!(
+    if packed {
+        // Reuse the original active checkout through ordinary reattachment.
+        assert!(resumed.unwrap().is_none());
+    } else if !matches!(
         mode,
         "current" | "pending" | "staging" | "staging-readonly" | "leftover" | "before-remove"
     ) {
@@ -483,7 +542,7 @@ async fn reopen_case(mode: &str) {
                 .unwrap(),
             "closed"
         );
-        assert!(package.exists());
+        assert!(package.unwrap().exists());
         assert_eq!(
             load(&db, "s", "r").await.unwrap().unwrap().execution,
             binding.execution
@@ -545,7 +604,9 @@ async fn reopen_case(mode: &str) {
         assert_eq!(resumed.unwrap().as_ref(), Some(work));
     }
     assert!(resume().await.unwrap().is_none());
-    assert!(package.is_file());
+    if !packed {
+        assert!(package.unwrap().is_file());
+    }
     let attached = crate::agent::execution_workspace::attach_existing(
         &db,
         &original.id,

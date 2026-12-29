@@ -592,15 +592,47 @@ async fn needs_seal(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<bool>
 }
 
 // A ref re-created at the same commit is not the ref we closed. No loose
-// file proof (e.g. packed refs) means no delayed deletion of a surviving ref.
+// file proof (e.g. packed refs) means no resumable close or delayed deletion.
 pub(super) fn branch_file(common: &Path, reference: &str) -> Option<String> {
-    let path = common.join(reference);
+    // Git names are slash-delimited even under a Windows verbatim path.
+    // Reject aliases before PathBuf can collapse them into a valid ref.
+    if !reference.starts_with("refs/heads/")
+        || git2::Reference::normalize_name(reference, git2::ReferenceFormat::empty()).ok()?
+            != reference
+    {
+        return None;
+    }
+    let mut path = common.to_owned();
+    path.extend(reference.split('/'));
     if !fs::symlink_metadata(&path).ok()?.is_file() || path.canonicalize().ok()? != path {
         return None;
     }
     let file = cap_std::fs::File::open_ambient(path, cap_std::ambient_authority()).ok()?;
     let meta = file.metadata().ok()?;
     branch_generation(&meta, meta.created().ok())
+}
+
+#[cfg(test)]
+#[test]
+fn dot045d_ref_path_requires_a_canonical_git_branch() {
+    let tmp = tempfile::tempdir().unwrap();
+    let common = tmp.path().canonicalize().unwrap();
+    let heads = common.join("refs").join("heads").join("codefactory");
+    fs::create_dir_all(&heads).unwrap();
+    let path = heads.join("objective-test");
+    fs::write(&path, b"tip").unwrap();
+    fs::write(common.join("HEAD"), b"tip").unwrap();
+    assert!(branch_file(&common, "refs/heads/codefactory/objective-test").is_some());
+    for reference in [
+        "refs/heads//codefactory/objective-test",
+        "refs/heads/codefactory/./objective-test",
+        r"refs/heads/codefactory\objective-test",
+        "refs/heads/codefactory/\0",
+        "HEAD",
+        path.to_str().unwrap(),
+    ] {
+        assert_eq!(branch_file(&common, reference), None, "{reference:?}");
+    }
 }
 
 fn branch_generation(
@@ -915,10 +947,15 @@ pub(super) async fn sweep(
                         }
                     };
                     let original_tip = verified_tip()?;
-                    // Avoid rewriting the archive and index every sweep while
-                    // the user's index is dirty. Recheck at guarded close.
+                    // Avoid rewriting the archive on every sweep while a
+                    // resumable close lacks either index or ref evidence.
+                    let ref_generation = || branch_file(Path::new(&candidate.git_common_dir), &branch_ref);
+                    let original_generation = original_tip.as_ref()
+                        .filter(|_| candidate.canonical_pr_number.is_none())
+                        .and_then(|_| ref_generation());
                     let clean_index = || git(path, &["diff-index", "--cached", "--quiet", "HEAD", "--"]).is_ok();
-                    if registered_repo.is_some() && !clean_index()
+                    if registered_repo.is_some()
+                        && (!clean_index() || (candidate.canonical_pr_number.is_none() && original_generation.is_none()))
                         && needs_seal(&mut *pool.acquire().await?, &candidate.id).await? {
                         return Ok(false);
                     }
@@ -964,7 +1001,9 @@ pub(super) async fn sweep(
                             && original_tip.as_deref() == Some(&c.head))
                             .and_then(|c| reopen::Seal::for_checkout(path, &c.head, fingerprint))
                     } else { None };
-                    let generation = seal.as_ref().and_then(|_| branch_file(Path::new(&candidate.git_common_dir), &branch_ref));
+                    let generation = original_generation.filter(|expected| {
+                        seal.is_some() && ref_generation().as_ref() == Some(expected)
+                    });
                     let closed_at = Utc::now().timestamp_millis();
                     let mut tx = crate::storage::db::begin_write(pool).await?;
                     if close(Some(receipt), true, closed_at).execute(&mut *tx).await?.rows_affected() != 1 {
@@ -978,9 +1017,8 @@ pub(super) async fn sweep(
                     }
                     // PR recovery is owned by delivery_wait_guard. An obsolete
                     // chat projection must not keep a revoked delivery alive.
-                    let sealed = unfinished && candidate.canonical_pr_number.is_none();
-                    if sealed {
-                        let Some(seal) = seal else {
+                    let sealed_generation = if unfinished && candidate.canonical_pr_number.is_none() {
+                        let (Some(seal), Some(generation)) = (seal, generation) else {
                             tx.rollback().await?;
                             return Ok(false);
                         };
@@ -992,7 +1030,8 @@ pub(super) async fn sweep(
                         ).bind(&generation).bind(&candidate.id).bind(closed_at)
                             .bind(serde_json::to_string(&seal)?).execute(&mut *tx).await?;
                         anyhow::ensure!(recorded.rows_affected() == 1, "missing resumable workspace seal");
-                    }
+                        Some(generation)
+                    } else { None };
                     tx.commit().await?;
                     if registered {
                         git(root, &["worktree", "remove", "--force", &external_path_str(path)?])?;
@@ -1006,8 +1045,8 @@ pub(super) async fn sweep(
                             if !worktrees.split('\0').any(|field| field.strip_prefix("branch ") == Some(branch_ref.as_str()))
                                 && verified_tip()?.as_ref() == Some(&tip)
                             {
-                                if sealed && generation.is_some() {
-                                    anyhow::ensure!(branch_file(Path::new(&candidate.git_common_dir), &branch_ref) == generation,
+                                if let Some(expected) = &sealed_generation {
+                                    anyhow::ensure!(ref_generation().as_ref() == Some(expected),
                                         "archived branch was replaced");
                                 }
                                 git(root, &["branch", "-D", "--", &candidate.branch_name])?;
@@ -1016,15 +1055,15 @@ pub(super) async fn sweep(
                         Ok(())
                     };
                     if let Err(error) = retire_branch() {
-                        if sealed { return Err(error); }
+                        if sealed_generation.is_some() { return Err(error); }
                         tracing::warn!(%error, id=%candidate.id, "checkout closed but branch cleanup failed");
                     }
-                    if sealed && branch_exists(root, &candidate.branch_name) { return Ok(false); }
+                    if sealed_generation.is_some() && branch_exists(root, &candidate.branch_name) { return Ok(false); }
                     let cleared = sqlx::query("UPDATE execution_workspaces SET failure_code=NULL
                                  WHERE id=? AND closed_at=? AND state='closed'
                                    AND failure_code='archive_remove_pending'")
                         .bind(&candidate.id).bind(closed_at).execute(pool).await?;
-                    anyhow::ensure!(!sealed || cleared.rows_affected() == 1, "archive removal still pending");
+                    anyhow::ensure!(sealed_generation.is_none() || cleared.rows_affected() == 1, "archive removal still pending");
                     Ok(true)
                 }
             }
