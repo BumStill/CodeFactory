@@ -247,6 +247,7 @@
     { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "CXD-002" },
     { "pattern": "src-tauri/src/commands/pm_tasks.rs", "scenario_id": "HLT-001" },
     { "pattern": "src-tauri/src/browser/page.js", "scenario_id": "RTE-001" },
-    { "pattern": "src-tauri/src/browser/page.js", "scenario_id": "RTE-002" }
+    { "pattern": "src-tauri/src/browser/page.js", "scenario_id": "RTE-002" },
+    { "pattern": "src-tauri/src/agent/execution_workspace/reopen.rs", "scenario_id": "RTE-004" }
   ]
 }

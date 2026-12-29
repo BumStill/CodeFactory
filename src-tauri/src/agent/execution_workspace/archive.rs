@@ -53,7 +53,7 @@ fn archive_dir(path: &Path) -> Result<()> {
 
 // Temporary tar inputs and restored worktrees must stay private even when
 // the existing archive directory inherits a permissive Unix umask.
-fn archive_tempdir(parent: &Path) -> std::io::Result<tempfile::TempDir> {
+pub(super) fn archive_tempdir(parent: &Path) -> std::io::Result<tempfile::TempDir> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -239,7 +239,7 @@ fn same_entry(source: &Path, restored: &Path) -> Result<bool> {
     }
 }
 
-fn verify_archived_files(path: &Path, has_git: bool, restored: &Path) -> Result<bool> {
+pub(super) fn verify_archived_files(path: &Path, has_git: bool, restored: &Path) -> Result<bool> {
     if !fs::symlink_metadata(path)?.is_dir() || !fs::symlink_metadata(restored)?.is_dir() {
         return Ok(false);
     }
@@ -274,7 +274,7 @@ fn sync_artifact(path: &Path) -> Result<()> {
         .with_context(|| format!("sync workspace archive {}", path.display()))
 }
 
-fn run_tar(args: &[&str], path: &Path) -> Result<()> {
+pub(super) fn run_tar(args: &[&str], path: &Path) -> Result<()> {
     let status = Command::new("tar")
         .no_window()
         .current_dir(path)
@@ -286,7 +286,7 @@ fn run_tar(args: &[&str], path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn git_directory(path: &Path) -> Result<Option<PathBuf>> {
+pub(super) fn git_directory(path: &Path) -> Result<Option<PathBuf>> {
     match fs::symlink_metadata(path.join(".git")) {
         Ok(_) => {
             anyhow::ensure!(
@@ -361,7 +361,7 @@ fn archive_workspace(
     path: &Path,
     archive: &Path,
     day: &Path,
-) -> Result<(String, Option<ArchiveCheckout>)> {
+) -> Result<(String, Option<ArchiveCheckout>, String)> {
     anyhow::ensure!(
         !candidate.id.is_empty()
             && candidate
@@ -490,6 +490,9 @@ fn archive_workspace(
         .open(&index_path)?;
     let tar_path = day.join(format!("{}.{extension}", candidate.id));
     let bundle_path = day.join(format!("{}.bundle", candidate.id));
+    // Hash the app-created bytes in private scratch, never trust a later file
+    // at the day/name in the index as proof of which generation was closed.
+    let fingerprint = reopen::artifact_digest(&tar)?;
     let mut bytes = fs::metadata(&tar)?.len();
     // A retry may replace its same-day artifacts, but cannot treat a
     // leftover bundle from an interrupted attempt as verified input.
@@ -517,7 +520,7 @@ fn archive_workspace(
     sync_artifact(&index_path)?;
     #[cfg(unix)]
     fs::File::open(archive)?.sync_all()?;
-    Ok((format!("工作区归档： {}", external_path_str(&tar_path)?), checkout))
+    Ok((format!("工作区归档： {}", external_path_str(&tar_path)?), checkout, fingerprint))
 }
 
 // A parked PR has a scheduled observation, not an objective remediation.
@@ -558,6 +561,112 @@ async fn delivery_wait_guard(pool: &SqlitePool) -> Result<String> {
                    AND d.head_branch=other.branch_name AND {recoverable}
              ))"
     ))
+}
+
+// Only a still-open legacy turn with its own durable directory binding needs
+// a resumable seal. A tar of the working files cannot preserve index-only edits.
+async fn needs_seal(conn: &mut sqlx::SqliteConnection, id: &str) -> Result<bool> {
+    let supported: bool = sqlx::query_scalar(
+        "SELECT COUNT(*)=4 AND EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name='delivery_mode')
+         FROM sqlite_master WHERE type='table' AND name IN ('sessions','objectives','chat_turn_state','gate_events')",
+    ).fetch_one(&mut *conn).await?;
+    if !supported {
+        return Ok(false);
+    }
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM execution_workspaces w
+         JOIN sessions s ON s.id=w.session_id AND s.delivery_mode='legacy'
+         JOIN objectives o ON o.id=w.objective_id AND o.session_id=s.id
+         JOIN chat_turn_state t ON t.objective_id=o.id AND t.session_id=s.id
+           AND t.root_turn_id=COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)
+         JOIN gate_events d ON d.session_id=s.id AND d.kind='turn_directory' AND d.id='turn-directory:'||t.root_turn_id
+         WHERE w.id=? AND o.status IN ('active','waiting_system')
+           AND t.completed_at IS NULL AND t.terminal_reason IS NULL AND t.visible_final_message_id IS NULL)",
+    ).bind(id).fetch_one(conn).await?)
+}
+
+// A ref re-created at the same commit is not the ref we closed. No loose
+// file proof (e.g. packed refs) means no delayed deletion of a surviving ref.
+pub(super) fn branch_file(common: &Path, reference: &str) -> Option<String> {
+    use cap_fs_ext::MetadataExt;
+    let path = common.join(reference);
+    if !fs::symlink_metadata(&path).ok()?.is_file() || path.canonicalize().ok()? != path {
+        return None;
+    }
+    let file = cap_std::fs::File::open_ambient(path, cap_std::ambient_authority()).ok()?;
+    let meta = file.metadata().ok()?;
+    let mut hash = Sha256::new();
+    hash.update(meta.dev().to_le_bytes());
+    hash.update(meta.ino().to_le_bytes());
+    for stamp in [meta.created().ok()?, meta.modified().ok()?] {
+        let time = stamp
+            .into_std()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?;
+        hash.update(time.as_nanos().to_le_bytes());
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+// Called only by the authorized resume while holding the repository lock.
+// A cleanup sweep has no authority to retire a surviving branch on its own.
+pub(super) async fn finish_removed(
+    db: &SqlitePool,
+    row: &WorkspaceRow,
+    closed_at: i64,
+    content: &str,
+) -> Result<()> {
+    let path = Path::new(&row.worktree_path);
+    let root = Path::new(&row.repo_root);
+    let common = Path::new(&row.git_common_dir);
+    let proof: serde_json::Value = serde_json::from_str(content)?;
+    let head = proof["seal"]["head"]
+        .as_str()
+        .context("missing archived tip")?;
+    let reference = format!("refs/heads/{}", row.branch_name);
+    anyhow::ensure!(
+        matches!(fs::symlink_metadata(path), Err(e) if e.kind() == ErrorKind::NotFound)
+            && git_directory(root)?.as_deref() == Some(common)
+            && !worktree_is_registered(root, path)?
+            && row.branch_name.starts_with("codefactory/objective-")
+            && proof["branch"] == row.branch_name
+            && valid_commit_oid(head),
+        "archive removal identity changed"
+    );
+    {
+        let repo = git2::Repository::open(root)?;
+        let mut refs = repo.transaction()?;
+        refs.lock_ref(&reference)?;
+        match repo.find_reference(&reference) {
+            Ok(branch) => {
+                let expected = proof["branch_file"]
+                    .as_str()
+                    .context("unproven archived branch")?;
+                let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
+                anyhow::ensure!(
+                    branch.target() == Some(git2::Oid::from_str(head)?)
+                        && branch_file(common, &reference).as_deref() == Some(expected)
+                        && !worktrees
+                            .split('\0')
+                            .any(|s| s.strip_prefix("branch ") == Some(&reference)),
+                    "archived branch is in use or was replaced"
+                );
+                refs.remove(&reference)?;
+                refs.commit()?;
+            }
+            Err(e) if e.code() == git2::ErrorCode::NotFound => (),
+            Err(e) => return Err(e.into()),
+        };
+    }
+    let cleared = sqlx::query(
+        "UPDATE execution_workspaces SET failure_code=NULL
+         WHERE id=? AND state='closed' AND failure_code='archive_remove_pending'
+           AND closed_at=? AND updated_at=closed_at AND EXISTS(
+             SELECT 1 FROM gate_events a WHERE a.id='workspace-close:'||execution_workspaces.id
+               AND a.kind='workspace_close' AND a.created_at=execution_workspaces.closed_at AND a.content=?)",
+    ).bind(&row.id).bind(closed_at).bind(content).execute(db).await?;
+    anyhow::ensure!(cleared.rows_affected() == 1, "archive closure changed");
+    Ok(())
 }
 
 pub(super) async fn sweep(
@@ -699,6 +808,16 @@ pub(super) async fn sweep(
             };
             match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == ErrorKind::NotFound => {
+                    // A sealed close is a generation receipt. Only an admitted
+                    // retry may finish it, without changing its original time.
+                    if candidate.removing && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='gate_events')"
+                    ).fetch_one(pool).await? && sqlx::query_scalar::<_, bool>(
+                        "SELECT EXISTS(SELECT 1 FROM gate_events
+                         WHERE id='workspace-close:'||? AND kind='workspace_close' AND created_at=?)"
+                    ).bind(&candidate.id).bind(candidate.updated_at).fetch_one(pool).await? {
+                        return Ok(false);
+                    }
                     let receipt = (!candidate.removing).then(|| "工作区目录已不存在。".into());
                     let closed = close(receipt, false, Utc::now().timestamp_millis()).execute(pool).await?;
                     Ok(closed.rows_affected() == 1)
@@ -742,6 +861,13 @@ pub(super) async fn sweep(
                         }
                     };
                     let original_tip = verified_tip()?;
+                    // Avoid rewriting the archive and index every sweep while
+                    // the user's index is dirty. Recheck at guarded close.
+                    let clean_index = || git(path, &["diff-index", "--cached", "--quiet", "HEAD", "--"]).is_ok();
+                    if registered_repo.is_some() && !clean_index()
+                        && needs_seal(&mut *pool.acquire().await?, &candidate.id).await? {
+                        return Ok(false);
+                    }
                     archive_dir(&day)?;
                     let restored = archive_tempdir(&day)?;
                     let restore_path = restored.path().to_owned();
@@ -749,7 +875,7 @@ pub(super) async fn sweep(
                     let archive_path = path.to_owned();
                     let archive_root = archive.clone();
                     let archive_day = day.clone();
-                    let (receipt, archived_checkout) = tokio::task::spawn_blocking(move || {
+                    let (receipt, archived_checkout, fingerprint) = tokio::task::spawn_blocking(move || {
                         archive_workspace(&restore_path, &archive_candidate, &archive_path, &archive_root, &archive_day)
                     }).await??;
                     // Recheck after the index is durable. Keep the slow reads
@@ -778,34 +904,73 @@ pub(super) async fn sweep(
                     // Recovery does not take the allocation lock. Commit the guarded
                     // close first. Keep the archive receipt across interruption and
                     // never hold SQLite's writer while Git removes a large checkout.
+                    let index_intact = !registered || clean_index();
+                    let seal = if registered && candidate.canonical_pr_number.is_none() && index_intact {
+                        archived_checkout.as_ref().filter(|c| c.reference == branch_ref
+                            && original_tip.as_deref() == Some(&c.head))
+                            .and_then(|c| reopen::Seal::for_checkout(path, &c.head, fingerprint))
+                    } else { None };
+                    let generation = seal.as_ref().and_then(|_| branch_file(Path::new(&candidate.git_common_dir), &branch_ref));
                     let closed_at = Utc::now().timestamp_millis();
-                    if close(Some(receipt), true, closed_at).execute(pool).await?.rows_affected() != 1 {
+                    let mut tx = crate::storage::db::begin_write(pool).await?;
+                    if close(Some(receipt), true, closed_at).execute(&mut *tx).await?.rows_affected() != 1 {
+                        tx.rollback().await?;
                         return Ok(false);
                     }
+                    let unfinished = needs_seal(&mut tx, &candidate.id).await?;
+                    if unfinished && !index_intact {
+                        tx.rollback().await?;
+                        return Ok(false);
+                    }
+                    // PR recovery is owned by delivery_wait_guard. An obsolete
+                    // chat projection must not keep a revoked delivery alive.
+                    let sealed = unfinished && candidate.canonical_pr_number.is_none();
+                    if sealed {
+                        let Some(seal) = seal else {
+                            tx.rollback().await?;
+                            return Ok(false);
+                        };
+                        seal.record(&mut tx, &candidate.id, closed_at).await?;
+                        let recorded = sqlx::query(
+                            "UPDATE gate_events SET content=json_set(content,'$.branch_file',?)
+                             WHERE id='workspace-close:'||? AND kind='workspace_close' AND created_at=?
+                               AND json_extract(content,'$.seal')=json(?)"
+                        ).bind(&generation).bind(&candidate.id).bind(closed_at)
+                            .bind(serde_json::to_string(&seal)?).execute(&mut *tx).await?;
+                        anyhow::ensure!(recorded.rows_affected() == 1, "missing resumable workspace seal");
+                    }
+                    tx.commit().await?;
                     if registered {
                         git(root, &["worktree", "remove", "--force", &external_path_str(path)?])?;
                     } else {
                         fs::remove_dir_all(path)?;
                     }
                     anyhow::ensure!(!path.try_exists()?, "workspace directory remains after deletion");
-                    sqlx::query("UPDATE execution_workspaces SET failure_code=NULL
-                                 WHERE id=? AND closed_at=? AND state='closed'
-                                   AND failure_code='archive_remove_pending'")
-                        .bind(&candidate.id).bind(closed_at).execute(pool).await?;
                     let retire_branch = || -> Result<()> {
                         if let Some(tip) = original_tip {
                             let worktrees = git(root, &["worktree", "list", "--porcelain", "-z"])?;
                             if !worktrees.split('\0').any(|field| field.strip_prefix("branch ") == Some(branch_ref.as_str()))
                                 && verified_tip()?.as_ref() == Some(&tip)
                             {
+                                if sealed && generation.is_some() {
+                                    anyhow::ensure!(branch_file(Path::new(&candidate.git_common_dir), &branch_ref) == generation,
+                                        "archived branch was replaced");
+                                }
                                 git(root, &["branch", "-D", "--", &candidate.branch_name])?;
                             }
                         }
                         Ok(())
                     };
                     if let Err(error) = retire_branch() {
+                        if sealed { return Err(error); }
                         tracing::warn!(%error, id=%candidate.id, "checkout closed but branch cleanup failed");
                     }
+                    if sealed && branch_exists(root, &candidate.branch_name) { return Ok(false); }
+                    let cleared = sqlx::query("UPDATE execution_workspaces SET failure_code=NULL
+                                 WHERE id=? AND closed_at=? AND state='closed'
+                                   AND failure_code='archive_remove_pending'")
+                        .bind(&candidate.id).bind(closed_at).execute(pool).await?;
+                    anyhow::ensure!(!sealed || cleared.rows_affected() == 1, "archive removal still pending");
                     Ok(true)
                 }
             }

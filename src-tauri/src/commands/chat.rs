@@ -198,6 +198,11 @@ pub(crate) mod turn_directory {
     }
 
     pub(crate) fn identity(path: &Path) -> Result<String, AppError> {
+        identity_at(path, &path.canonicalize().map_err(|_| conflict())?)
+    }
+
+    // The fingerprint of a private, verified restore after its same-volume move.
+    pub(crate) fn identity_at(path: &Path, destination: &Path) -> Result<String, AppError> {
         use cap_fs_ext::MetadataExt;
         let dir = cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority())
             .map_err(|_| conflict())?;
@@ -214,12 +219,7 @@ pub(crate) mod turn_directory {
         {
             hash.update(birth.as_nanos().to_le_bytes());
         }
-        hash.update(
-            path.canonicalize()
-                .map_err(|_| conflict())?
-                .as_os_str()
-                .as_encoded_bytes(),
-        );
+        hash.update(destination.as_os_str().as_encoded_bytes());
         Ok(format!("{:x}", hash.finalize()))
     }
 
@@ -303,6 +303,24 @@ pub(crate) mod turn_directory {
                 ).await?;
             }
             Ok(())
+        }
+
+        // An existing turn alone is never authority to reopen an archive.
+        // Only the admitted retry passes the live run and its mutation permit.
+        pub(super) async fn prepare_claimed_workspace(
+            self, db: &SqlitePool, source: &Path, capability: TurnCapability,
+            run: &crate::ChatRunControl, permit: &codefactory_agent_loop::tool::MutationPermit,
+            container: impl FnOnce() -> anyhow::Result<PathBuf>,
+        ) -> Result<Option<PathBuf>, AppError> {
+            if !matches!(capability, TurnCapability::Implement | TurnCapability::Deliver) { return Ok(None); }
+            if permit.objective_id != self.objective { return Err(conflict()); }
+            let recovery = crate::agent::execution_workspace::reopen::Resume {
+                session: self.session, root: self.root, source, run, permit,
+            };
+            recovery.if_closed(db, container).await.map_err(|error| {
+                tracing::warn!(%error, "managed checkout could not be recovered");
+                conflict()
+            })
         }
 
         pub(super) async fn resolve_chat_execution_cwd<'a>(
@@ -538,6 +556,8 @@ pub(crate) mod turn_directory {
             );
             String::from_utf8(output.stdout).unwrap().trim().to_owned()
         }
+
+        include!("tests/archive_resume.rs");
 
         #[tokio::test]
         async fn dot045d_keep_workspace_until_recovery_settles() {
@@ -9546,6 +9566,9 @@ async fn resume_chat_objective_inner(
         );
         // Restore the original read-only ceiling before workspace resolution:
         // a review must never run writable reattachment or automatic repair.
+        let capability = if inferred.grants.explicit_read_only {
+            crate::agent::TurnCapability::ReviewOnly
+        } else { capability };
         let limit = match restore_legacy_document_limits(
             &db, &session_id, &root_turn_id, &mut history, capability,
         ).await {
@@ -9626,13 +9649,17 @@ async fn resume_chat_objective_inner(
         .clone();
     let endpoint_for_error = primary_route.endpoint_name.clone();
     let turn = turn_directory::Turn { session: &session_id, root: &root_turn_id, objective: &objective.id };
-    let effective_cwd = match turn.resolve_chat_execution_cwd(
-        || &app, &db, &session.cwd, capability,
-        matches!(session.kind.as_str(), "project_pm" | "project_pm_archived"),
-        turn_directory::Entry::Resume,
-    )
-    .await
-    {
+    let effective_cwd = match async {
+        turn.prepare_claimed_workspace(
+            &db, std::path::Path::new(&session.cwd), capability, &run_control, &mutation_permit,
+            || Ok(app.path().app_data_dir()?.join("execution-workspaces")),
+        ).await?;
+        turn.resolve_chat_execution_cwd(
+            || &app, &db, &session.cwd, capability,
+            matches!(session.kind.as_str(), "project_pm" | "project_pm_archived"),
+            turn_directory::Entry::Resume,
+        ).await
+    }.await {
         Ok(cwd) => cwd,
         Err(error) => {
             // M151 R10: same contract as the thin-restart path — a workspace
