@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { PmIcon } from "../pages/Workspace/PmIcon";
 import { FileLinkScope, openFileLinkVisible } from "./MessageFileLinks";
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import type { UrlTransform } from "react-markdown";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -203,6 +203,13 @@ function normalizeLocalImageMarkdown(text: string): string {
   );
 }
 
+const HasReplyFiles = createContext(false);
+function AnswerParagraph({ children }: { children?: React.ReactNode }) {
+  const withFiles = useContext(HasReplyFiles);
+  const duplicate = useOutputMention(withFiles && typeof children === "string" ? children : undefined);
+  return duplicate ? null : <p className="my-2 leading-relaxed">{children}</p>;
+}
+
 function InlineDocument(props: React.ComponentProps<typeof MessageFileArtifactCard>) {
   return useOutputMention(props.path)
     ? <code>{props.path}</code>
@@ -313,7 +320,7 @@ const markdownComponents: Components = {
   h4: ({ children }) => (
     <h4 className="mt-3 mb-1.5 text-reading font-medium text-gray-300">{children}</h4>
   ),
-  p: ({ children }) => <p className="my-2 leading-relaxed">{children}</p>,
+  p: AnswerParagraph,
   ul: ({ children }) => (
     <ul className="my-2 ml-4 space-y-1 list-disc marker:text-gray-600">{children}</ul>
   ),
@@ -581,7 +588,6 @@ export function MessageList({
   const latestAssistantId = [...messages].reverse().find((message) => message.role === "assistant")?.id;
 
   return (
-    <OutputScope sessionId={outputSessionId} answers={lastAssistantIdByRootTurn} settled={!streaming && !turnActive}>
     <FileLinkScope.Provider value={{ cwd, sessionId: conversationKey }}>
     <div className="relative flex-1 min-h-0" onClickCapture={(event) => {
       const target = (event.target as Element).closest?.("a")?.getAttribute("href");
@@ -595,6 +601,7 @@ export function MessageList({
         data-conversation-scroll
         className={workspace ? "absolute inset-0 overflow-y-auto px-4 py-5 sm:px-8 sm:py-9" : "absolute inset-0 overflow-y-auto px-4 py-4"}
       >
+        <OutputScope sessionId={outputSessionId} answers={lastAssistantIdByRootTurn} settled={!streaming && !turnActive}>
         <div
           data-testid="conversation-reading-column"
           className="mx-auto w-full max-w-[720px] pb-2"
@@ -691,6 +698,7 @@ export function MessageList({
         })}
         {turnView && <AuthoritativeTurnStatus view={turnView} />}
         </div>
+        </OutputScope>
       </div>
 
       {!pinned && (
@@ -713,7 +721,6 @@ export function MessageList({
       )}
     </div>
     </FileLinkScope.Provider>
-    </OutputScope>
   );
 }
 
@@ -1251,7 +1258,10 @@ const MessageRow = memo(function MessageRow({
       }, [])
     : null;
 
+  const showReplyFiles = isSettledAnswer && !msg.failureEvidence && !isStreamingTail &&
+    (msg.completionState == null || msg.completionState === "final");
   return (
+    <HasReplyFiles.Provider value={showReplyFiles}>
     <div
       data-testid={msg.failureEvidence ? "failure-resolution-card" : undefined}
       data-status-tone={msg.failureEvidence ? "warning" : undefined}
@@ -1435,10 +1445,8 @@ const MessageRow = memo(function MessageRow({
           </div>
         );
       })()}
-      {isSettledAnswer && !msg.failureEvidence && !isStreamingTail &&
-        (msg.completionState == null || msg.completionState === "final") && <ReplyFiles />}
-      {workspace && isSettledAnswer && !msg.failureEvidence && !isStreamingTail &&
-        (msg.completionState == null || msg.completionState === "final") && (
+      {showReplyFiles && <ReplyFiles />}
+      {workspace && showReplyFiles && (
         <AnswerActions
           answer={timeline && timeline[lastTextIndex]?.kind === "text" ? timeline[lastTextIndex].text : msg.content}
           onMore={onOpenEvidence && msg.turnActivity ? () => onOpenEvidence(msg.id) : undefined}
@@ -1479,6 +1487,7 @@ const MessageRow = memo(function MessageRow({
         );
       })()}
     </div>
+    </HasReplyFiles.Provider>
   );
 });
 

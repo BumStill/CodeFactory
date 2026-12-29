@@ -209,7 +209,7 @@ function OutputRow({
     file.status === "available"
       ? file.sizeBytes == null
         ? ""
-        : formatAttachmentSize(file.sizeBytes)
+        : formatAttachmentSize(file.sizeBytes).replace(/\.0 (KB|MB)$/, " $1")
       : info[file.status];
   return (
     <div className="out-row">

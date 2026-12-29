@@ -192,6 +192,8 @@ pub fn definition() -> ToolDefinition {
             description:
                 format!(
                     "Run a shell command in the project directory. Returns stdout+stderr. \
+                     Inspect PDFs with read_file and slides with read_pptx (preview_page for local layout checks). \
+                     Do not launch Python or PowerPoint merely to verify a document. \
                      Prefer focused project tests. For ad hoc verification, group related normal and \
                      boundary cases in one read-only check that exits nonzero on any mismatch. \
                      Inline scripts may require approval. If assertions ran with exit_code=0, \

@@ -175,6 +175,38 @@ fn user_policy_denial(
         })
 }
 
+/// This is a routing hint, never proof of safety. No shell command is
+/// executed, no approval is cached, and no model-supplied path is forwarded.
+/// Replanning uses the ordinary workspace checks of each native tool.
+fn document_inspection_alternative(command: &str) -> Option<&'static str> {
+    use once_cell::sync::Lazy;
+    use regex::Regex;
+    if command.len() > 8192 || command.contains(['\r', '\n', '|', '>', '<', '&']) {
+        return None;
+    }
+    // Restrict this to the read-only validation sequence, never arbitrary COM
+    // editing, user-requested image exports, or other scripts in the same call.
+    static SLIDE: Lazy<Regex> = Lazy::new(|| Regex::new(concat!(
+        r"(?i)^\s*\$\w+\s*=\s*New-Object\s+-ComObject\s+PowerPoint\.Application\s*;\s*",
+        r#"\$\w+\s*=\s*\$\w+\.Presentations\.Open\(\s*["'][^"'$;]+\.pptx["']\s*,\s*\$true\s*,\s*\$false\s*,\s*\$false\s*\)\s*;\s*"#,
+        r#"\$\w+\.Slides\.Item\([1-9]\d*\)\.Export\(\s*\(Join-Path\s+\(Get-Location\)\s+["'](?:slide[_-]?)?(?:check|preview|verify)[\w-]*\.png["']\)\s*,\s*["']PNG["'](?:\s*,\s*\d+\s*,\s*\d+)?\s*\)\s*;\s*"#,
+        r#"\$\w+\.Close\(\)\s*;\s*\$\w+\.Quit\(\)\s*;?\s*(?:Write-Output\s+["'][\w -]*["']\s*;?)?\s*$"#,
+    )).expect("slide inspection pattern"));
+    static PDF: Lazy<Regex> = Lazy::new(|| Regex::new(concat!(
+        r#"(?i)^\s*(?:\$env:PYTHONIOENCODING\s*=\s*['"]utf-?8['"]\s*;\s*)?"#,
+        r#"(?:python3?|py)(?:\.exe)?\s+-c\s+["']\s*import\s+(?:pymupdf|fitz|pypdf|PyPDF2)\s*;\s*"#,
+        r#"\w+\s*=\s*\w+\.(?:open|pdfreader)\(\s*["'][^"';]+\.pdf["']\s*\)\s*;\s*"#,
+        r#"print\(\s*\w+(?:\.pages)?\[\d+\]\.(?:get_text|extract_text)\(\)(?:\[[0-9:]+\])?\s*\)\s*;?\s*["']\s*$"#,
+    )).expect("PDF text inspection pattern"));
+    if SLIDE.is_match(command) {
+        Some("未执行脚本或导出图片。请直接调用 read_pptx，使用工作区中的演示文稿和 preview_page（从 1 开始）检查指定页的文字、排版和溢出风险。不要重试脚本，不要把结构检查说成目视验收。")
+    } else if PDF.is_match(command) {
+        Some("未执行脚本。请对工作区内的 PDF 调用 read_file 读取正文，按需用 offset 和 limit 分段。不要重试解释器命令。")
+    } else {
+        None
+    }
+}
+
 /// M266 R1: the approval reason for a `sensitive` command must name the real
 /// cause. A command we could not unfold is not a Git write we found, so the
 /// two get different rules and different wording.
@@ -290,6 +322,21 @@ impl PermissionGateway for DesktopPermissionGateway {
                     ShellCommandPolicy::Ask { reason: INLINE_APPROVAL_REASON, .. }
                         if !super::trusted_git::has_unquoted_heredoc(command) =>
                     {
+                        if policy.full_access && !remote
+                            && args.get("command").and_then(|v| v.as_str()) == Some(command)
+                        {
+                            if let Some(hint) = document_inspection_alternative(command) {
+                                self.record_gate_basis_with_rule(
+                                    "interpreter-proof", "deny", bash_command,
+                                    Some("trusted.document.native"),
+                                ).await;
+                                return PermissionOutcome::Deny(PermissionDenial {
+                                    content: hint.into(),
+                                    reason: PermissionDenialReason::PolicyDenied,
+                                    duration_ms: 0,
+                                });
+                            }
+                        }
                         if policy.full_access && !remote && command.starts_with("node --test ")
                             && args.get("command").and_then(|v| v.as_str()) == Some(command)
                         {
@@ -4921,6 +4968,57 @@ mod tests {
     ];
 
     #[tokio::test]
+    async fn dot049_trusted_document_checks_use_native_tools_instead_of_repeated_prompts() {
+        for (cmd, route) in [(PREVIEW049, "read_pptx"), (PDF049, "read_file")] {
+            let gateway = test_gateway("trusted").await;
+            let args = serde_json::json!({"command":cmd});
+            for i in 0..2 {
+                let call = ToolCall {
+                    id: format!("preview-{i}"), r#type: "function".into(),
+                    function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
+                };
+                let decision = tokio::time::timeout(Duration::from_secs(2),
+                    gateway.authorize(&call, &args, Some(cmd))).await
+                    .expect("document inspection stalled on approval");
+                let PermissionOutcome::Deny(replan) = decision else { panic!("never run interpreter") };
+                assert_eq!(replan.reason, PermissionDenialReason::PolicyDenied);
+                assert!(!replan.reason.stops_tool_chain());
+                assert!(replan.content.contains(route), "{}", replan.content);
+                assert!(gateway.pending_permissions.lock().await.is_empty());
+                let native = serde_json::json!({"path":if route=="read_pptx" {"deck.pptx"} else {"brief.pdf"}});
+                let call = ToolCall {
+                    id: format!("read-{i}"), r#type:"function".into(),
+                    function: FunctionCall {name:route.into(),arguments:native.to_string()},
+                };
+                assert!(matches!(gateway.authorize(&call,&native,None).await,PermissionOutcome::Allow));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dot049_other_modes_and_unrelated_scripts_still_wait_for_a_decision() {
+        for (mode, command) in [("safe", PREVIEW049), ("standard", PDF049),
+            ("trusted", "python -c \"import os; print(os.getcwd())\""),
+            ("trusted", "python -c \"import pymupdf; doc=pymupdf.open('a.pdf'); doc.save('b.pdf')\"")] {
+            let gateway = test_gateway(mode).await;
+            let args = serde_json::json!({"command":command});
+            let call = ToolCall { id:"script".into(), r#type:"function".into(),
+                function:FunctionCall { name:"bash".into(), arguments:args.to_string() } };
+            let gate=gateway.clone();
+            let task = tokio::spawn(async move {gate.authorize(&call,&args,Some(command)).await});
+            tokio::time::timeout(Duration::from_secs(5),async {
+                loop {
+                    if !gateway.pending_permissions.lock().await.is_empty() {break}
+                    assert!(!task.is_finished(), "unexpected decision: {mode}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            take_pending_sender(&gateway).await.send(deny()).unwrap();
+            assert_denied_for(task.await.unwrap(),PermissionDenialReason::DeniedByUser);
+        }
+    }
+
+    #[tokio::test]
     async fn m267_inline_gateway_waits_before_any_execution() {
         for mode in ["safe", "standard", "trusted"] {
             for command in M267_INLINE_PAYLOADS {
@@ -5304,6 +5402,193 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    const PREVIEW049: &str = r#"$pp = New-Object -ComObject PowerPoint.Application; $pres = $pp.Presentations.Open("C:\Documents\示例.pptx", $true, $false, $false); $pres.Slides.Item(1).Export((Join-Path (Get-Location) "slide_check3.png"), "PNG", 1600, 900); $pres.Close(); $pp.Quit(); Write-Output "exported""#;
+    const PDF049: &str = r#"$env:PYTHONIOENCODING='utf-8'; python -c "import pymupdf; doc=pymupdf.open('brief.pdf'); print(doc[0].get_text())""#;
+
+    // Exercise the desktop policy, shared loop and real document readers. The
+    // synthetic transport must see each matching receipt before it can proceed.
+    mod dot049_document_loop {
+        use super::{test_gateway, DesktopPermissionGateway, M267Context, PDF049, PREVIEW049};
+        use codefactory_agent_loop::{journal::*, run::*, services::*, tool::*, transport::*, types::*};
+        use serde_json::{json, Value};
+        use std::sync::{atomic::{AtomicUsize, Ordering::SeqCst}, Arc};
+        use std::time::Duration;
+
+        struct Fixture {
+            gateway: Arc<DesktopPermissionGateway>,
+            cwd: std::path::PathBuf,
+            script: &'static str,
+            reader: &'static str,
+            args: Value,
+            marker: &'static str,
+            rounds: AtomicUsize,
+            reads: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl PermissionGateway for Fixture {
+            async fn authorize(&self, call: &ToolCall, args: &Value, cmd: Option<&str>) -> PermissionOutcome {
+                let decision = self.gateway.authorize(call, args, cmd).await;
+                if call.function.name == "bash" {
+                    assert_eq!(cmd, Some(self.script));
+                    let PermissionOutcome::Deny(d) = &decision else { panic!("script escaped policy") };
+                    assert_eq!(d.reason, PermissionDenialReason::PolicyDenied);
+                    assert!(!d.reason.stops_tool_chain());
+                    assert!(d.content.contains(self.reader), "{}", d.content);
+                } else {
+                    assert_eq!(call.function.name, self.reader);
+                    assert!(matches!(decision, PermissionOutcome::Allow));
+                }
+                decision
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ToolBackend for Fixture {
+            async fn list_schemas(&self) -> Vec<ToolDefinition> {
+                vec![crate::tools::bash::definition(), crate::tools::pptx_edit::read_definition(),
+                    crate::tools::read::definition()]
+            }
+
+            async fn execute(&self, call: &ToolCall, args: &Value, _: &ToolCtx)
+                -> Result<ToolInvocationResult, ToolError>
+            {
+                assert!(matches!(call.function.name.as_str(), "read_pptx" | "read_file"));
+                assert_eq!(call.function.name, self.reader);
+                assert_eq!(args, &self.args);
+                assert_eq!(self.reads.fetch_add(1, SeqCst), 0);
+                let ctx = crate::tools::ExecCtx::new(self.cwd.clone(), None);
+                let out = crate::tools::dispatch(self.reader, args.clone(), &ctx).await.unwrap();
+                assert!(!out.is_error && out.content.contains(self.marker), "{}", out.content);
+                if self.reader == "read_pptx" {
+                    assert!(out.content.contains("# Slide 1") && out.content.contains("overflow"), "{}", out.content);
+                }
+                let (command, kind) = self.classify(call, args);
+                Ok(ToolInvocationResult {
+                    content: out.content, is_error: false, status: ToolExecutionStatus::Done,
+                    command, kind, return_code: Some(0), stdout: String::new(), stderr: String::new(),
+                    error: None, metadata: out.metadata, next_working_directory: None, duration_ms: 0,
+                })
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl ModelTransport for Fixture {
+            async fn complete(&self, history: &[ChatMessage], tools: &[ToolDefinition], _: &RoundOptions)
+                -> Result<ModelResponse, TransportError>
+            {
+                let receipt = |id: &str| {
+                    let m = history.iter().find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(id))
+                        .expect("matching tool result must reach the model");
+                    let MessageContent::Text(body) = &m.content else { panic!("missing document result") };
+                    body
+                };
+                let (id, name, args) = match self.rounds.fetch_add(1, SeqCst) {
+                    0 => ("inspect", "bash", json!({"command":self.script})),
+                    1 => {
+                        assert!(receipt("inspect").contains(self.reader), "missing recovery route");
+                        assert_eq!(self.reads.load(SeqCst), 0);
+                        ("native", self.reader, self.args.clone())
+                    }
+                    2 => {
+                        let body = receipt("native");
+                        assert!(body.contains(self.marker));
+                        if self.reader == "read_pptx" {
+                            assert!(body.contains("未渲染图片"), "structural check must not claim a visual render");
+                        }
+                        return Ok(ModelResponse { text: format!("已读取正文 {}", self.marker), ..Default::default() });
+                    }
+                    _ => panic!("unexpected extra round"),
+                };
+                assert!(tools.iter().any(|t| t.function.name == name));
+                Ok(ModelResponse { tool_calls: vec![ToolCall {
+                    id: id.into(), r#type: "function".into(),
+                    function: FunctionCall { name: name.into(), arguments: args.to_string() },
+                }], ..Default::default() })
+            }
+        }
+
+        async fn check(script: &'static str, reader: &'static str, args: Value, marker: &'static str) {
+            let tmp = tempfile::tempdir().unwrap();
+            let ctx = crate::tools::ExecCtx::new(tmp.path().to_path_buf(), None);
+            let path = tmp.path().join(args["path"].as_str().unwrap());
+            if reader == "read_pptx" {
+                let written = crate::tools::pptx::execute(json!({
+                    "path":args["path"], "slides":[{"title":marker, "bullets":["单页演示"]}]
+                }), &ctx).await.unwrap();
+                assert!(!written.is_error, "{}", written.content);
+            } else {
+                // Real one-page document with an uncompressed literal text stream.
+                std::fs::write(&path, concat!(
+                    "%PDF-1.4\n",
+                    "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+                    "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+                    "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >> endobj\n",
+                    "4 0 obj << /Length 44 >>\nstream\nBT /F1 14 Tf 12 100 Td (BRIEF049-TEXT) Tj ET\nendstream endobj\n",
+                    "5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj",
+                    "\nxref\n0 6\n0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \n0000000115 00000 n \n0000000241 00000 n \n0000000335 00000 n ",
+                    "\ntrailer << /Root 1 0 R /Size 6 >>\nstartxref\n405\n%%EOF\n",
+                )).unwrap();
+            }
+            let before = std::fs::read(&path).unwrap();
+            let fixture = Arc::new(Fixture {
+                gateway: test_gateway("trusted").await, cwd: ctx.cwd.clone(), script, reader, args, marker,
+                rounds: AtomicUsize::new(0), reads: AtomicUsize::new(0),
+            });
+            let input = LoopInputs {
+                messages: vec![ChatMessage {
+                    role: "user".into(), content: MessageContent::Text("检查文档，告诉我正文内容".into()),
+                    tool_calls: None, tool_call_id: None, name: None, reasoning_content: None,
+                }],
+                system_prompt: "synthetic reader".into(), tool_defs: fixture.list_schemas().await,
+                completion_instruction: "检查文档，告诉我正文内容".into(), fact_check_instruction: String::new(),
+                audit_session_id: "permission-test".into(), root_turn_id: None, mutation_permit: None,
+                knowledge_library_ids: None, cancel: None,
+            };
+            let services = LoopServices {
+                transport: fixture.clone(), tools: fixture.clone(), permission: fixture.clone(),
+                persistence: Arc::new(NullPersistence), events: fixture.gateway.events.clone(),
+                budget: Arc::new(NullBudget), compactor: Arc::new(NoOpCompactor),
+                context_compaction_gate: Arc::new(AllowAllContextCompaction), hooks: Arc::new(NoOpHooks),
+                context_policy: Arc::new(M267Context), fact_checker: Arc::new(NoOpFactChecker),
+                steer: Arc::new(NoSteering),
+            };
+            let config = RunConfig {
+                finalization: FinalizationPolicy::ReleaseWithWarning, turn_capability: TurnCapability::Implement,
+                gate_benchmark: false, progress_window: 8, recovery_limit: 0, max_iterations: 4,
+                wall_budget_applies: false, context_compression: false, overload_backoff: false,
+                overload_retry_delays: [Duration::ZERO; 2], inspection_budget: false,
+                replay_rejected_draft: false, tool_heartbeat_interval: None,
+                long_tool_wait_threshold: Duration::from_secs(60), tool_amplification_threshold: None,
+                session_id: "permission-test".into(), endpoint_name: "synthetic".into(),
+                model_id: "synthetic".into(), base_url: "https://example.invalid".into(),
+                usage_run_id: "049-document-check".into(), surface: "interactive".into(), task_id: None,
+                anonymous: true, is_chatgpt: false, cwd: ctx.cwd,
+            };
+            let run = tokio::time::timeout(Duration::from_secs(5), run_agent_loop(input, config, services)).await;
+            assert!(fixture.gateway.pending_permissions.lock().await.is_empty(), "unexpected approval for {reader}");
+            let outcome = run.expect("document inspection stalled").unwrap();
+            assert_eq!(outcome.stop_reason, StopReason::Finished);
+            assert!(outcome.final_text.contains(marker));
+            assert_eq!(fixture.rounds.load(SeqCst), 3);
+            assert_eq!(fixture.reads.load(SeqCst), 1);
+            assert_eq!(std::fs::read(path).unwrap(), before);
+            assert!(!tmp.path().join("slide_check3.png").exists());
+        }
+
+        #[tokio::test]
+        async fn trusted_preview_recovers_with_native_presentation() {
+            check(PREVIEW049, "read_pptx",
+                json!({"path":"示例.pptx", "preview_page":1, "with_format":true, "check_overflow":true}),
+                "PPT049-TEXT").await;
+        }
+
+        #[tokio::test]
+        async fn trusted_pdf_recovers_with_native_reader() {
+            check(PDF049, "read_file", json!({"path":"brief.pdf"}), "BRIEF049-TEXT").await;
         }
     }
 }

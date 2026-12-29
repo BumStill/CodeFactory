@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 use sqlx::{FromRow, SqlitePool};
 
 use super::{chat_links, turn_directory};
+use crate::tools::workspace_path::selected_relative;
 use crate::AppState;
 
 #[derive(Serialize)]
@@ -119,50 +120,6 @@ fn is_digest(value: &str) -> bool {
         .is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn document(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|v| v.to_str()) else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "ppt"
-            | "pptx"
-            | "doc"
-            | "docx"
-            | "xls"
-            | "xlsx"
-            | "pdf"
-            | "rtf"
-            | "md"
-            | "markdown"
-            | "txt"
-            | "csv"
-            | "tsv"
-            | "html"
-            | "htm"
-            | "zip"
-            | "7z"
-            | "odt"
-            | "ods"
-            | "odp"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "gif"
-            | "webp"
-            | "svg"
-            | "bmp"
-            | "tif"
-            | "tiff"
-            | "mp3"
-            | "wav"
-            | "m4a"
-            | "mp4"
-            | "mov"
-            | "webm"
-    )
-}
-
 impl Receipt {
     fn cursor(&self) -> String {
         format!("{:x}.{:x}", self.seq, self.ordinal)
@@ -185,14 +142,39 @@ impl Receipt {
         )
     }
 
-    fn relative(&self) -> Option<PathBuf> {
+    // Do not perform any filesystem I/O while streaming the journal. An
+    // absolute hint may only be the exact physical target in the receipt.
+    fn path_hint(&self) -> Option<PathBuf> {
         if !is_digest(&self.target) || !is_digest(&self.expected) || self.requested.contains('\0') {
             return None;
         }
-        let mut path = Path::new(&self.requested);
+        let path = Path::new(&self.requested);
         if path.is_absolute() {
-            path = path.strip_prefix(self.directory.as_deref()?).ok()?;
+            let root = Path::new(self.directory.as_deref()?);
+            if let Some(relative) = selected_relative(root, path) {
+                return Self::document_path(relative);
+            }
+            return (root.is_absolute()
+                && !self.identity.is_empty()
+                && crate::tools::bash::is_output_document(path)
+                && digest(path.as_os_str().as_encoded_bytes()) == self.target)
+                .then(|| path.to_owned());
         }
+        Self::document_path(path)
+    }
+
+    fn relative(&self, hint: PathBuf) -> Option<PathBuf> {
+        if !hint.is_absolute() {
+            return Some(hint);
+        }
+        // The selected root can be an alias (or an ordinary Windows path)
+        // while the successful tool declared its canonical absolute output.
+        // Resolve only that known root, never the requested path.
+        let root = Path::new(self.directory.as_deref()?).canonicalize().ok()?;
+        Self::document_path(selected_relative(&root, &hint)?)
+    }
+
+    fn document_path(path: &Path) -> Option<PathBuf> {
         let mut rel = PathBuf::new();
         for c in path.components() {
             match c {
@@ -206,7 +188,7 @@ impl Receipt {
         // into a deliverable. A verified edit of a staged document is an
         // output; the staging operation itself has no native write receipt.
         let staged = plain.starts_with(".codefactory-cache/chat-attachments-");
-        if !document(&rel)
+        if !crate::tools::bash::is_output_document(&rel)
             || plain.split('/').any(|s| {
                 (s.starts_with('.') && !(staged && s == ".codefactory-cache"))
                     || matches!(
@@ -272,7 +254,7 @@ async fn lookup(
         {
             continue;
         }
-        let Some(path) = row.relative() else {
+        let Some(path) = row.path_hint() else {
             continue;
         };
         if !query.is_empty()
@@ -403,12 +385,17 @@ async fn list(
         // A single large document remains accessible, but don't hash
         // another entire page of such files in the same request.
         let mut remaining = 128u64 * 1024 * 1024;
-        for (row, rel) in rows {
-            if items.len() >= limit || remaining == 0 {
+        // Advance by inspected rows, even if an alias resolves into a hidden
+        // directory. The extra SQL row only tells us there is another page.
+        for (index, (row, hint)) in rows.into_iter().enumerate() {
+            if index >= limit || remaining == 0 {
                 next_cursor = last;
                 break;
             }
             last = Some(row.cursor());
+            let Some(rel) = row.relative(hint) else {
+                continue;
+            };
             let (status, size_bytes) = match verify(&row, &rel) {
                 Ok((_, n)) => {
                     remaining = remaining.saturating_sub(n);
@@ -463,15 +450,18 @@ pub(crate) async fn list_output_files(
 async fn resolve(db: &SqlitePool, id: &str) -> Result<PathBuf, String> {
     let (cursor, _) = id.rsplit_once('.').ok_or(UNAVAILABLE)?;
     let (seq, _) = parse_cursor(cursor).map_err(|_| UNAVAILABLE)?;
-    let (row, rel) = lookup(db, None, None, None, Some(seq), "", usize::MAX)
+    let (row, hint) = lookup(db, None, None, None, Some(seq), "", usize::MAX)
         .await?
         .into_iter()
         .find(|(r, _)| r.id() == id)
         .ok_or(UNAVAILABLE)?;
-    tokio::task::spawn_blocking(move || verify(&row, &rel).map(|v| v.0))
-        .await
-        .map_err(|_| UNAVAILABLE)?
-        .map_err(|_| UNAVAILABLE.to_owned())
+    tokio::task::spawn_blocking(move || {
+        let relative = row.relative(hint).ok_or("unavailable")?;
+        verify(&row, &relative).map(|v| v.0)
+    })
+    .await
+    .map_err(|_| UNAVAILABLE)?
+    .map_err(|_| UNAVAILABLE.to_owned())
 }
 
 #[tauri::command]
@@ -593,6 +583,99 @@ mod tests {
         .execute(db)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dot049_output_accepts_the_selected_and_physical_workspace_spellings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = connect_startup(tmp.path().join("state.sqlite").to_str().unwrap())
+            .await
+            .unwrap();
+        let real = tmp.path().join("项目 (1)");
+        fs::create_dir(&real).unwrap();
+        let physical = real.canonicalize().unwrap();
+        #[cfg(unix)]
+        let selected = {
+            let alias = tmp.path().join("selected");
+            std::os::unix::fs::symlink(&physical, &alias).unwrap();
+            alias
+        };
+        #[cfg(windows)]
+        let selected = PathBuf::from(physical.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        let run = bind(&db, "s", &selected, &selected).await;
+        let ctx = ExecCtx::new(selected.clone(), None);
+        for (id, root) in [("logical", &selected), ("canonical", &physical)] {
+            let args = json!({"path":root.join(format!("报告/{id}.txt")), "content":id});
+            let result = crate::tools::write::execute(args.clone(), &ctx)
+                .await
+                .unwrap();
+            assert!(!result.is_error, "{}", result.content);
+            let mut meta = result.metadata.unwrap();
+            meta["write_owner"] = json!({"run":run, "attempt":id, "cwd":digest(selected.as_os_str().as_encoded_bytes())});
+            insert(&db, "s", id, "write_file", args, meta).await;
+        }
+        let items = list(&db, Some("s"), None, None, None, 10)
+            .await
+            .unwrap()
+            .items;
+        assert_eq!(items.len(), 2, "both native writes must have links");
+        for item in items {
+            assert_eq!(item.status, "available");
+            assert_eq!(
+                item.relative_path,
+                format!("报告/{}.txt", item.tool_call_id)
+            );
+            let opened = resolve(&db, &item.id).await.unwrap();
+            assert_eq!(opened, physical.join("报告").join(item.name));
+            assert_eq!(fs::read_to_string(opened).unwrap(), item.tool_call_id);
+        }
+        // A canonical alias may only be recognized as private once the
+        // selected root is resolved, after the bounded SQL query returns.
+        let hidden = physical.join(".private").join("draft.txt");
+        fs::create_dir(hidden.parent().unwrap()).unwrap();
+        fs::write(&hidden, "draft").unwrap();
+        record(
+            &db,
+            "s",
+            &run,
+            &selected,
+            "hidden",
+            "write_file",
+            json!({"path":hidden}),
+        )
+        .await;
+        let mut cursor = None;
+        let mut names = Vec::new();
+        for _ in 0..4 {
+            let page = list(&db, Some("s"), None, None, cursor.as_deref(), 1)
+                .await
+                .unwrap();
+            names.extend(page.items.into_iter().map(|item| item.name));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(names, ["canonical.txt", "logical.txt"]);
+        assert!(cursor.is_none());
+        #[cfg(unix)]
+        {
+            let other = tmp.path().join("other");
+            fs::create_dir_all(other.join("报告")).unwrap();
+            fs::write(other.join("报告/logical.txt"), "logical").unwrap();
+            fs::remove_file(&selected).unwrap();
+            std::os::unix::fs::symlink(other, &selected).unwrap();
+            let items = list(&db, Some("s"), None, None, None, 10)
+                .await
+                .unwrap()
+                .items;
+            assert!(!items.is_empty());
+            for item in items {
+                assert_eq!(item.status, "unavailable");
+                assert!(resolve(&db, &item.id).await.is_err());
+            }
+        }
+        db.close().await;
     }
 
     #[tokio::test]

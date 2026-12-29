@@ -54,6 +54,11 @@ describe("049 产出物按实际回执显示", () => {
     const open = await screen.findByRole("button", { name: "打开 汇报 (1).pptx" });
     expect(open.closest("[data-message-row]")).toHaveAttribute("data-message-row", "answer1");
     expect(container.querySelectorAll(".out-strip")).toHaveLength(1);
+    // Only the receipt-backed answer collapses an otherwise standalone
+    // filename. A plain mention in the next turn must remain intact.
+    expect(screen.getAllByText(deck.name)).toHaveLength(2);
+    expect(container.querySelector('[data-message-row="answer1"] p')).toBeNull();
+    expect(container.querySelector('[data-message-row="answer2"] p')).toHaveTextContent(deck.name);
     fireEvent.click(open);
     expect(invoke).toHaveBeenCalledWith("open_output_file", { id: deck.id, reveal: false });
     fireEvent.click(screen.getByRole("button", { name: "在文件夹中显示 汇报 (1).pptx" }));
