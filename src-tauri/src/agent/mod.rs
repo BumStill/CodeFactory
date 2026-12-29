@@ -62,6 +62,7 @@ pub mod sse_buffer;
 pub mod stop_fence;
 pub mod subagent;
 mod tool_backend;
+pub(crate) use tool_backend::recovery_file_refusal;
 
 #[cfg(test)]
 pub(crate) async fn execute_timeout_probe_tool(

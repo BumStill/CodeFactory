@@ -58,7 +58,14 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
 
     let path = match workspace_path::resolve_writable(&ctx.cwd, &a.path) {
         Ok(path) => path,
-        Err(err) => return Ok(ToolOutput::err(err.message())),
+        Err(err) => {
+            if let Some(refusal) =
+                crate::agent::recovery_file_refusal(ctx, std::path::Path::new(&a.path), None).await?
+            {
+                return Ok(refusal);
+            }
+            return Ok(ToolOutput::err(err.message()));
+        }
     };
 
     // Hallucinated-path guard: catch obvious typos against existing siblings
@@ -66,6 +73,9 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     // with the right path on the next turn. Genuine new directories with
     // distinct names (no near-neighbour) sail through.
     if let Some(s) = path_sanity::check(&path) {
+        if let Some(refusal) = crate::agent::recovery_file_refusal(ctx, &path, None).await? {
+            return Ok(refusal);
+        }
         return Ok(ToolOutput::err(path_sanity::format_error(
             &s,
             &path,
@@ -82,6 +92,9 @@ pub async fn execute(args: Value, ctx: &ExecCtx) -> Result<ToolOutput> {
     // atomic_write handles mkdir, write to temp file, and atomic rename with
     // Windows sharing-violation retry.
     let expected_bytes = a.content.as_bytes();
+    if let Some(refusal) = crate::agent::recovery_file_refusal(ctx, &path, Some(expected_bytes)).await? {
+        return Ok(refusal);
+    }
     file_lock::atomic_write(&path, expected_bytes).await?;
 
     // Read back and verify byte-for-byte. The user reported a class of bugs
