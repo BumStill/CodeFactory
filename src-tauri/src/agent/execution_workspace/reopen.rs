@@ -460,6 +460,15 @@ fn verify_checkout(row: &WorkspaceRow, path: &Path, head: &str) -> Result<()> {
 }
 
 #[cfg(test)]
+// Exercise the Windows verbatim prefix even when this fixture runs on Unix.
+// Only the child argument is synthetic. All filesystem checks use the real path.
+pub(crate) fn archive_worktree_arg(path: &Path) -> String {
+    #[cfg(not(windows))]
+    let path = &PathBuf::from(format!(r"\\?\{}", path.display()));
+    external_path_str(path).expect("worktree path must be valid UTF-8")
+}
+
+#[cfg(test)]
 #[test]
 fn dot045d_platform_git_child_uses_external_path() {
     let tmp = tempfile::tempdir().unwrap();

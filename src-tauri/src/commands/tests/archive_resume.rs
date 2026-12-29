@@ -99,7 +99,8 @@ async fn reopen_case(mode: &str) {
     };
 
     use crate::agent::execution_workspace::{
-        allocate_or_attach, run_cleanup_pass, ExecutionWorkspaceRequest,
+        allocate_or_attach, reopen::archive_worktree_arg, run_cleanup_pass,
+        ExecutionWorkspaceRequest,
     };
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path().join("src");
@@ -194,7 +195,7 @@ async fn reopen_case(mode: &str) {
         .unwrap();
     let before_remove = mode.starts_with("before-remove");
     if before_remove {
-        git(&repo, &["worktree", "lock", work.to_str().unwrap()]);
+        git(&repo, &["worktree", "lock", &archive_worktree_arg(work)]);
     }
     let locked = matches!(mode, "leftover" | "recreated");
     let lock = repo
@@ -269,7 +270,7 @@ async fn reopen_case(mode: &str) {
                 .unwrap(),
             "archive_remove_pending"
         );
-        git(&repo, &["worktree", "unlock", work.to_str().unwrap()]);
+        git(&repo, &["worktree", "unlock", &archive_worktree_arg(work)]);
         if mode == "before-remove-switched" {
             git(work, &["switch", "--detach", "HEAD"]);
         }
@@ -410,9 +411,13 @@ async fn reopen_case(mode: &str) {
                     "add",
                     "--detach",
                     "--no-checkout",
-                    checkout.to_str().unwrap(),
+                    &archive_worktree_arg(&checkout),
                     &head,
                 ],
+            );
+            assert!(
+                checkout.join(".git").is_file(),
+                "Git did not register the staged checkout at the requested path"
             );
             if mode == "staging-readonly" {
                 let path = checkout.join("local.txt");
