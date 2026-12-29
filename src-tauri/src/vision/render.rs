@@ -180,8 +180,9 @@ fn newest_png(dir: &Path) -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", test))]
 mod powerpoint {
+    #[cfg(target_os = "windows")]
     use super::*;
 
     const SCRIPT: &str = r#"
@@ -189,16 +190,33 @@ param([string]$Path, [int]$Page, [string]$OutDir)
 $ErrorActionPreference = 'Stop'
 $app = New-Object -ComObject PowerPoint.Application
 try {
+    # PowerPoint can return an existing application. Never take ownership
+    # of an open deck. Let the caller try the independent renderer instead.
+    if ($app.Presentations.Count -ne 0 -or $app.ProtectedViewWindows.Count -ne 0) {
+        throw 'PPT_IN_USE'
+    }
     $presentation = $app.Presentations.Open($Path, $true, $false, $false)
     try {
         if ($Page -gt $presentation.Slides.Count) { throw "PAGE_OUT_OF_RANGE: $Page > $($presentation.Slides.Count)" }
         $target = Join-Path $OutDir ("slide-" + $Page + ".png")
         $presentation.Slides.Item($Page).Export($target, "PNG", 1600, 1200)
         Write-Output $target
-    } finally { $presentation.Close() }
-} finally { $app.Quit() }
+    } finally {
+        $presentation.Close()
+        [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($presentation)
+    }
+} finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($app) }
 "#;
 
+    #[test]
+    fn preview_releases_its_own_references_without_quitting_office() {
+        assert!(!SCRIPT.to_lowercase().contains(".quit("));
+        assert!(SCRIPT.find("$app.Presentations.Count").unwrap() < SCRIPT.find(".Presentations.Open(").unwrap());
+        assert!(SCRIPT.contains("$presentation.Close()"));
+        assert!(SCRIPT.contains("FinalReleaseComObject($app)"));
+    }
+
+    #[cfg(target_os = "windows")]
     pub async fn export_slide(document: &Path, page: u32, out_dir: &Path) -> Result<PathBuf, String> {
         let script = out_dir.join("export-slide.ps1");
         std::fs::write(&script, SCRIPT).map_err(|error| format!("PPT_SCRIPT: {error}"))?;

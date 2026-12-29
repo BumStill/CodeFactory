@@ -23,6 +23,19 @@ use super::{shell_policy, ExecCtx, ToolOutput};
 use crate::errors::Result;
 use crate::openrouter::types::{FunctionDefinition, ToolDefinition};
 
+#[path = "bash_outputs.rs"]
+mod outputs;
+
+pub(crate) fn is_output_document(path: &std::path::Path) -> bool {
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else { return false };
+    matches!(ext.to_ascii_lowercase().as_str(),
+        "ppt" | "pptx" | "doc" | "docx" | "xls" | "xlsx" | "pdf" | "rtf" |
+        "md" | "markdown" | "txt" | "csv" | "tsv" | "html" | "htm" |
+        "zip" | "7z" | "odt" | "ods" | "odp" | "png" | "jpg" | "jpeg" |
+        "gif" | "webp" | "svg" | "bmp" | "tif" | "tiff" | "mp3" | "wav" |
+        "m4a" | "mp4" | "mov" | "webm")
+}
+
 const OUTPUT_LIMIT: usize = 30_000;
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
 const MAX_TIMEOUT_SECS: u64 = 1800;
@@ -179,6 +192,8 @@ pub fn definition() -> ToolDefinition {
             description:
                 format!(
                     "Run a shell command in the project directory. Returns stdout+stderr. \
+                     Inspect PDFs with read_file and slides with read_pptx (preview_page for local layout checks). \
+                     Do not launch Python or PowerPoint merely to verify a document. \
                      Prefer focused project tests. For ad hoc verification, group related normal and \
                      boundary cases in one read-only check that exits nonzero on any mismatch. \
                      Inline scripts may require approval. If assertions ran with exit_code=0, \
@@ -191,6 +206,10 @@ pub fn definition() -> ToolDefinition {
                 "properties": {
                     "command":     { "type": "string" },
                     "description": { "type": "string", "description": "One-line human summary" },
+                    "output_paths": {
+                        "type": "array", "maxItems": outputs::LIMIT, "items": { "type": "string" },
+                        "description": "When this local foreground command (e.g. Python or PowerShell) creates final user deliverables, list their new workspace-relative file paths here so the user can open them, e.g. [\"report.pptx\"]. Use existing parent directories. Omit inputs, intermediates and existing files. This does not grant write permission."
+                    },
                     "timeout_sec": {
                         "type": "integer",
                         "minimum": 1,
@@ -584,9 +603,16 @@ async fn execute_inner(
         .map(|duration| duration.as_secs().max(1).min(MAX_TIMEOUT_SECS))
         .unwrap_or(configured_timeout_secs);
     let timeout_duration = timeout_override.unwrap_or(Duration::from_secs(timeout_secs));
+    let declared = if !sandboxed && required_root.is_none() {
+        outputs::prepare(&ctx.cwd, args.get("output_paths")).await
+    } else {
+        Vec::new()
+    };
     let started = std::time::Instant::now();
     let activity = ctx.session_id.as_deref().map(|session| command_activity::track_command(session, &a.command));
+    let opened = std::time::SystemTime::now();
     let result = command_activity::output_with_activity(cmd, timeout_duration, activity.as_ref()).await;
+    let closed = std::time::SystemTime::now();
     let duration_ms = started.elapsed().as_millis() as u64;
 
     match result {
@@ -734,13 +760,17 @@ async fn execute_inner(
                 }
                 Ok(result)
             } else {
-                Ok(ToolOutput::ok(combined).with_process_outcome(
+                let mut result = ToolOutput::ok(combined).with_process_outcome(
                     output.status.code(),
                     stdout,
                     stderr,
                     None,
                     duration_ms,
-                ))
+                );
+                if !declared.is_empty() {
+                    result.metadata = outputs::finish(declared, opened..=closed).await;
+                }
+                Ok(result)
             }
         }
     }
@@ -1177,6 +1207,59 @@ fn read_github_quota() -> Option<shell_policy::GithubQuota> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn dot049l_receipt_matches_new_declared_script_files_only() {
+        use sha2::{Digest, Sha256};
+        let root = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::ExecCtx::new(root.path().to_owned(), None);
+        std::fs::create_dir(root.path().join("reports")).unwrap();
+        std::fs::write(root.path().join("existing.txt"), "existing").unwrap();
+        #[cfg(unix)]
+        let cmd = r#"python3 -c "from pathlib import Path; Path('reports/汇报 (1).md').write_bytes(b'result'); Path('debug.txt').write_bytes(b'tmp'); print('absent.pptx')""#;
+        #[cfg(windows)]
+        let cmd = "Set-Content -LiteralPath 'reports/汇报 (1).md' -Value result -NoNewline -Encoding ascii; Set-Content debug.txt tmp; echo absent.pptx";
+        let args = serde_json::json!({"command":cmd,"output_paths":[
+            "reports/汇报 (1).md","absent.pptx","existing.txt","reports/汇报 (1).md"
+        ]});
+        let out = super::execute(args, &ctx).await.unwrap();
+        assert!(!out.is_error, "{}", out.content);
+        let path = root.path().join("reports/汇报 (1).md").canonicalize().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"result");
+        let hash = |bytes: &[u8]| format!("sha256:{:x}", Sha256::digest(bytes));
+        let metadata = out.metadata.unwrap_or_default();
+        assert_eq!(metadata["native_outputs"], serde_json::json!([{
+            "path":"reports/汇报 (1).md", "target":hash(path.as_os_str().as_encoded_bytes()),
+            "expected":hash(b"result")
+        }]));
+        assert!(metadata.get("native_file").is_none());
+        assert!(!out.content.contains("sha256:"));
+    }
+
+    #[tokio::test]
+    async fn dot049l_never_credit_failed_or_undeclared_output() {
+        let root = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::ExecCtx::new(root.path().to_owned(), None);
+        for args in [
+            serde_json::json!({"command":"echo text > not_declared.txt"}),
+            serde_json::json!({"command":"echo text > failed.txt; exit 1","output_paths":["failed.txt"]}),
+            serde_json::json!({"command":"echo absent.pptx","output_paths":["absent.pptx"]}),
+        ] {
+            let out = super::execute(args, &ctx).await.unwrap();
+            assert!(out.metadata.unwrap_or_default().get("native_outputs").is_none());
+        }
+        assert!(root.path().join("not_declared.txt").is_file());
+        assert!(root.path().join("failed.txt").is_file());
+    }
+
+    #[test]
+    fn dot049l_output_declaration_is_optional_and_bounded() {
+        let params = super::definition().function.parameters;
+        assert_eq!(params["required"], serde_json::json!(["command"]));
+        let output = &params["properties"]["output_paths"];
+        assert_eq!(output["type"], "array");
+        assert_eq!(output["maxItems"], 8);
+    }
+
     #[test]
     fn m287_heavy_builds_auto_background_only_with_durable_session_context() {
         assert!(super::should_auto_background(

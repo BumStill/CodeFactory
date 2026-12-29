@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { OutputWorkspace } from "../../components/MessageOutputs";
 import { PmIcon } from "./PmIcon";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type RefObject, type PointerEvent as ReactPointerEvent } from "react";
 import {
@@ -270,6 +271,15 @@ export function WorkspacePage({
     return dispatchSend({ sessionId: activeSession.id, message: trimmed, mode: "steer" });
   };
   // Double-click the session title (here or in the sidebar) to rename it inline.
+  const [outputsSession, setOutputsSession] = useState<string | null>(null);
+  const outputsTrigger = useRef<HTMLElement>(null);
+  const canBrowseOutputs = !isAnonymous && !activeDraft?.anonymous;
+  const outputsVisible = canBrowseOutputs && outputsSession === sessionId && !pendingPermission;
+  const closeOutputs = () => {
+    setOutputsSession(null);
+    requestAnimationFrame(() => outputsTrigger.current?.focus({preventScroll: true}));
+  };
+  useEffect(() => { setOutputsSession(null); }, [sessionId, pendingPermission, canBrowseOutputs]);
   const [workspaceInfoOpen, setWorkspaceInfoOpen] = useState(false);
   const [titleEditing, setTitleEditing] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -920,7 +930,7 @@ export function WorkspacePage({
           event.currentTarget.open = false;
           event.currentTarget.querySelector("summary")?.focus();
         }}>
-          <summary role="button" aria-label="更多会话操作" className="flex h-11 w-11 cursor-pointer list-none items-center justify-center rounded-lg text-gray-500 hover:bg-surface-3 hover:text-gray-200 lg:h-9 lg:w-9">
+          <summary ref={outputsTrigger} role="button" aria-label="更多会话操作" className="flex h-11 w-11 cursor-pointer list-none items-center justify-center rounded-lg text-gray-500 hover:bg-surface-3 hover:text-gray-200 lg:h-9 lg:w-9">
             {pmSession ? <PmIcon name="more"/> : <Ellipsis size={16} aria-hidden="true" />}
           </summary>
           <div className="ui3-workspace-info absolute right-3 top-full z-50 mt-1 max-h-[50vh] w-[min(22rem,calc(100%-1.5rem))] overflow-auto rounded-lg border border-border bg-surface-1 p-2 text-note text-gray-200 shadow-lg">
@@ -928,6 +938,13 @@ export function WorkspacePage({
               <button type="button" onClick={()=>onNewConversation(null)} className="w-full rounded px-2 py-2 text-left">新建会话</button>
               <button type="button" onClick={()=>onOpenSettings()} className="w-full rounded px-2 py-2 text-left">设置</button>
             </>}
+            {canBrowseOutputs && <button type="button" onClick={event => {
+              const menu = event.currentTarget.closest("details");
+              if (menu) menu.open = false;
+              setNarrowSidebarOpen(false);
+              setBrowserPaneCollapsed(true);
+              setOutputsSession(sessionId);
+            }} className="w-full rounded px-2 py-2 text-left hover:bg-surface-3">产出物</button>}
             <button type="button" aria-expanded={workspaceInfoOpen} onClick={() => setWorkspaceInfoOpen((open) => !open)} className="w-full rounded px-2 py-2 text-left hover:bg-surface-3">工作区信息</button>
             {workspaceInfoOpen && <dl className="space-y-2 px-2 py-1 text-caption">
                 {sourceCwd && <><dt>项目目录</dt><dd className="break-all font-mono">{sourceCwd}</dd></>}
@@ -987,6 +1004,7 @@ export function WorkspacePage({
               }} />}
               currentSessionId={sessionId}
               onOpenSession={(id) => {
+                setOutputsSession(null);
                 if (narrowViewport) setNarrowSidebarOpen(false);
                 onOpenSession(id);
               }}
@@ -1014,12 +1032,20 @@ export function WorkspacePage({
           ref={workspaceMainRef}
           tabIndex={-1}
           aria-label="会话窗口"
+          data-outputs-open={outputsVisible ? "" : undefined}
           data-auxiliary-pane={auxiliaryPaneOpen ? "open" : "closed"}
           className={`my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden rounded-[19px] bg-[color:var(--panel)] shadow-[0_3px_18px_#222c4305,0_1px_4px_#222c4304] ${!sidebarVisible || narrowViewport ? "ml-2" : ""}`}
         >
+          {outputsVisible && <OutputWorkspace sessionId={activeDraft ? null : sessionId} onClose={closeOutputs}
+            onOpenSession={id => {
+              setOutputsSession(null);
+              if (id !== sessionId) onOpenSession(id);
+              else closeOutputs();
+            }} />}
           {workspaceToolbar}
           <div className="relative flex min-h-0 flex-1 flex-col">
             <MessageList
+              outputSessionId={canBrowseOutputs && !activeDraft && activeSession?.id === sessionId ? sessionId : undefined}
               workspace={!pmName}
               welcomeName={pmName}
             pmAuthor={pmSession ? <div className="pm-byline"><Avatar index={profile?.avatar ?? 0} placement="chat" /><b>{pmName}</b></div> : undefined}
@@ -1116,7 +1142,8 @@ export function WorkspacePage({
                 disabled={!activeSession && !activeDraft}
                 pendingInsert={pendingInsert}
                 onInsertConsumed={() => setPendingInsert(undefined)}
-                cwd={activeCwd}
+                cwd={sourceCwd}
+                draft={!!activeDraft && (!activeDraft.anonymous || !!sourceCwd)}
                 sessionId={activeSession?.id ?? activeDraft?.id ?? sessionId}
                 toolbar={(
                   <>

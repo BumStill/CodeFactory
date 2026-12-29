@@ -39,7 +39,7 @@ impl WorkspacePathError {
 
 pub fn resolve_existing(cwd: &Path, requested: &str) -> Result<PathBuf, WorkspacePathError> {
     let workspace = canonicalize_workspace(cwd)?;
-    let candidate = candidate_path(&workspace, requested);
+    let candidate = candidate_path(cwd, &workspace, requested);
 
     if !is_inside_workspace(&candidate, &workspace) {
         return Err(outside(requested, workspace));
@@ -61,7 +61,7 @@ pub fn resolve_existing(cwd: &Path, requested: &str) -> Result<PathBuf, Workspac
 
 pub fn resolve_writable(cwd: &Path, requested: &str) -> Result<PathBuf, WorkspacePathError> {
     let workspace = canonicalize_workspace(cwd)?;
-    let candidate = candidate_path(&workspace, requested);
+    let candidate = candidate_path(cwd, &workspace, requested);
 
     if !is_inside_workspace(&candidate, &workspace) {
         return Err(outside(requested, workspace));
@@ -110,14 +110,56 @@ fn canonicalize_workspace(cwd: &Path) -> Result<PathBuf, WorkspacePathError> {
     })
 }
 
-fn candidate_path(workspace: &Path, requested: &str) -> PathBuf {
+// Only map alternate spellings of the already selected root. Never probe an
+// arbitrary outside path to decide whether it might alias an allowed target.
+// Callers still verify the physical target or its existing parent.
+pub(crate) fn selected_relative<'a>(root: &Path, requested: &'a Path) -> Option<&'a Path> {
+    if !root.is_absolute() || !requested.is_absolute() {
+        return None;
+    }
+    let suffix = |dir: &Path| {
+        requested
+            .strip_prefix(dir)
+            .ok()
+            .filter(|path| path.components().all(|c| matches!(c, Component::Normal(_))))
+    };
+    let relative = suffix(root);
+    // Windows canonicalize() returns a verbatim root. A model can pass
+    // the ordinary drive/UNC spelling even if cwd was already canonical.
+    #[cfg(windows)]
+    let relative = relative.or_else(|| ordinary_root(root).as_deref().and_then(suffix));
+    relative
+}
+
+fn candidate_path(cwd: &Path, workspace: &Path, requested: &str) -> PathBuf {
     let requested = Path::new(requested);
     let absolute = if requested.is_absolute() {
+        if let Some(relative) =
+            selected_relative(cwd, requested).or_else(|| selected_relative(workspace, requested))
+        {
+            return workspace.join(relative);
+        }
         requested.to_path_buf()
     } else {
         workspace.join(requested)
     };
     normalize_lexically(&absolute)
+}
+
+#[cfg(windows)]
+fn ordinary_root(workspace: &Path) -> Option<PathBuf> {
+    use std::path::Prefix;
+    let Component::Prefix(root) = workspace.components().next()? else {
+        return None;
+    };
+    let path = workspace.to_str()?.strip_prefix(r"\\?\")?;
+    match root.kind() {
+        Prefix::VerbatimDisk(_) => Some(PathBuf::from(path)),
+        Prefix::VerbatimUNC(..) => {
+            Some(PathBuf::from(format!(r"\\{}", path.strip_prefix(r"UNC\")?)))
+        }
+        _ => None,
+    }
 }
 
 fn normalize_lexically(path: &Path) -> PathBuf {
@@ -144,5 +186,29 @@ fn outside(requested: &str, workspace: PathBuf) -> WorkspacePathError {
     WorkspacePathError::Outside {
         requested: requested.to_string(),
         workspace,
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn dot049_verbatim_workspace_accepts_only_its_ordinary_drive_or_share() {
+    for (root, plain) in [
+        (r"\\?\C:\项目", r"C:\项目"),
+        (r"\\?\UNC\host\share\项目", r"\\host\share\项目"),
+    ] {
+        let root = Path::new(root);
+        let name = Path::new(r"文档\报告.pptx");
+        assert_eq!(
+            selected_relative(root, &Path::new(plain).join(name)),
+            Some(name)
+        );
+        for outside in [
+            format!(r"{plain}\..\报告.pptx"),
+            format!(r"{plain}副本\报告.pptx"),
+            r"D:\项目\报告.pptx".into(),
+            r"\\host\other\项目\报告.pptx".into(),
+        ] {
+            assert!(selected_relative(root, Path::new(&outside)).is_none());
+        }
     }
 }

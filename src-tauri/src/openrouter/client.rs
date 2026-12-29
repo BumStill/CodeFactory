@@ -237,7 +237,10 @@ trait ArgsChunk {
 
 impl ArgsChunk for FunctionDelta {
     fn args_chunk(&self) -> Option<String> {
-        self.arguments.clone()
+        self.arguments.as_ref().map(|args| match args {
+            ArgumentDelta::Fragment(text) => text.clone(),
+            ArgumentDelta::Complete(object) => serde_json::to_string(object).expect("JSON object"),
+        })
     }
 }
 

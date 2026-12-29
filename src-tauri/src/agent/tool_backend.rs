@@ -201,8 +201,8 @@ async fn prepare_file_observation(
         }
     };
     let resolved = match tool_name {
-        "write_file" => crate::tools::workspace_path::resolve_writable(&workspace, requested),
-        _ => crate::tools::workspace_path::resolve_existing(&workspace, requested),
+        "write_file" => crate::tools::workspace_path::resolve_writable(cwd, requested),
+        _ => crate::tools::workspace_path::resolve_existing(cwd, requested),
     };
     let resolved = match resolved {
         Ok(resolved) => resolved,
@@ -375,7 +375,7 @@ fn bound_file_target(
     use ObservationState::StillUnknown;
     let workspace = cwd.canonicalize().map_err(|_| StillUnknown)?;
     let requested = args["path"].as_str().ok_or(StillUnknown)?;
-    let resolved = crate::tools::workspace_path::resolve_writable(&workspace, requested)
+    let resolved = crate::tools::workspace_path::resolve_writable(cwd, requested)
         .map_err(|_| StillUnknown)?;
     let target = pin_file_target(&resolved).ok_or(StillUnknown)?;
     let locator: serde_json::Value = serde_json::from_str(locator).map_err(|_| StillUnknown)?;
@@ -1407,7 +1407,7 @@ pub(crate) async fn restart_file_proofs(
             let args: serde_json::Value = serde_json::from_str(row.try_get("args").ok()?).ok()?;
             let office = office_output(name, &args);
             let requested = office.as_deref().or_else(|| args["path"].as_str())?;
-            let path = crate::tools::workspace_path::resolve_existing(&workspace, requested).ok()?;
+            let path = crate::tools::workspace_path::resolve_existing(&cwd, requested).ok()?;
             if owner["cwd"].as_str()? != directory || !path.is_file() {
                 return None;
             }
@@ -5168,6 +5168,33 @@ mod tests {
                 {"id":"b","title":"B","description":"D","dependencies":[],"acceptance_criteria":["b"]}
             ]
         })
+    }
+
+    #[tokio::test]
+    async fn dot010w_admission_and_recovery_pin_the_same_absolute_workspace_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("project");
+        std::fs::create_dir(&real).unwrap();
+        #[cfg(unix)]
+        let cwd = {
+            let alias = tmp.path().join("selected");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+            alias
+        };
+        #[cfg(windows)]
+        let cwd = real.canonicalize().unwrap();
+        let path = cwd.join("result.txt");
+        let raw = path.to_str().unwrap();
+        let args = serde_json::json!({"path":raw.strip_prefix(r"\\?\").unwrap_or(raw),"content":"ok"});
+        let FileObservationAdmission::Plan(plan) = prepare_file_observation("write_file", &args, &cwd).await
+            else { panic!("the model supplied the selected project root") };
+        let pinned = bound_file_target(&cwd, &args, &plan.safe_locator_json).unwrap();
+        assert_eq!(pinned, real.canonicalize().unwrap().join("result.txt"));
+        let ctx = crate::tools::ExecCtx::new(cwd.clone(), None);
+        let result = crate::tools::write::execute(args.clone(), &ctx).await.unwrap();
+        assert!(!result.is_error);
+        assert_eq!(bound_file_target(&cwd, &args, &plan.safe_locator_json).unwrap(), pinned);
+        assert_eq!(std::fs::read(&pinned).unwrap(), b"ok");
     }
 
     /// CF-TRS-R1/R2 (U29): every kind of refusal that happens *before* a tool can
