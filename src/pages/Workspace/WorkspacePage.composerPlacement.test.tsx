@@ -89,8 +89,8 @@ vi.mock("../../components/CheckpointsPanel", () => ({ CheckpointsPanel: () => nu
 vi.mock("../../components/WorkspaceDeliveryStatus", () => ({ WorkspaceDeliveryStatus: () => null }));
 vi.mock("../../components/MessageList", () => ({ MessageList: () => null }));
 vi.mock("../../components/MessageInput", () => ({
-  MessageInput: ({ toolbar }: { toolbar?: React.ReactNode }) => (
-    <div data-testid="message-input">
+  MessageInput: ({ toolbar, cwd }: { toolbar?: React.ReactNode; cwd?: string | null }) => (
+    <div data-testid="message-input" data-upload-cwd={cwd}>
       <div role="toolbar" aria-label="输入工具" className="flex min-w-0 max-w-full flex-wrap overflow-x-clip">
         {toolbar}
       </div>
@@ -252,6 +252,9 @@ describe("composer runtime control ownership", () => {
       "data-cwd",
       "/Users/x/managed/objective-1",
     );
+    // New uploads have to stay tied to the session source even when git and
+    // generated file links follow the transient worktree.
+    expect(screen.getByTestId("message-input")).toHaveAttribute("data-upload-cwd", fakeChatState.activeSession.cwd);
     expect(screen.getByText("codefactory/objective-abc")).toBeVisible();
     expect(screen.getByText("/Users/x/managed/objective-1")).toBeVisible();
   });

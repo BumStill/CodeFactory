@@ -1142,7 +1142,8 @@ export function WorkspacePage({
                 disabled={!activeSession && !activeDraft}
                 pendingInsert={pendingInsert}
                 onInsertConsumed={() => setPendingInsert(undefined)}
-                cwd={activeCwd}
+                cwd={sourceCwd}
+                draft={!!activeDraft && (!activeDraft.anonymous || !!sourceCwd)}
                 sessionId={activeSession?.id ?? activeDraft?.id ?? sessionId}
                 toolbar={(
                   <>

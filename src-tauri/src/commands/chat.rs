@@ -9887,14 +9887,13 @@ pub async fn send_message_anonymous(
 
     let settings = state.settings.read().await.clone();
 
-    // Anonymous sessions have no project dir; resolve an empty cwd to the shared
-    // scratch dir so tools + the system prompt get a valid working directory.
+    // In-memory chats have no persisted session cwd. Scope tools to the
+    // same isolated upload directory instead of the shared quick-task parent.
     let cwd = if cwd.trim().is_empty() {
-        let home =
-            dirs::home_dir().ok_or_else(|| AppError::Other("home dir not resolvable".into()))?;
-        let dir = home.join(".codefactory").join("quick");
-        std::fs::create_dir_all(&dir).ok();
-        dir.to_string_lossy().to_string()
+        let data = app.path().app_data_dir().map_err(|e| AppError::Other(e.to_string()))?;
+        chat_links::anonymous_workspace(&data, &session_id)
+            .map_err(AppError::Other)?
+            .to_string_lossy().into_owned()
     } else {
         cwd
     };
@@ -15644,6 +15643,13 @@ pub mod chat_links {
         Ok(data.join("attachments").join(session))
     }
 
+    pub(super) fn anonymous_workspace(data: &Path, id: &str) -> Result<PathBuf, String> {
+        let dir = attachment_dir(data, None, Some(id))?;
+        super::attachment_staging::create_scoped_dir(data, &["attachments", id])
+            .map_err(|error| error.to_string())?;
+        Ok(dir)
+    }
+
     fn normalize_local(target: &str) -> Result<String, String> {
         let mut path = if target.to_ascii_lowercase().starts_with("file://") {
             let url = url::Url::parse(target).map_err(|e| e.to_string())?;
@@ -15883,6 +15889,24 @@ pub mod chat_links {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[tokio::test]
+        async fn dot010w_anonymous_uploads_are_readable_only_inside_their_session() {
+            use crate::tools::{read, ExecCtx};
+            use serde_json::json;
+            let tmp = tempfile::tempdir().unwrap();
+            let one = attachment_dir(tmp.path(), None, Some("one")).unwrap();
+            std::fs::create_dir_all(&one).unwrap();
+            let doc = one.join("note.txt");
+            std::fs::write(&doc, "Own upload").unwrap();
+            for (id, allowed) in [("one", true), ("two", false)] {
+                let cwd = anonymous_workspace(tmp.path(), id).unwrap();
+                let ctx = ExecCtx::new(cwd, None);
+                let out = read::execute(json!({"path": doc}), &ctx).await.unwrap();
+                assert_eq!(!out.is_error && out.content.contains("Own upload"), allowed);
+            }
+            assert!(anonymous_workspace(tmp.path(), "../outside").is_err());
+        }
+
         #[test]
         fn m135_attachment_destinations() {
             assert_eq!(

@@ -19,17 +19,19 @@ fn document_record(line: &str) -> Option<(&str, &str)> {
     if !stem.starts_with("- [") {
         return None;
     }
-    let url = format!("file://{path}")
-        .replace('<', "%3C")
-        .replace('>', "%3E")
-        .replace('(', "%28")
-        .replace(')', "%29");
+    // The composer uses encodeURIComponent, which leaves parentheses
+    // unescaped. Also accept old records with the paired %28/%29 escapes.
+    // Compare the complete destination; never decode the raw filesystem path.
+    let url = format!("file://{path}").replace('<', "%3C").replace('>', "%3E");
     let url = if url.chars().any(char::is_whitespace) {
         format!("<{url}>")
     } else {
         url
     };
-    let size = details.strip_prefix(&url)?.strip_prefix(") (")?.strip_suffix(')')?;
+    let (destination, size) = details.strip_suffix(')')?.rsplit_once(") (")?;
+    if destination != url && destination != url.replace('(', "%28").replace(')', "%29") {
+        return None;
+    }
     let (amount, unit) = size.split_once(' ')?;
     if !matches!(unit, "KB" | "MB") || amount.parse::<f64>().is_err() {
         return None;
@@ -111,7 +113,10 @@ fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "unverified document handoff")
 }
 
-fn transfer(mut input: cap_std::fs::File, dest: Option<&Path>) -> io::Result<(u64, String)> {
+fn transfer_with(
+    mut input: cap_std::fs::File,
+    open: impl FnOnce() -> io::Result<Option<fs::File>>,
+) -> io::Result<(u64, String)> {
     use cap_fs_ext::MetadataExt;
     use io::Read;
 
@@ -122,17 +127,7 @@ fn transfer(mut input: cap_std::fs::File, dest: Option<&Path>) -> io::Result<(u6
     if before.len() > crate::clipboard_attachments::MAX_ATTACHMENT_BYTES as u64 {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "attachment exceeds upload limit"));
     }
-    // The surrounding TempDir is kept only after the entire message succeeds.
-    // Never truncate an existing object or copy beyond the checked length.
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Do not expose partial bytes before restoring the original mode.
-        options.mode(0o000);
-    }
-    let mut output = dest.map(|path| options.open(path)).transpose()?;
+    let mut output = open()?;
     let mut hash = Sha256::new();
     let mut remaining = before.len();
     let mut buf = vec![0u8; 64 * 1024];
@@ -157,8 +152,117 @@ fn transfer(mut input: cap_std::fs::File, dest: Option<&Path>) -> io::Result<(u6
     Ok((before.len(), format!("{:x}", hash.finalize())))
 }
 
+fn transfer(input: cap_std::fs::File, dest: Option<&Path>) -> io::Result<(u64, String)> {
+    transfer_with(input, || {
+        // The surrounding TempDir is kept only after the entire message succeeds.
+        // Never truncate an existing object or copy beyond the checked length.
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            // Do not expose partial bytes before restoring the original mode.
+            options.mode(0o000);
+        }
+        dest.map(|path| options.open(path)).transpose()
+    })
+}
+
 fn copy_document(input: cap_std::fs::File, dest: &Path) -> io::Result<(u64, String)> {
     transfer(input, Some(dest))
+}
+
+// Drafts may switch projects after the picker returns. Until submission their
+// files belong to the session's application upload directory. Bind only the
+// selected upload records; chat text cannot request this copy.
+#[tauri::command]
+pub(crate) async fn bind_draft_documents(
+    app: tauri::AppHandle,
+    session_id: String,
+    cwd: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>, String> {
+    use tauri::Manager;
+    let data = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let home = dirs::home_dir().ok_or_else(|| "home dir not resolvable".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        bind_documents(&data, &home, &session_id, cwd.as_deref(), &paths)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| format!("附件准备失败：{e}"))
+}
+
+pub(super) fn create_scoped_dir(root: &Path, components: &[&str]) -> io::Result<cap_std::fs::Dir> {
+    use cap_std::fs::Dir;
+    let mut dir = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+    for &component in components {
+        if let Err(error) = dir.create_dir(component) {
+            if error.kind() != io::ErrorKind::AlreadyExists { return Err(error); }
+        }
+        dir = Dir::from_std_file(cap_primitives::fs::open_dir_nofollow(
+            &dir.into_std_file(), Path::new(component),
+        )?);
+    }
+    Ok(dir)
+}
+
+fn bind_documents(
+    data: &Path, home: &Path, session: &str, cwd: Option<&Path>, paths: &[PathBuf],
+) -> io::Result<Vec<PathBuf>> {
+    if !uuid::Uuid::parse_str(session).is_ok_and(|id| id.to_string() == session)
+        || paths.is_empty() || cwd.is_some_and(|dir| !dir.is_absolute()) {
+        return Err(invalid());
+    }
+    let uploads = data.join("attachments").join(session);
+    let selected = paths.iter().map(|path| {
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(invalid)?;
+        let (timestamp, suffix) = name.split_once('-').ok_or_else(invalid)?;
+        let (tag, ext) = suffix.split_once('.').ok_or_else(invalid)?;
+        if path.parent() != Some(uploads.as_path())
+            || timestamp.is_empty() || !timestamp.bytes().all(|b| b.is_ascii_digit())
+            || tag.len() != 8 || !tag.bytes().all(|b| b.is_ascii_hexdigit())
+            || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        {
+            return Err(invalid());
+        }
+        Ok((ext, open_file(data, "attachments", session, name)?))
+    }).collect::<io::Result<Vec<_>>>()?;
+
+    // Same private scratch directory as materialize_draft_session.
+    let subdirs: &[&str] = if cwd.is_none() {
+        &[".codefactory", "quick", session, ".codefactory", "attachments"]
+    } else {
+        &[".codefactory", "attachments"]
+    };
+    let root = cwd.unwrap_or(home);
+    let dir = create_scoped_dir(root, subdirs)?;
+    let dest = root.join(subdirs.iter().collect::<PathBuf>());
+    let mut copied: Vec<PathBuf> = Vec::new();
+    for (ext, input) in selected {
+        // Never overwrite an existing upload. A retry must not pick up a
+        // previous unverified copy merely because its filename matches.
+        let file = format!("{}.{}", uuid::Uuid::new_v4().simple(), ext);
+        let result = transfer_with(input, || {
+            let mut options = cap_std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use cap_std::fs::OpenOptionsExt;
+                options.mode(0o000);
+            }
+            let out = dir.open_with(&file, &options)?.into_std();
+            copied.push(dest.join(&file));
+            Ok(Some(out))
+        });
+        if let Err(error) = result {
+            for prior in &copied {
+                if let Some(file) = prior.file_name() { let _ = dir.remove_file(file); }
+            }
+            return Err(error);
+        }
+    }
+    Ok(copied)
 }
 
 fn stage_batch(content: &str, source: &Path, workspace: &Path, binding: String)
@@ -984,6 +1088,98 @@ mod tests {
         fs::remove_dir(&uploads).unwrap();
         symlink(&other, &uploads).unwrap();
         assert!(open_document(temp.path(), "note.txt").is_err());
+    }
+
+    #[tokio::test]
+    async fn dot010w_draft_files_follow_the_final_working_directory_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let home = tmp.path().join("home");
+        let data = tmp.path().join("data");
+        let upload = super::super::chat_links::attachment_dir(&data, None, Some(&id)).unwrap();
+        let project = tmp.path().join("中文 (1)");
+        fs::create_dir_all(&upload).unwrap();
+        fs::create_dir(&home).unwrap();
+        fs::create_dir(&project).unwrap();
+        let file = upload.join("1734000000000-a1234567.txt");
+        let other = upload.join("1734000000001-b1234567.txt");
+        fs::write(&file, "正文甲").unwrap();
+        fs::write(&other, "正文乙").unwrap();
+        let quick = home.join(".codefactory/quick").join(&id);
+        for (cwd, work) in [(None, quick), (Some(project.as_path()), project.clone())] {
+            let paths = bind_documents(&data, &home, &id, cwd, std::slice::from_ref(&file)).unwrap();
+            fs::create_dir_all(&work).unwrap(); // actual session materialization
+            let ctx = ExecCtx::new(work, None);
+            let direct = read::execute(json!({"path": file}), &ctx).await.unwrap();
+            assert!(direct.is_error && direct.content.contains("outside the workspace"));
+            assert_eq!(paths.len(), 1);
+            let result = read::execute(json!({"path": paths[0]}), &ctx).await.unwrap();
+            assert!(!result.is_error && result.content.contains("正文甲"), "{}", result.content);
+            assert!(read::execute(json!({"path": other}), &ctx).await.unwrap().is_error);
+            assert_eq!(fs::read_to_string(&file).unwrap(), "正文甲");
+        }
+        let bad = |session: &str, input: &Path| {
+            assert!(bind_documents(&data, &home, session, Some(&project), &[input.into()]).is_err());
+        };
+        bad("../other", &file);
+        bad(&uuid::Uuid::new_v4().to_string(), &file);
+        bad(&id, &other.with_file_name("untrusted.txt"));
+        bad(&id, &upload.join("..").join(&id).join(file.file_name().unwrap()));
+        let outside = tmp.path().join("other");
+        fs::hard_link(&other, &outside).unwrap();
+        assert!(bind_documents(&data, &home, &id, Some(&project), &[file, other]).is_err());
+        assert_eq!(fs::read_dir(project.join(".codefactory/attachments")).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dot010w_draft_rejects_redirects_on_both_sides() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let upload = tmp.path().join("attachments").join(&id);
+        let project = tmp.path().join("project");
+        let outside = tmp.path().join("outside");
+        for dir in [&upload, &project, &outside] { fs::create_dir_all(dir).unwrap(); }
+        let path = upload.join("1734000000000-11111111.txt");
+        fs::write(tmp.path().join("file"), "unselected").unwrap();
+        symlink(tmp.path().join("file"), &path).unwrap();
+        let bind = || bind_documents(tmp.path(), tmp.path(), &id, Some(&project), std::slice::from_ref(&path));
+        assert!(bind().is_err());
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "selected").unwrap();
+        let nested = project.join(".codefactory");
+        if nested.exists() { fs::remove_dir_all(&nested).unwrap(); }
+        symlink(&outside, &nested).unwrap();
+        assert!(bind().is_err());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn dot010w_composer_parentheses_resolve_inside_the_real_execution_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("项目 (1)");
+        let work = tmp.path().join("work");
+        let uploads = source.join(".codefactory/attachments");
+        fs::create_dir_all(&uploads).unwrap();
+        fs::create_dir(&work).unwrap();
+        let path = uploads.join("123-a.txt");
+        fs::write(&path, "文件正文").unwrap();
+        let raw = path.to_str().unwrap();
+        let original = document_line(raw);
+        let encoded = original.replacen("(1)", "%281%29", 1);
+        for mut line in [original, encoded] {
+            prepare_document_attachments(&mut line, &source, &work).unwrap();
+            let (_, rel) = line.split_once(UPLOAD_PATH_LABEL).unwrap();
+            assert!(rel.starts_with(".codefactory-cache/chat-attachments-"), "{line}");
+            let ctx = ExecCtx::new(work.clone(), None);
+            let result = read::execute(json!({"path": rel}), &ctx).await.unwrap();
+            assert!(!result.is_error && result.content.contains("文件正文"));
+            assert!(read::execute(json!({"path": raw}), &ctx).await.unwrap().is_error);
+        }
+        let windows = document_line(r"\\?\C:\项目 (1)\.codefactory\attachments\123-a.txt");
+        assert!(document_record(&windows).is_some());
+        assert!(document_record(&windows.replacen("(1)", "(2)", 1)).is_none());
     }
 
     #[tokio::test]
