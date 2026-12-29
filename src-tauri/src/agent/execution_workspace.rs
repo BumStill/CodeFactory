@@ -2680,7 +2680,6 @@ pub(crate) fn spawn_build_cache_supervisor(pool: SqlitePool, container: PathBuf)
     });
 }
 
-#[cfg(not(test))]
 #[derive(Debug, Serialize)]
 pub(crate) struct CleanupSmokeReceipt {
     pub scenario_id: &'static str,
@@ -2693,9 +2692,53 @@ pub(crate) struct CleanupSmokeReceipt {
     pub root_checkout_unchanged: bool,
     pub closeout_count: usize,
     pub preservation_count: usize,
+    pub archive_resume: serde_json::Value,
 }
 
-#[cfg(not(test))]
+// Git -C alone does not isolate a fixture when called from a Git hook.
+fn check_smoke_git_environment() -> Result<()> {
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ] {
+        if std::env::var_os(key).is_some() {
+            bail!("workspace smoke requires an isolated Git environment ({key})");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dot045d_archive_followup_across_startup() -> Result<()> {
+    check_smoke_git_environment()?;
+    crate::commands::chat::archive_resume_smoke::across_processes(git).await
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn dot045d_archive_followup_package_contract() -> Result<()> {
+    let receipt = serde_json::to_value(Box::pin(run_cleanup_smoke()).await?)?;
+    assert_eq!(receipt["status"], "passed");
+    assert_eq!(receipt["closeout_count"], 2);
+    assert_eq!(receipt["preservation_count"], 0);
+    let proof = &receipt["archive_resume"];
+    assert_eq!(proof["mode"], "reopened_database_simulated_prior_owner");
+    for key in [
+        "resumed_latest_turn",
+        "restored_local_changes",
+        "repeat_safe",
+        "cancel_blocked",
+    ] {
+        assert_eq!(proof[key], true, "missing {key}");
+    }
+    Ok(())
+}
+
 async fn record_smoke_merge_receipt(
     pool: &SqlitePool,
     workspace: &ExecutionWorkspace,
@@ -2776,10 +2819,10 @@ async fn record_smoke_merge_receipt(
 
 /// Exact-binary real Git + SQLite smoke for the managed workspace closeout
 /// contract. It is fully synthetic and never opens the installed user DB.
-#[cfg(not(test))]
 pub(crate) async fn run_cleanup_smoke() -> Result<CleanupSmokeReceipt> {
     use crate::agent::objective::{CreateObjective, ObjectiveKind, ObjectiveStore, RecoveryDomain};
 
+    check_smoke_git_environment()?;
     let temp = tempfile::tempdir().context("create cleanup smoke directory")?;
     let root = temp.path().join("root");
     let remote = temp.path().join("remote.git");
@@ -2926,7 +2969,9 @@ pub(crate) async fn run_cleanup_smoke() -> Result<CleanupSmokeReceipt> {
     {
         bail!("managed workspace cleanup smoke did not satisfy every closeout oracle");
     }
+    let archive_resume = crate::commands::chat::archive_resume_smoke::run(git).await?;
     Ok(CleanupSmokeReceipt {
+        archive_resume,
         scenario_id: "E2E-009",
         status: "passed",
         evidence_level: "exact_binary_real_git_sqlite",
