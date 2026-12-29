@@ -51,6 +51,7 @@ pub(crate) mod workspace_recovery_budget {
 }
 
 mod archive;
+pub(crate) mod reopen;
 
 static ALLOCATION_LOCK: Lazy<tokio::sync::Mutex<()>> = Lazy::new(|| tokio::sync::Mutex::new(()));
 
@@ -112,7 +113,7 @@ impl ExecutionWorkspace {
     }
 }
 
-#[derive(Debug, FromRow)]
+#[derive(Debug, Clone, FromRow)]
 struct WorkspaceRow {
     id: String,
     objective_id: String,
