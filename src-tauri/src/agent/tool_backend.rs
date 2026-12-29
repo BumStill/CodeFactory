@@ -60,6 +60,7 @@ struct BrowserObservationPlan {
 
 #[derive(Debug, Clone)]
 struct FileObservationPlan {
+    appends_existing: bool,
     safe_locator_json: String,
     precondition_digest: String,
     expected_postcondition_digest: String,
@@ -268,7 +269,7 @@ async fn prepare_file_observation(
             }
         },
         _ => {
-            let original = match String::from_utf8(before) {
+            let original = match std::str::from_utf8(&before) {
                 Ok(original) => original,
                 Err(_) => {
                     return FileObservationAdmission::Refused(format!(
@@ -281,13 +282,15 @@ async fn prepare_file_observation(
             // `old_string`/`new_string`, and is planned by the very helper the
             // tool executes, so the expected digest cannot drift from the write.
             // The legacy single-edit wording and no-match tolerance stay as-is.
-            match edit_file_expected(&relative, &original, args) {
+            match edit_file_expected(&relative, original, args) {
                 Ok(expected) => expected,
                 Err(message) => return FileObservationAdmission::Refused(message),
             }
         }
     };
     FileObservationAdmission::Plan(FileObservationPlan {
+        appends_existing: before_exists && !before.is_empty() && expected.len() > before.len()
+            && expected.starts_with(&before),
         safe_locator_json: serde_json::json!({
             "workspace_relative_path": relative,
             "workspace_digest": bytes_digest(workspace.as_os_str().as_encoded_bytes()),
@@ -401,6 +404,77 @@ async fn file_output_matches(cwd: &Path, args: &serde_json::Value, locator: &str
         .flatten()
         .as_deref()
         == Some(expected)
+}
+
+// Recheck the admitted bytes and the live owner after waiting for the file
+// lock. The dispatch epoch on a receipt alone is not a current lease.
+// None means a native pre-write failure (e.g. the edit no longer applies).
+// Always check lease loss first, even if the file was also removed.
+pub(crate) async fn recovery_file_refusal(
+    ctx: &crate::tools::ExecCtx,
+    path: &Path,
+    planned: Option<&[u8]>,
+) -> crate::errors::Result<Option<crate::tools::ToolOutput>> {
+    let Some(permit) = &ctx.mutation_permit else { return Ok(None) };
+    let lost = || crate::tools::ToolOutput::waiting("恢复许可已失效，本次未写入。")
+        .with_metadata(serde_json::json!({
+            "code": "mutation_permit_lost", "system_owned": true, "not_executed": true,
+        }));
+    let (Some(db), Some(id)) = (&ctx.db, &ctx.outer_receipt_id) else { return Ok(Some(lost())) };
+    let contract: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT safe_locator_json, precondition_digest, expected_postcondition_digest
+         FROM side_effect_observation_contracts
+         WHERE receipt_id=? AND objective_id=? AND binding_id=? AND last_dispatch_epoch=?
+           AND operation_domain='tool_file' AND observer_kind='file_content_sha256_v1'",
+    )
+    .bind(id)
+    .bind(&permit.objective_id)
+    .bind(&permit.binding_id)
+    .bind(permit.claim_epoch)
+    .fetch_optional(db)
+    .await?;
+    let Some((locator, before, after)) = contract else { return Ok(Some(lost())) };
+    let current = match bound_file_target(&ctx.cwd, &serde_json::json!({"path":path}), &locator) {
+        Ok(target) => match tokio::fs::read(target).await {
+            Ok(bytes) => Some(bytes_digest(&bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(absent_file_digest()),
+            Err(_) => None,
+        },
+        Err(_) => None,
+    };
+    let mut tx = db.begin().await?;
+    let bound: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM objectives o JOIN objective_bindings b ON b.objective_id=o.id
+            WHERE o.id=?1 AND o.session_id=?2 AND COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)=?3
+              AND b.id=?4 AND b.domain='chat' AND b.resource_kind='chat_root_turn'
+              AND b.resource_id=?3 AND b.resource_generation=?5
+              AND NOT EXISTS(SELECT 1 FROM objective_bindings n WHERE n.domain=b.domain
+                AND n.resource_kind=b.resource_kind AND n.resource_id=b.resource_id
+                AND n.resource_generation>b.resource_generation)
+              AND NOT EXISTS(SELECT 1 FROM delivery_stop_fences WHERE session_id=?2)
+              AND NOT EXISTS(SELECT 1 FROM chat_session_cancel_intents WHERE session_id=?2 AND status='requested')
+              AND NOT EXISTS(SELECT 1 FROM chat_run_controls WHERE session_id=?2 AND root_turn_id=?3
+                AND status IN ('cancel_requested','cancelled')))",
+    )
+    .bind(&permit.objective_id)
+    .bind(&ctx.session_id)
+    .bind(&ctx.root_turn_id)
+    .bind(&permit.binding_id)
+    .bind(permit.resource_generation)
+    .fetch_one(&mut *tx)
+    .await?;
+    if !bound || !super::objective::ObjectiveStore::claim_is_current_in(&mut tx, permit)
+        .await.unwrap_or(false)
+    {
+        return Ok(Some(lost()));
+    }
+    if current.as_ref() != Some(&before) || planned.is_none_or(|bytes| bytes_digest(bytes) != after) {
+        return Ok(Some(crate::tools::ToolOutput::err(
+            "文件在等待写入时发生变化，已拒绝本次写入。请先读取当前文件再决定下一步。",
+        ).with_metadata(serde_json::json!({"code": "tool_receipt_stale", "not_executed": true}))));
+    }
+    Ok(None)
 }
 
 async fn observe_file_contract(
@@ -2602,6 +2676,13 @@ impl DesktopToolBackend {
                         .into(),
                 }.into());
             }
+            if status == "cancelled" && !is_mcp_tool && file_observation.is_some() {
+                tx.commit().await.map_err(dispatch_db_error)?;
+                return Ok(MutationAdmission::Refused(mutation_refusal_result(
+                    command, kind, "tool_receipt_stale",
+                    "上次写入在执行前已停止。请重新核对文件与任务范围。".into(),
+                )));
+            }
             if matches!(status.as_str(), "committed" | "reconciled") {
                 if !is_mcp_tool && matches!(call.function.name.as_str(), "write_file" | "edit_file") {
                     // The supervisor uses conflict for any change since dispatch,
@@ -3176,6 +3257,54 @@ impl DesktopToolBackend {
             )));
         }
 
+        // A recovery can change the provider arguments without acquiring a
+        // new user intent. Match the last file effect by the physical target
+        // already resolved by prepare_file_observation, not by the new call.
+        if let Some(plan) = file_observation.as_ref().filter(|_| !is_task && ctx.mutation_permit.is_some()) {
+            let chain: Vec<(String, String)> = sqlx::query_as(
+                "SELECT c.precondition_digest, c.expected_postcondition_digest
+                 FROM side_effect_observation_contracts c
+                 JOIN side_effect_receipts r ON r.id=c.receipt_id
+                   AND r.objective_id=c.objective_id AND r.binding_id=c.binding_id
+                   AND r.action_fingerprint=c.action_fingerprint
+                 WHERE c.objective_id=?1 AND c.binding_id=?2
+                   AND c.operation_domain='tool_file' AND c.observer_kind='file_content_sha256_v1'
+                   AND r.status IN ('committed','reconciled')
+                   AND (c.state='applied' OR c.state='conflict')
+                   AND json_extract(c.safe_locator_json,'$.workspace_relative_path')
+                        =json_extract(?3,'$.workspace_relative_path')
+                   AND (json_extract(c.safe_locator_json,'$.workspace_digest') IS NULL
+                        OR json_extract(c.safe_locator_json,'$.workspace_digest')
+                           =json_extract(?3,'$.workspace_digest'))
+                 ORDER BY r.rowid",
+            )
+            .bind(&objective_id)
+            .bind(&binding_id)
+            .bind(&plan.safe_locator_json)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(dispatch_db_error)?;
+            // A preserving edit may be the latest receipt. The discontinuity
+            // before it remains evidence of external work until a new root.
+            let changed = chain.last().is_some_and(|last| last.1 != plan.precondition_digest)
+                || chain.windows(2).any(|pair| pair[0].1 != pair[1].0);
+            // A full writer can append the exact current bytes plus a suffix.
+            // A batch edit must keep every matched span. Neither may erase a
+            // prior external change or turn a no-op into a new baseline.
+            let preserves = plan.appends_existing
+                || (call.function.name == "edit_file"
+                    && crate::tools::edit::plan_from_args(args).is_ok_and(|edit| edit.preserves_text()));
+            if changed && (!preserves || plan.precondition_digest == plan.expected_postcondition_digest
+                || chain.iter().any(|(_, after)| *after == plan.expected_postcondition_digest))
+            {
+                tx.commit().await.map_err(dispatch_db_error)?;
+                return Ok(MutationAdmission::Refused(mutation_refusal_result(
+                    command, kind, "tool_receipt_stale",
+                    "无法核实当前文件仍是上次写入的结果，已拒绝本次写入。请先读取当前文件再决定下一步。".into(),
+                )));
+            }
+        }
+
         mark_side_effect_started_in_tx(
             &mut tx,
             &objective_id,
@@ -3330,6 +3459,47 @@ impl DesktopToolBackend {
     ) -> Result<(), ToolError> {
         let succeeded = result
             .is_some_and(|result| result.status == ToolExecutionStatus::Done && !result.is_error);
+        // These native file refusals occur strictly before atomic_write.
+        // Do not leave this known non-dispatch as an unknown side effect
+        // blocking completion even after the user starts a new root.
+        if let Some(permit) = ctx.mutation_permit.as_ref().filter(|_| {
+            result.and_then(|r| r.metadata.as_ref()).is_some_and(|meta| {
+                meta["not_executed"] == true
+                    && matches!(meta["code"].as_str(), Some("tool_receipt_stale" | "mutation_permit_lost"))
+            })
+        }) {
+            // A retry reuses the old unknown receipt. Unlike a fresh start,
+            // it needs the observer's positive preimage match and the exact
+            // dispatch and binding generations, even if the lease just expired.
+            let settled = sqlx::query(
+                "UPDATE side_effect_receipts SET status='cancelled', observed_at=?
+                 WHERE id=? AND objective_id=? AND binding_id=? AND status IN ('started','unknown')
+                   AND EXISTS(SELECT 1 FROM side_effect_observation_contracts c
+                       JOIN objective_bindings b ON b.id=c.binding_id AND b.objective_id=c.objective_id
+                       WHERE c.receipt_id=side_effect_receipts.id AND c.operation_domain='tool_file'
+                         AND c.observer_kind='file_content_sha256_v1'
+                         AND c.objective_id=side_effect_receipts.objective_id
+                         AND c.binding_id=side_effect_receipts.binding_id
+                         AND c.action_fingerprint=side_effect_receipts.action_fingerprint
+                         AND c.state='definitely_not_applied' AND c.last_dispatch_epoch=?
+                         AND b.resource_generation=?
+                         AND (side_effect_receipts.status='started'
+                              OR (c.observation_count>0 AND c.observed_digest=c.precondition_digest)))",
+            )
+            .bind(chrono::Utc::now().timestamp_millis())
+            .bind(receipt_id)
+            .bind(&permit.objective_id)
+            .bind(&permit.binding_id)
+            .bind(permit.claim_epoch)
+            .bind(permit.resource_generation)
+            .execute(&self.db)
+            .await
+            .map_err(|error| ToolError { message: format!("settle fenced file write: {error}") })?;
+            if settled.rows_affected() == 0 {
+                tracing::debug!("file refusal left receipt intact: retry proof changed or already settled");
+            }
+            return Ok(());
+        }
         let recovery = super::tool_recovery::ToolRecoveryStore::new(self.db.clone());
         let rejected_code = result.and_then(|result| {
             let metadata = result.metadata.as_ref()?;
@@ -3762,9 +3932,13 @@ impl ToolBackend for DesktopToolBackend {
             root_turn_id: ctx.root_turn_id.clone(),
             task_id: ctx.task_id.clone(),
             outer_receipt_id: receipt_id.clone(),
-            mutation_permit: browser_execution
-                .as_ref()
-                .and_then(|execution| execution.recovery.clone()),
+            mutation_permit: if !is_mcp_tool && ctx.task_id.is_none() && receipt_id.is_some()
+                && matches!(call.function.name.as_str(), "write_file" | "edit_file")
+            {
+                ctx.mutation_permit.clone()
+            } else {
+                browser_execution.as_ref().and_then(|execution| execution.recovery.clone())
+            },
             knowledge_library_ids: ctx.knowledge_library_ids.clone(),
             settings: Some(self.settings.read().await.clone()),
         };
@@ -4489,6 +4663,13 @@ mod tests {
     }
 
     async fn claim_file_recovery(backend: &DesktopToolBackend, claim_epoch: i64) {
+        for ddl in [
+            include_str!("../../migrations/0009_chat_run_controls.sql"),
+            include_str!("../../migrations/0016_chat_session_cancel_intents.sql"),
+        ] {
+            sqlx::raw_sql(ddl).execute(&backend.db).await.unwrap();
+        }
+        crate::agent::stop_fence::ensure_schema(&backend.db).await.unwrap();
         let now = chrono::Utc::now().timestamp_millis();
         sqlx::query(
             "UPDATE objectives
@@ -7746,6 +7927,202 @@ fs.writeFileSync('rerun-'+n+'-'+r+'.mark','x');console.log(n+'-'+r)\"";
         assert_eq!(out.metadata.unwrap()["code"], code);
         assert!(!b.join("state.txt").exists());
         assert_eq!(std::fs::read(a.join("state.txt")).unwrap(), b"after");
+    }
+
+    #[tokio::test]
+    async fn dot048c4_recovery_rechecks_after_file_lock_wait() {
+        for (name, expired, contents) in [
+            ("write_file", false, Some("first + external")),
+            ("edit_file", false, Some("first + external")),
+            ("write_file", true, Some("first")),
+            ("edit_file", false, Some("external replacement")),
+            ("edit_file", false, Some("first first")),
+            ("edit_file", false, None),
+            ("edit_file", true, Some("external replacement")),
+            ("edit_file", true, None),
+        ] {
+            let backend = objective_backend(false).await;
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("tracked.txt");
+            let mut ctx = objective_ctx(dir.path());
+            let args = serde_json::json!({"path":"tracked.txt","content":"first"});
+            let first = call_with_args("original", "write_file", &args);
+            register_tool_call(&backend, &first, &args).await;
+            assert!(!backend.execute(&first, &args, &ctx).await.unwrap().is_error);
+            claim_file_recovery(&backend, 2).await;
+            ctx.mutation_permit = Some(current_permit(2));
+            let args = if name == "write_file" {
+                serde_json::json!({"path":"tracked.txt","content":"second"})
+            } else {
+                serde_json::json!({"path":"tracked.txt","old_string":"first","new_string":"second"})
+            };
+            let next = call_with_args("next", name, &args);
+            register_tool_call(&backend, &next, &args).await;
+            let held = crate::tools::file_lock::acquire(&file).await;
+            let change = async {
+                loop {
+                    let ready: bool = sqlx::query_scalar(
+                        "SELECT EXISTS(SELECT 1 FROM side_effect_receipts WHERE status='started')",
+                    ).fetch_one(&backend.db).await.unwrap();
+                    if ready {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                if expired {
+                    sqlx::query("UPDATE objective_remediations SET lease_expires_at=1")
+                        .execute(&backend.db).await.unwrap();
+                }
+                match contents {
+                    Some(text) => std::fs::write(&file, text).unwrap(),
+                    None => std::fs::remove_file(&file).unwrap(),
+                }
+                drop(held);
+            };
+            let attempt = backend.execute(&next, &args, &ctx);
+            let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(change, attempt)
+            }).await.unwrap();
+            match contents {
+                Some(text) => assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "{name}"),
+                None => assert!(!file.try_exists().unwrap()),
+            }
+            let result = result.unwrap();
+            assert_ne!(result.status, ToolExecutionStatus::Done);
+            let code = if expired { "mutation_permit_lost" } else { "tool_receipt_stale" };
+            let meta = result.metadata.unwrap_or_default();
+            assert_eq!(meta["code"], code, "{name} {contents:?} expired={expired}");
+            assert_eq!(meta["not_executed"], true);
+            let states: Vec<String> = sqlx::query_scalar("SELECT status FROM side_effect_receipts ORDER BY rowid")
+                .fetch_all(&backend.db).await.unwrap();
+            assert_eq!(states, ["committed","cancelled"]);
+        }
+    }
+
+    // An earlier native call ended without a result. Only the recovery
+    // observer can establish that it never changed this file.
+    async fn refused_unknown_retry(name: &str, race: &str, expected: &str) {
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tracked.txt");
+        std::fs::write(&file, "before").unwrap();
+        let mut ctx = objective_ctx(dir.path());
+        let args = if name == "write_file" {
+            serde_json::json!({"path":"tracked.txt","content":"after"})
+        } else {
+            serde_json::json!({"path":"tracked.txt","old_string":"before","new_string":"after"})
+        };
+        let id = prime_file_receipt_without_dispatch(&backend, &ctx, "old", name, &args).await;
+        backend.settle_mutation_receipt(&id, None, &ctx).await.unwrap();
+        let status = || sqlx::query_scalar::<_, String>("SELECT status FROM side_effect_receipts WHERE id=?")
+            .bind(&id).fetch_one(&backend.db);
+        assert_eq!(status().await.unwrap(), "unknown");
+        claim_file_recovery(&backend, 2).await;
+        ctx.mutation_permit = Some(current_permit(2));
+        let retry = call_with_args("retry", name, &args);
+        register_tool_call(&backend, &retry, &args).await;
+        let held = crate::tools::file_lock::acquire(&file).await;
+        let change = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM side_effect_observation_contracts
+                 WHERE receipt_id=? AND last_dispatch_epoch=2 AND state='definitely_not_applied'
+                   AND observed_digest=precondition_digest AND observation_count>0)",
+            ).bind(&id).fetch_one(&backend.db).await.unwrap() {
+                tokio::task::yield_now().await;
+            }
+            if !race.is_empty() {
+                assert_eq!(sqlx::query(race).execute(&backend.db).await.unwrap().rows_affected(), 1);
+            }
+            if name == "edit_file" {
+                std::fs::write(&file, "external").unwrap();
+            }
+            drop(held);
+        };
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(change, backend.execute(&retry, &args, &ctx))
+        }).await.unwrap();
+        let result = result.unwrap();
+        assert_ne!(result.status, ToolExecutionStatus::Done);
+        let meta = result.metadata.unwrap();
+        assert_eq!(meta["not_executed"], true);
+        if name == "write_file" {
+            assert_eq!(meta["code"], "mutation_permit_lost");
+            assert_eq!(std::fs::read(&file).unwrap(), b"before");
+        } else {
+            assert_eq!(meta["code"], "tool_receipt_stale");
+            assert_eq!(std::fs::read(&file).unwrap(), b"external");
+        }
+        assert_eq!(status().await.unwrap(), expected, "{name}: {race}");
+    }
+
+    #[tokio::test]
+    async fn dot048c4_unknown_retry_refused_after_external_edit() {
+        refused_unknown_retry("edit_file", "", "cancelled").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c4_unknown_retry_refused_after_expiry() {
+        refused_unknown_retry("write_file", "UPDATE objective_remediations SET lease_expires_at=1", "cancelled").await;
+    }
+
+    #[tokio::test]
+    async fn dot048c4_unknown_retry_requires_its_own_proof_at_settlement() {
+        for (change, expected) in [
+            ("UPDATE side_effect_observation_contracts SET state='still_unknown'", "unknown"),
+            ("UPDATE side_effect_observation_contracts SET observed_digest=NULL", "unknown"),
+            ("UPDATE side_effect_observation_contracts SET last_dispatch_epoch=3", "unknown"),
+            ("UPDATE objective_bindings SET resource_generation=2", "unknown"),
+            ("UPDATE side_effect_receipts SET status='committed'", "committed"),
+            ("UPDATE side_effect_receipts SET status='reconciled'", "reconciled"),
+        ] {
+            let lost = change.contains("epoch") || change.contains("generation");
+            refused_unknown_retry(if lost { "write_file" } else { "edit_file" }, change, expected).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048c4_recovery_respects_external_changes_across_new_actions() {
+        use serde_json::json;
+        let backend = objective_backend(false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("artifact.txt");
+        let mut ctx = objective_ctx(dir.path());
+        let args = json!({"path":"artifact.txt","content":"first"});
+        let first = call_with_args("first", "write_file", &args);
+        register_tool_call(&backend, &first, &args).await;
+        assert!(!backend.execute(&first, &args, &ctx).await.unwrap().is_error);
+        std::fs::write(&file, "external").unwrap();
+        claim_file_recovery(&backend, 2).await;
+        ctx.mutation_permit = Some(current_permit(2));
+
+        for (id, name, args, allow) in [
+            ("alias", "write_file", json!({"path":"./artifact.txt","content":"first"}), false),
+            ("different", "write_file", json!({"path":"artifact.txt","content":"replacement"}), false),
+            ("revert", "edit_file", json!({"path":"artifact.txt","old_string":"external","new_string":"first"}), false),
+            ("near", "edit_file", json!({"path":"artifact.txt","old_string":"external","new_string":"first!"}), false),
+            ("noop", "edit_file", json!({"path":"artifact.txt","old_string":"missing","new_string":"noop","replace_all":true}), false),
+            ("other", "write_file", json!({"path":"other.txt","content":"independent"}), true),
+            ("preserve", "edit_file", json!({"path":"./artifact.txt","old_string":"external","new_string":"external + checked"}), true),
+            ("followup", "write_file", json!({"path":"artifact.txt","content":"external + checked twice"}), true),
+        ] {
+            let call = call_with_args(id, name, &args);
+            register_tool_call(&backend, &call, &args).await;
+            let result = backend.execute(&call, &args, &ctx).await.unwrap();
+            assert_eq!(result.is_error, !allow, "{id}: {}", result.content);
+            if !allow {
+                assert_eq!(std::fs::read(&file).unwrap(), b"external", "{id}");
+                assert_eq!(result.metadata.unwrap()["code"], "tool_receipt_stale");
+                let count: i64 = sqlx::query_scalar("SELECT count(*) FROM side_effect_receipts")
+                    .fetch_one(&backend.db).await.unwrap();
+                assert_eq!(count, 1);
+            }
+        }
+        let args=json!({"path":"artifact.txt","content":"discard everything"});
+        let next=call_with_args("discard","write_file",&args);
+        register_tool_call(&backend,&next,&args).await;
+        assert!(backend.execute(&next,&args,&ctx).await.unwrap().is_error);
+        assert_eq!(std::fs::read(dir.path().join("other.txt")).unwrap(), b"independent");
+        assert_eq!(std::fs::read(file).unwrap(), b"external + checked twice");
     }
 
     #[tokio::test]
