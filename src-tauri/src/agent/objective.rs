@@ -788,6 +788,24 @@ pub struct ObjectiveSnapshot {
 }
 
 impl ObjectiveSnapshot {
+    fn is_active_chat_only(&self) -> bool {
+        self.status == ObjectiveStatus::Active
+            && self.domain == RecoveryDomain::Chat
+            // Delivery and Live describe the requested outcome. Until a
+            // task or delivery run owns the work, Chat still owns the turn.
+            && matches!(
+                self.kind,
+                ObjectiveKind::Informational
+                    | ObjectiveKind::LocalMutation
+                    | ObjectiveKind::Delivery
+                    | ObjectiveKind::Live
+            )
+            && self.session_id.is_some()
+            && self.root_turn_id.is_some()
+            && self.task_id.is_none()
+            && self.delivery_run_id.is_none()
+    }
+
     pub fn new(
         id: impl Into<String>,
         kind: ObjectiveKind,
@@ -1006,6 +1024,17 @@ pub enum SettlementOrigin {
 }
 
 impl DecisionEnvelope {
+    fn stop_unreconcilable(&mut self) {
+        self.decision_type = DecisionType::FailedInternal;
+        self.status = ObjectiveStatus::Failed;
+        self.request_key = None;
+        self.recovery_owner = Some(OBJECTIVE_INCIDENT_CONTROLLER.into());
+        self.remediation_id = None;
+        self.next_observation_at = None;
+        self.next_action_authorized = false;
+        self.requires_user_action = false;
+    }
+
     /// Mark this decision as startup/background convergence rather than live
     /// user activity, so settling it cannot reorder the sidebar.
     pub fn as_convergence(mut self) -> Self {
@@ -4925,12 +4954,18 @@ impl ObjectiveStore {
         }
 
         // Shape 1: a live Objective with ghost turns keeps only its current one.
+        // As in shape 2, a thin session's compatibility Objective cannot
+        // identify its live turn, even when the Objective itself is active.
         let live_objectives = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT objective.id,
                     NULLIF(COALESCE(NULLIF(objective.resume_cursor, ''),
                                     objective.root_turn_id), '')
              FROM objectives objective
              WHERE objective.status NOT IN ('completed','cancelled','failed','legacy_orphan')
+               AND NOT EXISTS (
+                 SELECT 1 FROM sessions session
+                 WHERE session.id=objective.session_id
+                   AND session.delivery_mode='thin')
                AND EXISTS (
                  SELECT 1 FROM chat_turn_state turn
                  WHERE turn.objective_id=objective.id
@@ -5834,14 +5869,7 @@ impl ObjectiveStore {
             // same answer. Waiting for a budget to run out would only make the
             // user watch a dead session; settle the honest failure terminal on
             // the first occurrence and keep the exact reason for forensics.
-            decision.decision_type = DecisionType::FailedInternal;
-            decision.status = ObjectiveStatus::Failed;
-            decision.request_key = None;
-            decision.recovery_owner = Some(OBJECTIVE_INCIDENT_CONTROLLER.into());
-            decision.remediation_id = None;
-            decision.next_observation_at = None;
-            decision.next_action_authorized = false;
-            decision.requires_user_action = false;
+            decision.stop_unreconcilable();
             return Ok(decision);
         }
         if decision.status != ObjectiveStatus::WaitingSystem
@@ -6391,7 +6419,7 @@ impl ObjectiveStore {
         // Runs before the transaction opens: a deterministic pool may allow a
         // single connection, and asking for a second one mid-transaction
         // deadlocks recovery into a timeout.
-        let decision = self.bound_system_recovery(decision).await?;
+        let mut decision = self.bound_system_recovery(decision).await?;
         decision.validate(&current)?;
         // M30: an Objective that something other than its own agent loop is
         // about to end must stop the live run FIRST. Runs before the
@@ -6411,7 +6439,6 @@ impl ObjectiveStore {
         .await;
         let now = Utc::now().timestamp_millis();
         let process_instance = current_process_instance();
-        let completed_at = decision.status.is_terminal().then_some(now);
         let recovery_generation = if current.status == ObjectiveStatus::WaitingCoreInput
             && current.failure_code.as_deref() == Some(TECHNICAL_RECOVERY_EXHAUSTED)
             && decision.status == ObjectiveStatus::WaitingSystem
@@ -7040,6 +7067,13 @@ impl ObjectiveStore {
         }) {
             bail!("mutation permit binding and resource generation must be paired");
         }
+        // The startup reconciler also supports stores without chat projections.
+        // Once a turn has a cursor it needs positive proof even on older stores.
+        let chat_restart = current.is_active_chat_only()
+            && permit.is_none()
+            && decision.settlement_origin == SettlementOrigin::Convergence
+            && decision.failure_code.as_deref() == Some("process_restarted")
+            && (has_chat_cancel_projection || current.resume_cursor.is_some());
         let authoritative_binding_id =
             if let Some(binding_id) = permit.and_then(|permit| permit.binding_id.clone()) {
                 let generation = sqlx::query_scalar::<_, i64>(
@@ -7057,6 +7091,64 @@ impl ObjectiveStore {
                     bail!("mutation permit resource generation changed before settlement");
                 }
                 Some(binding_id)
+            } else if chat_restart {
+                // The thin owner normally short-circuits before this transaction.
+                // Recheck the mode under the writer before trusting a legacy
+                // cursor or rejecting its identity, including after a mode switch.
+                if has_chat_cancel_projection {
+                    let mode: Option<String> = sqlx::query_scalar(
+                        "SELECT delivery_mode FROM sessions WHERE id=?",
+                    )
+                    .bind(&current.session_id)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    match mode.as_deref() {
+                        // A continuation keeps the initial root on the Objective.
+                        // Only the first turn has no durable cursor.
+                        Some("legacy") => {
+                            decision.resume_cursor = current
+                                .resume_cursor
+                                .clone()
+                                .or_else(|| current.root_turn_id.clone());
+                        }
+                        Some(_) => {
+                            tx.rollback().await?;
+                            return Ok(current);
+                        }
+                        None => decision.resume_cursor = None,
+                    }
+                }
+                // Check the exact live turn and its newest binding under the
+                // same writer that queues recovery. Never pick a nearby binding.
+                let root = decision.resume_cursor.as_deref().unwrap_or_default();
+                if !has_chat_cancel_projection || root.is_empty() {
+                    None
+                } else {
+                    sqlx::query_scalar::<_, String>(
+                        "SELECT b.id FROM chat_turn_state t
+                         JOIN objective_bindings b ON b.objective_id=t.objective_id
+                           AND b.domain='chat' AND b.resource_kind='chat_root_turn'
+                           AND b.resource_id=t.root_turn_id
+                         JOIN messages m ON m.id=t.root_turn_id AND m.session_id=t.session_id AND m.role='user'
+                         WHERE t.objective_id=? AND t.session_id=? AND t.root_turn_id=?
+                           AND t.status NOT IN ('completed','cancelled','failed','superseded',
+                                                'interrupted','failed_internal','failed_setup')
+                           AND t.completed_at IS NULL AND t.terminal_reason IS NULL
+                           AND t.terminal_revision IS NULL AND t.visible_final_message_id IS NULL
+                           AND NOT EXISTS(SELECT 1 FROM chat_turn_state n
+                               WHERE n.session_id=t.session_id AND n.rowid>t.rowid)
+                           AND b.identity_digest=?
+                           AND NOT EXISTS(SELECT 1 FROM objective_bindings n
+                               WHERE n.domain=b.domain AND n.resource_kind=b.resource_kind
+                                 AND n.resource_id=b.resource_id AND n.resource_generation>b.resource_generation)",
+                    )
+                    .bind(&current.id)
+                    .bind(&current.session_id)
+                    .bind(root)
+                    .bind(objective_binding_digest(&current.id, "chat_root_turn", root))
+                    .fetch_optional(&mut *tx)
+                    .await?
+                }
             } else {
                 sqlx::query_scalar::<_, String>(
                     "SELECT id FROM objective_bindings
@@ -7070,6 +7162,13 @@ impl ObjectiveStore {
                 .fetch_optional(&mut *tx)
                 .await?
             };
+        let rejected_restart = chat_restart && authoritative_binding_id.is_none();
+        if rejected_restart {
+            decision.failure_code = Some(CHAT_IDENTITY_UNRECONCILABLE.into());
+            decision.stop_unreconcilable();
+            decision.validate(&current)?;
+        }
+        let completed_at = decision.status.is_terminal().then_some(now);
         let attention_request_json = decision
             .attention_request
             .as_ref()
@@ -7124,7 +7223,9 @@ impl ObjectiveStore {
         if changed != 1 {
             bail!("objective revision changed while applying decision");
         }
-        if decision.status.is_terminal() {
+        // An unverified turn has no authority to settle another turn's
+        // messages, tools or session leases. Startup converges its own rows.
+        if decision.status.is_terminal() && !rejected_restart {
             if let Some(session_id) = current.session_id.as_deref() {
                 let completion_state = decision.status.as_str();
                 let tool_note = format!("会话已进入终态 {completion_state}：工具调用未完成");
@@ -9329,6 +9430,9 @@ async fn ensure_column(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod cursor_restart_tests;
 
 #[cfg(test)]
 mod tests {
