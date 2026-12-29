@@ -1073,13 +1073,15 @@ pub(crate) async fn stopped_owner_query(
             "SELECT NULL AS objective_id, NULL AS session_id, NULL AS root, NULL AS cursor WHERE 0",
         );
     }
-    // A retired restart can still own the latest stopped turn's files.
+    // Directory conflicts can end a resumed wait without changing the
+    // objective status. A retired restart can still own the stopped files.
     // A newer turn releases this protection, even in the same session.
     Ok("SELECT o.id AS objective_id, o.session_id, o.root_turn_id AS root, t.root_turn_id AS cursor
           FROM objectives o
           JOIN thin_session_state s ON s.session_id=o.session_id
           JOIN chat_turn_state t ON t.session_id=o.session_id AND t.objective_id=o.id
-         WHERE o.status IN ('active','legacy_orphan') AND s.state='ended' AND s.failure_signature='round_stopped'
+         WHERE o.status IN ('active','waiting_system','legacy_orphan')
+           AND s.state='ended' AND s.failure_signature='round_stopped'
            AND t.root_turn_id=COALESCE(NULLIF(o.resume_cursor,''),o.root_turn_id)
            AND NOT EXISTS (SELECT 1 FROM chat_turn_state newer
                             WHERE newer.session_id=t.session_id AND newer.rowid>t.rowid)")

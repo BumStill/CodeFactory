@@ -162,6 +162,8 @@ pub(crate) async fn check_legacy_stop_fixture(db: &sqlx::SqlitePool, id: &str) -
     error.committed_legacy_steer_stop(db, "turn", &objective).await.unwrap()
 }
 
+pub(crate) mod archive_resume_smoke;
+
 // CF-DOT-048-D. A path is not proof that the same project survived a restart.
 // Store opaque fingerprints with the original user turn. A new turn may reuse
 // the path, but a continuation must never replace an existing binding.
@@ -7197,13 +7199,49 @@ mod restart_admission_tests {
         assert!(state.waiting_for.is_none() && state.wake_source.is_none() && state.reason.is_none());
     }
 
+    async fn managed_restart_artifact(
+        db: &sqlx::SqlitePool,
+        job: &str,
+        session: &str,
+        repo: &std::path::Path,
+        container: &std::path::Path,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        use crate::util::no_window::NoWindow;
+        use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
+        for args in [
+            &["symbolic-ref", "HEAD", "refs/heads/main"][..],
+            &["-c", "user.name=Test", "-c", "user.email=test@example.com",
+              "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "base"],
+        ] {
+            let out = std::process::Command::new("git").no_window()
+                .current_dir(repo).args(args).output()?;
+            assert!(out.status.success(), "failed to initialize managed repository");
+        }
+        let ws = Box::pin(allocate_or_attach(db, ExecutionWorkspaceRequest {
+            objective_id: job.to_owned(),
+            session_id: Some(session.to_owned()),
+            source_cwd: repo.to_path_buf(),
+            workspace_container: container.to_path_buf(),
+            process_instance: crate::agent::objective::current_process_instance(),
+        })).await?;
+        Ok(ws.worktree_path.join("artifact.txt"))
+    }
+
     #[tokio::test]
-    async fn dot048d_conflict_during_waiting_system_restart_must_end_the_owned_turn() {
+    async fn dot048d_conflict_during_waiting_system_restart_must_end_the_owned_turn() -> anyhow::Result<()> {
         use crate::agent::thin_state;
         let session = "dot048d-system-restart";
         let (db, job, rev) = interrupted_session("sqlite::memory:", session).await;
         sqlx::query("UPDATE objectives SET status='waiting_system' WHERE id=?")
             .bind(&job).execute(&db).await.unwrap();
+        let sandbox = tempfile::tempdir()?;
+        let repo = sandbox.path().join("source");
+        let container = sandbox.path().join("worktrees");
+        use crate::util::no_window::NoWindow;
+        assert!(std::process::Command::new("git").no_window()
+            .args(["init", "-q"]).arg(&repo).output()?.status.success());
+        let file = managed_restart_artifact(&db, &job, session, &repo, &container).await?;
+        std::fs::write(&file, "preserved")?;
         let runs = crate::ChatCancelMap::default();
         let (mut guard, key) = admit_scheduled_resume(
             &db, &runs, &AtomicBool::new(false), session, "root", Some((&job, rev)),
@@ -7212,6 +7250,15 @@ mod restart_admission_tests {
         guard.attach_durable_db(db.clone());
         assert!(prepare_restart_dispatch(&db, &mut guard, &key).await.unwrap());
         assert!(retain_restart(&db, &mut guard, &key, "started").await.unwrap());
+        // A waiting job is still visible until its owner settles the conflict.
+        use crate::commands::liveness_store as live;
+        let now = Utc::now().timestamp_millis();
+        assert_eq!(live::project_unfinished_objectives(&db, now).await?, 1);
+        let wake = || sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM session_liveness_leases
+             WHERE session_id=? AND objective_id=? AND owner_kind='wake' AND status='active'",
+        ).bind(session).bind(&job).fetch_one(&db);
+        assert_eq!(wake().await?, 1);
         guard.settle_now(Some(turn_directory::CONFLICT)).await.unwrap();
         assert!(runs.lock().await.is_empty());
         let stopped: bool = sqlx::query_scalar(
@@ -7221,6 +7268,21 @@ mod restart_admission_tests {
         assert!(stopped, "resumed waiting_system turn lost its directory failure");
         let state = thin_state::load(&db, session).await.unwrap().unwrap();
         assert_eq!(state.failure_signature.as_deref(), Some("round_stopped"));
+        // An ended wait must not fabricate a wake after startup or lose work.
+        let age = live::STALE_OBJECTIVE_AGE_MS + 1;
+        let changed = sqlx::query(
+            "UPDATE execution_workspaces SET updated_at=?,lease_expires_at=? WHERE objective_id=?",
+        ).bind(now - age).bind(now - 1).bind(&job).execute(&db).await?;
+        assert_eq!(changed.rows_affected(), 1);
+        let projected = live::project_unfinished_objectives(&db, now + 5_000).await?;
+        let events = live::run_supervision_cycle(&db, now + 66_000).await?;
+        let cleanup = Box::pin(crate::agent::execution_workspace::run_cleanup_pass(
+            &db, &container, "stopped-waiting-test",
+        )).await?;
+        assert_eq!((projected, events.len(), cleanup.closed, file.is_file()), (0, 0, 0, true));
+        assert_eq!(wake().await?, 0);
+        assert_eq!(std::fs::read_to_string(&file)?, "preserved");
+        Ok(())
     }
 
     #[tokio::test]
@@ -7683,24 +7745,7 @@ mod restart_admission_tests {
             let managed = tempfile::tempdir()?;
             let container = managed.path().join("worktrees");
             let file = if case == "managed" {
-                use crate::agent::execution_workspace::{allocate_or_attach, ExecutionWorkspaceRequest};
-                for args in [
-                    &["symbolic-ref", "HEAD", "refs/heads/main"][..],
-                    &["-c", "user.name=Test", "-c", "user.email=test@example.com",
-                      "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-m", "base"],
-                ] {
-                    let out = std::process::Command::new("git").no_window()
-                        .current_dir(repo.path()).args(args).output()?;
-                    assert!(out.status.success(), "failed to initialize managed repository");
-                }
-                let ws = Box::pin(allocate_or_attach(&db, ExecutionWorkspaceRequest {
-                    objective_id: job.clone(),
-                    session_id: Some(name.clone()),
-                    source_cwd: repo.path().to_path_buf(),
-                    workspace_container: container.clone(),
-                    process_instance: crate::agent::objective::current_process_instance(),
-                })).await?;
-                ws.worktree_path.join("artifact.txt")
+                managed_restart_artifact(&db, &job, session, repo.path(), &container).await?
             } else {
                 let path = repo.path().to_string_lossy();
                 let file = repo.path().join("artifact.txt");
