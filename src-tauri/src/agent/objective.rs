@@ -4889,7 +4889,9 @@ impl ObjectiveStore {
                 .apply_decision(objective.revision, decision.as_convergence())
                 .await
             {
-                Ok(_) => reconciled += 1,
+                // A running or stopped thin owner can veto this decision.
+                Ok(after) if after.revision != objective.revision => reconciled += 1,
+                Ok(_) => {}
                 Err(error) if error.to_string().contains("revision") => continue,
                 Err(error) => return Err(error),
             }
@@ -6314,7 +6316,10 @@ impl ObjectiveStore {
         .bind(has_projection && state.is_none())
         .fetch_one(&mut *tx)
         .await?;
-        if protected || state.as_deref() == Some("running") {
+        if protected
+            || state.as_deref() == Some("running")
+            || super::thin_state::owns_stopped_round(&mut tx, &current.id).await?
+        {
             tx.rollback().await?;
             return self.get(&current.id).await;
         }

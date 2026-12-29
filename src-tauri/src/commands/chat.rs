@@ -559,6 +559,8 @@ pub(crate) mod turn_directory {
 
         include!("tests/archive_resume.rs");
 
+        include!("tests/stopped_round.rs");
+
         #[tokio::test]
         async fn dot045d_keep_workspace_until_recovery_settles() {
             for mode in [

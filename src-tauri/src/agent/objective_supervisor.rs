@@ -1317,6 +1317,50 @@ async fn apply_decision_with_contention_retry(
     }
 }
 
+pub(crate) async fn resolve_liveness_failure(
+    store: &ObjectiveStore,
+    objective_id: &str,
+    liveness_now: i64,
+) -> (&'static str, &'static str) {
+    match store.get(objective_id).await {
+        Ok(Some(current)) if current.status == ObjectiveStatus::Active => {
+            match DecisionRouter::route(
+                &current,
+                RouteSignal::TechnicalFailure {
+                    domain: current.domain,
+                    failure_code: "session_liveness_deadline_exceeded".into(),
+                    failure_signature: format!("session_liveness_deadline_exceeded:{}", current.id),
+                    next_observation_at: liveness_now + POLL_INTERVAL.as_millis() as i64,
+                    resume_cursor: current
+                        .resume_cursor
+                        .clone()
+                        .or_else(|| current.root_turn_id.clone()),
+                },
+            ) {
+                Ok(decision) => match store
+                    .apply_decision(current.revision, decision.as_convergence())
+                    .await
+                {
+                    // A stopped turn can legitimately veto a deadline captured
+                    // before settlement. Reading it back is not recovery.
+                    Ok(after) if after.revision > current.revision => {
+                        ("recovered", "decision_applied")
+                    }
+                    Ok(_) => ("no_recovery_path", "decision_withheld"),
+                    Err(error) if error.to_string().contains("revision conflict") => {
+                        ("revision_conflict", "objective_revision_conflict")
+                    }
+                    Err(_) => ("decision_rejected", "apply_decision_failed"),
+                },
+                Err(_) => ("no_recovery_path", "decision_route_rejected"),
+            }
+        }
+        Ok(Some(_)) => ("no_recovery_path", "objective_not_active"),
+        Ok(None) => ("no_recovery_path", "objective_missing"),
+        Err(_) => ("decision_rejected", "objective_read_failed"),
+    }
+}
+
 pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
     super::power_assertion::spawn(pool.clone());
     let owner = format!(
@@ -1430,30 +1474,7 @@ pub fn spawn_objective_recovery_supervisor(app: AppHandle, pool: SqlitePool) {
                             ).await;
                             continue;
                         };
-                        let resolution = match store.get(objective_id).await {
-                            Ok(Some(current)) if current.status == ObjectiveStatus::Active => {
-                                match DecisionRouter::route(
-                                    &current,
-                                    RouteSignal::TechnicalFailure {
-                                        domain: current.domain,
-                                        failure_code: "session_liveness_deadline_exceeded".into(),
-                                        failure_signature: format!("session_liveness_deadline_exceeded:{}", current.id),
-                                        next_observation_at: liveness_now + POLL_INTERVAL.as_millis() as i64,
-                                        resume_cursor: current.resume_cursor.clone().or_else(|| current.root_turn_id.clone()),
-                                    },
-                                ) {
-                                    Ok(decision) => match store.apply_decision(current.revision, decision.as_convergence()).await {
-                                        Ok(_) => ("recovered", "decision_applied"),
-                                        Err(error) if error.to_string().contains("revision conflict") => ("revision_conflict", "objective_revision_conflict"),
-                                        Err(_) => ("decision_rejected", "apply_decision_failed"),
-                                    },
-                                    Err(_) => ("no_recovery_path", "decision_route_rejected"),
-                                }
-                            }
-                            Ok(Some(_)) => ("no_recovery_path", "objective_not_active"),
-                            Ok(None) => ("no_recovery_path", "objective_missing"),
-                            Err(_) => ("decision_rejected", "objective_read_failed"),
-                        };
+                        let resolution = resolve_liveness_failure(&store, objective_id, liveness_now).await;
                         let _ = crate::commands::liveness_store::resolve_event(
                             &pool, &recovery.event_id, resolution.0, resolution.1, liveness_now,
                         ).await;
