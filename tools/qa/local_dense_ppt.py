@@ -26,7 +26,7 @@ RECEIPT = "supplemental-receipt.json"
 
 
 def git(*args):
-    return subprocess.check_output(["git", *args], text=True).strip()
+    return subprocess.check_output(["git", *args], text=True, encoding="utf-8").strip()
 
 
 def require(condition, message):
@@ -63,11 +63,12 @@ def runtime(out):
     for tool, flag in [('soffice', '--version'), ('pdftoppm', '-v'), ('rustc', '--version'), ('cargo', '--version')]:
         executable = shutil.which(tool)
         require(executable, "infrastructure: missing " + tool)
-        proc = subprocess.run([executable, flag], text=True, stdout=subprocess.PIPE,
+        proc = subprocess.run([executable, flag], text=True, encoding="utf-8", errors="replace",
+                              stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=60)
         results[tool] = dict(version=proc.stdout, exit_code=proc.returncode)
         require(proc.returncode == 0, "runtime probe failed: " + tool)
-    (out / "runtime.json").write_text(json.dumps(results, indent=2))
+    (out / "runtime.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
 
 
 def args_for(name, ignored, local):
@@ -77,7 +78,7 @@ def args_for(name, ignored, local):
 
 
 def verdict(name, ignored, log, code):
-    text = log.read_text(errors='replace')
+    text = log.read_text(encoding='utf-8', errors='replace')
     named = re.search(r'(?m)^test ' + re.escape(name) + r' \.\.\. ', text)
     native = None
     if ignored:
@@ -131,7 +132,7 @@ def run_checks(out, info, local):
         print(json.dumps(row), flush=True)
     receipt = dict(info, tests=records, passed=all(row['passed'] for row in records),
                    runtime_sha256=sha(out / 'runtime.json'), real_provider=False, real_powerpoint_gui=False)
-    (out / RECEIPT).write_text(json.dumps(receipt, indent=2))
+    (out / RECEIPT).write_text(json.dumps(receipt, indent=2), encoding="utf-8")
     require(receipt["passed"], "supplemental acceptance failed")
 
 
@@ -225,7 +226,7 @@ def main():
         info = identity(os.environ["EXPECTED_HEAD"])
         marker = out / 'identity.json'
         if args.ci == "prepare":
-            marker.write_text(json.dumps(info, indent=2))
+            marker.write_text(json.dumps(info, indent=2), encoding="utf-8")
             return
         require(info == json.loads(marker.read_bytes()), "prepared revision changed")
         info.update(runner_os=os.environ['RUNNER_OS'], runner_arch=os.environ['RUNNER_ARCH'],
