@@ -158,6 +158,15 @@ class ClaimTests(unittest.TestCase):
         check.check_prs([pr], "fix/a", {"src/x.py"})
         check.check_prs([dict(pr, headRefName="fix/b")], "fix/a", {"docs/y.md"})
 
+    def test_literal_brackets_are_not_globs(self):
+        pr = dict(number=9, headRefName="fix/b", isCrossRepository=False,
+                  isDraft=False, changedFiles=1, files=[{"path": "docs/[id].md"}])
+        check.check_prs([pr], "fix/a", {"src/x.py", "docs/i.md"})
+        paths = self.verify([note(7, "[claim] codex | fix/a | docs/[ID].md")],
+                            paths=("docs/[id].md",))
+        with self.assertRaises(check.Conflict):
+            check.check_prs([pr], "fix/a", paths)
+
     def test_draft_overlap_is_visible_without_disclosing_paths(self):
         draft = dict(number=3, headRefName="fix/b", isCrossRepository=False, isDraft=True,
                      files=[{"path": "private.py"}], changedFiles=1)

@@ -41,12 +41,19 @@ def pages(repo, endpoint):
     return [json.loads(line) for line in lines.splitlines()]
 
 
+def git_path_key(path):
+    # GitHub returns literal file names, not claim syntax or glob patterns.
+    if not isinstance(path, str) or not path:
+        raise Conflict("Missing file name")
+    return unicodedata.normalize("NFC", path).casefold()
+
+
 def key(path):
     if (not path or path != path.strip() or "\\" in path or ":" in path
             or any(p in ("", ".", "..") for p in path.split("/"))
-            or any(c in path for c in "*?[]\r\n\t")):
+            or any(c in path for c in "*?\r\n\t")):
         raise Conflict("Use exact repository-relative file names")
-    return unicodedata.normalize("NFC", path).casefold()
+    return git_path_key(path)
 
 
 @dataclass(frozen=True)
@@ -184,7 +191,7 @@ def check_prs(prs, branch, paths):
             continue
         if pr["changedFiles"] != len(pr["files"]):
             raise Conflict("Incomplete PR file list")
-        if any(key(f["path"]) in paths for f in pr["files"]):
+        if any(git_path_key(f["path"]) in paths for f in pr["files"]):
             if not pr["isDraft"]:
                 raise Conflict(f"Overlapping open PR #{pr['number']}")
             print(f"Review draft overlap #{pr['number']} before continuing", file=sys.stderr)
