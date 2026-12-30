@@ -121,6 +121,15 @@ def validate_positive_int(value: Any, label: str) -> int:
     return value
 
 
+def validate_initiator(value: Any) -> str:
+    if not isinstance(value, str):
+        raise CloudReviewError("initiator must be a non-empty single-line identifier")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > 64 or any(ord(ch) < 32 or ord(ch) == 127 for ch in cleaned):
+        raise CloudReviewError("initiator must be a non-empty printable string up to 64 chars")
+    return cleaned
+
+
 def validate_webhook_url(url: Any) -> str:
     if not isinstance(url, str):
         raise CloudReviewError("webhook URL must be a valid https:// endpoint")
@@ -144,6 +153,7 @@ def build_webhook_payload(
     internal_issue: int,
     pr_number: int | None = None,
     mode: str = "review",
+    initiator: str = "unknown",
 ) -> dict[str, Any]:
     """Build the strictly public webhook JSON body (no author conclusions/secrets)."""
     validate_repo(repo, "repo")
@@ -155,6 +165,7 @@ def build_webhook_payload(
     if mode == "review" and base_sha == head_sha:
         raise CloudReviewError("base_sha and head_sha must differ in review mode")
     validate_positive_int(internal_issue, "internal_issue")
+    cleaned_initiator = validate_initiator(initiator)
 
     payload: dict[str, Any] = {
         "repo": repo,
@@ -163,6 +174,7 @@ def build_webhook_payload(
         "head_sha": head_sha,
         "internal_issue": internal_issue,
         "mode": mode,
+        "initiator": cleaned_initiator,
     }
     if pr_number is not None:
         validate_positive_int(pr_number, "pr_number")
@@ -661,6 +673,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         p.add_argument("--head-sha", required=True, help="40-char public head commit SHA")
         p.add_argument("--issue", required=True, type=int, help="Private tracker issue number")
         p.add_argument("--pr", type=int, default=None, help="Optional public PR number")
+        p.add_argument(
+            "--initiator",
+            default=None,
+            help="Initiator identifier (e.g. antigravity-cloud, codex-cloud; defaults to GROK_REVIEW_INITIATOR or 'unknown')",
+        )
         if need_tracker:
             p.add_argument("--tracker", required=True, help="Private tracker repo (owner/name)")
             p.add_argument(
@@ -689,6 +706,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
     try:
         if args.command == "probe":
+            initiator = (
+                args.initiator
+                if args.initiator is not None
+                else (os.environ.get("GROK_REVIEW_INITIATOR") or "unknown")
+            )
             payload = build_webhook_payload(
                 repo=args.repo,
                 branch=args.branch,
@@ -697,6 +719,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 internal_issue=args.issue,
                 pr_number=args.pr,
                 mode="probe",
+                initiator=initiator,
             )
             res = send_webhook(
                 webhook_url=os.environ.get("GROK_REVIEW_WEBHOOK_URL", ""),
@@ -711,6 +734,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             gh_token = _resolve_gh_token(args.gh_token_env)
             webhook_url = validate_webhook_url(os.environ.get("GROK_REVIEW_WEBHOOK_URL", ""))
             webhook_token = os.environ.get("GROK_REVIEW_WEBHOOK_TOKEN", "")
+            initiator = (
+                args.initiator
+                if args.initiator is not None
+                else (os.environ.get("GROK_REVIEW_INITIATOR") or "unknown")
+            )
             payload = build_webhook_payload(
                 repo=args.repo,
                 branch=args.branch,
@@ -719,6 +747,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 internal_issue=args.issue,
                 pr_number=args.pr,
                 mode="review",
+                initiator=initiator,
             )
             # Preflight credentials, stale_seconds, and private tracker BEFORE posting anything.
             raw_probe = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

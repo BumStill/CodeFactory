@@ -77,6 +77,7 @@ class CloudReviewPayloadAndValidationTests(unittest.TestCase):
             internal_issue=1,
             pr_number=101,
             mode="review",
+            initiator="antigravity-cloud",
         )
         self.assertEqual(
             payload,
@@ -88,6 +89,7 @@ class CloudReviewPayloadAndValidationTests(unittest.TestCase):
                 "internal_issue": 1,
                 "pr_number": 101,
                 "mode": "review",
+                "initiator": "antigravity-cloud",
             },
         )
 
@@ -102,6 +104,7 @@ class CloudReviewPayloadAndValidationTests(unittest.TestCase):
         )
         self.assertNotIn("pr_number", probe)
         self.assertEqual(probe["mode"], "probe")
+        self.assertEqual(probe["initiator"], "unknown")
 
     def test_input_validation_edge_cases(self) -> None:
         bad_calls = [
@@ -121,6 +124,10 @@ class CloudReviewPayloadAndValidationTests(unittest.TestCase):
             {"pr_number": 0},
             {"pr_number": False},
             {"mode": "approve"},
+            {"initiator": ""},
+            {"initiator": "   "},
+            {"initiator": "bad\nline"},
+            {"initiator": "x" * 65},
         ]
         for overrides in bad_calls:
             kwargs = {
@@ -681,29 +688,32 @@ class CloudReviewHttpAndCliTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(out_buf.getvalue())["status"], "PASS")
 
-        # Probe CLI returns 0 on acceptance and emits review_passed=False.
+        # Probe CLI returns 0 on acceptance, emits review_passed=False, and forwards --initiator / env fallback.
         probe_out = io.StringIO()
+        captured_payloads = []
+
+        def _fake_send(**kwargs):
+            captured_payloads.append(kwargs["payload"])
+            return {
+                "accepted": True,
+                "status": 200,
+                "host": WEBHOOK_HOST,
+                "mode": "probe",
+                "run_uuid": "probe-1",
+                "review_passed": False,
+            }
+
         with (
             mock.patch.dict(
                 os.environ,
                 {
                     "GROK_REVIEW_WEBHOOK_URL": WEBHOOK_URL,
                     "GROK_REVIEW_WEBHOOK_TOKEN": "wh-tok",
+                    "GROK_REVIEW_INITIATOR": "codex-cloud",
                 },
                 clear=True,
             ),
-            mock.patch.object(
-                cloud_review,
-                "send_webhook",
-                return_value={
-                    "accepted": True,
-                    "status": 200,
-                    "host": WEBHOOK_HOST,
-                    "mode": "probe",
-                    "run_uuid": "probe-1",
-                    "review_passed": False,
-                },
-            ),
+            mock.patch.object(cloud_review, "send_webhook", side_effect=_fake_send),
             redirect_stdout(probe_out),
         ):
             rc_probe = cloud_review.main([
@@ -713,9 +723,21 @@ class CloudReviewHttpAndCliTests(unittest.TestCase):
                 "--base-sha", BASE_A,
                 "--head-sha", HEAD_1,
                 "--issue", "1",
+                "--initiator", "antigravity-cloud",
+            ])
+            rc_env = cloud_review.main([
+                "probe",
+                "--repo", PUBLIC_REPO,
+                "--branch", "fix/x",
+                "--base-sha", BASE_A,
+                "--head-sha", HEAD_1,
+                "--issue", "1",
             ])
         self.assertEqual(rc_probe, 0)
-        self.assertFalse(json.loads(probe_out.getvalue())["review_passed"])
+        self.assertEqual(rc_env, 0)
+        self.assertEqual(captured_payloads[0]["initiator"], "antigravity-cloud")
+        self.assertEqual(captured_payloads[1]["initiator"], "codex-cloud")
+        self.assertFalse(json.loads(probe_out.getvalue().splitlines()[0])["review_passed"])
 
 
 if __name__ == "__main__":
