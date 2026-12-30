@@ -1,5 +1,6 @@
 """Routing and equivalence of the local dense-slide supplemental checks."""
 import json
+import os
 import re
 from pathlib import Path
 import importlib.util
@@ -17,6 +18,16 @@ spec.loader.exec_module(ppt)
 
 
 class LocalMac(unittest.TestCase):
+    def test_prepare_from_subdirectory_uses_checkout_fixture(self):
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([sys.executable, "-IB", str(SCRIPT), "--ci", "prepare"],
+                           cwd=ROOT / "tools", check=True, capture_output=True,
+                           env=dict(os.environ, EXPECTED_HEAD=head, RUNNER_TEMP=tmp))
+            receipt = json.loads((Path(tmp) / "ppt-dense-evidence/identity.json").read_bytes())
+            self.assertEqual(receipt["head_sha"], head)
+            self.assertEqual(receipt["native_elements"], 201)
+
     def test_matrix_before_runner_allocation(self):
         text = FLOW.read_text()
         self.assertNotIn("os: [windows-latest, macos-15]", text)

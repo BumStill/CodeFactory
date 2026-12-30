@@ -1,6 +1,7 @@
 """Regression tests for the private project claim preflight. No network."""
 import json
 import io
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -82,6 +83,23 @@ class MacSupplement(unittest.TestCase):
             with self.assertRaises(check.Conflict):
                 check.mac_supplement([dict(pr, isCrossRepository=True)], 'fix/a', [note], base, head)
             self.assertTrue(all("--scope-only" in c.args for c in runner.call_args_list))
+
+    def test_windows_handoff_first_line_can_end_in_cr(self):
+        with patch.object(check.sys, "platform", "linux"), patch.object(check, "run", return_value="required"):
+            for ending in ("\r", "\r\nsource", "\nsource"):
+                note = dict(self.handoff, body=self.handoff["body"] + ending)
+                check.mac_supplement([self.pr], "fix/a", [note], self.base, self.head, stage="enqueue")
+            for suffix in (" extra\r", "\rtrailing", "0\r"):
+                note = dict(self.handoff, body=self.handoff["body"] + suffix)
+                with self.assertRaises(check.Conflict):
+                    check.mac_supplement([self.pr], "fix/a", [note], self.base, self.head, stage="enqueue")
+
+    def test_claim_entry_paths_are_independent_of_working_directory(self):
+        with patch.object(check.sys, "platform", "darwin"), patch.object(check, "run", return_value="required") as run:
+            check.mac_supplement([], "fix/a", [], self.base, self.head)
+            self.assertEqual(len(run.call_args_list), 2)
+            for call in run.call_args_list:
+                self.assertEqual(Path(call.args[2]), Path(check.__file__).resolve().parents[1] / "qa/local_dense_ppt.py")
 
     def test_mac_verifies_only_never_executes_checks(self):
         with patch.object(check.sys, 'platform', 'darwin'), patch.object(check, 'run', return_value='required') as run:

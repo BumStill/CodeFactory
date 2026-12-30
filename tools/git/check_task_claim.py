@@ -12,6 +12,9 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from itertools import chain
+from pathlib import Path
+
+PPT_CHECK = str(Path(__file__).resolve().parents[1] / "qa/local_dense_ppt.py")
 
 
 class Conflict(Exception):
@@ -225,7 +228,7 @@ def mac_supplement(prs, branch, notes, base, head, *, stage="push", mac_unavaila
         if (len(candidates) != 1 or candidates[0]["baseRefOid"] != base
                 or candidates[0]["headRefOid"] != head):
             raise Conflict("Expected one same-repository PR for this branch, base and head")
-    scope = run(sys.executable, "-IB", "tools/qa/local_dense_ppt.py", "--scope-only",
+    scope = run(sys.executable, "-IB", PPT_CHECK, "--scope-only",
                 "--base", base, "--head", head).strip()
     if scope == "unaffected":
         return
@@ -237,11 +240,12 @@ def mac_supplement(prs, branch, notes, base, head, *, stage="push", mac_unavaila
     if stage == "enqueue":
         receipt = rf"\[mac-ppt\] PASS \| {base} \| {head} \| [0-9a-f]{{64}}"
         if any(n["author_association"] in ("OWNER", "COLLABORATOR", "MEMBER")
-               and n["created_at"] == n["updated_at"] and re.fullmatch(receipt, n["body"]) for n in notes):
+               and n["created_at"] == n["updated_at"]
+               and re.fullmatch(receipt, n["body"].partition("\n")[0].removesuffix("\r")) for n in notes):
             return
     if sys.platform == 'darwin':
         try:
-            run(sys.executable, "-IB", "tools/qa/local_dense_ppt.py", "--verify-only",
+            run(sys.executable, "-IB", PPT_CHECK, "--verify-only",
                 "--base", base, "--head", head)
         except subprocess.CalledProcessError as err:
             raise Conflict("Missing or stale Mac PPT evidence. Verify this reviewed checkout locally.") from err

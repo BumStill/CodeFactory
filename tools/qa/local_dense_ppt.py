@@ -216,6 +216,9 @@ def main():
     mode.add_argument("--verify-only", action="store_true")
     mode.add_argument("--scope-only", action="store_true")
     args = parser.parse_args()
+    # Resolve fixture, workflow and Cargo paths from this worktree even when
+    # an operator starts the check in a nested directory.
+    os.chdir(git("rev-parse", "--show-toplevel"))
     if args.ci:
         out = Path(os.environ["RUNNER_TEMP"]) / "ppt-dense-evidence"
         out.mkdir(parents=True, exist_ok=True)
