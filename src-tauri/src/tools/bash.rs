@@ -1312,6 +1312,27 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn dot048_grouped_python_flags_use_the_same_foreground_execution() {
+        use crate::tools::shell_policy::{classify_command, ShellCommandPolicy};
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = crate::tools::ExecCtx::new(dir.path().to_owned(), None);
+        std::fs::create_dir(dir.path().join("tools")).unwrap();
+        std::fs::write(dir.path().join("tools/check.py"),
+            "import sys\nassert sys.flags.isolated and sys.dont_write_bytecode\nprint(sys.argv[1])\n").unwrap();
+        let python = if cfg!(windows) { "python" } else { "python3" };
+        let baseline = classify_command(&format!("{python} -I -B tools/check.py normal"));
+        assert!(matches!(baseline, ShellCommandPolicy::Allow { .. }), "{baseline:?}");
+        for flags in ["-IB", "-BI", "-I -B"] {
+            let command = format!("{python} {flags} tools/check.py normal");
+            assert_eq!(classify_command(&command), baseline);
+            let out = super::execute(serde_json::json!({"command": command}), &ctx).await.unwrap();
+            assert!(!out.is_error, "{}", out.content);
+            assert_eq!(out.stdout.trim(), "normal");
+        }
+        assert!(matches!(classify_command(&format!("{python} -IB -c 'assert 1'")), ShellCommandPolicy::Ask { .. }));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn dot048_quiet_grouped_checks_keep_approval_and_report_the_failing_case() {
