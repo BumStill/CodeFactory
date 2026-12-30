@@ -114,3 +114,46 @@ class DeliveryTest(unittest.TestCase):
         self.assertEqual(self.result()["accepted"], 0)
         self.task["parts"][0]["basis"] = "original-scope"
         self.assertEqual(self.result()["accepted"], 1)
+
+    def test_nullable_fields_are_portable(self):
+        self.data["events"] = self.task["kind"] = None
+        self.task["parts"] = [dict(revision="w", work="commit", mode=None, merge=None,
+                                   publish=None, accept=None)]
+        self.assertEqual(self.result()["rows"][2]["stage"], "开发中")
+
+    def test_partial_receipts_stay_local(self):
+        for part in (None, {}, "0", {"revision": ""}):
+            with self.subTest(part=part):
+                self.task["parts"] = [part]
+                self.assertIn("evidence", self.result()["rows"][2]["gaps"])
+                self.assertEqual(self.result()["boarded"], 1)
+
+    def test_cancelled_without_parent_and_wrong_done(self):
+        for why in ("not_planned", "duplicate"):
+            self.task.update(closed=why, status=None, boardStatus=None, parent=None)
+            self.assertEqual(self.result()["rows"][2]["gaps"], [])
+            self.task.update(boardStatus="Done")
+            self.assertIn("unverified_done", self.result()["rows"][2]["gaps"])
+
+    def test_unknown_state_cannot_propose_writes(self):
+        self.task.update(status="custom", member=False)
+        self.assertEqual(self.result()["preview"], [])
+
+    def test_no_release_merged_needs_acceptance(self):
+        piece = self.task["parts"][0]
+        del piece["publish"]
+        piece.update(releaseRequired=False, basis="docs only")
+        self.assertEqual(self.result()["accepted"], 0)
+        piece.update(accept=["r2", "docs verification"])
+        self.assertEqual(self.result()["accepted"], 1)
+
+    def test_cli(self):
+        import subprocess
+        import sys
+
+        command = [sys.executable, "-IB", str(Path(__file__).with_name("task_delivery.py"))]
+        raw = subprocess.check_output(command, input=json.dumps(self.data).encode("utf-8"), timeout=10)
+        self.assertEqual(json.loads(raw), self.vector["expected"])
+        bad = subprocess.run(command, input=b"{}", capture_output=True, timeout=10, check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(bad.stdout, b"")

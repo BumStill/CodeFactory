@@ -39,7 +39,8 @@ def timing(events, now):
 def progress(part):
     """An adapter supplies only checked receipts, never titles or labels."""
     revision = part.get("revision")
-    require(text(revision))
+    if not text(revision):
+        return None
 
     def bound(name):
         pair = part.get(name)
@@ -53,7 +54,7 @@ def progress(part):
         if bound("accept") and bound("verify"):
             return 5
         return 1 if text(part.get("work")) else None
-    if part.get("mode", "release") != "release":
+    if part.get("mode") not in (None, "release"):
         return None
     if bound("merge"):
         if not (bound("ci") and text(part.get("pr"))):
@@ -63,7 +64,7 @@ def progress(part):
         if bound("publish"):
             return 5 if bound("accept") else 4
         return 3
-    if "merge" in part or "publish" in part or "accept" in part:
+    if any(part.get(k) is not None for k in ("merge", "publish", "accept")):
         return None
     if text(part.get("pr")):
         return 2
@@ -89,7 +90,7 @@ def reconcile(data):
     issues, children, rows, preview = {}, {}, {}, []
     for issue in data["issues"]:
         k = key([issue["repo"], issue["id"]])
-        require(k not in issues and issue.get("kind", "issue") == "issue")
+        require(k not in issues and issue.get("kind") in (None, "issue"))
         require(type(issue["level"]) is int and 1 <= issue["level"] <= 3)
         require(issue.get("closed") in (None, "completed", *CANCELLED))
         issues[k] = issue
@@ -98,9 +99,10 @@ def reconcile(data):
         node = issues[k]
         if node["level"] == 1:
             return node.get("parent") is None
-        if not node.get("parent"):
+        try:
+            p = key(node.get("parent"))
+        except ValueError:
             return False
-        p = key(node["parent"])
         return (p in issues and issues[p]["level"] == node["level"] - 1
                 and issues[p].get("closed") not in CANCELLED and attached(p))
 
@@ -109,26 +111,30 @@ def reconcile(data):
         node = issues[k]
         level = node["level"]
         gaps = []
-        linked = attached(k)
-        if not linked:
-            gaps.append("parent")
         member = node.get("member")
         state = status(node.get("status"))
-        if state not in {"backlog", "todo", "inprogress", "inreview", "done"}:
-            gaps.append("unknown_status")
-        if member is True and state != status(node.get("boardStatus")):
-            gaps.append("status_difference")
         scope = node.get("scope")
-        excluded = node.get("closed") in CANCELLED or (
+        cancelled = node.get("closed") in CANCELLED
+        excluded = cancelled or (
             level == 3 and scope in ("historical", "non_delivery") and text(node.get("basis")))
+        linked = not excluded and attached(k)
+        if cancelled and "done" in (state, status(node.get("boardStatus"))):
+            gaps.append("unverified_done")
         stage = None
         complete = False
         leaves = verified = 0
         if not excluded:
+            known = state in ("backlog", "todo", "inprogress", "inreview", "done")
+            if not linked:
+                gaps.append("parent")
+            if not known:
+                gaps.append("unknown_status")
+            if member is True and state != status(node.get("boardStatus")):
+                gaps.append("status_difference")
             if member is not True:
                 gaps.append("membership")
                 if (member is False and linked and node.get("closed") is None
-                        and (level != 3 or scope == "active") and state not in ("", "done")):
+                        and (level != 3 or scope == "active") and known and state != "done"):
                     preview.append(["add", *k])
             if not text(node.get("criteria")):
                 gaps.append("criteria")
@@ -144,7 +150,8 @@ def reconcile(data):
                         gaps.append("phase")
                 parts = node.get("parts")
                 current = node.get("cycle")
-                if isinstance(parts, list) and all(p.get("cycle") == current for p in parts):
+                if isinstance(parts, list) and all(
+                        isinstance(p, dict) and p.get("cycle") == current for p in parts):
                     stages = [progress(p) for p in parts]
                     if None not in stages:
                         stage = STAGES[min(stages, default=0)]
@@ -169,14 +176,14 @@ def reconcile(data):
             if closed != (state == "done"):
                 gaps.append("closure_difference")
         run = node.get("run")
-        if run and run.get("cycle") != node.get("cycle"):
+        if excluded or not isinstance(run, dict) or run.get("cycle") != node.get("cycle"):
             run = None
         row = dict(key=list(k), stage=stage, execution=execution(run, now),
                    complete=complete, gaps=gaps, leaves=leaves, verified=verified)
         rows[k] = row
     return dict(version=VERSION, rows=[rows[k] for k in sorted(rows)], preview=sorted(preview),
                 active=active, boarded=boarded, classified=classified, accepted=accepted,
-                **timing(data.get("events", []), now))
+                **timing([] if data.get("events") is None else data["events"], now))
 
 
 if __name__ == "__main__":
