@@ -117,7 +117,7 @@ function Acceptance() {
             streaming={running}
             onCancel={() => setRunning(false)}
             onSend={(message) => { setSent(message); setRunning(true); }}
-            toolbar={<><ModelPicker portal /><PermissionModePicker /></>}
+            toolbar={<><ModelPicker portal inToolbar /><PermissionModePicker /></>}
           />
         </div>
         <button type="button" data-testid="ui4-open" className="mx-auto mb-2 rounded bg-[color:var(--panel)] px-3 py-2 hover:bg-[color:var(--hover)]" onClick={() => setProcess("running")}>过程输出验收</button>
@@ -128,13 +128,13 @@ function Acceptance() {
     <main aria-label="M296 Windows real app GUI" className="flex h-screen flex-col bg-surface-0 p-4 text-gray-200">
       <header className="flex items-center justify-between rounded-xl border border-border bg-surface-2 p-3">
         <button type="button" onClick={() => setProjectOpen(true)} className="rounded-lg bg-accent px-4 py-2 text-white">打开合成项目</button>
-        <ContextUsageBar sessionId="m296-session" />
+        <span className="text-xs text-gray-400">M296 合成验收</span>
       </header>
-      <section className="min-h-0 flex-1 py-4" aria-label="合成会话">
+      <section className="min-h-0 flex-1 overflow-y-auto py-4" aria-label="合成会话">
         <p data-testid="project-state">{projectOpen ? "项目已打开：C:\\synthetic\\m296" : "尚未打开项目"}</p>
         <button type="button" data-testid="m296-add-synthetic-attachments" onClick={() => setAttachmentsAdded(true)} className="mt-3 rounded-lg border border-border px-3 py-2">添加附件（合成）</button>
         {attachmentsAdded && <div data-testid="m296-attachments" className="mt-3 flex gap-2"><span>image.png</span><span>40mb.bin · 40 MB</span></div>}
-        {projectOpen && <div data-testid="m325-ended-fixture" className="relative h-24">
+        {projectOpen && <div data-testid="m325-ended-fixture" className="relative mt-3 flex min-h-40 flex-col">
           <MessageList streaming turnView={{ status: "ended", reason: "会话已结束，结果已保留" }} messages={[{
             id: "m325-stale", role: "assistant", content: "合成历史结果", createdAt: 1,
             turnActivity: { rootTurnId: "m325-root", revision: 1, phase: "working", status: "active", kind: "thin_running", label: "旧快照", waitingReason: null, updatedAt: 1, terminalReason: null, objectiveStatus: "active" },
@@ -144,6 +144,9 @@ function Acceptance() {
         {reply && <button type="button" data-testid="ui-refresh-open" onClick={openRefresh}>输入区验收</button>}
         <p data-testid="turn-state">{reply ? "已结束" : "待发送"}</p>
       </section>
+      <div className="mb-2 flex items-center justify-end">
+        <ContextUsageBar sessionId="m296-session" />
+      </div>
       <MessageInput cwd="C:\\synthetic\\m296" sessionId="m296-session" disabled={!projectOpen} streaming={false} onCancel={() => {}} onSend={() => setReply("合成端点回复：主路径完成")} />
     </main>
   );

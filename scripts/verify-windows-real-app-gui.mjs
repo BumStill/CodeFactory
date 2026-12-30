@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { sidebarGeometry, inspectSidebarContrast, assertSidebarContrast } from "./sidebar-contrast.mjs";
 
 const endpoint = process.env.TAURI_DRIVER_URL ?? "http://127.0.0.1:4444";
@@ -13,9 +14,339 @@ const evidenceDir = process.env.EVIDENCE_DIR ?? path.resolve(".codefactory-cache
 const scale = process.env.CODEFACTORY_ACCEPTANCE_SCALE ?? "1";
 const menuRole = process.env.CF033_ROLE;
 const maxAttempts = menuRole ? 1 : Number(process.env.MAX_ATTEMPTS ?? "2");
-assert(application, "CODEFACTORY_ACCEPTANCE_APP is required");
-assert(webviewUserDataFolder, "WEBVIEW2_USER_DATA_FOLDER is required");
-await mkdir(evidenceDir, { recursive: true });
+
+// Serialized into Chromium and WebView2; keep browser inspection helpers self-contained.
+export function inspectUsageDetailReadability(selector = '[data-testid="context-usage-detail-portal"]') {
+  const isChainVisible = (start) => {
+    for (let node = start; node && node.nodeType === 1; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse" || Number(s.opacity) <= 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const effectiveClipBox = (start) => {
+    const clip = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+    for (let node = start; node && node !== document.documentElement; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (s.display === "inline") continue;
+      const clipsX = s.overflowX !== "visible";
+      const clipsY = s.overflowY !== "visible";
+      if (!clipsX && !clipsY) continue;
+      const r = node.getBoundingClientRect();
+      const bl = parseFloat(s.borderLeftWidth) || 0;
+      const bt = parseFloat(s.borderTopWidth) || 0;
+      const br = parseFloat(s.borderRightWidth) || 0;
+      const bb = parseFloat(s.borderBottomWidth) || 0;
+      const sbX = Math.max(0, node.offsetWidth - node.clientWidth - bl - br);
+      const sbY = Math.max(0, node.offsetHeight - node.clientHeight - bt - bb);
+      const innerLeft = r.left + bl;
+      const innerTop = r.top + bt;
+      const innerRight = r.right - br - sbX;
+      const innerBottom = r.bottom - bb - sbY;
+      if (clipsX) {
+        clip.left = Math.max(clip.left, innerLeft);
+        clip.right = Math.min(clip.right, innerRight);
+      }
+      if (clipsY) {
+        clip.top = Math.max(clip.top, innerTop);
+        clip.bottom = Math.min(clip.bottom, innerBottom);
+      }
+    }
+    return clip;
+  };
+  const el = document.querySelector(selector);
+  if (!el) return { found: false, selector };
+  const rect = el.getBoundingClientRect();
+  const cs = getComputedStyle(el);
+  const elBl = parseFloat(cs.borderLeftWidth) || 0;
+  const elBt = parseFloat(cs.borderTopWidth) || 0;
+  const elBr = parseFloat(cs.borderRightWidth) || 0;
+  const elBb = parseFloat(cs.borderBottomWidth) || 0;
+  const elSbX = Math.max(0, el.offsetWidth - el.clientWidth - elBl - elBr);
+  const elSbY = Math.max(0, el.offsetHeight - el.clientHeight - elBt - elBb);
+  const ancestorClip = effectiveClipBox(el.parentElement);
+  const elClip = {
+    left: Math.max(ancestorClip.left, rect.left + elBl),
+    top: Math.max(ancestorClip.top, rect.top + elBt),
+    right: Math.min(ancestorClip.right, rect.right - elBr - elSbX),
+    bottom: Math.min(ancestorClip.bottom, rect.bottom - elBb - elSbY),
+  };
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  const clippedTexts = [];
+  let visibleTextCount = 0;
+  while (walker.nextNode()) {
+    const node = walker.currentNode;
+    const text = (node.textContent || "").trim();
+    if (!text) continue;
+    const parent = node.parentElement;
+    if (!parent || parent.closest("svg")) continue;
+    if (!isChainVisible(parent)) continue;
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const tr = range.getBoundingClientRect();
+    if (tr.width <= 0 || tr.height <= 0) {
+      clippedTexts.push({ text, reason: "zero-rect" });
+      continue;
+    }
+    visibleTextCount += 1;
+    const nodeClip = effectiveClipBox(parent);
+    const clip = {
+      left: Math.max(elClip.left, nodeClip.left),
+      top: Math.max(elClip.top, nodeClip.top),
+      right: Math.min(elClip.right, nodeClip.right),
+      bottom: Math.min(elClip.bottom, nodeClip.bottom),
+    };
+    const pcs = getComputedStyle(parent);
+    const parentTruncated =
+      (pcs.display !== "inline" && pcs.overflowX !== "visible" && parent.scrollWidth > parent.clientWidth + 1) ||
+      (pcs.display !== "inline" && pcs.overflowY !== "visible" && parent.scrollHeight > parent.clientHeight + 1);
+    if (
+      parentTruncated ||
+      tr.top < clip.top - 1 ||
+      tr.bottom > clip.bottom + 1 ||
+      tr.left < clip.left - 1 ||
+      tr.right > clip.right + 1
+    ) {
+      clippedTexts.push({
+        text,
+        parentTruncated,
+        textRect: { top: tr.top, bottom: tr.bottom, left: tr.left, right: tr.right },
+        clip,
+      });
+    }
+  }
+  return {
+    found: true,
+    selector,
+    width: rect.width,
+    height: rect.height,
+    visibleWidth: Math.max(0, elClip.right - elClip.left),
+    visibleHeight: Math.max(0, elClip.bottom - elClip.top),
+    left: rect.left,
+    top: rect.top,
+    right: rect.right,
+    bottom: rect.bottom,
+    clientWidth: el.clientWidth,
+    scrollWidth: el.scrollWidth,
+    clientHeight: el.clientHeight,
+    scrollHeight: el.scrollHeight,
+    visible: isChainVisible(el),
+    text: (el.innerText || "").trim(),
+    visibleTextCount,
+    clippedTexts,
+  };
+}
+
+export function assertUsageDetailReadable(metrics, label = "usage-detail") {
+  assert(metrics?.found, `${label}: usage detail popover was not rendered`);
+  assert(metrics.visible, `${label}: usage detail popover is hidden`);
+  assert(
+    metrics.width >= 180 && metrics.height >= 80 && metrics.visibleWidth >= 170 && metrics.visibleHeight >= 70,
+    `${label}: usage detail popover height/width collapsed or clipped by ancestor (box=${metrics.width}x${metrics.height}, visible=${metrics.visibleWidth}x${metrics.visibleHeight})`,
+  );
+  assert(
+    metrics.scrollHeight <= metrics.clientHeight + 1 && metrics.scrollWidth <= metrics.clientWidth + 1,
+    `${label}: usage detail popover content clipped by scroll bounds (scroll ${metrics.scrollWidth}x${metrics.scrollHeight} > client ${metrics.clientWidth}x${metrics.clientHeight})`,
+  );
+  assert(
+    metrics.visibleTextCount >= 3 && metrics.text.includes("当前上下文"),
+    `${label}: usage detail popover missing readable context usage text (${JSON.stringify(metrics.text.slice(0, 80))})`,
+  );
+  assert.equal(
+    metrics.clippedTexts.length,
+    0,
+    `${label}: usage detail popover clipped text glyphs: ${JSON.stringify(metrics.clippedTexts.slice(0, 3))}`,
+  );
+}
+
+export function inspectTextUnclippedInContainer({ containerSelector, expectedSubstring }) {
+  const isChainVisible = (start) => {
+    for (let node = start; node && node.nodeType === 1; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse" || Number(s.opacity) <= 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const container = document.querySelector(containerSelector);
+  if (!container) return { found: false, reason: "missing-container", containerSelector, expectedSubstring };
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let targetNode = null;
+  let fallbackNode = null;
+  while (walker.nextNode()) {
+    const cur = walker.currentNode;
+    if ((cur.textContent || "").includes(expectedSubstring)) {
+      if (!fallbackNode) fallbackNode = cur;
+      if (cur.parentElement && isChainVisible(cur.parentElement)) {
+        targetNode = cur;
+        break;
+      }
+    }
+  }
+  const chosen = targetNode ?? fallbackNode;
+  if (!chosen || !chosen.parentElement) {
+    return { found: false, reason: "missing-text", containerSelector, expectedSubstring };
+  }
+  const el = chosen.parentElement;
+  const range = document.createRange();
+  range.selectNodeContents(chosen);
+  const tr = range.getBoundingClientRect();
+  const clip = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+  for (let node = el; node && node !== document.documentElement; node = node.parentElement) {
+    const ns = getComputedStyle(node);
+    if (ns.display === "inline") continue;
+    const clipsX = ns.overflowX !== "visible";
+    const clipsY = ns.overflowY !== "visible";
+    if (!clipsX && !clipsY) continue;
+    const nr = node.getBoundingClientRect();
+    const bl = parseFloat(ns.borderLeftWidth) || 0;
+    const bt = parseFloat(ns.borderTopWidth) || 0;
+    const br = parseFloat(ns.borderRightWidth) || 0;
+    const bb = parseFloat(ns.borderBottomWidth) || 0;
+    const sbX = Math.max(0, node.offsetWidth - node.clientWidth - bl - br);
+    const sbY = Math.max(0, node.offsetHeight - node.clientHeight - bt - bb);
+    if (clipsX) {
+      clip.left = Math.max(clip.left, nr.left + bl);
+      clip.right = Math.min(clip.right, nr.right - br - sbX);
+    }
+    if (clipsY) {
+      clip.top = Math.max(clip.top, nr.top + bt);
+      clip.bottom = Math.min(clip.bottom, nr.bottom - bb - sbY);
+    }
+  }
+  return {
+    found: true,
+    containerSelector,
+    expectedSubstring,
+    visible: isChainVisible(el),
+    textRect: { left: tr.left, top: tr.top, right: tr.right, bottom: tr.bottom, width: tr.width, height: tr.height },
+    clip,
+  };
+}
+
+export function assertTextUnclipped(metrics, label = "container-text") {
+  assert(metrics?.found, `${label}: expected text ${JSON.stringify(metrics?.expectedSubstring)} not found (${metrics?.reason})`);
+  assert(metrics.visible, `${label}: text element is hidden`);
+  const { textRect, clip } = metrics;
+  assert(
+    textRect.width > 0 && textRect.height >= 10,
+    `${label}: text rect collapsed (${textRect.width}x${textRect.height})`,
+  );
+  assert(
+    textRect.top >= clip.top - 1 &&
+      textRect.bottom <= clip.bottom + 1 &&
+      textRect.left >= clip.left - 1 &&
+      textRect.right <= clip.right + 1,
+    `${label}: text clipped inside container (text=${JSON.stringify(textRect)}, clip=${JSON.stringify(clip)})`,
+  );
+}
+
+export function inspectModelLabelReadability(buttonSelector = 'button[aria-label^="选择下一回合模型"]') {
+  const isChainVisible = (start) => {
+    for (let node = start; node && node.nodeType === 1; node = node.parentElement) {
+      const s = getComputedStyle(node);
+      if (s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse" || Number(s.opacity) <= 0) {
+        return false;
+      }
+    }
+    return true;
+  };
+  const button = document.querySelector(buttonSelector);
+  if (!button) return { found: false, buttonSelector };
+  const br = button.getBoundingClientRect();
+  const bcs = getComputedStyle(button);
+  const bBl = parseFloat(bcs.borderLeftWidth) || 0;
+  const bBt = parseFloat(bcs.borderTopWidth) || 0;
+  const bBr = parseFloat(bcs.borderRightWidth) || 0;
+  const bBb = parseFloat(bcs.borderBottomWidth) || 0;
+  const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+  let textNode = null;
+  let fallbackNode = null;
+  while (walker.nextNode()) {
+    const cur = walker.currentNode;
+    if (!(cur.textContent || "").trim()) continue;
+    if (cur.parentElement?.closest("svg")) continue;
+    if (!fallbackNode) fallbackNode = cur;
+    if (cur.parentElement && isChainVisible(cur.parentElement)) {
+      textNode = cur;
+      break;
+    }
+  }
+  const chosen = textNode ?? fallbackNode;
+  if (!chosen || !chosen.parentElement) {
+    return { found: false, reason: "missing-label-text", buttonSelector };
+  }
+  const labelEl = chosen.parentElement;
+  const text = (chosen.textContent || "").trim();
+  const range = document.createRange();
+  range.selectNodeContents(chosen);
+  const tr = range.getBoundingClientRect();
+  const clip = {
+    left: Math.max(0, br.left + bBl),
+    top: Math.max(0, br.top + bBt),
+    right: Math.min(window.innerWidth, br.right - bBr),
+    bottom: Math.min(window.innerHeight, br.bottom - bBb),
+  };
+  for (let node = labelEl; node && node !== document.documentElement; node = node.parentElement) {
+    const ns = getComputedStyle(node);
+    if (ns.display === "inline") continue;
+    const clipsX = ns.overflowX !== "visible";
+    const clipsY = ns.overflowY !== "visible";
+    if (!clipsX && !clipsY) continue;
+    const nr = node.getBoundingClientRect();
+    const bl = parseFloat(ns.borderLeftWidth) || 0;
+    const bt = parseFloat(ns.borderTopWidth) || 0;
+    const brw = parseFloat(ns.borderRightWidth) || 0;
+    const bbw = parseFloat(ns.borderBottomWidth) || 0;
+    const sbX = Math.max(0, node.offsetWidth - node.clientWidth - bl - brw);
+    const sbY = Math.max(0, node.offsetHeight - node.clientHeight - bt - bbw);
+    if (clipsX) {
+      clip.left = Math.max(clip.left, nr.left + bl);
+      clip.right = Math.min(clip.right, nr.right - brw - sbX);
+    }
+    if (clipsY) {
+      clip.top = Math.max(clip.top, nr.top + bt);
+      clip.bottom = Math.min(clip.bottom, nr.bottom - bbw - sbY);
+    }
+  }
+  return {
+    found: true,
+    buttonSelector,
+    text,
+    visible: isChainVisible(labelEl),
+    buttonClientWidth: button.clientWidth,
+    buttonScrollWidth: button.scrollWidth,
+    labelClientWidth: labelEl.clientWidth,
+    labelScrollWidth: labelEl.scrollWidth,
+    textRect: { left: tr.left, top: tr.top, right: tr.right, bottom: tr.bottom, width: tr.width, height: tr.height },
+    clip,
+  };
+}
+
+export function assertModelLabelReadable(metrics, label = "model-label") {
+  assert(metrics?.found, `${label}: model picker button or label not found (${metrics?.reason ?? "missing-button"})`);
+  assert(metrics.visible, `${label}: model label is hidden`);
+  assert(metrics.text.length >= 2, `${label}: model label text too short (${JSON.stringify(metrics.text)})`);
+  assert(
+    metrics.labelClientWidth >= 24 && metrics.labelScrollWidth <= metrics.labelClientWidth + 1,
+    `${label}: model label truncated or too narrow (text=${JSON.stringify(metrics.text)}, clientWidth=${metrics.labelClientWidth}, scrollWidth=${metrics.labelScrollWidth})`,
+  );
+  assert(
+    metrics.buttonScrollWidth <= metrics.buttonClientWidth + 1,
+    `${label}: model button horizontally clipped (clientWidth=${metrics.buttonClientWidth}, scrollWidth=${metrics.buttonScrollWidth})`,
+  );
+  const { textRect, clip } = metrics;
+  assert(
+    textRect.left >= clip.left - 1 &&
+      textRect.right <= clip.right + 1 &&
+      textRect.top >= clip.top - 1 &&
+      textRect.bottom <= clip.bottom + 1,
+    `${label}: model label glyphs clipped (text=${JSON.stringify(textRect)}, clip=${JSON.stringify(clip)})`,
+  );
+}
 
 class DriverFailure extends Error {}
 class AssertionFailure extends Error {}
@@ -166,6 +497,8 @@ async function verifyComposerRing(session, url, theme) {
       return document.querySelector('${ring}')?.getAttribute('aria-expanded') === 'true' &&
         panel?.getBoundingClientRect().width > 0 && panel.contains(document.activeElement);
     `, `cf031 ${label} opens and focuses usage detail`);
+    const detailReadability = await execute(session, `return (${inspectUsageDetailReadability})(arguments[0])`, [detail]);
+    assertUsageDetailReadable(detailReadability, `cf031-${theme}-${label}`);
     await screenshot(session, `cf031-${theme}-${label}`);
     await keys('\uE00C'); // Escape
     await waitFor(session, `return !document.querySelector('${detail}') &&
@@ -289,6 +622,8 @@ async function runAcceptance() {
       const after = await execute(session, "const r=document.querySelector('[data-testid=\"context-usage-ring\"]')?.getBoundingClientRect(); return r && {x:r.x,y:r.y,width:r.width,height:r.height};");
       for (const key of ["x", "y", "width", "height"]) assert(Math.abs(before[key] - after[key]) <= 1, `usage ring ${key} moved more than 1px`);
       assert(detail.x >= 0 && detail.y >= 0 && detail.right <= viewport.width + 1 && detail.bottom <= viewport.height + 1, "usage detail escaped the window");
+      const detailReadability = await execute(session, `return (${inspectUsageDetailReadability})('[data-testid="context-usage-detail-portal"]')`);
+      assertUsageDetailReadable(detailReadability, `usage-ring-${viewport.name}`);
       await screenshot(session, `usage-ring-${viewport.name}`);
       await execute(session, "document.querySelector('[data-testid=\"context-usage-ring\"]')?.click()");
       assert.equal(await execute(session, "return document.querySelector('[data-testid=\"context-usage-detail-portal\"]') === null"), true, "usage detail did not close");
@@ -299,11 +634,21 @@ async function runAcceptance() {
     await waitFor(session, "return document.querySelector('[data-testid=\"project-state\"]')?.textContent?.includes('项目已打开')", "synthetic project");
     await waitFor(session, "return document.querySelector('[data-testid=\"m325-ended-fixture\"]')?.textContent?.includes('会话已结束，结果已保留')", "M325 ended session with stale active snapshot");
     assert.equal(await execute(session, "return document.querySelector('[data-testid=\"m325-ended-fixture\"] [data-testid=\"inline-turn-status\"]') === null"), true, "M325 stale snapshot must not show an active turn");
+    const endedReadabilityBefore = await execute(session, `return (${inspectTextUnclippedInContainer})(arguments[0])`, [{
+      containerSelector: '[data-testid="m325-ended-fixture"]',
+      expectedSubstring: "会话已结束，结果已保留",
+    }]);
+    assertTextUnclipped(endedReadabilityBefore, "m325-ended-stale-snapshot");
     await screenshot(session, "m325-ended-stale-snapshot");
     results.push({ case: "m325-ended-stale-snapshot", status: "pass" });
     const attachmentOpened = await execute(session, "const b=document.querySelector('[data-testid=\"m296-add-synthetic-attachments\"]'); if(!b)return false; b.click(); return true;");
     assert.equal(attachmentOpened, true, "add attachment entry was not available");
     await waitFor(session, "return document.body.innerText.includes('image.png') && document.body.innerText.includes('40mb.bin')", "synthetic attachments");
+    const endedReadabilityAfter = await execute(session, `return (${inspectTextUnclippedInContainer})(arguments[0])`, [{
+      containerSelector: '[data-testid="m325-ended-fixture"]',
+      expectedSubstring: "会话已结束，结果已保留",
+    }]);
+    assertTextUnclipped(endedReadabilityAfter, "attachments-picker-ended-notice");
     await screenshot(session, "attachments-picker");
     results.push({ case: "attachments-picker-image-and-40mb", status: "pass" });
     results.push({ case: "whole-window-native-drop", status: "needs-real-machine", reason: "GitHub-hosted Windows has no reliable UI Automation file-drag source; release-installed verification remains assigned to the orchestrator." });
@@ -368,6 +713,8 @@ async function runAcceptance() {
         assert.deepEqual(metrics, { panel, radius: "18px", noOverflow: true, ink: [ink, ink, ink, panel],
           backgrounds: [clear, clear, clear, submitBackground], circular: true, aligned: true,
           actions: ["附加文件", "选择下一回合模型", "会话权限", state === "idle" ? "发送" : "停止后续生成"] });
+        const modelReadability = await execute(session, `return (${inspectModelLabelReadability})('${composer} button[aria-label^="选择下一回合模型"]')`);
+        assertModelLabelReadable(modelReadability, `ui-r1-r2-${theme}-${state}-model`);
         await screenshot(session, `ui-r1-r2-${theme}-${state}`);
       }
       await execute(session, `document.querySelector('button[aria-label="停止后续生成"]').click()`);
@@ -500,19 +847,26 @@ async function runAcceptance() {
   }
 }
 
-let lastError;
-for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-  try {
-    const results = await runAcceptance();
-    const receipt = { status: menuRole ? "collected" : "pass", scale, attempt, results };
-    await writeFile(path.join(evidenceDir, `receipt-scale-${scale.replace(".", "_")}.json`), JSON.stringify(receipt, null, 2));
-    console.log(JSON.stringify(receipt));
-    process.exit(0);
-  } catch (error) {
-    lastError = error;
-    const failure = { status: "failed-attempt", scale, attempt, failureKind: error instanceof DriverFailure ? "driver" : "assertion", message: String(error) };
-    await writeFile(path.join(evidenceDir, `receipt-scale-${scale.replace(".", "_")}.json`), JSON.stringify(failure, null, 2));
-    console.error(JSON.stringify(failure));
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+  assert(application, "CODEFACTORY_ACCEPTANCE_APP is required");
+  assert(webviewUserDataFolder, "WEBVIEW2_USER_DATA_FOLDER is required");
+  await mkdir(evidenceDir, { recursive: true });
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      const results = await runAcceptance();
+      const receipt = { status: menuRole ? "collected" : "pass", scale, attempt, results };
+      await writeFile(path.join(evidenceDir, `receipt-scale-${scale.replace(".", "_")}.json`), JSON.stringify(receipt, null, 2));
+      console.log(JSON.stringify(receipt));
+      process.exit(0);
+    } catch (error) {
+      lastError = error;
+      const failure = { status: "failed-attempt", scale, attempt, failureKind: error instanceof DriverFailure ? "driver" : "assertion", message: String(error) };
+      await writeFile(path.join(evidenceDir, `receipt-scale-${scale.replace(".", "_")}.json`), JSON.stringify(failure, null, 2));
+      console.error(JSON.stringify(failure));
+    }
   }
+  throw lastError;
 }
-throw lastError;
+
