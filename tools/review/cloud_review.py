@@ -8,11 +8,14 @@ Supports both local and cloud executors using a single contract:
 2. Post a first-line ``[review] <branch> | <base_sha> | <head_sha>`` record on
    the private tracker issue, read back to arbitrate concurrent triggers, and
    trigger the HTTPS review webhook with strictly public commit identifiers
-   (``mode="review"`` or silent ``mode="probe"``).
-3. Consume unedited first-line ``[review-result] PASS|BLOCK | <head_sha>``
-   comments from trusted authors on the private tracker issue, requiring
-   explicit ``base_sha`` binding and failing closed on stale SHAs, shifted
-   bases, edited comments, or conflicting verdicts.
+   (``mode="review"`` or silent ``mode="probe"``). On read-back or webhook
+   delivery failure, clean up the orphaned ``[review]`` comment best-effort so
+   immediate retries are not self-locked.
+3. Consume unedited first-line ``[review-result] PASS|BLOCK|ERROR | <head_sha>``
+   comments from trusted authors on the private tracker issue, binding
+   ``base_sha`` from the structured header metadata and failing closed on stale
+   SHAs, shifted bases, edited comments, ambiguous/unanchored BLOCKs, or
+   conflicting verdicts.
 """
 
 from __future__ import annotations
@@ -38,13 +41,16 @@ REVIEW_LINE_RE = re.compile(
     r"^\[review\]\s+([^\s|\r\n]+)\s*\|\s*([0-9a-f]{40})\s*\|\s*([0-9a-f]{40})\s*$"
 )
 RESULT_LINE_RE = re.compile(
-    r"^\[review-result\]\s+(PASS|BLOCK)\s*\|\s*([0-9a-f]{40})\s*$"
+    r"^\[review-result\]\s+(PASS|BLOCK|ERROR)\s*\|\s*([0-9a-f]{40})\s*$"
 )
-RESULT_RANGE_RE = re.compile(r"\b([0-9a-f]{40})\.\.\.?([0-9a-f]{40})\b")
+RESULT_RANGE_RE = re.compile(r"(?<![0-9a-f])([0-9a-f]{40})\.\.\.?([0-9a-f]{40})(?![0-9a-f])")
 RESULT_BASE_LABEL_RE = re.compile(
-    r"(?:基线|(?<![A-Za-z0-9_])base(?:_sha)?)\s*[:：=]?\s*`?([0-9a-f]{40})`?",
+    r"(?:基线|(?<![A-Za-z0-9_])base(?:_sha)?)[*_`]{0,3}\s*[:：=]?\s*[*_`]{0,3}\s*[:：=]?\s*[*_`]{0,3}([0-9a-f]{40})(?![0-9a-f])",
     re.IGNORECASE,
 )
+FENCE_LINE_RE = re.compile(r"^\s{0,3}(?:`{3,}|~{3,})")
+HEADING_LINE_RE = re.compile(r"^\s{0,3}(#{1,6})\s+(.+?)\s*$")
+SCOPE_HEADING_RE = re.compile(r"(?:审查范围|复审范围|范围|元信息|scope|metadata|summary)", re.IGNORECASE)
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 DEFAULT_STALE_SECONDS = 480  # 8 minutes per CF-DOT-047-G escalation threshold
 
@@ -62,7 +68,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 @dataclass(frozen=True)
 class ReviewState:
-    status: str  # PASS | BLOCK | CONFLICT | PENDING | MISSING
+    status: str  # PASS | BLOCK | CONFLICT | ERROR | PENDING | MISSING
     request_comment_id: int | None = None
     request_created_at: datetime | None = None
     result_comment_id: int | None = None
@@ -215,13 +221,50 @@ def _sorted_trusted_comments(comments: Sequence[dict[str, Any]]) -> list[dict[st
     )
 
 
+def _extract_result_header_lines(body: str) -> list[str]:
+    """Return only the leading metadata/scope header lines of a ``[review-result]`` body.
+
+    Excludes fenced code blocks and stops at the first non-scope section heading
+    (such as ``### 阻断问题清单`` or ``### 核心核对点``) so incidental SHAs discussed
+    later in findings prose cannot pollute the declared ``base_sha``.
+    """
+    lines = body.split("\n")[1:]
+    header_lines: list[str] = []
+    in_fence = False
+    non_empty_seen = 0
+    for raw in lines:
+        line = raw.rstrip("\r")
+        if FENCE_LINE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        heading = HEADING_LINE_RE.match(line)
+        if heading:
+            if not SCOPE_HEADING_RE.search(heading.group(2)):
+                break
+            continue
+        if not line.strip():
+            # Stop after the first metadata paragraph if we already captured a base SHA
+            # and haven't entered a scope heading.
+            if header_lines and non_empty_seen >= 6:
+                break
+            continue
+        header_lines.append(line)
+        non_empty_seen += 1
+        if non_empty_seen >= 15:
+            break
+    return header_lines
+
+
 def _extract_result_base_shas(body: str, head_sha: str) -> set[str]:
-    """Extract base SHAs explicitly declared in a ``[review-result]`` comment body."""
+    """Extract base SHAs declared in the structured header of a ``[review-result]`` body."""
+    header_text = "\n".join(_extract_result_header_lines(body))
     found: set[str] = set()
-    for match in RESULT_RANGE_RE.finditer(body):
+    for match in RESULT_RANGE_RE.finditer(header_text):
         if match.group(2) == head_sha:
             found.add(match.group(1))
-    for match in RESULT_BASE_LABEL_RE.finditer(body):
+    for match in RESULT_BASE_LABEL_RE.finditer(header_text):
         if match.group(1) != head_sha:
             found.add(match.group(1))
     return found
@@ -241,14 +284,17 @@ def evaluate_review_state(
       are considered.
     - At least one matching ``[review] <branch> | <base_sha> | <head_sha>``
       must precede any counted ``[review-result]``.
-    - Each counted ``[review-result] PASS|BLOCK | <head_sha>`` must explicitly
-      bind to ``base_sha`` in its body (via ``<base_sha>..<head_sha>``,
-      ``<base_sha>...<head_sha>``, or ``基线/base(_sha) <base_sha>``) and must
-      not name conflicting base SHAs.
+    - Each ``[review-result] PASS|BLOCK|ERROR | <head_sha>`` has its ``base_sha``
+      read from its structured metadata header (supporting ``<base>..<head>``,
+      ``<base>...<head>``, and Markdown-formatted ``基线`` / ``base(_sha)`` labels).
+    - Receipts unambiguously bound to a different single ``base_sha`` are ignored.
+    - Ambiguous multi-base receipts or unanchored ``BLOCK`` receipts matching
+      ``head_sha`` fail closed as ``CONFLICT`` so a real ``BLOCK`` is never dropped.
     - A subsequent duplicate ``[review]`` never erases an existing ``BLOCK`` or
       ``PASS`` verdict for the same ``(base_sha, head_sha)``.
-    - Conflicting ``PASS`` and ``BLOCK`` verdicts for the same pair resolve to
-      ``CONFLICT`` (fail closed).
+    - Conflicting ``PASS`` and ``BLOCK`` verdicts resolve to ``CONFLICT``.
+    - An ``ERROR`` receipt after the latest matching ``[review]`` (with no
+      ``PASS``/``BLOCK``/``CONFLICT``) resolves to ``ERROR``, allowing immediate retry.
     """
     validate_sha40(base_sha, "base_sha")
     validate_sha40(head_sha, "head_sha")
@@ -266,32 +312,57 @@ def evaluate_review_state(
         return ReviewState(status="MISSING")
 
     earliest_req_idx = matching_requests[0][0]
-    latest_req = matching_requests[-1][1]
+    latest_req_idx, latest_req = matching_requests[-1]
     req_id = int(latest_req.get("id") or 0) or None
     req_ts = _parse_iso_utc(latest_req.get("created_at"))
 
     verdicts: set[str] = set()
+    ambiguous_conflict = False
     latest_verdict: str | None = None
     latest_res_id: int | None = None
     latest_res_ts: datetime | None = None
+    latest_error_id: int | None = None
+    latest_error_ts: datetime | None = None
 
-    for comment in ordered[earliest_req_idx + 1 :]:
+    for offset, comment in enumerate(ordered[earliest_req_idx + 1 :], start=earliest_req_idx + 1):
         body = comment.get("body")
         if not isinstance(body, str):
             continue
         match = RESULT_LINE_RE.match(_first_line(body))
         if not match or match.group(2) != head_sha:
             continue
-        declared_bases = _extract_result_base_shas(body, head_sha)
-        if declared_bases != {base_sha}:
-            continue
         verdict = match.group(1)
-        verdicts.add(verdict)
-        latest_verdict = verdict
-        latest_res_id = int(comment.get("id") or 0) or None
-        latest_res_ts = _parse_iso_utc(comment.get("created_at"))
+        declared_bases = _extract_result_base_shas(body, head_sha)
+        cid = int(comment.get("id") or 0) or None
+        cts = _parse_iso_utc(comment.get("created_at"))
 
-    if len(verdicts) > 1:
+        if len(declared_bases) > 1:
+            # Ambiguous multi-base header for this head_sha: fail closed.
+            ambiguous_conflict = True
+            latest_res_id = cid
+            latest_res_ts = cts
+            continue
+        if len(declared_bases) == 1 and declared_bases != {base_sha}:
+            # Unambiguously bound to a different base_sha (base-shift isolation).
+            continue
+        if not declared_bases:
+            # Unanchored PASS/ERROR cannot certify this base; unanchored BLOCK fails closed.
+            if verdict == "BLOCK":
+                ambiguous_conflict = True
+                latest_res_id = cid
+                latest_res_ts = cts
+            continue
+
+        if verdict in ("PASS", "BLOCK"):
+            verdicts.add(verdict)
+            latest_verdict = verdict
+            latest_res_id = cid
+            latest_res_ts = cts
+        elif verdict == "ERROR" and offset > latest_req_idx:
+            latest_error_id = cid
+            latest_error_ts = cts
+
+    if ambiguous_conflict or len(verdicts) > 1:
         return ReviewState(
             status="CONFLICT",
             request_comment_id=req_id,
@@ -306,6 +377,14 @@ def evaluate_review_state(
             request_created_at=req_ts,
             result_comment_id=latest_res_id,
             result_created_at=latest_res_ts,
+        )
+    if latest_error_id is not None:
+        return ReviewState(
+            status="ERROR",
+            request_comment_id=req_id,
+            request_created_at=req_ts,
+            result_comment_id=latest_error_id,
+            result_created_at=latest_error_ts,
         )
     return ReviewState(
         status="PENDING",
@@ -334,9 +413,11 @@ def can_trigger_review(
         )
     if state.status == "CONFLICT":
         return False, (
-            f"conflicting review verdicts exist (latest comment {state.result_comment_id}) "
+            f"conflicting or ambiguous review verdicts exist (latest comment {state.result_comment_id}) "
             "for this base/head pair; resolve and push a new commit"
         )
+    if state.status == "ERROR":
+        return True, f"previous review returned ERROR (comment {state.result_comment_id}); retry allowed"
     if state.status == "PENDING":
         if state.request_created_at is None:
             return False, "pending review request has missing/invalid timestamp"
@@ -368,8 +449,24 @@ def won_trigger_arbitration(
 
     ref_now = now or datetime.now(timezone.utc)
     ordered = _sorted_trusted_comments(comments)
+
+    # Ignore requests that were already terminated by a matching ERROR receipt.
+    last_error_idx = -1
+    for idx, comment in enumerate(ordered):
+        body = comment.get("body")
+        if not isinstance(body, str):
+            continue
+        match = RESULT_LINE_RE.match(_first_line(body))
+        if (
+            match
+            and match.group(1) == "ERROR"
+            and match.group(2) == head_sha
+            and _extract_result_base_shas(body, head_sha) == {base_sha}
+        ):
+            last_error_idx = idx
+
     active_ids: list[int] = []
-    for comment in ordered:
+    for comment in ordered[last_error_idx + 1 :]:
         match = REVIEW_LINE_RE.match(_first_line(comment.get("body")))
         if not match or match.group(2) != base_sha or match.group(3) != head_sha:
             continue
@@ -448,7 +545,10 @@ def _github_api_request(
     opener = urllib.request.build_opener(_NoRedirectHandler())
     try:
         with opener.open(req, timeout=25) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+            raw = resp.read().decode("utf-8")
+            if not raw.strip():
+                return None
+            return json.loads(raw)
     except CloudReviewError:
         raise
     except urllib.error.HTTPError as exc:
@@ -520,6 +620,28 @@ def post_review_comment(
         raise CloudReviewError("unexpected response when posting tracker review comment")
     validate_positive_int(res.get("id"), "comment_id")
     return res
+
+
+def delete_issue_comment(tracker: str, comment_id: int, *, token: str) -> None:
+    """Delete an orphaned ``[review]`` comment if delivery fails before dispatch."""
+    validate_repo(tracker, "tracker")
+    validate_positive_int(comment_id, "comment_id")
+    url = f"https://api.github.com/repos/{tracker}/issues/comments/{comment_id}"
+    _github_api_request(url, token=token, method="DELETE")
+
+
+def _cleanup_orphan_comment(
+    tracker: str, comment_id: int, *, token: str, cause: Exception
+) -> CloudReviewError:
+    try:
+        delete_issue_comment(tracker, comment_id, token=token)
+        return CloudReviewError(
+            f"cleaned up orphan review comment {comment_id} after failure: {cause}"
+        )
+    except CloudReviewError as cleanup_err:
+        return CloudReviewError(
+            f"posted review comment {comment_id} (cleanup failed: {cleanup_err}) after failure: {cause}"
+        )
 
 
 def _resolve_gh_token(env_name: str) -> str:
@@ -627,7 +749,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             posted_id = int(posted["id"])
 
             # Re-read tracker comments to arbitrate concurrent trigger races.
-            after_comments = fetch_issue_comments(args.tracker, args.issue, token=gh_token)
+            try:
+                after_comments = fetch_issue_comments(args.tracker, args.issue, token=gh_token)
+            except CloudReviewError as exc:
+                raise _cleanup_orphan_comment(
+                    args.tracker, posted_id, token=gh_token, cause=exc
+                ) from None
+
             won, race_reason = won_trigger_arbitration(
                 after_comments,
                 posted_comment_id=posted_id,
@@ -636,6 +764,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 stale_seconds=args.stale_seconds,
             )
             if not won:
+                # Best-effort cleanup of our losing duplicate request comment.
+                try:
+                    delete_issue_comment(args.tracker, posted_id, token=gh_token)
+                except CloudReviewError:
+                    pass
                 print(
                     json.dumps(
                         {"triggered": False, "comment_id": posted_id, "reason": race_reason},
@@ -652,21 +785,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                     auth_mode=args.auth_mode,
                 )
             except CloudReviewError as exc:
-                raise CloudReviewError(
-                    f"posted review comment {posted_id}, but {exc}"
+                raise _cleanup_orphan_comment(
+                    args.tracker, posted_id, token=gh_token, cause=exc
                 ) from None
+
+            if not wh["accepted"]:
+                raise _cleanup_orphan_comment(
+                    args.tracker,
+                    posted_id,
+                    token=gh_token,
+                    cause=CloudReviewError(f"webhook did not accept request (HTTP {wh['status']})"),
+                )
 
             print(
                 json.dumps(
                     {
-                        "triggered": wh["accepted"],
+                        "triggered": True,
                         "comment_id": posted_id,
                         "webhook": wh,
                     },
                     ensure_ascii=False,
                 )
             )
-            return 0 if wh["accepted"] else 1
+            return 0
 
         if args.command == "status":
             validate_positive_int(args.issue, "issue")

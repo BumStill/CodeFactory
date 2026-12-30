@@ -486,7 +486,7 @@ class CloudReviewHttpAndCliTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         m_post.assert_not_called()
 
-        # Webhook failure after posting includes posted comment_id in stderr.
+        # Webhook failure after posting cleans up orphan comment so immediate retry is not locked out.
         now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         posted_comment = {
             "id": 777,
@@ -509,6 +509,7 @@ class CloudReviewHttpAndCliTests(unittest.TestCase):
             mock.patch.object(cloud_review, "verify_private_tracker"),
             mock.patch.object(cloud_review, "fetch_issue_comments", side_effect=[[], [posted_comment]]),
             mock.patch.object(cloud_review, "post_review_comment", return_value=posted_comment),
+            mock.patch.object(cloud_review, "delete_issue_comment") as m_delete,
             mock.patch.object(
                 cloud_review,
                 "send_webhook",
@@ -526,7 +527,137 @@ class CloudReviewHttpAndCliTests(unittest.TestCase):
                 "--issue", "1",
             ])
         self.assertEqual(rc, 2)
+        m_delete.assert_called_once_with(PRIVATE_TRACKER, 777, token="gh-tok")
         self.assertIn("777", err_buf.getvalue())
+        self.assertIn("cleaned up orphan", err_buf.getvalue())
+
+        # Post-comment read-back failure also cleans up orphan comment and reports comment_id if cleanup fails.
+        err_buf2 = io.StringIO()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "GH_PROJECTS_TOKEN": "gh-tok",
+                    "GROK_REVIEW_WEBHOOK_URL": WEBHOOK_URL,
+                    "GROK_REVIEW_WEBHOOK_TOKEN": "wh-tok",
+                },
+                clear=True,
+            ),
+            mock.patch.object(cloud_review, "verify_private_tracker"),
+            mock.patch.object(
+                cloud_review,
+                "fetch_issue_comments",
+                side_effect=[[], cloud_review.CloudReviewError("GitHub API returned HTTP 502")],
+            ),
+            mock.patch.object(cloud_review, "post_review_comment", return_value=posted_comment),
+            mock.patch.object(
+                cloud_review,
+                "delete_issue_comment",
+                side_effect=cloud_review.CloudReviewError("GitHub API returned HTTP 403"),
+            ) as m_delete2,
+            redirect_stderr(err_buf2),
+        ):
+            rc2 = cloud_review.main([
+                "request",
+                "--repo", PUBLIC_REPO,
+                "--tracker", PRIVATE_TRACKER,
+                "--branch", "fix/x",
+                "--base-sha", BASE_A,
+                "--head-sha", HEAD_1,
+                "--issue", "1",
+            ])
+        self.assertEqual(rc2, 2)
+        m_delete2.assert_called_once_with(PRIVATE_TRACKER, 777, token="gh-tok")
+        self.assertIn("777", err_buf2.getvalue())
+        self.assertIn("cleanup failed", err_buf2.getvalue())
+
+    def test_header_scoped_base_binding_markdown_labels_and_fail_closed_block(self) -> None:
+        now = datetime(2026, 12, 30, 6, 30, 0, tzinfo=timezone.utc)
+        # 1. Markdown bold/backtick labels in header must be recognized.
+        for header_body in (
+            f"[review-result] PASS | {HEAD_1}\n\n- **基线**：`{BASE_A}`\n- 通过。",
+            f"[review-result] BLOCK | {HEAD_1}\n\n- `base_sha`: `{BASE_A}`\n\n### 阻断问题清单\n相对前序基线 `{BASE_B}` 新增缺陷。",
+            (
+                f"[review-result] BLOCK | {HEAD_1}\n\n"
+                f"### 审查范围\n- 提交范围：`{BASE_A}..{HEAD_1}`\n\n"
+                f"### 阻断问题清单\n用例中的 `base_sha` 示例 `{BASE_B}` 会误判。\n"
+                f"```text\nbase_sha: {BASE_B}\n```"
+            ),
+        ):
+            expected = "PASS" if header_body.startswith("[review-result] PASS") else "BLOCK"
+            with self.subTest(expected=expected, header_body=header_body[:60]):
+                comments = [
+                    _comment(10, f"[review] fix/x | {BASE_A} | {HEAD_1}", minutes_ago=5, now=now),
+                    _comment(11, header_body, minutes_ago=2, now=now),
+                ]
+                state = cloud_review.evaluate_review_state(
+                    comments, base_sha=BASE_A, head_sha=HEAD_1, now=now
+                )
+                self.assertEqual(state.status, expected)
+
+        # 2. Ambiguous multi-base header or unanchored BLOCK must fail closed as CONFLICT (never dropped).
+        ambiguous = [
+            _comment(10, f"[review] fix/x | {BASE_A} | {HEAD_1}", minutes_ago=5, now=now),
+            _comment(11, f"[review-result] BLOCK | {HEAD_1}\n\n基线 `{BASE_A}` 与基线 `{BASE_B}`", minutes_ago=2, now=now),
+        ]
+        self.assertEqual(
+            cloud_review.evaluate_review_state(ambiguous, base_sha=BASE_A, head_sha=HEAD_1, now=now).status,
+            "CONFLICT",
+        )
+        unanchored_block = [
+            _comment(10, f"[review] fix/x | {BASE_A} | {HEAD_1}", minutes_ago=5, now=now),
+            _comment(11, f"[review-result] BLOCK | {HEAD_1}\n\n发现阻断缺陷但未写基线。", minutes_ago=2, now=now),
+        ]
+        self.assertEqual(
+            cloud_review.evaluate_review_state(unanchored_block, base_sha=BASE_A, head_sha=HEAD_1, now=now).status,
+            "CONFLICT",
+        )
+
+    def test_error_receipt_allows_immediate_retry_and_arbitration(self) -> None:
+        now = datetime(2026, 12, 30, 6, 30, 0, tzinfo=timezone.utc)
+        after_error = [
+            _comment(10, f"[review] fix/x | {BASE_A} | {HEAD_1}", minutes_ago=2, now=now),
+            _comment(11, f"[review-result] ERROR | {HEAD_1}\n\n基线 `{BASE_A}`，拉取差异超时。", minutes_ago=1, now=now),
+        ]
+        state = cloud_review.evaluate_review_state(after_error, base_sha=BASE_A, head_sha=HEAD_1, now=now)
+        self.assertEqual(state.status, "ERROR")
+        self.assertEqual(state.result_comment_id, 11)
+
+        # ERROR allows immediate retry without waiting 8 minutes.
+        ok, reason = cloud_review.can_trigger_review(after_error, base_sha=BASE_A, head_sha=HEAD_1, now=now)
+        self.assertTrue(ok)
+        self.assertIn("ERROR", reason)
+
+        # A fresh retry comment posted right after ERROR wins arbitration over old comment 10 and returns to PENDING.
+        retried = after_error + [
+            _comment(12, f"[review] fix/x | {BASE_A} | {HEAD_1}", minutes_ago=0, now=now),
+        ]
+        won, _ = cloud_review.won_trigger_arbitration(
+            retried, posted_comment_id=12, base_sha=BASE_A, head_sha=HEAD_1, now=now
+        )
+        self.assertTrue(won)
+        self.assertEqual(
+            cloud_review.evaluate_review_state(retried, base_sha=BASE_A, head_sha=HEAD_1, now=now).status,
+            "PENDING",
+        )
+
+        # CLI status exits 1 on ERROR and prints status=ERROR.
+        out_buf = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"GH_PROJECTS_TOKEN": "gh-tok"}, clear=True),
+            mock.patch.object(cloud_review, "verify_private_tracker"),
+            mock.patch.object(cloud_review, "fetch_issue_comments", return_value=after_error),
+            redirect_stdout(out_buf),
+        ):
+            rc = cloud_review.main([
+                "status",
+                "--tracker", PRIVATE_TRACKER,
+                "--issue", "1",
+                "--base-sha", BASE_A,
+                "--head-sha", HEAD_1,
+            ])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(out_buf.getvalue())["status"], "ERROR")
 
     def test_cli_status_and_probe_exit_codes(self) -> None:
         comments_pass = [

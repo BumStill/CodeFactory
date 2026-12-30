@@ -53,6 +53,6 @@
    - `pr_number` 为可选正整数；`mode` 支持 `"review"`（正式对抗审查）与 `"probe"`（连通性探针，校验通过静默不发评论）。
    - 鉴权头支持 `Authorization: Bearer <token>` 或 `X-Hub-Signature-256: sha256=<HMAC-SHA256>`，Webhook 地址与密钥仅保存在环境变量/凭据库中，严禁写入代码、日志或聊天明文。
    - 请求体只传公开版本标识与任务关联编号，不传作者结论、预期答案或私有材料。
-2. **只读审查与私有回写**：独立审查者只读拉取公开仓 `base_sha...head_sha` 差异，结合真实用户场景、架构腐化、DFX 与安全做对抗审查，将首行为 `[review-result] PASS | <head_sha>` 或 `[review-result] BLOCK | <head_sha>`、正文显式写明对应基线提交（`<base_sha>..<head_sha>`、`<base_sha>...<head_sha>` 或 `基线 <base_sha>`）的结构化评论写回对应私有跟踪 Issue，严禁将内部评论或私有链接写入公开仓。
-3. **去重、校验与统一入口**：可使用 `tools/review/cloud_review.py`（`probe` / `request` / `status`）执行触发与回读。写入前先校验私有跟踪仓属性（与公开仓分离）、Webhook HTTPS 地址与凭据；发表 `[review]` 后回读裁决并发触发；同一 `(base_sha, head_sha)` 已有有效回执、存在冲突结论或在途未超时请求（默认 8 分钟）时拒绝重复触发；消费回执时仅采信未编辑的可信作者评论，必须校验首行格式以及 `base_sha` 与 `head_sha` 同时一致，`HTTP 200` 受理与 `mode="probe"` 均不得视作审查通过。
+2. **只读审查与私有回写**：独立审查者只读拉取公开仓 `base_sha...head_sha` 差异，结合真实用户场景、架构腐化、DFX 与安全做对抗审查，将首行为 `[review-result] PASS | <head_sha>`、`[review-result] BLOCK | <head_sha>` 或 `[review-result] ERROR | <head_sha>`（审查执行异常时）、头部元信息区显式写明对应基线提交（`<base_sha>..<head_sha>`、`<base_sha>...<head_sha>` 或 `基线 <base_sha>`）的结构化评论写回对应私有跟踪 Issue，严禁将内部评论或私有链接写入公开仓。
+3. **去重、校验与统一入口**：可使用 `tools/review/cloud_review.py`（`probe` / `request` / `status`）执行触发与回读。写入前先校验私有跟踪仓属性（与公开仓分离）、Webhook HTTPS 地址与凭据；发表 `[review]` 后回读裁决并发触发，若回读或 Webhook 投递失败则尽力清理刚发表的孤儿 `[review]` 评论（清理失败时输出 `comment_id` 便于定位），避免误锁重试窗口；同一 `(base_sha, head_sha)` 已有 `PASS`/`BLOCK`/`CONFLICT` 或在途未超时请求（默认 8 分钟）时拒绝重复触发，收到 `ERROR` 回执时允许立即重试；消费回执时仅采信未编辑的可信作者评论，仅从结构化头部解析 `base_sha` 防止正文引用误判，并对未绑定基线的 `BLOCK` 或多重基线歧义按 fail-closed 判为 `CONFLICT`；`HTTP 200` 受理与 `mode="probe"` 均不得视作审查通过。
 

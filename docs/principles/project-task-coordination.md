@@ -47,6 +47,7 @@ python3 tools/git/check_task_claim.py --tracker "$TRACKER" --project "$PROJECT" 
 | 请求复审 | `[review] <branch> | <base_sha> | <head_sha>` |
 | 复审通过 | `[review-result] PASS | <head_sha>` |
 | 有阻断问题 | `[review-result] BLOCK | <head_sha>` |
+| 审查异常（可重试） | `[review-result] ERROR | <head_sha>` |
 
 回执正文写明基线、检查范围、证据和未验证项。转录已有结果时标明回执来源，保留原始结论。消费回执时核实来源和原请求，再比对当前主线和分支。哪怕候选提交没变，只要基线变了就不能沿用旧结论。
 
