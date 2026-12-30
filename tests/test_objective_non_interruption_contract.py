@@ -614,8 +614,43 @@ diff --git a/docs/specs/x.md b/docs/specs/x.md
                     f"# Spec\n\n## 恢复方案\n\n{line}\n",
                 )
 
+    def test_grok_cloud_review_block_findings_and_controls(self) -> None:
+        # 1. Source/doc links whose visible text carries a user-clicked retry action must be rejected.
+        for line in (
+            "- Provider 超时后请用户点击 `[重试失败步骤](src/components/RetryButton.tsx)`。",
+            "- Provider 超时后请用户点击 [重试失败步骤](src/components/RetryButton.tsx)。",
+            "- Provider 超时后请用户点击 [重试失败步骤](docs/design/recovery.md)。",
+            "- Provider 超时后请用户点击 [重试失败步骤][retry-doc]。\n\n[retry-doc]: docs/design/recovery.md",
+            "- On provider timeout, ask the user to click [Retry](src/components/RetryButton.tsx).",
+            "- On provider timeout, show [retry-button](src/components/RetryButton.tsx).",
+            # 2. Negating automatic recovery does NOT cancel historical manual takeover.
+            "- 技术失败后旧版曾提供手动重试，当前不再提供自动恢复而是保留。",
+            "- 技术失败后旧版曾提供手动重试，当前禁止自动恢复而是保留。",
+            # 3. Negated user action before a comma must not swallow a click/retry after the comma.
+            "- 技术失败后无需用户排查日志，直接点击重试失败步骤。",
+            "- 技术失败后不要求用户手动排查，直接点击重试。",
+        ):
+            with self.subTest(grok_block_rejected=line):
+                self.assert_rejected(
+                    "docs/specs/feature-specs/example.md",
+                    f"# Spec\n\n## 恢复方案\n\n{line}\n",
+                )
+
+        # Controls: pure source/doc links & system auto-retry without user action remain allowed.
+        for line in (
+            "- Provider 失败退避详见 [retry-policy](docs/design/recovery.md)。",
+            "- 自动退避调度见 [重试调度实现](src-tauri/src/agent/provider_recovery.rs)。",
+            "- 技术失败后系统自动重试，无需用户操作。",
+        ):
+            with self.subTest(grok_block_control_allowed=line):
+                self.assert_allowed(
+                    "docs/specs/feature-specs/example.md",
+                    f"# Spec\n\n## 恢复方案\n\n{line}\n",
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
+
 
 

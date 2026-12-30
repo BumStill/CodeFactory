@@ -195,7 +195,12 @@ HISTORICAL_RETENTION_RE = re.compile(
     re.IGNORECASE,
 )
 HISTORICAL_REPLACED_BY_AUTO_RE = re.compile(
-    r"(?:改为[^，,。；;\n]{0,16}(?:系统|自动)|不再(?:展示|显示|提供|要求|保留|支持|使用|依赖|出现|允许)|不得|禁止|移除|删除|取代)",
+    r"(?:"
+    r"改为[^，,。；;\n]{0,16}(?:系统|自动)|"
+    r"由(?:系统|后台)自动(?:重试|恢复|继续|接管)|"
+    r"(?:不再(?:展示|显示|提供|要求|保留|支持|使用|依赖|出现|允许)|不得|禁止|移除|删除|取代)"
+    r"[^，,。；;\n]{0,10}(?:手动|人工|用户|按钮|入口|CTA|该(?:方式|按钮|入口|流程|文案)|旧(?:方式|流程|行为|文案|契约))"
+    r")",
     re.IGNORECASE,
 )
 SOURCE_LINK_TARGET_RE = re.compile(
@@ -382,23 +387,47 @@ def _collect_source_link_refs(lines: Sequence[str]) -> set[str]:
     return refs
 
 
-def _replace_source_links(text: str, source_link_refs: set[str]) -> str:
-    """Replace verifiable source/doc links with a neutral token.
+CODE_SLUG_LINK_LABEL_RE = re.compile(
+    r"^`?[A-Za-z0-9_./:-]+`?$"
+)
+UI_LINK_LABEL_HINT_RE = re.compile(r"(?:button|btn|cta|click)", re.IGNORECASE)
 
-    Interactive links (javascript:, #anchors, arbitrary app URLs) and
-    button-plus-note syntax like ``[继续执行](超时后展示)`` are intentionally
-    preserved intact so ``MARKDOWN_CONTROL_RE`` still catches them.
+
+def _source_link_replacement(label: str) -> str:
+    stripped = label.strip().strip("`").strip()
+    if (
+        CODE_SLUG_LINK_LABEL_RE.fullmatch(stripped)
+        and any(sep in stripped for sep in ("-", "_", "/", "."))
+        and not UI_LINK_LABEL_HINT_RE.search(stripped)
+    ):
+        return "SOURCE_LINK"
+    return label
+
+
+def _replace_source_links(text: str, source_link_refs: set[str]) -> str:
+    """Normalise verifiable source/doc links without hiding UI handoff text.
+
+    Pure code/package/file slugs (such as ``[llm-retry](https://github.com/...)``
+    or ``[retry-policy](docs/design/recovery.md)``) become ``SOURCE_LINK`` so
+    adjacent prose like ``入口见 [llm-retry](...)`` does not false-positive.
+    Natural-language or UI-like labels (such as ``[重试失败步骤](...)`` or
+    ``[Retry](...)``) are unwrapped to their visible label text so handoff copy
+    like ``请用户点击 [重试失败步骤](...)`` is still caught, while plain
+    descriptive references like ``见 [重试调度实现](...)`` remain allowed.
+    Interactive links (``javascript:``, ``#anchors``, arbitrary app URLs) and
+    button-plus-note syntax like ``[继续执行](超时后展示)`` are preserved intact
+    with brackets so ``MARKDOWN_CONTROL_RE`` catches them.
     """
     def _inline_sub(match: re.Match[str]) -> str:
         target = match.group(2).strip()
         if SOURCE_LINK_TARGET_RE.fullmatch(target):
-            return "SOURCE_LINK"
+            return _source_link_replacement(match.group(1))
         return match.group(0)
 
     def _ref_sub(match: re.Match[str]) -> str:
         ref = match.group(2).strip().lower()
         if ref in source_link_refs:
-            return "SOURCE_LINK"
+            return _source_link_replacement(match.group(1))
         return match.group(0)
 
     replaced = MARKDOWN_LINK_RE.sub(_inline_sub, text)
@@ -465,7 +494,7 @@ def _action_match_is_takeover(
     local_end = min(len(segment), action.end() + 80)
     local_context = segment[local_start:local_end]
     takeover_context = re.sub(
-        r"(?:无需|不需要|不要求|不指示|不得要求|不要让|不要询问)用户.{0,16}"
+        r"(?:无需|不需要|不要求|不指示|不得要求|不要让|不要询问)用户[^，,。；;\n]{0,16}"
         r"(?:点击|操作|触发|回复|发送|推动|手动|重试|继续|恢复|执行)?",
         "",
         local_context,
