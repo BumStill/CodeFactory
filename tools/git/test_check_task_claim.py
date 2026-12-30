@@ -5,7 +5,10 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-import check_task_claim as check
+if __package__:
+    from . import check_task_claim as check
+else:
+    import check_task_claim as check
 
 
 def card(number, owner="codex", **kw):
@@ -79,6 +82,51 @@ class ClaimTests(unittest.TestCase):
         self.blocked([prior, FIRST, done], issues=[card(1), closed])
         again = dict(FIRST, id=12, created_at="v", updated_at="v")
         self.verify([prior, FIRST, done, again], [card(1), closed])
+
+    def test_reopen_cannot_displace_a_later_owner_or_revive_an_old_claim(self):
+        prior = note(5, "[claim] antigravity | fix/b | src/x.py", 2)
+        later = dict(FIRST, created_at="v", updated_at="v")
+        old = card(2, "antigravity", transitions=[("u", "closed"), ("w", "reopened")])
+        self.verify([prior, later], [card(1), old])
+        self.blocked([FIRST], issues=[card(1, transitions=old["transitions"])])
+        self.verify([dict(FIRST, created_at="x", updated_at="x")],
+                    issues=[card(1, transitions=old["transitions"])])
+        self.blocked([dict(FIRST, created_at="w", updated_at="w")],
+                     issues=[card(1, transitions=old["transitions"])])
+
+    def test_claim_while_closed_does_not_block_another_branch(self):
+        prior = note(5, "[claim] antigravity | fix/b | src/x.py", 2)
+        old = card(2, "antigravity", transitions=[("s", "closed"), ("w", "reopened")])
+        self.verify([prior, FIRST], [card(1), old])
+
+    def test_inconsistent_reopen_snapshot_cannot_give_the_file_away(self):
+        old = card(2, "antigravity", transitions=[("s", "closed")])
+        prior = dict(note(5, "[claim] antigravity | fix/b | src/x.py", 2),
+                     created_at="r", updated_at="r")
+        self.blocked([prior, FIRST], issues=[card(1), old])
+
+    def test_paths_are_repo_relative_even_in_a_subdirectory(self):
+        import os
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as work:
+            top = Path(work)
+            sub = top / "sub"
+            sub.mkdir()
+            def git(*args):
+                return subprocess.check_call(["git", *args], cwd=top)
+            git("init", "-q")
+            git("-c", "user.name=Synthetic", "-c", "user.email=test@example.invalid",
+                "commit", "-q", "--allow-empty", "-m", "initial")
+            git("update-ref", "refs/remotes/origin/main", "HEAD")
+            (top / "outside.py").touch()
+            (sub / "inside.py").touch()
+            previous = os.getcwd()
+            try:
+                os.chdir(sub)
+                self.assertEqual(check.changed_paths(), {"outside.py", "sub/inside.py"})
+            finally:
+                os.chdir(previous)
 
     def test_incomplete_issue_snapshot_is_not_enough_for_a_grant(self):
         self.blocked([FIRST], issues=[dict(card(1), comments=2)])

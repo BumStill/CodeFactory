@@ -11,6 +11,7 @@ import sys
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass
+from itertools import chain
 
 
 class Conflict(Exception):
@@ -24,6 +25,10 @@ def run(*args):
 def pages(repo, endpoint):
     # Project details and discussion never go into the output or any PR.
     select = {
+        "issues/events": (
+            '.[] | select(.event == "closed" or .event == "reopened") | '
+            '{number:.issue.number,created_at,event}'
+        ),
         "issues": '.[] | select(.pull_request == null) | {number,state,closed_at,comments,labels:[.labels[]|{name}]}',
         "issues/comments": (
             '.[] | {id,author_association,created_at,updated_at,issue_url,'
@@ -53,9 +58,39 @@ class Claim:
 
 def active_claims(cards, comments):
     active = {}
+    # Reopened issues have closed_at=null. Replay transitions so neither a
+    # historical owner nor a previously rejected claimant inherits the file.
+    transitions = []
+    mentioned = {int(n["issue_url"].rsplit("/", 1)[1]) for n in comments
+                 if (n["body"] or "").startswith("[claim]")}
+    for number, card in cards.items():
+        if number not in mentioned:
+            continue
+        times = set(card.get("transitions", ()))
+        if card.get("closed_at"):
+            times.add((card["closed_at"], "closed"))
+        if len({at for at, _ in times}) != len(times):
+            raise Conflict("Ambiguous issue history")
+        if times and (max(times)[1] == "closed") != (card["state"] == "closed"):
+            raise Conflict("Issue list and history differ. Refresh the snapshot")
+        transitions.extend((at, number, action) for at, action in times)
+    transitions.sort(reverse=True)
+    closed = set()
+    changed_at = {}
     # Comment order is server-assigned. A rejected claim never turns into a
     # reservation when the current owner later releases the task.
-    for note in sorted(comments, key=lambda c: (c["created_at"], c["id"])):
+    timeline = sorted(comments, key=lambda c: (c["created_at"], c["id"]))
+    for note in chain(timeline, (None,)):
+        while transitions and (note is None or transitions[-1][0] <= note["created_at"]):
+            at, n, action = transitions.pop()
+            active.pop(n, None)
+            changed_at[n] = at
+            if action == "closed":
+                closed.add(n)
+            else:
+                closed.discard(n)
+        if note is None:
+            break
         if note["author_association"] not in ("OWNER", "COLLABORATOR", "MEMBER"):
             continue
         number = int(note["issue_url"].rsplit("/", 1)[1])
@@ -66,11 +101,9 @@ def active_claims(cards, comments):
         if not match or note["created_at"] != note["updated_at"]:
             continue  # Malformed notes confer no rights on this or other cards.
         action, actor, branch, detail = match.groups()
-        # Preserve earlier conflicts even when the winning card has since closed.
-        for n in list(active):
-            closed = cards[n].get("closed_at")
-            if closed and closed < note["created_at"]:
-                del active[n]
+        # Comment and event IDs are not comparable within a single second.
+        if number in closed or changed_at.get(number) == note["created_at"]:
+            continue
         prior = active.get(number)
         if action == "release":
             if prior and (prior.actor, prior.branch) == (actor, branch):
@@ -102,8 +135,6 @@ def verify(issues, comments, number, actor, branch, paths):
         raise Conflict("No matching active claim on this branch")
     if not {key(p) for p in paths} <= mine.paths:
         raise Conflict("Changed files exceed the claim")
-
-
     return mine.paths
 
 
@@ -162,11 +193,11 @@ def check_prs(prs, branch, paths):
 def changed_paths():
     # Both sides of renames count. Include untracked files at the pre-commit stage.
     run("git", "merge-base", "--is-ancestor", "origin/main", "HEAD")
-    args = ("--no-renames", "--name-only", "-z", "origin/main", "--")
-    files = run("git", "diff", "--no-renames", "--name-only", "-z", "origin/main", "HEAD", "--")
-    files += run("git", "diff", "--cached", *args)
-    files += run("git", "diff", *args)
-    files += run("git", "ls-files", "--others", "--exclude-standard", "-z", "--")
+    args = ("--no-relative", "--no-renames", "--name-only", "-z", "origin/main")
+    files = run("git", "diff", *args, "HEAD", "--", ":/")
+    files += run("git", "diff", "--cached", *args, "--", ":/")
+    files += run("git", "diff", *args, "--", ":/")
+    files += run("git", "ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/")
     return {p for p in files.split("\0") if p}
 
 
@@ -186,6 +217,12 @@ def main(argv=None):
         branch = run("git", "symbolic-ref", "--short", "HEAD").strip()
         issues = pages(args.tracker, "issues")
         notes = pages(args.tracker, "issues/comments")
+        cards = {i["number"]: i for i in issues}
+        for event in pages(args.tracker, "issues/events"):
+            if not event["number"]:
+                raise Conflict("Incomplete issue history")
+            if event["number"] in cards:
+                cards[event["number"]].setdefault("transitions", []).append((event["created_at"], event["event"]))
         changed = changed_paths()
         paths = verify(issues, notes, args.issue, args.actor, branch, changed)
         verify_project(project_items(args.tracker, args.issue), args.tracker.split("/")[0], args.project, changed)
