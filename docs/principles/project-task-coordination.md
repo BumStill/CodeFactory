@@ -47,10 +47,13 @@ python3 tools/git/check_task_claim.py --tracker "$TRACKER" --project "$PROJECT" 
 | 请求复审 | `[review] <branch> | <base_sha> | <head_sha>` |
 | 复审通过 | `[review-result] PASS | <head_sha>` |
 | 有阻断问题 | `[review-result] BLOCK | <head_sha>` |
+| 审查异常（可重试） | `[review-result] ERROR | <head_sha>` |
 
 回执正文写明基线、检查范围、证据和未验证项。转录已有结果时标明回执来源，保留原始结论。消费回执时核实来源和原请求，再比对当前主线和分支。哪怕候选提交没变，只要基线变了就不能沿用旧结论。
 
 收到阻断意见，由原负责人复现、补测试并在原 PR 修正，再对新提交复审。有分歧时记录反证。请求已受理、超时或没有回执都不能算通过。可以继续做无依赖的工作。复审记录留在私有系统，公开 PR 只讨论可公开的代码差异。
+
+采用云端独立对抗审查 Webhook 时，先按上表在私有 Issue 发表 `[review]` 评论，再通过 `tools/review/cloud_review.py`（`request` / `probe` / `status`，传入 `--initiator` 标明发起方，完整字段与鉴权约定见 [独立代码审查设计](../design/cf-dot-047-g-independent-review.md)）发送仅含公开提交标识的 JSON 请求，并从同一私有 Issue 消费首行 `[review-result]` 回写。Webhook 地址与密钥只放安全凭据/环境变量，不入仓、不进公开 CI。
 
 ## 合并和发布
 
