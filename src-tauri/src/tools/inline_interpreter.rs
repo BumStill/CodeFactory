@@ -217,6 +217,23 @@ fn unproved_command(command: &str) -> bool {
                 payload = Some(&arg[2..]);
                 break;
             }
+            // Python accepts -IB and -BI as -I -B. Only recognize the
+            // grouped spelling before a literal relative .py filename.
+            // The ordinary script policy, user rules and sandbox still run.
+            if kind == "python" && a == 0 && matches!(arg, "-IB" | "-BI")
+                && !environment_mutation
+                && args.get(1).is_some_and(|file| {
+                    file.ends_with(".py")
+                        && !file.starts_with(['-', '/'])
+                        && file.split('/').all(|part| !part.is_empty() && part != "..")
+                        && file.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'_' | b'-')
+                        })
+                })
+            {
+                a += 1;
+                continue;
+            }
             // Only flags with no user-code side effects may precede a proof.
             if (kind == "python" && matches!(arg, "-I" | "-S" | "-E" | "-s" | "-u" | "-B"))
                 || (kind == "shell" && matches!(arg, "--noprofile" | "--norc"))
@@ -372,6 +389,26 @@ fn literal<'a>(s: &'a str, kind: &str) -> Option<&'a str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dot048_grouped_python_flags_keep_the_existing_script_policy() {
+        for prefix in ["python3 -IB", "python -BI", "python3.11 -IB", "python.exe -BI"] {
+            for script in ["tools/check.py", "tools/check.py --case normal", "./checks.py arg"] {
+                let cmd = format!("{prefix} {script}");
+                assert!(!unproved(&cmd), "script misread as inline code: {cmd}");
+            }
+        }
+        for cmd in [
+            "python -IB", "python -IB -", "python3 -IB -m module",
+            "python -IB -c 'assert False'", "python -IB -c'print(1)'",
+            "python -IBc 'assert True'", "python -IBX tools/check.py",
+            "python -BI ../outside.py", "python -IB /tmp/outside.py",
+            "python -IB $PROGRAM", "python -IB tools/check.py; python -c 'assert False'",
+            "ENV=x python3 -IB tools/check.py", "python3 -IB tools/check.py && python3 -",
+        ] {
+            assert!(unproved(cmd), "{cmd}");
+        }
+    }
+
     #[test]
     fn positive_literal_boundary() {
         for s in [
