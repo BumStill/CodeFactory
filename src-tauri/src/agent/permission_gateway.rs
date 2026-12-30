@@ -2361,7 +2361,6 @@ mod tests {
         let outside = temp.path().join("outside.txt");
         std::fs::write(&outside, "unchanged").unwrap();
         let settings = gateway.settings.read().await.clone();
-        assert!(trusted_sandbox::is_enforced(&root, Some(&settings)));
         let run = |command: &str| {
             let (program, args, sandbox) = trusted_sandbox::wrap_command(
                 &root, Some(&settings), "/bin/sh", &["-c".into(), command.into()],
@@ -2386,6 +2385,38 @@ mod tests {
                 gateway.authorize(&call, &args, Some(command)).await
             }
         };
+        let outside_write = "python3 - <<'PY'\nopen('../outside.txt','w').write('bad')\nPY";
+        // Some macOS versions permit a nested no-op probe but reject the
+        // first real restriction. Independently reproduce that exact refusal.
+        let probe = std::process::Command::new(crate::command_sandbox::MACOS_SANDBOX_EXEC)
+            .no_window()
+            .args(["-p", "(version 1)(allow default)(deny file-write*)", "/usr/bin/true"])
+            .output()
+            .unwrap();
+        if !probe.status.success() {
+            let refused = "sandbox_apply: Operation not permitted";
+            assert!(String::from_utf8_lossy(&probe.stderr).contains(refused));
+            assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+            match trusted_sandbox::resolve(&root, Some(&settings)) {
+                trusted_sandbox::SandboxGate::Inherited(_) => {
+                    assert!(trusted_sandbox::sandbox_application_refused());
+                }
+                trusted_sandbox::SandboxGate::FallbackApproval(reason) => {
+                    assert!(reason.contains(refused), "{reason}");
+                }
+                trusted_sandbox::SandboxGate::Enforced(_) => panic!("unexpected nested enforcement"),
+            }
+            assert!(!trusted_sandbox::is_enforced(&root, Some(&settings)));
+            assert!(matches!(
+                authorize("inherited-write", outside_write).await,
+                PermissionOutcome::Deny(_)
+            ));
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
+                .fetch_one(&gateway.db).await.unwrap(), 1);
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "unchanged");
+            return;
+        }
+        assert!(trusted_sandbox::is_enforced(&root, Some(&settings)));
         let local = "python3 - <<'PY'\nopen('tracked.txt','w').write('local')\nPY";
         let read = "python3 - <<'PY'\nprint(open('../outside.txt').read())\nPY";
         for (name, command) in [("local", local), ("outside-read", read)] {
@@ -2399,7 +2430,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(root.join("tracked.txt")).unwrap(), "local");
         assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
             .fetch_one(&gateway.db).await.unwrap(), 0);
-        let outside_write = "python3 - <<'PY'\nopen('../outside.txt','w').write('bad')\nPY";
         let denied = run(outside_write);
         assert!(!denied.status.success());
         assert!(String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"));
