@@ -638,6 +638,226 @@ test('M120 adapter: fetch newly merged objects before scanning a head-relative t
   assert.deepEqual(calls[0], ['git', 'fetch', '--tags', 'origin', 'main']);
 });
 
+test('immediate handoff: follow-up non-immediate PR dispatches successor Auto Release when unreleased immediate remains in range', async () => {
+  const dispatches = [], comments = [];
+  const merged = [{ number: 1350, sha: SHA_B }];
+  const adapter = {
+    async commitMessage() { return 'docs: archive note without immediate trailer'; },
+    async releasePlan(sha) {
+      assert.equal(sha, SHA_B);
+      return { skip: false, slot: 'patch', immediate: 1, hold: 0, invalid_urgency: 0 };
+    },
+    async releaseDispatchState(sha) {
+      assert.equal(sha, SHA_B);
+      return { eligible: true, reason: 'ready' };
+    },
+    async dispatchRelease(sha) { dispatches.push(sha); },
+    async comment(number, body) { comments.push({ number, body }); },
+  };
+  await releaseMergedBatch(adapter, merged);
+  assert.deepEqual(dispatches, [SHA_B]);
+  assert.equal(comments.length, 0);
+});
+
+test('immediate handoff: follow-up non-immediate PR does not dispatch when range has no unreleased immediate or is skipped/guarded', async () => {
+  for (const [label, plan, expectComment] of [
+    ['already tagged / no immediate', { skip: true, slot: 'none', immediate: 0, hold: 0, invalid_urgency: 0 }, false],
+    ['immediate without feat/fix (skip=true)', { skip: true, slot: 'none', immediate: 1, hold: 0, invalid_urgency: 0 }, false],
+    ['unreleased immediate guarded by hold', { skip: true, slot: 'patch', immediate: 1, hold: 1, invalid_urgency: 0 }, true],
+    ['unreleased immediate guarded by invalid urgency', { skip: true, slot: 'patch', immediate: 1, hold: 0, invalid_urgency: 1 }, true],
+  ]) {
+    const dispatches = [], comments = [];
+    const adapter = {
+      async commitMessage() { return 'chore: follow-up commit'; },
+      async releasePlan() { return plan; },
+      async releaseDispatchState() { return { eligible: true, reason: 'ready' }; },
+      async dispatchRelease(sha) { dispatches.push(sha); },
+      async comment(number, body) { comments.push({ number, body }); },
+    };
+    await releaseMergedBatch(adapter, [{ number: 42, sha: SHA_B }]);
+    assert.equal(dispatches.length, 0, `${label}: must not dispatch`);
+    assert.equal(comments.length > 0, expectComment, `${label}: comment mismatch`);
+  }
+});
+
+test('immediate handoff: deduplicates and blocks dispatch when head moved, tagged, or already in-flight for exact head', async () => {
+  for (const [reason, expectComment] of [
+    ['main_moved', true],
+    ['already_tagged', false],
+    ['already_in_flight_for_head', false],
+  ]) {
+    const dispatches = [], comments = [];
+    const adapter = {
+      async commitMessage() { return 'docs: follow-up'; },
+      async releasePlan() { return { skip: false, slot: 'patch', immediate: 1, hold: 0, invalid_urgency: 0 }; },
+      async releaseDispatchState() { return { eligible: false, reason, mainHead: SHA_C }; },
+      async dispatchRelease(sha) { dispatches.push(sha); },
+      async comment(number, body) { comments.push({ number, body }); },
+    };
+    await releaseMergedBatch(adapter, [{ number: 55, sha: SHA_B }]);
+    assert.equal(dispatches.length, 0, `must skip dispatch when ${reason}`);
+    assert.equal(comments.length > 0, expectComment, `comment expectation mismatch for ${reason}`);
+    if (expectComment) {
+      assert.equal(comments[0].number, 55);
+      assert.match(comments[0].body, new RegExp(SHA_B));
+      assert.match(comments[0].body, new RegExp(SHA_C));
+    }
+  }
+});
+
+test('immediate handoff: direct immediate PR also skips when plan.skip is true and comments on main_moved', async () => {
+  const skippedDispatches = [];
+  await releaseMergedBatch({
+    async commitMessage() { return 'docs: urgent note\n\nRelease-Urgency: immediate'; },
+    async releasePlan() { return { skip: true, slot: 'none', immediate: 1, hold: 0, invalid_urgency: 0 }; },
+    async releaseDispatchState() { return { eligible: true, reason: 'ready' }; },
+    async dispatchRelease(sha) { skippedDispatches.push(sha); },
+    async comment() {},
+  }, [{ number: 70, sha: SHA_A }]);
+  assert.equal(skippedDispatches.length, 0);
+
+  const movedDispatches = [], movedComments = [];
+  await releaseMergedBatch({
+    async commitMessage() { return 'fix: urgent\n\nRelease-Urgency: immediate'; },
+    async releasePlan() { return { skip: false, slot: 'patch', immediate: 1, hold: 0, invalid_urgency: 0 }; },
+    async releaseDispatchState() { return { eligible: false, reason: 'main_moved', mainHead: SHA_B }; },
+    async dispatchRelease(sha) { movedDispatches.push(sha); },
+    async comment(number, body) { movedComments.push({ number, body }); },
+  }, [{ number: 71, sha: SHA_A }]);
+  assert.equal(movedDispatches.length, 0);
+  assert.equal(movedComments.length, 1);
+  assert.equal(movedComments[0].number, 71);
+  assert.match(movedComments[0].body, new RegExp(`${SHA_A}.*${SHA_B}`));
+});
+
+test('immediate handoff: non-immediate follow-up merge fails closed and comments when plan or state check errors', async () => {
+  const comments = [];
+  await assert.rejects(
+    releaseMergedBatch({
+      async commitMessage() { return 'docs: archive note'; },
+      async releasePlan() { return { skip: false, slot: 'patch', immediate: 1, hold: 0, invalid_urgency: 0 }; },
+      async releaseDispatchState() { throw Error('auto-release.yml runs response missing workflow_runs list'); },
+      async dispatchRelease() { throw Error('must not dispatch'); },
+      async comment(number, body) { comments.push({ number, body }); },
+    }, [{ number: 88, sha: SHA_B }]),
+    /missing workflow_runs list/,
+  );
+  assert.equal(comments.length, 1);
+  assert.equal(comments[0].number, 88);
+  assert.match(comments[0].body, /dispatch\/check failed/i);
+});
+
+test('immediate handoff adapter: releaseDispatchState reads live main ref, fetches tags, and deduplicates exact-head runs', async () => {
+  function makeAdapter({
+    refDoc = { object: { sha: SHA_B } },
+    tags = '',
+    runsDoc = { workflow_runs: [] },
+    calls = [],
+  }) {
+    return createGhAdapter({
+      repo: 'synthetic/queue',
+      run(args) {
+        calls.push(args);
+        if (args[0] === 'gh' && args[1] === 'api' && args[2].endsWith('/git/ref/heads/main')) {
+          return JSON.stringify(refDoc);
+        }
+        if (args[0] === 'git' && args[1] === 'fetch') return '';
+        if (args[0] === 'git' && args[1] === 'tag') return tags;
+        if (args[0] === 'gh' && args[1] === 'api' && args[2].includes('auto-release.yml/runs')) {
+          return JSON.stringify(runsDoc);
+        }
+        throw Error(`unexpected call ${args.join(' ')}`);
+      },
+    });
+  }
+
+  // 1. Old head (live GitHub main already moved ahead) -> forbidden
+  const moved = await makeAdapter({ refDoc: { object: { sha: SHA_C } } }).releaseDispatchState(SHA_B);
+  assert.equal(moved.eligible, false);
+  assert.equal(moved.reason, 'main_moved');
+  assert.equal(moved.mainHead, SHA_C);
+
+  // 2. Already has a semver tag at head (after refreshing tags) -> skip
+  const tagCalls = [];
+  const tagged = await makeAdapter({ tags: 'v1.221.3\n', calls: tagCalls }).releaseDispatchState(SHA_B);
+  assert.equal(tagged.eligible, false);
+  assert.equal(tagged.reason, 'already_tagged');
+  assert.ok(tagCalls.some((c) => c[0] === 'git' && c[1] === 'fetch' && c[2] === '--tags'));
+
+  // 3. Active Auto Release already queued/in-progress for THIS exact head -> dedup
+  const dedup = await makeAdapter({
+    runsDoc: { workflow_runs: [{ id: 101, head_sha: SHA_B, status: 'queued' }] },
+  }).releaseDispatchState(SHA_B);
+  assert.equal(dedup.eligible, false);
+  assert.equal(dedup.reason, 'already_in_flight_for_head');
+
+  // 4. Active Auto Release is for an OLDER head (SHA_A), none for SHA_B -> eligible to queue successor!
+  const successor = await makeAdapter({
+    runsDoc: { workflow_runs: [{ id: 100, head_sha: SHA_A, status: 'in_progress' }] },
+  }).releaseDispatchState(SHA_B);
+  assert.equal(successor.eligible, true);
+  assert.equal(successor.reason, 'ready');
+
+  // 5. Already-completed Auto Release on SHA_B with no tag -> eligible
+  const exited = await makeAdapter({
+    runsDoc: { workflow_runs: [{ id: 102, head_sha: SHA_B, status: 'completed', conclusion: 'failure' }] },
+  }).releaseDispatchState(SHA_B);
+  assert.equal(exited.eligible, true);
+
+  // 6. Malformed GitHub API responses fail closed
+  await assert.rejects(
+    makeAdapter({ refDoc: { object: {} } }).releaseDispatchState(SHA_B),
+    /missing 40-hex commit sha/,
+  );
+  await assert.rejects(
+    makeAdapter({ runsDoc: {} }).releaseDispatchState(SHA_B),
+    /missing workflow_runs list/,
+  );
+});
+
+test('immediate handoff real-git: plan_release.py drives successor dispatch before tagging and suppresses after tagging', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'queue-handoff-'));
+  const git = (...args) => execFileSync('git', ['-C', dir, ...args], { encoding: 'utf8' });
+  const planScript = decodeURIComponent(new URL('../tools/release/plan_release.py', import.meta.url).pathname)
+    .replace(/^\/([A-Za-z]:\/)/, '$1');
+  try {
+    git('init', '-q');
+    git('config', 'user.name', 'Synthetic');
+    git('config', 'user.email', 'synthetic@example.invalid');
+    git('commit', '--allow-empty', '-qm', 'chore: base');
+    git('tag', 'v1.0.0');
+    git('commit', '--allow-empty', '-qm', 'fix: urgent fix\n\nRelease-Urgency: immediate');
+    const shaA = git('rev-parse', 'HEAD').trim();
+    git('commit', '--allow-empty', '-qm', 'docs: archive follow-up');
+    const shaB = git('rev-parse', 'HEAD').trim();
+
+    const makeRealAdapter = (dispatches) => ({
+      async commitMessage(sha) { return git('log', '-1', '--format=%B', sha); },
+      async releasePlan(sha) {
+        const lastTag = git('describe', '--tags', '--abbrev=0', sha).trim();
+        return JSON.parse(execFileSync('python3', [planScript, '--repo', dir, '--range', `${lastTag}..${sha}`], { encoding: 'utf8' }));
+      },
+      async releaseDispatchState() { return { eligible: true, reason: 'ready' }; },
+      async dispatchRelease(sha) { dispatches.push(sha); },
+      async comment() {},
+    });
+
+    // Before shaA is tagged: docs follow-up shaB sees unreleased immediate -> dispatches shaB.
+    const beforeTag = [];
+    await releaseMergedBatch(makeRealAdapter(beforeTag), [{ number: 201, sha: shaB }]);
+    assert.deepEqual(beforeTag, [shaB]);
+
+    // Once shaA is tagged v1.0.1: v1.0.1..shaB contains only docs -> must NOT dispatch shaB.
+    git('tag', 'v1.0.1', shaA);
+    const afterTag = [];
+    await releaseMergedBatch(makeRealAdapter(afterTag), [{ number: 202, sha: shaB }]);
+    assert.deepEqual(afterTag, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
 // ---------------------------------------------------------------------------
 // CF-MQ-R1 / R2 — eligibility and ordering
 // ---------------------------------------------------------------------------
@@ -932,6 +1152,18 @@ function ghFixture({
       return JSON.stringify({ title: 'fix: synthetic change', body: prBody });
     }
     if (args[2] === 'view') return JSON.stringify({ state: 'MERGED', mergeCommit: { oid: SHA_C } });
+    if (args[0] === 'git' && args[1] === 'fetch') return '';
+    if (args[0] === 'git' && args[1] === 'describe') return 'v1.0.0\n';
+    if (args[0] === 'git' && args[1] === 'tag') return '';
+    if (args[1] === 'api' && args[2].endsWith('/git/ref/heads/main')) {
+      return JSON.stringify({ object: { sha: SHA_C } });
+    }
+    if (args[1] === 'api' && args[2].includes('auto-release.yml/runs')) {
+      return JSON.stringify({ workflow_runs: [] });
+    }
+    if (args[0] === 'python3' && args[1] === 'tools/release/plan_release.py') {
+      return JSON.stringify({ skip: true, slot: 'none', immediate: 0, hold: 0, invalid_urgency: 0 });
+    }
     throw Error(`Unexpected synthetic gh call: ${args.join(' ')}`);
   };
   return { calls, postedComments, adapter: createGhAdapter({ repo: 'synthetic/queue', run }) };
