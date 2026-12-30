@@ -33,3 +33,26 @@
 - 验证一次完整的真实候选审查，并用串单、重复、超时、主线前移及缺少复核记录等反例验证拒绝路径。连通性探测和历史回放均不能替代当前候选的正式审查。
 - 按 PR 去重统计覆盖量，另计真实审查次数、回执延迟和对交付的额外等待。分开记录审查首次发现且复现的缺陷、此前已知的问题、误报、尚无定论的提示和后续漏检。同一缺陷的修复复审不重复计为发现。
 - 周期性比较各类变更的新增有效发现、修复收益与等待成本。样本不足时保留原始计数，避免把通过率或已知故障的回放当作新增收益。
+
+## 云端 Webhook 触发与私有跟踪回写（跨端统一）
+
+本机与云端执行端除本机 MCP 回传外，均可复用同一套云端 Webhook 触发与私有跟踪 Issue 回写协议，无需本机常驻通道：
+
+1. **触发顺序**：候选提交推送并通过定向测试与本地门禁后，先在对应的私有跟踪 Issue 发表首行为 `[review] <branch> | <base_sha> | <head_sha>` 的留痕评论（两处均为 40 位小写十六进制公开提交号），再向环境变量 `GROK_REVIEW_WEBHOOK_URL` 指向的 HTTPS Webhook 发送 `HTTP POST` JSON：
+   ```json
+   {
+     "repo": "<owner/public-repo>",
+     "branch": "<branch>",
+     "base_sha": "<40位hex>",
+     "head_sha": "<40位hex>",
+     "internal_issue": 1,
+     "pr_number": 1,
+     "mode": "review"
+   }
+   ```
+   - `pr_number` 为可选正整数；`mode` 支持 `"review"`（正式对抗审查）与 `"probe"`（连通性探针，校验通过静默不发评论）。
+   - 鉴权头支持 `Authorization: Bearer <token>` 或 `X-Hub-Signature-256: sha256=<HMAC-SHA256>`，Webhook 地址与密钥仅保存在环境变量/凭据库中，严禁写入代码、日志或聊天明文。
+   - 请求体只传公开版本标识与任务关联编号，不传作者结论、预期答案或私有材料。
+2. **只读审查与私有回写**：独立审查者只读拉取公开仓 `base_sha...head_sha` 差异，结合真实用户场景、架构腐化、DFX 与安全做对抗审查，将首行为 `[review-result] PASS | <head_sha>` 或 `[review-result] BLOCK | <head_sha>`、正文显式写明对应基线提交（`<base_sha>..<head_sha>`、`<base_sha>...<head_sha>` 或 `基线 <base_sha>`）的结构化评论写回对应私有跟踪 Issue，严禁将内部评论或私有链接写入公开仓。
+3. **去重、校验与统一入口**：可使用 `tools/review/cloud_review.py`（`probe` / `request` / `status`）执行触发与回读。写入前先校验私有跟踪仓属性（与公开仓分离）、Webhook HTTPS 地址与凭据；发表 `[review]` 后回读裁决并发触发；同一 `(base_sha, head_sha)` 已有有效回执、存在冲突结论或在途未超时请求（默认 8 分钟）时拒绝重复触发；消费回执时仅采信未编辑的可信作者评论，必须校验首行格式以及 `base_sha` 与 `head_sha` 同时一致，`HTTP 200` 受理与 `mode="probe"` 均不得视作审查通过。
+
