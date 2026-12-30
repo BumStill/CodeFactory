@@ -8,6 +8,12 @@
 - 只有 quick gate 标记 release、compatibility、observation、payload、viewport 或 governance-change 风险时，才加载 `docs/repo-governance-profile.md` 和全局治理参考。
 - 本仓库采用 `codex-delivery-governance`，全局标准入口为 `multi-project-harness-standard.md`。
 
+## 共享开发队列
+
+- Codex、Antigravity 和其他执行端从同一 GitHub Project 取单。开始前读 [取单与交接](docs/principles/project-task-coordination.md)，在私有 Issue 认领并回读。先续本人未交付的任务，避开其他认领和在途 PR。缺少项目权限时不要凭猜测认领。
+- 开工、推送、请求合并前，同步主线，在独立工作树运行 `python3 tools/git/check_task_claim.py --tracker <私有跟踪仓> --project <项目编号> --issue <编号> --actor <执行方>`。只适用于从共享队列认领的变更。遇到冲突在原单交接，保留现有成果。
+- 用私有 Issue 交接，用 GitHub PR 和现有合并队列交付。日常操作不等另一端在聊天里确认。保留全部权限、设计审批、测试和发布边界。公开分支与 PR 禁止携带私有卡片、内部路径或身份信息。
+
 ## 全局治理源
 - `codex-delivery-governance`: `C:/Users/yourz/.codex/skills/codex-delivery-governance/SKILL.md`
 - `multi-project-harness-standard.md`: `C:/Users/yourz/.codex/skills/codex-delivery-governance/references/multi-project-harness-standard.md`
