@@ -128,7 +128,7 @@ function Acceptance() {
     <main aria-label="M296 Windows real app GUI" className="flex h-screen flex-col bg-surface-0 p-4 text-gray-200">
       <header className="flex items-center justify-between rounded-xl border border-border bg-surface-2 p-3">
         <button type="button" onClick={() => setProjectOpen(true)} className="rounded-lg bg-accent px-4 py-2 text-white">打开合成项目</button>
-        <span className="text-xs text-gray-400">M296 合成验收</span>
+        <span className="text-caption text-gray-400">M296 合成验收</span>
       </header>
       <section className="min-h-0 flex-1 overflow-y-auto py-4" aria-label="合成会话">
         <p data-testid="project-state">{projectOpen ? "项目已打开：C:\\synthetic\\m296" : "尚未打开项目"}</p>
