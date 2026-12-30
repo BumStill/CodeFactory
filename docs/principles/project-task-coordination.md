@@ -38,6 +38,21 @@ python3 tools/git/check_task_claim.py --tracker "$TRACKER" --project "$PROJECT" 
 
 检查只读。它核对私有项目成员关系、任务状态、有效认领、标签、当前分支、改动文件及在途 PR。遇到草稿重叠，先确认是否已有实现、是否能续用原 PR。缺少读权限、冲突或信息不完整时只暂停相应变更。检查通过只代表这次读取的状态。它不授予推送、合并或发布权限，也不替代服务器门禁。不要向公开 CI 传递内部数据或凭据。
 
+## PPT 补充验收
+
+同仓分支由 GitHub 跑 Windows。已认领且审过代码的本机分支用下列命令跑 Mac，在送审和入队前核对同一提交的回执。脚本从工作流读取影响范围，无关改动不启动测试。云端执行方在私有任务里交接完整基线、提交和分支，由具备条件的一端核验后回填回执摘要。不要在个人电脑自动拉取运行外部 PR。来自其他仓库的 PR 继续使用托管双平台。
+
+```sh
+base=$(git rev-parse origin/main)
+head=$(git rev-parse HEAD)
+python3 -IB tools/qa/local_dense_ppt.py --base "$base" --head "$head"
+python3 -IB tools/qa/local_dense_ppt.py --base "$base" --head "$head" --verify-only
+```
+
+Mac 使用 Apple Silicon、LibreOffice 和 Poppler。每个提交在公用 Git 目录下按 SHA 记录五项测试及日志，复查只读取证据。基线、提交、工作树、程序、样例和日志必须一致。检查失败或缺少一端结果时暂缓合并。既有回执损坏先查原因，不能删除重跑冒充首次成功。只有本机无法执行时，才在已审查分支上手动触发 `ppt-dense-acceptance.yml`，指定原提交的完整 `head_sha`，只补 Mac。所有补充回执均与正式场景门禁分开。
+
+项目认领工具在 Mac 核对本机已提交改动的测试回执，不主动执行别人的源码。其他系统提交同仓 PR 后，在入队前核对原私有 Issue 的交接记录。验收者须先检查同仓来源、完整提交、工作树及五项结果，再写入首行 `[mac-ppt] PASS | <base_sha> | <head_sha> | <receipt_sha256>`，下方写明本机或托管补验来源及证据位置。基线或候选改变，旧记录失效。
+
 ## 让另一端复审
 
 复审不转移任务归属。先核对同一仓库、基线和候选提交。已有有效回执或正在处理的请求时不重复派审。需要跨端交接时，私有 Issue 评论首行按下表填写。两处 SHA 都用完整的 40 位小写十六进制提交号。

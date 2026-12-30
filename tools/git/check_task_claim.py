@@ -32,7 +32,7 @@ def pages(repo, endpoint):
         "issues": '.[] | select(.pull_request == null) | {number,state,closed_at,comments,labels:[.labels[]|{name}]}',
         "issues/comments": (
             '.[] | {id,author_association,created_at,updated_at,issue_url,'
-            'body:(.body // "" | if test("^\\\\[(claim|release)\\\\]") then split("\\n")[0] else "" end)}'
+            'body:(.body // "" | if test("^\\\\[(claim|release|mac-ppt)\\\\]") then split("\\n")[0] else "" end)}'
         ),
     }
     query = "per_page=100" + ("&state=all" if endpoint == "issues" else "")
@@ -208,6 +208,30 @@ def changed_paths():
     return {p for p in files.split("\0") if p}
 
 
+def mac_supplement(prs, branch, notes, base, head):
+    """Only read existing evidence. Never run a PR's build via the claim checker."""
+    if head == base:
+        return
+    matching = [pr for pr in prs if pr["headRefName"] == branch]
+    if matching and not any(not pr["isCrossRepository"] for pr in matching):
+        raise Conflict("External PRs require hosted acceptance, never a local checkout")
+    if sys.platform == 'darwin':
+        try:
+            run(sys.executable, "-IB", "tools/qa/local_dense_ppt.py", "--verify-only",
+                "--base", base, "--head", head)
+        except subprocess.CalledProcessError as err:
+            raise Conflict("Missing or stale Mac PPT evidence. Verify this reviewed checkout locally.") from err
+        return
+    # A non-Mac worker can push a candidate for review but cannot present it
+    # for merge before a Mac worker has handed back matching evidence.
+    if not any(not pr["isCrossRepository"] and pr["headRefOid"] == head for pr in matching):
+        return
+    receipt = rf"\[mac-ppt\] PASS \| {base} \| {head} \| [0-9a-f]{{64}}"
+    if not any(n["author_association"] in ("OWNER", "COLLABORATOR", "MEMBER")
+               and re.fullmatch(receipt, n["body"]) for n in notes):
+        raise Conflict("Missing Mac PPT receipt for this exact base and PR head")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tracker", required=True, help="private owner/repository")
@@ -234,8 +258,19 @@ def main(argv=None):
         paths = verify(issues, notes, args.issue, args.actor, branch, changed)
         verify_project(project_items(args.tracker, args.issue), args.tracker.split("/")[0], args.project, changed)
         prs = json.loads(run("gh", "pr", "list", "--state", "open", "--limit", "101", "--json",
-                             "number,headRefName,isCrossRepository,isDraft,changedFiles,files"))
+                             "number,headRefName,headRefOid,isCrossRepository,isDraft,changedFiles,files"))
         check_prs(prs, branch, paths)
+        if changed:
+            base = run("git", "rev-parse", "origin/main").strip()
+            head = run("git", "rev-parse", "HEAD").strip()
+            if head != base:
+                scope = run(sys.executable, "-IB", "tools/qa/local_dense_ppt.py", "--scope-only",
+                            "--base", base, "--head", head).strip()
+                if scope == "required":
+                    own = [n for n in notes if n["issue_url"].endswith("/" + str(args.issue))]
+                    mac_supplement(prs, branch, own, base, head)
+                elif scope != "unaffected":
+                    raise Conflict("Could not determine Mac PPT scope")
     except Conflict as err:
         print("STOP:", err, file=sys.stderr)
         return 1

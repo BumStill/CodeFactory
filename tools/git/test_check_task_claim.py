@@ -11,6 +11,34 @@ else:
     import check_task_claim as check
 
 
+class MacSupplement(unittest.TestCase):
+    def test_no_candidate_or_no_scope_does_not_request_a_runner(self):
+        with patch.object(check, "run", return_value="") as runner:
+            check.mac_supplement([], 'fix/a', [], 'a'*40, 'a'*40)
+            runner.assert_not_called()
+
+    def test_reject_fork_and_stale_private_receipt(self):
+        base, head = 'a'*40, 'b'*40
+        pr = dict(headRefName='fix/a', headRefOid=head, baseRefOid=base, isCrossRepository=False)
+        note = dict(body=f"[mac-ppt] PASS | {base} | {head} | " + 'c'*64, author_association='OWNER')
+        with patch.object(check.sys, 'platform', 'linux'), patch.object(check, 'run') as runner:
+            for notes in ([], [dict(note, author_association='NONE')], [dict(note, body=note['body'].replace(head, 'd'*40))]):
+                with self.assertRaises(check.Conflict):
+                    check.mac_supplement([pr], 'fix/a', notes, base, head)
+            check.mac_supplement([pr], 'fix/a', [note], base, head)
+            with self.assertRaises(check.Conflict):
+                check.mac_supplement([dict(pr, isCrossRepository=True)], 'fix/a', [note], base, head)
+            runner.assert_not_called()
+
+    def test_mac_verifies_only_never_executes_checks(self):
+        with patch.object(check.sys, 'platform', 'darwin'), patch.object(check, 'run') as run:
+            check.mac_supplement([], 'fix/a', [], 'a'*40, 'b'*40)
+            self.assertIn('--verify-only', run.call_args.args)
+            run.side_effect = subprocess.CalledProcessError(1, 'local')
+            with self.assertRaises(check.Conflict):
+                check.mac_supplement([], 'fix/a', [], 'a'*40, 'b'*40)
+
+
 def card(number, owner="codex", **kw):
     return dict(number=number, state="open", labels=[{"name": "owner:" + owner}], **kw)
 
