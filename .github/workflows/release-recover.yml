@@ -1,17 +1,21 @@
 name: Release Recovery
 
-# M223 R3: on 2026-11-03 release.yml run 41669986868 had build-macos cancelled
-# by runner capacity while every other job succeeded, leaving a Draft release
-# for a human to finish by hand.
+# M223 R3 + schedule/manual fallback: on 2026-11-03 release.yml run 41669986868
+# had build-macos cancelled by runner capacity while every other job succeeded,
+# leaving a Draft release for a human to finish by hand. In addition, GitHub
+# Actions suppresses cascading `workflow_run` events for `Release` runs
+# dispatched by `auto-release.yml` via `GITHUB_TOKEN`, so `schedule` provides a
+# bounded automatic fallback and `workflow_dispatch` provides an explicit manual
+# entry without ever cutting a duplicate tag or retrying real product failures.
 #
-# A run that reached "completed" with a red job now gets one honest question
-# asked about it: was every red job red for *infrastructure* reasons? If so the
-# failed jobs are rerun (at most twice per run) and the release finishes itself.
-# If anything red is a real result, this workflow stays quiet -- the Release run
-# is already the signal, and silently rerunning a broken build would hide it.
+# All three triggers (`workflow_run`, `schedule`, `workflow_dispatch`) execute
+# the same guarded recovery engine in `tools/release/recover_release_runs.py`:
+# live run re-read, attempt budget enforcement, lookback and superseded-tag
+# checks, active Auto Release deference, and fail-closed classification via
+# `tools/release/classify_ci_infra.py`.
 #
-# `workflow_run` always executes this file from the default branch, so a pull
-# request cannot rewrite the recovery logic that judges it.
+# `workflow_run` and `schedule` always execute this file from the default
+# branch, so a pull request cannot rewrite the recovery logic that judges it.
 
 env:
   PYTHONUTF8: "1"
@@ -21,9 +25,22 @@ on:
   workflow_run:
     workflows: ["Release"]
     types: [completed]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Optional specific Release or main Desktop Acceptance run ID to inspect/recover (leave empty to scan recent runs)
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: Evaluate recovery candidates without calling gh run rerun
+        type: boolean
+        default: false
 
 concurrency:
-  group: release-recovery-${{ github.event.workflow_run.id }}
+  group: release-recovery
   cancel-in-progress: false
 
 permissions:
@@ -33,14 +50,19 @@ permissions:
 jobs:
   recover:
     if: >-
-      github.event.workflow_run.conclusion == 'failure' ||
-      github.event.workflow_run.conclusion == 'cancelled'
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       (github.event.workflow_run.conclusion == 'failure' ||
+        github.event.workflow_run.conclusion == 'cancelled' ||
+        github.event.workflow_run.conclusion == 'timed_out'))
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
       - name: Rerun failed jobs when every red job was infrastructure
+        if: github.event_name == 'workflow_run'
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -48,57 +70,51 @@ jobs:
           RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
           MAX_ATTEMPTS: "3"
+          MAX_AGE_HOURS: "24"
         run: |
           set -euo pipefail
-          # The first attempt plus at most two automatic reruns.
-          if [ "$RUN_ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
-            echo "::error::Release run $RUN_ID exhausted its two infrastructure retries; recovery failed and the Draft remains unpublished. 系统自动重试/自愈预算已耗尽。"
-            exit 1
-          fi
+          python3 tools/release/recover_release_runs.py \
+            --repo "$REPO" \
+            --trigger-mode auto_workflow_run \
+            --run-id "$RUN_ID" \
+            --min-attempt "$RUN_ATTEMPT" \
+            --max-attempts "$MAX_ATTEMPTS" \
+            --max-age-hours "$MAX_AGE_HOURS" \
+            --api-retries 5 \
+            --retry-sleep 10
 
-          JOBS=""
-          for attempt in 1 2 3 4 5; do
-            if JOBS=$(gh run view "$RUN_ID" --repo "$REPO" --json jobs,conclusion); then
-              break
+      - name: Scan and recover infrastructure-failed release runs
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          MAX_ATTEMPTS: "3"
+          MAX_AGE_HOURS: "24"
+        run: |
+          set -euo pipefail
+          MODE="auto_schedule"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            MODE="manual_dispatch"
+          fi
+          ARGS=(
+            --repo "$REPO"
+            --trigger-mode "$MODE"
+            --max-attempts "$MAX_ATTEMPTS"
+            --max-age-hours "$MAX_AGE_HOURS"
+            --api-retries 5
+            --retry-sleep 10
+          )
+          if [ -n "$INPUT_RUN_ID" ]; then
+            if ! [[ "$INPUT_RUN_ID" =~ ^[0-9]+$ ]]; then
+              echo "::error::[$MODE] run_id must be a positive integer: $INPUT_RUN_ID"
+              exit 2
             fi
-            echo "::warning::could not read jobs of release run $RUN_ID (attempt $attempt/5); retrying in 10s" >&2
-            JOBS=""
-            sleep $((attempt * 10))
-          done
-          if [ -z "$JOBS" ]; then
-            echo "::error::could not read jobs of release run $RUN_ID; nothing is known about why it failed"
-            exit 1
+            ARGS+=(--run-id "$INPUT_RUN_ID")
           fi
-
-          # Only the jobs that actually failed are under judgement: a job that
-          # was skipped because a needed job failed carries no verdict.
-          RED_JOBS=$(jq -c '[.jobs[]
-              | select(.conclusion == "failure" or .conclusion == "cancelled"
-                    or .conclusion == "timed_out" or .conclusion == "startup_failure")
-              | .name]' <<< "$JOBS")
-          CHECKS=$(jq -c '[.jobs[]
-              | {name: .name, conclusion: (.conclusion // ""),
-                 startedAt: (.startedAt // "")}]' <<< "$JOBS")
-          RUNS=$(jq -c --argjson id "$RUN_ID" '[{run_id: $id, jobs: {jobs: .jobs}}]' <<< "$JOBS")
-
-          payload=$(jq -n --argjson checks "$CHECKS" --argjson runs "$RUNS" \
-            --argjson retry "[$RUN_ID]" --argjson required "$RED_JOBS" \
-            '{checks: $checks, runs: $runs, retry_run_ids: $retry, required: $required,
-              infra_retries_used: 0, max_infra_retries: 1}')
-          DECISION=$(printf '%s' "$payload" | python3 tools/release/classify_ci_infra.py)
-          REASON=$(jq -r '.reason' <<< "$DECISION")
-
-          case "$(jq -r '.decision' <<< "$DECISION")" in
-            retry_infra)
-              if gh run rerun "$RUN_ID" --repo "$REPO" --failed; then
-                echo "::warning::$REASON -- reran the failed jobs of release run $RUN_ID (attempt $RUN_ATTEMPT of $MAX_ATTEMPTS)"
-              else
-                echo "::error::release run $RUN_ID failed for infrastructure reasons ($REASON) but the rerun request was rejected"
-                exit 1
-              fi
-              ;;
-            *)
-              echo "::warning::$REASON -- leaving release run $RUN_ID red; a real failure must not be rerun away"
-              exit 0
-              ;;
-          esac
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python3 tools/release/recover_release_runs.py "${ARGS[@]}"
