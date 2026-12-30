@@ -108,6 +108,7 @@ REAL_STEP_PATTERNS = (
     r"\btauri\b",
     r"\bsmoke\b",
     r"\bacceptance\b",
+    r"\bverif(y|ication)\b",
     r"\bbench",
 )
 
