@@ -2367,7 +2367,12 @@ mod tests {
                 &root, Some(&settings), "/bin/sh", &["-c".into(), command.into()],
             );
             assert!(sandbox.is_some(), "must not run a fixture outside the sandbox");
-            std::process::Command::new(program).current_dir(&root).args(args).output().unwrap()
+            std::process::Command::new(program)
+                .no_window()
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap()
         };
         let authorize = |id: &'static str, command: &'static str| {
             let gateway = gateway.clone();
