@@ -19,6 +19,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+mod ownership;
+pub(crate) mod restart;
 mod schema_matrix;
 
 const CONTINUE_SESSION: &str = "history-continue-session";
@@ -1182,7 +1184,11 @@ pub(crate) async fn run_worker(state_dir: &Path, phase: &str) -> anyhow::Result<
         "verify-stop" => verify_cancelled(&pool, 1).await,
         "verify-stop-again" => verify_cancelled(&pool, 0).await,
         "seed-abandoned" => seed_abandoned_session(&pool).await,
-        "seed-liveness" => seed_liveness_sessions(&pool).await,
+        "seed-liveness" => async {
+            seed_liveness_sessions(&pool).await?;
+            Box::pin(restart::seed(state_dir)).await
+        }
+        .await,
         "verify-liveness" => verify_liveness_after_restart(&pool).await,
         "verify-liveness-again" => verify_liveness_second_restart(&pool).await,
         "sweep-abandoned" => sweep_abandoned_after_restart(&pool).await,
@@ -1295,12 +1301,14 @@ pub(crate) async fn run_parent() -> anyhow::Result<serde_json::Value> {
     std::fs::create_dir_all(&root)?;
     let result = async {
         let schema_matrix = schema_matrix::run(&root).await?;
+        let m1_ownership = Box::pin(ownership::run(&root)).await?;
         let phases = ["seed", "verify-incident", "continue", "verify-continue"];
         let mut pids = Vec::new();
         for phase in phases {
             pids.push(run_phase(&root, phase).await?);
         }
         pids.push(run_stop_request_fault(&root).await?);
+        let mut seed_pid = None;
         for phase in [
             "verify-stop",
             "verify-stop-again",
@@ -1315,7 +1323,11 @@ pub(crate) async fn run_parent() -> anyhow::Result<serde_json::Value> {
             "verify-liveness",
             "verify-liveness-again",
         ] {
-            pids.push(run_phase(&root, phase).await?);
+            let pid = run_phase(&root, phase).await?;
+            if phase == "seed-liveness" {
+                seed_pid = Some(pid);
+            }
+            pids.push(pid);
         }
         // M187/R4: the PR hard gate must run the real AgentLoop/provider/tool
         // path too, not only fixtures representing an interrupted turn.
@@ -1335,6 +1347,8 @@ pub(crate) async fn run_parent() -> anyhow::Result<serde_json::Value> {
             bail!("history-session smoke did not observe distinct worker processes");
         }
 
+        let seed_pid = seed_pid.context("missing seed-liveness process")?;
+        let m1_restart = Box::pin(restart::verify(&root, seed_pid)).await?;
         let db_url = format!("sqlite:{}", root.join("history-session.db").display());
         let pool = crate::storage::db::connect(&db_url).await?;
         let continuation_objective_count: i64 =
@@ -1401,6 +1415,8 @@ pub(crate) async fn run_parent() -> anyhow::Result<serde_json::Value> {
         }
         Ok(serde_json::json!({
             "ok": true,
+            "m1_restart": m1_restart,
+            "m1_ownership": m1_ownership,
             "schema_matrix": schema_matrix,
             "scenario_ids": ["E2E-002", "E2E-003", "E2E-007"],
             "build_git_sha": option_env!("CODEFACTORY_BUILD_GIT_SHA").unwrap_or("unknown"),
