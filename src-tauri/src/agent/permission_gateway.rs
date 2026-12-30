@@ -5255,6 +5255,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn dot048_grouped_python_flags_count_gateway_prompts_and_dispatches() {
+        use codefactory_agent_loop::run::TurnCapability;
+        use std::sync::atomic::Ordering;
+        let mut results = Vec::new();
+        for (command, deny_bash) in [
+            ("python3 -I -B tools/check.py", false),
+            ("python3 -IB tools/check.py", false),
+            ("python3 -BI tools/check.py --case normal", false),
+            ("python3 -IB -c 'assert False'", false),
+            ("python3 -IB tools/check.py", true),
+        ] {
+            let (gateway, _temp, root) = m159_registered_gateway().await;
+            std::fs::create_dir_all(root.join("tools")).unwrap();
+            std::fs::write(root.join("tools/check.py"), "print(1)\n").unwrap();
+            if deny_bash {
+                gateway.settings.write().await.permissions.deny = vec!["bash".into()];
+            }
+            let tools = Arc::new(M267RecordingTools::default());
+            let run = m267_run_fixture(gateway.clone(), tools.clone(), command, TurnCapability::Implement);
+            tokio::pin!(run);
+            tokio::select! {
+                _ = &mut run => {},
+                intent = wait_for_durable_intent(&gateway) => {
+                    assert_eq!(tools.0.load(Ordering::SeqCst), 0);
+                    PermissionIntentStore::new(gateway.db.clone()).record_user_response(
+                        &intent.prompt_key(), PermissionPromptResponse::Deny, chrono::Utc::now().timestamp_millis(),
+                    ).await.unwrap();
+                    take_pending_sender(&gateway).await.send(deny()).unwrap();
+                    run.await;
+                }
+            }
+            let asks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
+                .fetch_one(&gateway.db).await.unwrap();
+            results.push((asks, tools.0.load(Ordering::SeqCst)));
+            assert!(gateway.pending_permissions.lock().await.is_empty());
+        }
+        // Count actual durable decisions. An apparent reduction with no
+        // delivery to the recording executor is not a pass.
+        assert_eq!(results, [(0, 1), (0, 1), (0, 1), (1, 0), (0, 0)]);
+    }
+
+    #[tokio::test]
     async fn dot007_node_explicit_route() {
         TEST_NODE_GATE.scope(true, dot007_count_routes(true)).await;
         TEST_NODE_GATE.scope(false, dot007_count_routes(false)).await;

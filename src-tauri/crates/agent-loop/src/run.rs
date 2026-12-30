@@ -688,6 +688,27 @@ fn command_repair_code(result: &crate::tool::ToolInvocationResult) -> Option<&st
         .and_then(serde_json::Value::as_str)
 }
 
+// A quiet process is an observation, never proof that every case ran.
+// This hint cannot authorize a command, cache a result or advance the gate.
+fn quiet_assertion_result(result: &crate::tool::ToolInvocationResult) -> bool {
+    use codefactory_agent_core::ToolKind;
+    if result.status != crate::tool::ToolExecutionStatus::Done
+        || result.is_error
+        || result.error.is_some()
+        || result.return_code != Some(0)
+        || !result.stdout.is_empty()
+        || !result.stderr.is_empty()
+        || !matches!(result.kind, ToolKind::ReadOnly | ToolKind::Verification)
+        || result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true)
+    {
+        return false;
+    }
+    let mut words = result.command.split_whitespace();
+    matches!(words.next(), Some("python" | "python3" | "python.exe" | "python3.exe" | "py"))
+        && words.find(|s| !matches!(*s, "-I" | "-B" | "-IB" | "-BI")) == Some("-c")
+        && result.command.split(|c: char| !c.is_alphanumeric() && c != '_').any(|s| s == "assert")
+}
+
 fn command_repair_diagnostic_completed(result: &crate::tool::ToolInvocationResult) -> bool {
     !result.is_error && matches!(result.status, crate::tool::ToolExecutionStatus::Done)
 }
@@ -1071,6 +1092,7 @@ pub async fn run_agent_loop(
     let mut completed_tools = crate::transport::CompletedTools::default();
     let mut last_completion_nudge_sequence = None;
     let mut successful_local_verifications = BTreeSet::new();
+    let mut quiet_check_noted = false;
     let mut progress_tracker = codefactory_agent_core::ProgressTracker::new(progress_window as u32);
     let mut finalization_pending = false;
     let mut blocker_summary_pending = false;
@@ -2383,6 +2405,7 @@ pub async fn run_agent_loop(
                     .then(|| std::mem::take(&mut successful_local_verifications));
                 if mutation {
                     successful_local_verifications.clear();
+                    quiet_check_noted = false;
                 }
 
                 // Tool execution flows through the shared ToolBackend seam
@@ -2861,6 +2884,7 @@ pub async fn run_agent_loop(
                     successful_local_verifications = plan_checks.unwrap_or_default();
                 } else if matches!(output.kind, codefactory_agent_core::ToolKind::Mutation) {
                     successful_local_verifications.clear();
+                    quiet_check_noted = false;
                 }
                 if let Some(prompt) = completion_record.progress_prompt {
                     progress_prompt = Some(prompt);
@@ -2975,6 +2999,19 @@ pub async fn run_agent_loop(
                         id: id.clone(), ..tc.clone()
                     });
                     completed_tools.remember(wire_call.as_ref().unwrap_or(tc), &args);
+                }
+                // Only the model sees this note, after recording the actual
+                // result. A later tool in the batch could invalidate it.
+                if !quiet_check_noted
+                    && finalization != FinalizationPolicy::Benchmark
+                    && tc.function.name == "bash"
+                    && tool_index + 1 == tool_calls.len()
+                    && quiet_assertion_result(&output)
+                {
+                    output.content.push_str(
+                        "\n本次命令退出码为 0，未打印内容。请核对实际覆盖范围，无需为了打印结果重复执行。若有遗漏，优先使用项目测试，或将剩余相关断言合并为一次检查。",
+                    );
+                    quiet_check_noted = true;
                 }
                 result_messages.push(crate::types::ChatMessage {
                     role: "tool".into(),
@@ -7875,6 +7912,65 @@ mod tests {
                 .last_successful_verification_sequence,
             Some(7)
         );
+    }
+
+    #[test]
+    fn dot048_quiet_check_note_rejects_missing_failed_replayed_or_noisy_receipts() {
+        use crate::tool::{ToolExecutionStatus, ToolInvocationResult};
+        let ok = ToolInvocationResult {
+            content: String::new(), is_error: false, status: ToolExecutionStatus::Done,
+            command: "python3 -I -B -c 'assert True'".into(), kind: ToolKind::ReadOnly,
+            return_code: Some(0), stdout: String::new(), stderr: String::new(),
+            error: None, metadata: None, next_working_directory: None, duration_ms: 1,
+        };
+        assert!(quiet_assertion_result(&ok));
+        for result in [
+            ToolInvocationResult { return_code: None, ..ok.clone() },
+            ToolInvocationResult { return_code: Some(1), ..ok.clone() },
+            ToolInvocationResult { is_error: true, ..ok.clone() },
+            ToolInvocationResult { error: Some("failed".into()), ..ok.clone() },
+            ToolInvocationResult { status: ToolExecutionStatus::Waiting, ..ok.clone() },
+            ToolInvocationResult { status: ToolExecutionStatus::Blocked, ..ok.clone() },
+            ToolInvocationResult { stdout: "printed".into(), ..ok.clone() },
+            ToolInvocationResult { stderr: "warning".into(), ..ok.clone() },
+            ToolInvocationResult { metadata: Some(serde_json::json!({"receipt_replayed":true})), ..ok.clone() },
+            ToolInvocationResult { kind: ToolKind::Mutation, ..ok.clone() },
+            ToolInvocationResult { command: "python3 tools/check.py".into(), ..ok.clone() },
+        ] {
+            assert!(!quiet_assertion_result(&result), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dot048_quiet_assertion_reports_once_to_model_only_without_replaying_approval() {
+        let check = |id, n| call(id, "bash", serde_json::json!({
+            "command": format!("python3 -c 'assert {n} > 0'")
+        }));
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![check("case1", 1)], 0),
+            response("", vec![check("case2", 2)], 1),
+            response("", vec![call("edit", "write_file",
+                serde_json::json!({"path":"x.py","content":"x=1"}))], 2),
+            response("", vec![check("case3", 3)], 3),
+            response("检查已结束。", vec![], 4),
+        ]));
+        let persistence = Arc::new(RecordingPersistence::default());
+        let tools = Arc::new(CountingTools::default());
+        let mut cfg = config();
+        cfg.max_iterations = 7;
+        let mut svc = services(transport.clone(), persistence.clone(), Arc::new(CollectingEventSink::new()));
+        svc.tools = tools.clone();
+        let outcome = run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        let requests = transport.requests();
+        let marker = "无需为了打印结果重复执行";
+        for (turn, id, expected) in [(1, "case1", true), (2, "case2", false), (4, "case3", true)] {
+            let item = requests[turn].iter().find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some(id)).unwrap();
+            let crate::types::MessageContent::Text(text) = &item.content else { panic!("missing tool text") };
+            assert_eq!(text.contains(marker), expected, "{id}: {text}");
+        }
+        assert!(persistence.messages.lock().unwrap().iter().all(|(_, body, _)| !body.contains(marker)));
+        assert_eq!(tools.executed().len(), 4, "no invented authorization or skipped checks");
+        assert!(outcome.completion_evidence.last_successful_verification_sequence.is_none());
     }
 
     #[tokio::test]
