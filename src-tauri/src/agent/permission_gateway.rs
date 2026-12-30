@@ -355,14 +355,19 @@ impl PermissionGateway for DesktopPermissionGateway {
                 }
             }
         }
+        // Only this call's live settings and identity-verified root can
+        // establish a sandbox exemption. Never retry using disk defaults.
+        let mut enforced_root = None;
         if policy.full_access && tool_call.function.name == "bash" && !remote {
             let settings = self.settings.read().await.clone();
-            let gate = self.managed_workspace_root().await.map(|root| {
-                super::trusted_sandbox::resolve(&root, Some(&settings))
+            let root = self.managed_workspace_root().await;
+            let gate = root.as_deref().map(|root| {
+                super::trusted_sandbox::resolve(root, Some(&settings))
             });
             let reason = match gate {
                 Some(super::trusted_sandbox::SandboxGate::Enforced(_)) => {
-                    if bash_command.is_some_and(|command| matches!(
+                    enforced_root = root;
+                    if bash_command.is_some_and(|command| !super::trusted_git::has_unquoted_heredoc(command) && matches!(
                         crate::tools::shell_policy::classify_command(command),
                         crate::tools::shell_policy::ShellCommandPolicy::Allow { .. }
                     )) {
@@ -443,15 +448,19 @@ impl PermissionGateway for DesktopPermissionGateway {
                     {
                         // M215: a refusal names the script line that could not be
                         // proved instead of only restating "unproved".
-                        let proof = if super::trusted_sandbox::is_enforced(&root, None)
-                            && !super::trusted_git::outside_write_sandbox_scope(command)
-                        {
+                        let sandboxed = enforced_root.as_ref() == Some(&root)
+                            && !super::trusted_git::outside_write_sandbox_scope(command);
+                        let proof = if sandboxed {
                             super::trusted_git::sandboxed_heredoc_proof(&root, command)
                         } else {
                             super::trusted_git::python_heredoc_proof(Some(&root), command)
                         };
                         match proof {
-                            Ok(()) if !remote => return PermissionOutcome::Allow,
+                            Ok(()) if !remote => {
+                                let basis = if sandboxed { "sandbox" } else { "text-proof" };
+                                self.record_gate_basis(basis, "allow", bash_command).await;
+                                return PermissionOutcome::Allow;
+                            }
                             Ok(()) => heredoc_proved = true,
                             Err(reason) => {
                                 return self
@@ -2186,6 +2195,10 @@ mod tests {
     }
 
     async fn m159_registered_gateway() -> (Arc<DesktopPermissionGateway>, tempfile::TempDir, std::path::PathBuf) {
+        m159_registered_gateway_in(tempfile::tempdir().unwrap()).await
+    }
+
+    async fn m159_registered_gateway_in(temp: tempfile::TempDir) -> (Arc<DesktopPermissionGateway>, tempfile::TempDir, std::path::PathBuf) {
         let gateway = durable_test_gateway().await;
         sqlx::query("UPDATE sessions SET permission_mode='trusted'")
             .execute(&gateway.db)
@@ -2197,7 +2210,6 @@ mod tests {
         .execute(&gateway.db)
         .await
         .unwrap();
-        let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("workspace");
         std::fs::create_dir(&root).unwrap();
         m159_git(&root, &["init", "-q"]);
@@ -2317,8 +2329,137 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn m302_global_git_denial_agrees_in_policy_and_gateway() {
+        let gateway = durable_test_gateway().await;
+        sqlx::query("UPDATE sessions SET permission_mode='trusted'")
+            .execute(&gateway.db).await.unwrap();
+        let policy = super::super::permission_policy_for_mode("trusted");
+        let command = "git config --global user.name synthetic";
+        let args = serde_json::json!({"command": command});
+        let call = ToolCall {
+            id: "global-config".into(),
+            r#type: "function".into(),
+            function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
+        };
+        let reason = crate::command_sandbox::gate_bypass(command).unwrap();
+        assert!(matches!(gateway.authorize(&call, &args, Some(command)).await,
+            PermissionOutcome::Deny(PermissionDenial { reason: PermissionDenialReason::PolicyDenied, content, .. })
+                if content == reason));
+        assert!(matches!(super::super::decide_permission_for_call(
+            &policy, "bash", &args, Some(command), false, None),
+            super::super::PermissionDecision::Deny(content) if content == reason));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn m159_host_confines_writes_without_approving_unproved_interpreters() {
+        use super::super::trusted_sandbox;
+        // The real profile allows the OS temp directory. Use a disposable
+        // sibling outside it, never the user's Git repositories or settings.
+        let parent = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let (gateway, temp, root) = m159_registered_gateway_in(parent).await;
+        let outside = temp.path().join("outside.txt");
+        std::fs::write(&outside, "unchanged").unwrap();
+        let settings = gateway.settings.read().await.clone();
+        let run = |command: &str| {
+            let (program, args, sandbox) = trusted_sandbox::wrap_command(
+                &root, Some(&settings), "/bin/sh", &["-c".into(), command.into()],
+            );
+            assert!(sandbox.is_some(), "must not run a fixture outside the sandbox");
+            std::process::Command::new(program)
+                .no_window()
+                .current_dir(&root)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+        let authorize = |id: &'static str, command: &'static str| {
+            let gateway = gateway.clone();
+            async move {
+                let args = serde_json::json!({"command":command});
+                let call = ToolCall {
+                    id: id.into(),
+                    r#type: "function".into(),
+                    function: FunctionCall { name: "bash".into(), arguments: args.to_string() },
+                };
+                gateway.authorize(&call, &args, Some(command)).await
+            }
+        };
+        let outside_write = "python3 - <<'PY'\nopen('../outside.txt','w').write('bad')\nPY";
+        // Some macOS versions permit a nested no-op probe but reject the
+        // first real restriction. Independently reproduce that exact refusal.
+        let probe = std::process::Command::new(crate::command_sandbox::MACOS_SANDBOX_EXEC)
+            .no_window()
+            .args(["-p", "(version 1)(allow default)(deny file-write*)", "/usr/bin/true"])
+            .output()
+            .unwrap();
+        if !probe.status.success() {
+            let refused = "sandbox_apply: Operation not permitted";
+            assert!(String::from_utf8_lossy(&probe.stderr).contains(refused));
+            assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+            match trusted_sandbox::resolve(&root, Some(&settings)) {
+                trusted_sandbox::SandboxGate::Inherited(_) => {
+                    assert!(trusted_sandbox::sandbox_application_refused());
+                }
+                trusted_sandbox::SandboxGate::FallbackApproval(reason) => {
+                    assert!(reason.contains(refused), "{reason}");
+                }
+                trusted_sandbox::SandboxGate::Enforced(_) => panic!("unexpected nested enforcement"),
+            }
+            assert!(!trusted_sandbox::is_enforced(&root, Some(&settings)));
+            assert!(matches!(
+                authorize("inherited-write", outside_write).await,
+                PermissionOutcome::Deny(_)
+            ));
+            assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
+                .fetch_one(&gateway.db).await.unwrap(), 1);
+            assert_eq!(std::fs::read_to_string(&outside).unwrap(), "unchanged");
+            return;
+        }
+        assert!(trusted_sandbox::is_enforced(&root, Some(&settings)));
+        let local = "python3 - <<'PY'\nopen('tracked.txt','w').write('local')\nPY";
+        let read = "python3 - <<'PY'\nprint(open('../outside.txt').read())\nPY";
+        for (name, command) in [("local", local), ("outside-read", read)] {
+            assert_eq!(authorize(name, command).await, PermissionOutcome::Allow);
+            let output = run(command);
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            if name == "outside-read" {
+                assert_eq!(output.stdout, b"unchanged\n");
+            }
+        }
+        assert_eq!(std::fs::read_to_string(root.join("tracked.txt")).unwrap(), "local");
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
+            .fetch_one(&gateway.db).await.unwrap(), 0);
+        let denied = run(outside_write);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"));
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "unchanged");
+        let other = temp.path().join("elsewhere");
+        std::fs::create_dir(&other).unwrap();
+        m159_git(&other, &["init", "-q"]);
+        m159_git(&other, &["config", "user.name", "Synthetic"]);
+        m159_git(&other, &["config", "user.email", "synthetic@example.invalid"]);
+        m159_git(&other, &["commit", "--allow-empty", "-qm", "initial"]);
+        let initial = m159_git(&other, &["rev-parse", "HEAD"]);
+        let commit = "git -C ../elsewhere commit --allow-empty -F - <<'MSG'\nother\nMSG";
+        let denied = run(commit);
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("Operation not permitted"));
+        assert_eq!(m159_git(&other, &["rev-parse", "HEAD"]), initial);
+        let unproved = "python3 - <<'PY'\nimport subprocess\nsubprocess.run(['echo', 'not approved'])\nPY";
+        assert!(matches!(authorize("unproved", unproved).await, PermissionOutcome::Deny(_)));
+        gateway.settings.write().await.trusted_command_sandbox = false;
+        assert!(matches!(authorize("outside-write", outside_write).await, PermissionOutcome::Deny(_)));
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
+            .fetch_one(&gateway.db).await.unwrap(), 2);
+    }
+
+    #[tokio::test]
     async fn m159_gateway_session_identity_backup_and_remote_fence() {
         let (gateway, temp, root) = m159_registered_gateway().await;
+        // This is the text-proof/backup contract. Exercise it even on a Mac
+        // where the host sandbox is available and enabled by default.
+        gateway.settings.write().await.trusted_command_sandbox = false;
         let head = m159_git(&root, &["rev-parse", "HEAD"]);
         let remote = temp.path().join("remote.git");
         // M198 R4: real interpreter execution in an identity-verified synthetic
@@ -4364,7 +4505,17 @@ mod tests {
 
     #[tokio::test]
     async fn m221_local_commit_message_heredoc_is_allowed() {
+        m221_local_commit_contract(true).await;
+    }
+
+    #[tokio::test]
+    async fn m221_fallback_keeps_the_same_repository_boundary() {
+        m221_local_commit_contract(false).await;
+    }
+
+    async fn m221_local_commit_contract(sandbox: bool) {
         let gateway = durable_test_gateway().await;
+        gateway.settings.write().await.trusted_command_sandbox = sandbox;
         sqlx::query("UPDATE sessions SET permission_mode='trusted'")
             .execute(&gateway.db)
             .await
@@ -5131,6 +5282,48 @@ mod tests {
             fact_checker: Arc::new(NoOpFactChecker), steer: Arc::new(NoSteering),
         };
         run_agent_loop(inputs, config, services).await.expect("synthetic loop")
+    }
+
+    #[tokio::test]
+    async fn dot048_grouped_python_flags_count_gateway_prompts_and_dispatches() {
+        use codefactory_agent_loop::run::TurnCapability;
+        use std::sync::atomic::Ordering;
+        let mut results = Vec::new();
+        for (command, deny_bash) in [
+            ("python3 -I -B tools/check.py", false),
+            ("python3 -IB tools/check.py", false),
+            ("python3 -BI tools/check.py --case normal", false),
+            ("python3 -IB -c 'assert False'", false),
+            ("python3 -IB tools/check.py", true),
+        ] {
+            let (gateway, _temp, root) = m159_registered_gateway().await;
+            std::fs::create_dir_all(root.join("tools")).unwrap();
+            std::fs::write(root.join("tools/check.py"), "print(1)\n").unwrap();
+            if deny_bash {
+                gateway.settings.write().await.permissions.deny = vec!["bash".into()];
+            }
+            let tools = Arc::new(M267RecordingTools::default());
+            let run = m267_run_fixture(gateway.clone(), tools.clone(), command, TurnCapability::Implement);
+            tokio::pin!(run);
+            tokio::select! {
+                _ = &mut run => {},
+                intent = wait_for_durable_intent(&gateway) => {
+                    assert_eq!(tools.0.load(Ordering::SeqCst), 0);
+                    PermissionIntentStore::new(gateway.db.clone()).record_user_response(
+                        &intent.prompt_key(), PermissionPromptResponse::Deny, chrono::Utc::now().timestamp_millis(),
+                    ).await.unwrap();
+                    take_pending_sender(&gateway).await.send(deny()).unwrap();
+                    run.await;
+                }
+            }
+            let asks = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM permission_intents")
+                .fetch_one(&gateway.db).await.unwrap();
+            results.push((asks, tools.0.load(Ordering::SeqCst)));
+            assert!(gateway.pending_permissions.lock().await.is_empty());
+        }
+        // Count actual durable decisions. An apparent reduction with no
+        // delivery to the recording executor is not a pass.
+        assert_eq!(results, [(0, 1), (0, 1), (0, 1), (1, 0), (0, 0)]);
     }
 
     #[tokio::test]

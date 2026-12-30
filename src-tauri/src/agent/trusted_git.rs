@@ -301,6 +301,13 @@ fn python_heredoc_proof_with_sandbox(
         if base.is_none() {
             return Err(format!("没有工作区根目录，无法证明 {verb} 的数据 heredoc"));
         }
+        // The consumer and trailer have their own proof. The quoted message
+        // is data, so classify only the executable prefix, never the body.
+        if sandboxed && consumers.is_empty()
+            && header.strip_suffix(segments[heredoc_at]).is_some_and(local_staging_loop)
+        {
+            return Ok(());
+        }
         for segment in prefix {
             prefix_segment_is_local(base, segment)?;
         }
@@ -893,6 +900,38 @@ fn segment_command(segment: &str) -> Option<(String, Vec<&str>)> {
     Some((name, words[index + 1..].to_vec()))
 }
 
+/// M302: allow a local staging loop only when every unfolded command is a
+/// plain git add. A writable sandbox directory is not a repository identity.
+fn local_staging_loop(prefix: &str) -> bool {
+    let prefix = prefix.trim();
+    let script = prefix.strip_prefix("set -e\n").unwrap_or(prefix).trim();
+    let Some(variable) = script.strip_prefix("for ").and_then(|s| s.split_whitespace().next())
+    else {
+        return false;
+    };
+    variable.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
+        && matches!(
+            standalone_shell_policy::classify_command(prefix),
+            standalone_shell_policy::ShellCommandPolicy::Allow { .. }
+        )
+        && executable_segments(script).is_some_and(|commands| {
+            !commands.is_empty() && commands.iter().all(|words| {
+                matches!(words.as_slice(), [git, add, _, ..] if git == "git" && add == "add")
+            })
+        })
+}
+
+// segment_command intentionally skips shell assignments. Before using its
+// answer as repository evidence, require an unchanged invocation context.
+fn unchanged_git_context(segment: &str) -> Result<(), String> {
+    use standalone_shell_policy::inline_interpreter::shell_structure::has_environment_mutation;
+    if has_environment_mutation(segment) == Some(false) {
+        Ok(())
+    } else {
+        Err("无法证明 Git 调用环境未改变".into())
+    }
+}
+
 /// M221: parse Git's global arguments down to the subcommand. A `-C` target has
 /// to stay inside this workspace; `--git-dir` / `--work-tree` / `--namespace` /
 /// `--exec-path` can point the command at another repository and stay unproved.
@@ -901,12 +940,22 @@ fn git_subcommand<'a>(
     args: &[&'a str],
 ) -> Result<(&'a str, Vec<&'a str>), String> {
     let mut index = 0;
+    let mut changed_directory = false;
     while index < args.len() {
         let arg = args[index];
         match arg {
-            "-C" => {
-                let Some(target) = args.get(index + 1) else {
-                    return Err("Git -C 缺少目录".into());
+            _ if arg.starts_with("-C") => {
+                // Multiple -C flags resolve relative to each other, not the
+                // original workspace. Never prove them independently.
+                if changed_directory {
+                    return Err("无法证明连续 Git -C 目标".into());
+                }
+                changed_directory = true;
+                let target = if arg == "-C" {
+                    index += 1;
+                    *args.get(index).ok_or("Git -C 缺少目录")?
+                } else {
+                    &arg[2..]
                 };
                 let Some(base) = base else {
                     return Err("没有工作区根目录，无法证明 Git -C 目标".into());
@@ -915,7 +964,7 @@ fn git_subcommand<'a>(
                     Some(resolved) if within(base, &resolved) => {}
                     _ => return Err(format!("Git -C 目标不在本工作区：{target}")),
                 }
-                index += 2;
+                index += 1;
             }
             "-c" => {
                 if args.get(index + 1).is_none() {
@@ -962,6 +1011,7 @@ fn data_heredoc_verb(base: Option<&Path>, segment: &str) -> Result<Option<String
     if name != "git" {
         return Ok(None);
     }
+    unchanged_git_context(segment)?;
     let (verb, rest) = git_subcommand(base, &args)?;
     let verb = verb.to_ascii_lowercase();
     if !matches!(verb.as_str(), "commit" | "tag") || !reads_message_from_stdin(&rest) {
@@ -1018,28 +1068,32 @@ fn trailer_segment_is_allowed(base: Option<&Path>, segment: &str) -> Result<(), 
 /// (`git add -A && git commit -F - <<'MSG'`). Reading a message from standard
 /// input there is refused: only the heredoc owns that input.
 fn prefix_segment_is_local(base: Option<&Path>, segment: &str) -> Result<(), String> {
+    unchanged_git_context(segment)?;
     let Some((name, args)) = segment_command(segment) else {
         return Ok(());
     };
+    // Only the leading cd has been resolved by heredoc_header_prefix.
+    if name == "cd" {
+        return Err("多段命令改变了工作目录，无法证明 Git 目标".into());
+    }
     if name == "git" {
-        if let Ok((verb, rest)) = git_subcommand(base, &args) {
-            let verb = verb.to_ascii_lowercase();
-            if LOCAL_GIT_WRITE.contains(&verb.as_str()) {
-                if rest
-                    .iter()
-                    .any(|arg| matches!(*arg, "-F" | "-F-" | "--file" | "--file=-"))
-                {
-                    return Err(format!(
-                        "heredoc 之前的 Git 也从标准输入读取说明：{segment}"
-                    ));
-                }
-                if base.is_none() {
-                    return Err(format!(
-                        "没有工作区根目录，无法证明本地 Git 写入：{segment}"
-                    ));
-                }
-                return Ok(());
+        let (verb, rest) = git_subcommand(base, &args)?;
+        let verb = verb.to_ascii_lowercase();
+        if LOCAL_GIT_WRITE.contains(&verb.as_str()) {
+            if rest
+                .iter()
+                .any(|arg| matches!(*arg, "-F" | "-F-" | "--file" | "--file=-"))
+            {
+                return Err(format!(
+                    "heredoc 之前的 Git 也从标准输入读取说明：{segment}"
+                ));
             }
+            if base.is_none() {
+                return Err(format!(
+                    "没有工作区根目录，无法证明本地 Git 写入：{segment}"
+                ));
+            }
+            return Ok(());
         }
     }
     prefix_segment_is_read_only(base, segment)
@@ -3400,6 +3454,45 @@ mod m221_git_data_heredoc {
         assert!(sensitive(
             "git add -A && git commit -q -F - <<'MSG'\nM221: message\nMSG"
         ));
+    }
+
+    #[test]
+    fn m221_git_message_requires_a_proved_repository_with_or_without_sandbox() {
+        let (_temp, root) = workspace();
+        // Policy-only fixtures. Do not run these shell fragments.
+        let mut unexpected = Vec::new();
+        for header in [
+            "true && cd ../elsewhere && git commit -F -",
+            "for dir in ../elsewhere; do cd \"$dir\"; done\ngit commit -F -",
+            "GIT_DIR=../elsewhere/.git git commit -F -",
+            "GIT_WORK_TREE=../elsewhere git commit -F -",
+            "GIT_DIR=../elsewhere/.git; git commit -F -",
+            "git -C../elsewhere commit -F -",
+            "git -C src-tauri -C ../elsewhere commit -F -",
+            "git -C../elsewhere add tracked.txt && git commit -F -",
+            "git reset --hard HEAD && git commit -F -",
+            "git commit -F - <<'M'\ndata\nM\nGIT_DIR=../elsewhere/.git git commit -F -",
+        ] {
+            let command = format!("{header} <<'MSG'\nmessage\nMSG");
+            for sandboxed in [true, false] {
+                if super::python_heredoc_proof_with_sandbox(Some(&root), &command, sandboxed).is_ok() {
+                    unexpected.push((header, sandboxed));
+                }
+            }
+        }
+        assert!(unexpected.is_empty(), "unproved repository: {unexpected:?}");
+    }
+
+    #[test]
+    fn m221_sandboxed_local_staging_loop_treats_quoted_message_as_data() {
+        let (_temp, root) = workspace();
+        for message in ["ordinary text", "don't parse this as shell", "quote: ` and \""] {
+            let command = format!(
+                "set -e\nfor f in tracked.txt; do git add \"$f\"; done\ngit commit -F - <<'MSG'\n{message}\nMSG\ngit log --oneline -1"
+            );
+            super::sandboxed_heredoc_proof(&root, &command).unwrap();
+            assert!(python_heredoc_proof(Some(&root), &command).is_err());
+        }
     }
 
     /// R3: the boundary did not move. Another repository, a rewriting prefix,
