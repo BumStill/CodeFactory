@@ -208,13 +208,37 @@ def changed_paths():
     return {p for p in files.split("\0") if p}
 
 
-def mac_supplement(prs, branch, notes, base, head):
+def mac_supplement(prs, branch, notes, base, head, *, stage="push", mac_unavailable=False):
     """Only read existing evidence. Never run a PR's build via the claim checker."""
+    if mac_unavailable and (stage != "push" or sys.platform != "darwin"):
+        raise Conflict("--mac-unavailable is only for handing off a push from a Mac")
     if head == base:
+        if stage == "enqueue":
+            raise Conflict("No candidate to enqueue")
         return
     matching = [pr for pr in prs if pr["headRefName"] == branch]
-    if matching and not any(not pr["isCrossRepository"] for pr in matching):
+    internal = [pr for pr in matching if pr["isCrossRepository"] is False]
+    if matching and not internal:
         raise Conflict("External PRs require hosted acceptance, never a local checkout")
+    if stage == "enqueue":
+        candidates = [pr for pr in internal if pr["baseRefName"] == "main"]
+        if (len(candidates) != 1 or candidates[0]["baseRefOid"] != base
+                or candidates[0]["headRefOid"] != head):
+            raise Conflict("Expected one same-repository PR for this branch, base and head")
+    scope = run(sys.executable, "-IB", "tools/qa/local_dense_ppt.py", "--scope-only",
+                "--base", base, "--head", head).strip()
+    if scope == "unaffected":
+        return
+    if scope != "required":
+        raise Conflict("Could not determine Mac PPT scope")
+    if stage == "push" and (mac_unavailable or sys.platform != "darwin"):
+        print("Push only. Mac PPT evidence is required before enqueue.")
+        return
+    if stage == "enqueue":
+        receipt = rf"\[mac-ppt\] PASS \| {base} \| {head} \| [0-9a-f]{{64}}"
+        if any(n["author_association"] in ("OWNER", "COLLABORATOR", "MEMBER")
+               and n["created_at"] == n["updated_at"] and re.fullmatch(receipt, n["body"]) for n in notes):
+            return
     if sys.platform == 'darwin':
         try:
             run(sys.executable, "-IB", "tools/qa/local_dense_ppt.py", "--verify-only",
@@ -222,14 +246,7 @@ def mac_supplement(prs, branch, notes, base, head):
         except subprocess.CalledProcessError as err:
             raise Conflict("Missing or stale Mac PPT evidence. Verify this reviewed checkout locally.") from err
         return
-    # A non-Mac worker can push a candidate for review but cannot present it
-    # for merge before a Mac worker has handed back matching evidence.
-    if not any(not pr["isCrossRepository"] and pr["headRefOid"] == head for pr in matching):
-        return
-    receipt = rf"\[mac-ppt\] PASS \| {base} \| {head} \| [0-9a-f]{{64}}"
-    if not any(n["author_association"] in ("OWNER", "COLLABORATOR", "MEMBER")
-               and re.fullmatch(receipt, n["body"]) for n in notes):
-        raise Conflict("Missing Mac PPT receipt for this exact base and PR head")
+    raise Conflict("Missing Mac PPT receipt for this exact base and PR head")
 
 
 def main(argv=None):
@@ -238,6 +255,10 @@ def main(argv=None):
     parser.add_argument("--project", required=True, type=int, help="private project number under the same owner")
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--actor", required=True)
+    parser.add_argument("--stage", choices=("push", "enqueue"), default="push",
+                        help="use enqueue immediately before requesting merge")
+    parser.add_argument("--mac-unavailable", action="store_true",
+                        help="push from a Mac for a reviewed handoff, never valid for enqueue")
     args = parser.parse_args(argv)
     try:
         if not re.fullmatch(r"[\w-]+/[\w.-]+", args.tracker) or min(args.issue, args.project) <= 0:
@@ -258,19 +279,13 @@ def main(argv=None):
         paths = verify(issues, notes, args.issue, args.actor, branch, changed)
         verify_project(project_items(args.tracker, args.issue), args.tracker.split("/")[0], args.project, changed)
         prs = json.loads(run("gh", "pr", "list", "--state", "open", "--limit", "101", "--json",
-                             "number,headRefName,headRefOid,isCrossRepository,isDraft,changedFiles,files"))
+                             "number,headRefName,headRefOid,baseRefName,baseRefOid,isCrossRepository,isDraft,changedFiles,files"))
         check_prs(prs, branch, paths)
-        if changed:
+        if changed or args.stage == "enqueue" or args.mac_unavailable:
             base = run("git", "rev-parse", "origin/main").strip()
             head = run("git", "rev-parse", "HEAD").strip()
-            if head != base:
-                scope = run(sys.executable, "-IB", "tools/qa/local_dense_ppt.py", "--scope-only",
-                            "--base", base, "--head", head).strip()
-                if scope == "required":
-                    own = [n for n in notes if n["issue_url"].endswith("/" + str(args.issue))]
-                    mac_supplement(prs, branch, own, base, head)
-                elif scope != "unaffected":
-                    raise Conflict("Could not determine Mac PPT scope")
+            own = [n for n in notes if n["issue_url"].endswith("/" + str(args.issue))]
+            mac_supplement(prs, branch, own, base, head, stage=args.stage, mac_unavailable=args.mac_unavailable)
     except Conflict as err:
         print("STOP:", err, file=sys.stderr)
         return 1

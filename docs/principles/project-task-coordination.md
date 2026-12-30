@@ -30,10 +30,13 @@
 
 ## 三次复核
 
-开工、推送、加入合并队列前都先 `git fetch --prune origin main`，按 [工作树约定](worktree-default-development.md) 同步到最新主线。用已有的 GitHub CLI 登录在任务工作树执行，从项目关联的 Issue 读取同一所有者的私有仓名，从项目链接读取项目编号。
+开工、推送、加入合并队列前都先 `git fetch --prune origin main`，按 [工作树约定](worktree-default-development.md) 同步到最新主线。用已有的 GitHub CLI 登录在任务工作树执行，从项目关联的 Issue 读取同一所有者的私有仓名，从项目链接读取项目编号。开工和推送用默认的 `push` 阶段，申请合并前必须另跑 `enqueue` 阶段。
 
 ```sh
-python3 tools/git/check_task_claim.py --tracker "$TRACKER" --project "$PROJECT" --issue "$ISSUE" --actor "$ACTOR"
+python3 tools/git/check_task_claim.py --tracker "$TRACKER" --project "$PROJECT" --issue "$ISSUE" --actor "$ACTOR" --stage push
+
+# 申请合并前核对同仓、同分支、目标 main、最新基线和候选提交
+python3 tools/git/check_task_claim.py --tracker "$TRACKER" --project "$PROJECT" --issue "$ISSUE" --actor "$ACTOR" --stage enqueue
 ```
 
 检查只读。它核对私有项目成员关系、任务状态、有效认领、标签、当前分支、改动文件及在途 PR。遇到草稿重叠，先确认是否已有实现、是否能续用原 PR。缺少读权限、冲突或信息不完整时只暂停相应变更。检查通过只代表这次读取的状态。它不授予推送、合并或发布权限，也不替代服务器门禁。不要向公开 CI 传递内部数据或凭据。
@@ -51,7 +54,9 @@ python3 -IB tools/qa/local_dense_ppt.py --base "$base" --head "$head" --verify-o
 
 Mac 使用 Apple Silicon、LibreOffice 和 Poppler。每个提交在公用 Git 目录下按 SHA 记录五项测试及日志，复查只读取证据。基线、提交、工作树、程序、样例和日志必须一致。检查失败或缺少一端结果时暂缓合并。既有回执损坏先查原因，不能删除重跑冒充首次成功。只有本机无法执行时，才在已审查分支上手动触发 `ppt-dense-acceptance.yml`，指定原提交的完整 `head_sha`，只补 Mac。所有补充回执均与正式场景门禁分开。
 
-项目认领工具在 Mac 核对本机已提交改动的测试回执，不主动执行别人的源码。其他系统提交同仓 PR 后，在入队前核对原私有 Issue 的交接记录。验收者须先检查同仓来源、完整提交、工作树及五项结果，再写入首行 `[mac-ppt] PASS | <base_sha> | <head_sha> | <receipt_sha256>`，下方写明本机或托管补验来源及证据位置。基线或候选改变，旧记录失效。
+Mac 推送前默认核对本机五项回执。只有本机无法执行、准备交接时，才在推送命令追加 `--mac-unavailable`。这与其他系统的推送一样，只允许先上传候选供验收。入队时禁止使用该参数。
+
+入队时，Mac 可复核本机五项回执，各系统也可采用原私有 Issue 的有效交接记录。验收者须先检查同仓来源、完整提交、工作树及五项结果，再写入首行 `[mac-ppt] PASS | <base_sha> | <head_sha> | <receipt_sha256>`，下方写明本机或托管补验来源及证据位置。编辑过的评论无效。缺少匹配 PR、远端换头或基线改变时，先核对分支并更新证据，再申请合并。
 
 ## 让另一端复审
 
