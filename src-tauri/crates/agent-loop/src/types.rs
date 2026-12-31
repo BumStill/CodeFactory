@@ -158,6 +158,7 @@ pub enum ArgumentDelta {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(from = "RawUsage")]
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
@@ -167,12 +168,58 @@ pub struct Usage {
     pub total_tokens: u32,
     /// OpenRouter includes actual request cost in the final usage chunk.
     /// Direct providers and subscription endpoints commonly omit it.
-    #[serde(default)]
     pub cost: Option<f64>,
-    #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokenDetails>,
-    #[serde(default)]
     pub completion_tokens_details: Option<CompletionTokenDetails>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawUsage {
+    prompt_tokens: u32,
+    completion_tokens: u32,
+    #[serde(default)]
+    total_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    cost: Option<f64>,
+    #[serde(default)]
+    prompt_tokens_details: Option<serde_json::Value>,
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<serde_json::Value>,
+    #[serde(default)]
+    completion_tokens_details: Option<serde_json::Value>,
+}
+
+fn parse_optional_u32(value: Option<&serde_json::Value>) -> Option<u32> {
+    value
+        .and_then(|v| v.as_u64())
+        .map(|n| n.min(u32::MAX as u64) as u32)
+}
+
+impl From<RawUsage> for Usage {
+    fn from(raw: RawUsage) -> Self {
+        let cached_tokens = parse_optional_u32(
+            raw.prompt_tokens_details
+                .as_ref()
+                .and_then(|details| details.get("cached_tokens")),
+        )
+        .or_else(|| parse_optional_u32(raw.prompt_cache_hit_tokens.as_ref()));
+        let reasoning_tokens = parse_optional_u32(
+            raw.completion_tokens_details
+                .as_ref()
+                .and_then(|details| details.get("reasoning_tokens")),
+        );
+        Self {
+            prompt_tokens: raw.prompt_tokens,
+            completion_tokens: raw.completion_tokens,
+            total_tokens: parse_optional_u32(raw.total_tokens.as_ref())
+                .unwrap_or_else(|| raw.prompt_tokens.saturating_add(raw.completion_tokens)),
+            cost: raw.cost,
+            prompt_tokens_details: cached_tokens
+                .map(|cached_tokens| PromptTokenDetails { cached_tokens }),
+            completion_tokens_details: reasoning_tokens
+                .map(|reasoning_tokens| CompletionTokenDetails { reasoning_tokens }),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -450,5 +497,172 @@ mod tests {
             NextActionOwner::from_persisted("system"),
             NextActionOwner::System,
         );
+    }
+
+    #[test]
+    fn usage_distinguishes_absent_explicit_zero_and_deepseek_cached_tokens() {
+        let absent: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200
+        }))
+        .unwrap();
+        assert!(absent.prompt_tokens_details.is_none());
+        assert!(absent.completion_tokens_details.is_none());
+
+        let empty_details: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200,
+            "prompt_tokens_details": {},
+            "completion_tokens_details": {}
+        }))
+        .unwrap();
+        assert!(
+            empty_details.prompt_tokens_details.is_none(),
+            "empty prompt_tokens_details must not fabricate cached_tokens=0"
+        );
+        assert!(
+            empty_details.completion_tokens_details.is_none(),
+            "empty completion_tokens_details must not fabricate reasoning_tokens=0"
+        );
+
+        let null_cached: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200,
+            "prompt_tokens_details": { "cached_tokens": null },
+            "prompt_cache_hit_tokens": null,
+            "completion_tokens_details": { "reasoning_tokens": null }
+        }))
+        .unwrap();
+        assert!(null_cached.prompt_tokens_details.is_none());
+        assert!(null_cached.completion_tokens_details.is_none());
+
+        let explicit_zero: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": 1200,
+            "prompt_tokens_details": { "cached_tokens": 0 },
+            "completion_tokens_details": { "reasoning_tokens": 0 }
+        }))
+        .unwrap();
+        assert_eq!(
+            explicit_zero.prompt_tokens_details.as_ref().map(|d| d.cached_tokens),
+            Some(0)
+        );
+        assert_eq!(
+            explicit_zero.completion_tokens_details.as_ref().map(|d| d.reasoning_tokens),
+            Some(0)
+        );
+
+        let deepseek_hit: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 2000,
+            "completion_tokens": 300,
+            "total_tokens": 2300,
+            "prompt_cache_hit_tokens": 1500,
+            "prompt_cache_miss_tokens": 500
+        }))
+        .unwrap();
+        assert_eq!(
+            deepseek_hit.prompt_tokens_details.as_ref().map(|d| d.cached_tokens),
+            Some(1500)
+        );
+
+        let deepseek_zero: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 2000,
+            "completion_tokens": 300,
+            "total_tokens": 2300,
+            "prompt_cache_hit_tokens": 0,
+            "prompt_cache_miss_tokens": 2000
+        }))
+        .unwrap();
+        assert_eq!(
+            deepseek_zero.prompt_tokens_details.as_ref().map(|d| d.cached_tokens),
+            Some(0)
+        );
+
+        let empty_details_with_deepseek: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 2000,
+            "completion_tokens": 300,
+            "total_tokens": 2300,
+            "prompt_tokens_details": {},
+            "prompt_cache_hit_tokens": 640
+        }))
+        .unwrap();
+        assert_eq!(
+            empty_details_with_deepseek.prompt_tokens_details.as_ref().map(|d| d.cached_tokens),
+            Some(640)
+        );
+
+        let both_present: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 2000,
+            "completion_tokens": 300,
+            "total_tokens": 2300,
+            "prompt_tokens_details": { "cached_tokens": 800 },
+            "prompt_cache_hit_tokens": 640
+        }))
+        .unwrap();
+        assert_eq!(
+            both_present.prompt_tokens_details.as_ref().map(|d| d.cached_tokens),
+            Some(800)
+        );
+
+        let explicit_zero_precedence: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 2000,
+            "completion_tokens": 300,
+            "total_tokens": 2300,
+            "prompt_tokens_details": { "cached_tokens": 0 },
+            "prompt_cache_hit_tokens": 640
+        }))
+        .unwrap();
+        assert_eq!(
+            explicit_zero_precedence
+                .prompt_tokens_details
+                .as_ref()
+                .map(|d| d.cached_tokens),
+            Some(0)
+        );
+
+        let missing_and_null_total: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 120,
+            "completion_tokens": 30
+        }))
+        .unwrap();
+        assert_eq!(missing_and_null_total.total_tokens, 150);
+
+        let malformed_optional_fields: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": u64::from(u32::MAX) + 50,
+            "prompt_tokens_details": { "cached_tokens": -1 },
+            "prompt_cache_hit_tokens": "12",
+            "completion_tokens_details": { "reasoning_tokens": 12.5 }
+        }))
+        .unwrap();
+        assert_eq!(malformed_optional_fields.total_tokens, u32::MAX);
+        assert!(malformed_optional_fields.prompt_tokens_details.is_none());
+        assert!(malformed_optional_fields.completion_tokens_details.is_none());
+
+        let non_object_details_falls_back: Usage = serde_json::from_value(serde_json::json!({
+            "prompt_tokens": 1000,
+            "completion_tokens": 200,
+            "total_tokens": null,
+            "prompt_tokens_details": "unexpected",
+            "prompt_cache_hit_tokens": u64::from(u32::MAX) + 7,
+            "completion_tokens_details": [1, 2, 3]
+        }))
+        .unwrap();
+        assert_eq!(non_object_details_falls_back.total_tokens, 1200);
+        assert_eq!(
+            non_object_details_falls_back
+                .prompt_tokens_details
+                .as_ref()
+                .map(|d| d.cached_tokens),
+            Some(u32::MAX)
+        );
+        assert!(non_object_details_falls_back
+            .completion_tokens_details
+            .is_none());
     }
 }

@@ -512,24 +512,7 @@ fn parse_openai_responses_sse(
             }
             "response.completed" => {
                 validate_responses_completed(&event)?;
-                let usage = event.pointer("/response/usage").map(|u| {
-                    let input = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    let output = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                    Usage {
-                        prompt_tokens: input,
-                        completion_tokens: output,
-                        total_tokens: input.saturating_add(output),
-                        cost: u.get("cost").and_then(|v| v.as_f64()),
-                        prompt_tokens_details: Some(crate::openrouter::types::PromptTokenDetails {
-                            cached_tokens: u.pointer("/input_tokens_details/cached_tokens")
-                                .and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                        }),
-                        completion_tokens_details: Some(crate::openrouter::types::CompletionTokenDetails {
-                            reasoning_tokens: u.pointer("/output_tokens_details/reasoning_tokens")
-                                .and_then(|v| v.as_u64()).unwrap_or(0) as u32,
-                        }),
-                    }
-                });
+                let usage = event.pointer("/response/usage").and_then(parse_responses_usage);
                 return Ok((text, calls, usage, (!reasoning.is_empty()).then_some(reasoning)));
             }
             "response.incomplete" => return Err(responses_event_incomplete(&event)),
@@ -543,6 +526,43 @@ fn parse_openai_responses_sse(
     ))
 }
 
+
+fn parse_responses_usage(u: &serde_json::Value) -> Option<Usage> {
+    if !u.is_object() {
+        return None;
+    }
+    let input = u
+        .get("input_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let output = u
+        .get("output_tokens")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
+        .min(u32::MAX as u64) as u32;
+    let prompt_tokens_details = u
+        .pointer("/input_tokens_details/cached_tokens")
+        .and_then(|v| v.as_u64())
+        .or_else(|| u.get("prompt_cache_hit_tokens").and_then(|v| v.as_u64()))
+        .map(|cached| crate::openrouter::types::PromptTokenDetails {
+            cached_tokens: cached.min(u32::MAX as u64) as u32,
+        });
+    let completion_tokens_details = u
+        .pointer("/output_tokens_details/reasoning_tokens")
+        .and_then(|v| v.as_u64())
+        .map(|reasoning| crate::openrouter::types::CompletionTokenDetails {
+            reasoning_tokens: reasoning.min(u32::MAX as u64) as u32,
+        });
+    Some(Usage {
+        prompt_tokens: input,
+        completion_tokens: output,
+        total_tokens: input.saturating_add(output),
+        cost: u.get("cost").and_then(|v| v.as_f64()),
+        prompt_tokens_details,
+        completion_tokens_details,
+    })
+}
 
 fn should_use_openai_responses(base_url: &str, model_id: &str) -> bool {
     let base = base_url.to_ascii_lowercase();
@@ -1725,35 +1745,11 @@ impl DesktopModelTransport {
                     "response.completed" => {
                         validate_responses_completed(&ev)?;
                         saw_terminal_marker = true;
-                        if let Some(u) = ev.get("response").and_then(|r| r.get("usage")) {
-                            let inp =
-                                u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            let out =
-                                u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-                            usage = Some(Usage {
-                                prompt_tokens: inp,
-                                completion_tokens: out,
-                                total_tokens: inp + out,
-                                cost: u.get("cost").and_then(|v| v.as_f64()),
-                                prompt_tokens_details: Some(
-                                    crate::openrouter::types::PromptTokenDetails {
-                                        cached_tokens: u
-                                            .pointer("/input_tokens_details/cached_tokens")
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(0)
-                                            as u32,
-                                    },
-                                ),
-                                completion_tokens_details: Some(
-                                    crate::openrouter::types::CompletionTokenDetails {
-                                        reasoning_tokens: u
-                                            .pointer("/output_tokens_details/reasoning_tokens")
-                                            .and_then(|v| v.as_u64())
-                                            .unwrap_or(0)
-                                            as u32,
-                                    },
-                                ),
-                            });
+                        if let Some(parsed) = ev
+                            .pointer("/response/usage")
+                            .and_then(parse_responses_usage)
+                        {
+                            usage = Some(parsed);
                         }
                     }
                     "response.failed" | "error" => {
@@ -4200,6 +4196,210 @@ pub(crate) mod tests {
         assert_eq!(result.tool_calls[0].function.name, "read_pptx");
         let usage = result.usage.unwrap();
         assert_eq!((usage.prompt_tokens, usage.completion_tokens), (321, 1800));
+        assert!(
+            usage.prompt_tokens_details.is_none(),
+            "missing input_tokens_details must not fabricate cached_tokens=0"
+        );
+        assert!(
+            usage.completion_tokens_details.is_none(),
+            "missing output_tokens_details must not fabricate reasoning_tokens=0"
+        );
+    }
+
+    #[tokio::test]
+    async fn responses_sse_parsers_distinguish_absent_zero_and_cached_tokens() {
+        let cases = [
+            (
+                r#"{"input_tokens":1000,"output_tokens":200,"total_tokens":1200}"#,
+                None,
+                None,
+            ),
+            (
+                r#"{"input_tokens":1000,"output_tokens":200,"total_tokens":1200,"input_tokens_details":{},"output_tokens_details":{}}"#,
+                None,
+                None,
+            ),
+            (
+                r#"{"input_tokens":1000,"output_tokens":200,"total_tokens":1200,"input_tokens_details":{"cached_tokens":null},"output_tokens_details":{"reasoning_tokens":null}}"#,
+                None,
+                None,
+            ),
+            (
+                r#"{"input_tokens":1000,"output_tokens":200,"total_tokens":1200,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}"#,
+                Some(0),
+                Some(0),
+            ),
+            (
+                r#"{"input_tokens":1000,"output_tokens":200,"total_tokens":1200,"input_tokens_details":{"cached_tokens":750},"output_tokens_details":{"reasoning_tokens":90}}"#,
+                Some(750),
+                Some(90),
+            ),
+            (
+                r#"{"input_tokens":1000,"output_tokens":200,"prompt_cache_hit_tokens":420,"input_tokens_details":{"cached_tokens":-1},"output_tokens_details":{"reasoning_tokens":12.5}}"#,
+                Some(420),
+                None,
+            ),
+            (
+                r#"{"input_tokens":1000,"output_tokens":200,"input_tokens_details":{"cached_tokens":4294967300},"output_tokens_details":{"reasoning_tokens":"bad"}}"#,
+                Some(u32::MAX),
+                None,
+            ),
+        ];
+
+        for (usage_json, expected_cached, expected_reasoning) in cases {
+            // Path 1: Direct OpenAI Responses SSE parser
+            let terminal = format!(
+                "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"usage\":{usage_json}}}}}\n\n"
+            );
+            let direct = direct_gpt6_fixture(&terminal)
+                .await
+                .expect("direct responses fixture");
+            let direct_usage = direct.usage.expect("direct usage");
+            assert_eq!(
+                (direct_usage.prompt_tokens, direct_usage.completion_tokens),
+                (1000, 200)
+            );
+            assert_eq!(
+                direct_usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .map(|d| d.cached_tokens),
+                expected_cached,
+                "direct responses cached_tokens mismatch for {usage_json}"
+            );
+            assert_eq!(
+                direct_usage
+                    .completion_tokens_details
+                    .as_ref()
+                    .map(|d| d.reasoning_tokens),
+                expected_reasoning,
+                "direct responses reasoning_tokens mismatch for {usage_json}"
+            );
+
+            // Path 2: ChatGPT / Codex Responses SSE parser
+            let chatgpt_body = format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}}\n\n\
+                 data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"usage\":{usage_json}}}}}\n\n"
+            );
+            let (url, _) = serve_responses(vec![(
+                "200 OK",
+                "text/event-stream",
+                Box::leak(chatgpt_body.into_boxed_str()),
+            )]);
+            let t = transport();
+            let resp = t.http.post(url).body("").send().await.unwrap();
+            let (_, _, chatgpt_usage, _) = t.parse_chatgpt_response(resp, true).await.unwrap();
+            let chatgpt_usage = chatgpt_usage.expect("chatgpt usage");
+            assert_eq!(
+                (chatgpt_usage.prompt_tokens, chatgpt_usage.completion_tokens),
+                (1000, 200)
+            );
+            assert_eq!(
+                chatgpt_usage
+                    .prompt_tokens_details
+                    .as_ref()
+                    .map(|d| d.cached_tokens),
+                expected_cached,
+                "chatgpt responses cached_tokens mismatch for {usage_json}"
+            );
+            assert_eq!(
+                chatgpt_usage
+                    .completion_tokens_details
+                    .as_ref()
+                    .map(|d| d.reasoning_tokens),
+                expected_reasoning,
+                "chatgpt responses reasoning_tokens mismatch for {usage_json}"
+            );
+        }
+
+        // Nullable `"usage": null` must stay None on both Responses SSE parsers.
+        let direct_null = direct_gpt6_fixture(concat!(
+            "event: response.completed\n",
+            "data: ",
+            r#"{"type":"response.completed","response":{"status":"completed","usage":null}}"#,
+            "\n\n",
+        ))
+        .await
+        .expect("direct responses with null usage");
+        assert!(
+            direct_null.usage.is_none(),
+            "usage:null must stay None on direct OpenAI Responses parser"
+        );
+
+        let chatgpt_null_body = concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":null}}\n\n",
+        );
+        let (url, _) = serve_responses(vec![("200 OK", "text/event-stream", chatgpt_null_body)]);
+        let t = transport();
+        let resp = t.http.post(url).body("").send().await.unwrap();
+        let (_, _, chatgpt_null_usage, _) = t.parse_chatgpt_response(resp, true).await.unwrap();
+        assert!(
+            chatgpt_null_usage.is_none(),
+            "usage:null must stay None on ChatGPT Responses parser"
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completions_sse_distinguishes_absent_zero_and_deepseek_cached_tokens() {
+        let cases = [
+            (
+                r#"{"prompt_tokens":2000,"completion_tokens":300,"total_tokens":2300}"#,
+                None,
+            ),
+            (
+                r#"{"prompt_tokens":2000,"completion_tokens":300,"total_tokens":2300,"prompt_tokens_details":{}}"#,
+                None,
+            ),
+            (
+                r#"{"prompt_tokens":2000,"completion_tokens":300,"total_tokens":2300,"prompt_tokens_details":{"cached_tokens":0}}"#,
+                Some(0),
+            ),
+            (
+                r#"{"prompt_tokens":2000,"completion_tokens":300,"total_tokens":2300,"prompt_tokens_details":{"cached_tokens":900}}"#,
+                Some(900),
+            ),
+            (
+                r#"{"prompt_tokens":2000,"completion_tokens":300,"total_tokens":2300,"prompt_cache_hit_tokens":1400,"prompt_cache_miss_tokens":600}"#,
+                Some(1400),
+            ),
+            (
+                r#"{"prompt_tokens":2000,"completion_tokens":300,"total_tokens":2300,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":2000}"#,
+                Some(0),
+            ),
+            (
+                r#"{"prompt_tokens":2000,"completion_tokens":300,"prompt_tokens_details":{"cached_tokens":-1},"prompt_cache_hit_tokens":"bad"}"#,
+                None,
+            ),
+        ];
+
+        for (usage_json, expected_cached) in cases {
+            let body = format!(
+                "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":\"done\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+                 data: {{\"choices\":[],\"usage\":{usage_json}}}\n\n\
+                 data: [DONE]\n\n"
+            );
+            let (base_url, hits) = serve_responses(vec![(
+                "200 OK",
+                "text/event-stream",
+                Box::leak(body.into_boxed_str()),
+            )]);
+            let mut t = transport();
+            t.base_url = format!("{base_url}/v1");
+            t.model_id = "deepseek-chat".into();
+            let response = t
+                .complete(&[cm("user", "hello")], &[], &RoundOptions::default())
+                .await
+                .expect("chat completions response");
+            assert_eq!(hits.load(Ordering::SeqCst), 1);
+            let usage = response.usage.expect("chat completions usage");
+            assert_eq!((usage.prompt_tokens, usage.completion_tokens), (2000, 300));
+            assert_eq!(
+                usage.prompt_tokens_details.as_ref().map(|d| d.cached_tokens),
+                expected_cached,
+                "chat completions cached_tokens mismatch for {usage_json}"
+            );
+        }
     }
 
     async fn dot010w_tool_sse(
