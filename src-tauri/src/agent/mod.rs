@@ -1322,7 +1322,8 @@ impl AgentLoop {
         &mut self,
         history: Vec<Message>,
     ) -> Result<codefactory_agent_loop::run::RunOutcome> {
-        self.run_for_chat(history).await.map_err(ChatRunError::into_app_error)
+        // The unattended worker polls this on the process main stack.
+        Box::pin(self.run_for_chat(history)).await.map_err(ChatRunError::into_app_error)
     }
 
     pub(crate) async fn run_for_chat(&mut self, history: Vec<Message>) -> ChatRunResult {
@@ -4529,6 +4530,19 @@ mod tests {
             // And it must not reach for the escape hatches the gate blocks.
             assert!(prompt.contains("never write files through a shell heredoc"));
         }
+    }
+
+    #[test]
+    fn unattended_run_keeps_chat_state_off_the_worker_stack() {
+        fn bytes<'a, F: std::future::Future>(
+            _: impl FnOnce(&'a mut AgentLoop, Vec<Message>) -> F,
+        ) -> usize {
+            std::mem::size_of::<F>()
+        }
+        // The unattended worker awaits run() in both the initial and recovery
+        // branches. Its outer future should hold the inputs and a pointer only.
+        let size = bytes(AgentLoop::run);
+        assert!(size <= 1024, "AgentLoop::run future is {size} bytes");
     }
 
     #[test]
