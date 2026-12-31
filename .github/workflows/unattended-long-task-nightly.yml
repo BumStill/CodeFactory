@@ -29,6 +29,11 @@ jobs:
         with:
           node-version: 22
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -42,6 +47,9 @@ jobs:
       - name: Validate synthetic historical scenario catalog
         run: node --test scripts/unattended-long-task-contract.test.mjs scripts/history-session-smoke-contract.test.mjs scripts/delivery-recovery-smoke-contract.test.mjs
 
+      - name: Validate nightly receipt build-identity verifier
+        run: python -m unittest tests/test_nightly_smoke_receipt_identity.py
+
       # Full workspace coverage is intentional here. Required PR CI splits
       # workspace members for readable verdicts; nightly proves the aggregate
       # dependency graph and every Rust target referenced by the catalog.
@@ -51,10 +59,19 @@ jobs:
       - name: Run formal cross-process hard-kill scenario
         id: unattended_smoke
         shell: pwsh
+        env:
+          EXPECTED_BUILD_SHA: ${{ github.sha }}
+          CODEFACTORY_BUILD_GIT_SHA: ${{ github.sha }}
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "unattended-long-task-nightly.json"
+          Remove-Item -Force -ErrorAction SilentlyContinue $receipt
+          if (Get-Item -LiteralPath $receipt -Force -ErrorAction SilentlyContinue) { throw "Failed to remove stale receipt $receipt" }
+          python tools/verify/verify_nightly_smoke_receipt.py verify-checkout --repo . "--expected-sha=$env:EXPECTED_BUILD_SHA" --build-env CODEFACTORY_BUILD_GIT_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Unattended nightly checkout/compile SHA verification failed ($LASTEXITCODE)" }
           cargo run --manifest-path src-tauri/Cargo.toml -- --unattended-long-task-smoke $receipt
           if ($LASTEXITCODE -ne 0) { throw "Unattended nightly smoke exited $LASTEXITCODE" }
+          python tools/verify/verify_nightly_smoke_receipt.py verify-receipt "--receipt=$receipt" --repo . "--expected-sha=$env:EXPECTED_BUILD_SHA" --build-env CODEFACTORY_BUILD_GIT_SHA --entry unattended-windows
+          if ($LASTEXITCODE -ne 0) { throw "Unattended nightly receipt build_git_sha verification failed ($LASTEXITCODE)" }
           $smoke = Get-Content $receipt -Raw | ConvertFrom-Json
           if (-not $smoke.ok) { throw "Unattended nightly smoke did not report ok" }
           if ($smoke.scenario_id -ne "HLT-001") { throw "Nightly ran the wrong formal scenario" }
@@ -91,10 +108,19 @@ jobs:
         id: delivery_recovery_smoke
         if: ${{ !cancelled() }}
         shell: pwsh
+        env:
+          EXPECTED_BUILD_SHA: ${{ github.sha }}
+          CODEFACTORY_BUILD_GIT_SHA: ${{ github.sha }}
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "delivery-recovery-nightly.json"
+          Remove-Item -Force -ErrorAction SilentlyContinue $receipt
+          if (Get-Item -LiteralPath $receipt -Force -ErrorAction SilentlyContinue) { throw "Failed to remove stale receipt $receipt" }
+          python tools/verify/verify_nightly_smoke_receipt.py verify-checkout --repo . "--expected-sha=$env:EXPECTED_BUILD_SHA" --build-env CODEFACTORY_BUILD_GIT_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Delivery recovery nightly checkout/compile SHA verification failed ($LASTEXITCODE)" }
           cargo run --manifest-path src-tauri/Cargo.toml -- --delivery-recovery-smoke $receipt
           if ($LASTEXITCODE -ne 0) { throw "Delivery recovery nightly smoke exited $LASTEXITCODE" }
+          python tools/verify/verify_nightly_smoke_receipt.py verify-receipt "--receipt=$receipt" --repo . "--expected-sha=$env:EXPECTED_BUILD_SHA" --build-env CODEFACTORY_BUILD_GIT_SHA --entry delivery-recovery-windows
+          if ($LASTEXITCODE -ne 0) { throw "Delivery recovery nightly receipt build_git_sha verification failed ($LASTEXITCODE)" }
           $smoke = Get-Content $receipt -Raw | ConvertFrom-Json
           if (-not $smoke.ok) { throw "Delivery recovery nightly smoke did not report ok" }
           if ($smoke.scenario_id -ne "E2E-011") { throw "Nightly ran the wrong delivery scenario" }
@@ -125,10 +151,19 @@ jobs:
         id: history_session_smoke
         if: ${{ !cancelled() }}
         shell: pwsh
+        env:
+          EXPECTED_BUILD_SHA: ${{ github.sha }}
+          CODEFACTORY_BUILD_GIT_SHA: ${{ github.sha }}
         run: |
           $receipt = Join-Path $env:RUNNER_TEMP "history-session-nightly.json"
+          Remove-Item -Force -ErrorAction SilentlyContinue $receipt
+          if (Get-Item -LiteralPath $receipt -Force -ErrorAction SilentlyContinue) { throw "Failed to remove stale receipt $receipt" }
+          python tools/verify/verify_nightly_smoke_receipt.py verify-checkout --repo . "--expected-sha=$env:EXPECTED_BUILD_SHA" --build-env CODEFACTORY_BUILD_GIT_SHA
+          if ($LASTEXITCODE -ne 0) { throw "Historical session nightly checkout/compile SHA verification failed ($LASTEXITCODE)" }
           cargo run --manifest-path src-tauri/Cargo.toml -- --history-session-smoke $receipt
           if ($LASTEXITCODE -ne 0) { throw "Historical session nightly smoke exited $LASTEXITCODE" }
+          python tools/verify/verify_nightly_smoke_receipt.py verify-receipt "--receipt=$receipt" --repo . "--expected-sha=$env:EXPECTED_BUILD_SHA" --build-env CODEFACTORY_BUILD_GIT_SHA --entry history-session-windows
+          if ($LASTEXITCODE -ne 0) { throw "Historical session nightly receipt build_git_sha verification failed ($LASTEXITCODE)" }
           $smoke = Get-Content $receipt -Raw | ConvertFrom-Json
           if (-not $smoke.ok) { throw "Historical session nightly smoke did not report ok" }
           if (-not $smoke.stop_request_was_hard_killed) { throw "Nightly did not hard-kill the durable stop owner" }
@@ -160,6 +195,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
@@ -168,14 +208,24 @@ jobs:
         with:
           workspaces: src-tauri
 
+      - name: Validate nightly receipt build-identity verifier
+        run: python3 -m unittest tests/test_nightly_smoke_receipt_identity.py
+
       - name: Unattended long task smoke (macOS)
         id: unattended_smoke_macos
         shell: bash
+        env:
+          EXPECTED_BUILD_SHA: ${{ github.sha }}
+          CODEFACTORY_BUILD_GIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           receipt="$RUNNER_TEMP/unattended-long-task-nightly-macos.json"
+          rm -f "$receipt"
+          test ! -e "$receipt" && test ! -L "$receipt"
+          python3 tools/verify/verify_nightly_smoke_receipt.py verify-checkout --repo . --expected-sha="$EXPECTED_BUILD_SHA" --build-env CODEFACTORY_BUILD_GIT_SHA
           cargo run --manifest-path src-tauri/Cargo.toml -- --unattended-long-task-smoke "$receipt"
           test -s "$receipt"
+          python3 tools/verify/verify_nightly_smoke_receipt.py verify-receipt --receipt="$receipt" --repo . --expected-sha="$EXPECTED_BUILD_SHA" --build-env CODEFACTORY_BUILD_GIT_SHA --entry unattended-macos
           assert() {
             local expr="$1" message="$2"
             if [ "$(jq -r "$expr" "$receipt")" != "true" ]; then
