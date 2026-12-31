@@ -133,6 +133,73 @@ test("status_batch 对 1 和 200 个会话原样发送，0 和 201 个会话在�
   }
 });
 
+test("status_delta 支持无游标、null 游标和字符串游标，拒绝非法游标与未知字段", async () => {
+  const requests = [];
+  const server = await startStubServer((request) => {
+    requests.push(request);
+    return request.cursor
+      ? { ok: true, result: { mode: "delta", cursor: request.cursor, changed: [] } }
+      : { ok: true, result: { mode: "snapshot", resnapshot_reason: "initial", cursor: "ep-1", items: [] } };
+  });
+  try {
+    const send = (body) => runExample(JSON.stringify(body), { CODEFACTORY_DISPATCH_DIR: server.dir });
+    const initial = { operation: "status_delta", session_ids: ["s-b", "s-a"] };
+    const withNull = { operation: "status_delta", session_ids: ["s-b", "s-a"], cursor: null };
+    const withCursor = { operation: "status_delta", session_ids: ["s-b", "s-a"], cursor: "ep-1" };
+    const maxCursor = {
+      operation: "status_delta",
+      session_ids: Array.from({ length: 200 }, (_, i) => `s-${i}`),
+      cursor: "x".repeat(128),
+    };
+
+    const r1 = await send(initial);
+    assert.equal(r1.code, 0, r1.stderr);
+    assert.equal(JSON.parse(r1.stdout).result.mode, "snapshot");
+
+    const r2 = await send(withNull);
+    assert.equal(r2.code, 0, r2.stderr);
+    assert.equal(JSON.parse(r2.stdout).result.mode, "snapshot");
+
+    const r3 = await send(withCursor);
+    assert.equal(r3.code, 0, r3.stderr);
+    assert.equal(JSON.parse(r3.stdout).result.mode, "delta");
+
+    const r4 = await send(maxCursor);
+    assert.equal(r4.code, 0, r4.stderr);
+    assert.equal(JSON.parse(r4.stdout).result.mode, "delta");
+
+    for (const bad of [
+      { operation: "status_delta" },
+      { operation: "status_delta", session_ids: [] },
+      { operation: "status_delta", session_ids: [1] },
+      { operation: "status_delta", session_ids: Array.from({ length: 201 }, (_, i) => `s-${i}`) },
+      { operation: "status_delta", session_ids: [" "] },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "" },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "   " },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: " ep-1 " },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "ep 1" },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "ep\n1" },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "ep\t1" },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "ep\u00001" },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "ep\u001b1" },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "游标" },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: 123 },
+      { operation: "status_delta", session_ids: ["s-a"], cursor: "x".repeat(129) },
+      { operation: "status_delta", session_ids: ["s-a"], delivery_authorized: true },
+      { operation: "status_delta", session_ids: ["s-a"], extra: 1 },
+    ]) {
+      const before = server.connectionCount();
+      const reply = await send(bad);
+      assert.equal(reply.code, 1, `should reject ${JSON.stringify(bad)}`);
+      assert.equal(server.connectionCount(), before, `should reject before connect: ${JSON.stringify(bad)}`);
+      assert.match(reply.stderr, /^invalid_request:/);
+    }
+    assert.deepEqual(requests, [initial, withNull, withCursor, maxCursor]);
+  } finally {
+    await server.close();
+  }
+});
+
 test("真实 socket 往返：成功应答原样输出并以 0 退出", async () => {
   const server = await startStubServer((request) => ({
     ok: true,
