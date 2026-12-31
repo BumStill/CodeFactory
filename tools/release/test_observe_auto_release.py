@@ -92,6 +92,56 @@ class TestAutoReleaseObservation(unittest.TestCase):
                 steps.reverse()
             self.assertEqual(self.observe(s), {"observation": "unknown"})
 
+    def test_schedule_event_and_deferred_markers_are_classified_distinctly(self):
+        sched = saved("success", "success", DISPATCH)
+        sched["run"]["event"] = "schedule"
+        self.assertEqual(
+            self.observe(sched),
+            {"observation": "new_tag_request", "tag": "v1.0.1"},
+        )
+
+        in_progress = saved(
+            log="Deferred release cut because Release v1.0.1 is still in_progress"
+        )
+        self.assertEqual(
+            self.observe(in_progress),
+            {"observation": "deferred_release_in_progress", "tag": "v1.0.1"},
+        )
+
+        for reason in (
+            "new_tag_request",
+            "active_auto_release",
+            "other_head_request",
+            "non_success_run_dispatched_tag",
+        ):
+            dup = saved(
+                log=f"Deferred duplicate Release dispatch for v1.0.1 at {PREVIOUS} (prior Auto Release run 50: {reason})"
+            )
+            self.assertEqual(
+                self.observe(dup),
+                {
+                    "observation": "deferred_duplicate_dispatch",
+                    "tag": "v1.0.1",
+                    "tag_sha": PREVIOUS,
+                },
+            )
+
+        # Negative cases: run ID 0, wrong step conclusions, conflicting markers, echo spoofing
+        bad_run_zero = saved(
+            log=f"Deferred duplicate Release dispatch for v1.0.1 at {HEAD} (prior Auto Release run 0: new_tag_request)"
+        )
+        self.assertEqual(self.observe(bad_run_zero), {"observation": "reconcile_only"})
+        spoofed = saved(
+            log='echo "Deferred release cut because Release v1.0.1 is still in_progress"'
+        )
+        self.assertEqual(self.observe(spoofed), {"observation": "reconcile_only"})
+        for bad in (
+            saved("success", "success", "Deferred release cut because Release v1.0.1 is still in_progress"),
+            saved("success", "skipped", f"Deferred duplicate Release dispatch for v1.0.1 at {HEAD} (prior Auto Release run 50: new_tag_request)"),
+            saved(log=RECOVER + "\nDeferred release cut because Release v1.0.1 is still in_progress"),
+        ):
+            self.assertEqual(self.observe(bad), {"observation": "unknown"})
+
 
 if __name__ == "__main__":
     unittest.main()
