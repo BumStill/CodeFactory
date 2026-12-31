@@ -707,10 +707,20 @@ async fn wait_for_delivery_result(result: Result<Value, String>, ctx: &ExecCtx, 
     }, DELIVERY_POLL_INTERVAL).await
 }
 
-async fn wait_for_delivery_result_with<F, Fut>(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling, grant: Option<&str>, mut observe: F, interval: std::time::Duration) -> Result<Value, String>
+async fn wait_for_delivery_result_with<F, Fut>(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling, grant: Option<&str>, observe: F, interval: std::time::Duration) -> Result<Value, String>
 where
     F: FnMut(std::path::PathBuf, String) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
+{
+    wait_for_delivery_result_with_sync(result, ctx, ceiling, grant, observe, verify_remote_base_sync, interval).await
+}
+
+async fn wait_for_delivery_result_with_sync<F, Fut, S, SFut>(result: Result<Value, String>, ctx: &ExecCtx, ceiling: DeliveryCeiling, grant: Option<&str>, mut observe: F, mut verify_sync: S, interval: std::time::Duration) -> Result<Value, String>
+where
+    F: FnMut(std::path::PathBuf, String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+    S: FnMut(std::path::PathBuf, i64, String, String, String, String) -> SFut,
+    SFut: std::future::Future<Output = Result<BaseSyncProof, SyncVerifyError>>,
 {
     let mut value = result?;
     let Some(number) = value["pr_number"].as_u64().filter(|_| value["state"] == "waiting") else { return Ok(value); };
@@ -740,6 +750,8 @@ where
             return Ok(value);
         }
     }
+    let initial_identity = value["ci"].clone();
+    let mut active_sync_proof: Option<BaseSyncProof> = None;
     let recovered = value["recovered"] == true;
     let number_arg = if recovered {
         value["pr_url"].as_str().ok_or("missing recovered PR URL")?.to_owned()
@@ -759,18 +771,38 @@ where
         let facts = &value["ci"];
         let checks = facts["statusCheckRollup"].as_array();
         // Optional checks may be skipped or neutral, but cannot by themselves
-        // establish that any check succeeded for this candidate.
+        // establish that any check succeeded for this candidate. When the head
+        // moved via a verified base-branch sync, every check must belong to the
+        // synced commit so old green checks are never inherited.
         let ci_green = checks.is_some_and(|checks| {
             let mut passed = false;
             for check in checks {
-                match check["conclusion"].as_str().or_else(|| check["state"].as_str()) {
-                    Some("SUCCESS") => passed = true,
-                    Some("NEUTRAL" | "SKIPPED") => {}
-                    _ => return false,
+                if let Some(proof) = active_sync_proof.as_ref() {
+                    if !check_belongs_to_synced_head(check, proof) {
+                        return false;
+                    }
+                    match check["conclusion"].as_str().or_else(|| check["state"].as_str()) {
+                        Some("SUCCESS") if check_is_fresh_success_for_synced_head(check, proof) => passed = true,
+                        Some("NEUTRAL" | "SKIPPED") => {}
+                        _ => return false,
+                    }
+                } else {
+                    match check["conclusion"].as_str().or_else(|| check["state"].as_str()) {
+                        Some("SUCCESS") => passed = true,
+                        Some("NEUTRAL" | "SKIPPED") => {}
+                        _ => return false,
+                    }
                 }
             }
             passed
         });
+        let merged_sync_checks_ok = match active_sync_proof.as_ref() {
+            None => true,
+            Some(proof) => checks.is_some_and(|checks| {
+                checks.iter().all(|c| check_belongs_to_synced_head(c, proof))
+                    && checks.iter().any(|c| check_is_fresh_success_for_synced_head(c, proof))
+            }),
+        };
         let ci_failed = checks.is_some_and(|checks| checks.iter().any(|check| {
             matches!(check["conclusion"].as_str().or_else(|| check["state"].as_str()), Some("FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE"))
         }));
@@ -780,11 +812,17 @@ where
             value["next_action"] = json!("PR 已合并，尚未核实正式发布。请核对原发布记录，不要重复提交。");
             return Ok(value);
         }
-        if (ceiling == DeliveryCeiling::ThroughMerge && facts["state"] == "MERGED")
+        if (ceiling == DeliveryCeiling::ThroughMerge && facts["state"] == "MERGED" && merged_sync_checks_ok)
             || (ceiling == DeliveryCeiling::ThroughCiGreen && ci_green
                 && matches!(facts["state"].as_str(), Some("OPEN" | "MERGED"))) {
             value["state"] = json!("delivered");
             value["next_action"] = if merge_ceiling { json!("已确认 PR 合并；请在本回合核对授权边界并收尾。") } else { json!("本回合已确认 CI 全绿。") };
+            return Ok(value);
+        }
+        if ceiling == DeliveryCeiling::ThroughMerge && facts["state"] == "MERGED" && !merged_sync_checks_ok {
+            value["state"] = json!("blocked");
+            value["observation_error"] = json!("PR synced merge lacks fresh checks for synced head");
+            value["next_action"] = json!("PR 同步主线后的新提交缺少自身检查证据，无法确认交付。");
             return Ok(value);
         }
         if facts["state"] == "CLOSED" || facts["mergeable"] == "CONFLICTING" || ci_failed || facts["labels"].as_array().is_some_and(|labels| labels.iter().any(|label| label["name"] == "merge-queue: blocked")) {
@@ -812,21 +850,83 @@ where
         }
         match reply {
             Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-                Ok(facts) if (recovered || value["commit_sha"].is_string()) && !same_recovered_identity(&value["ci"], &facts) => {
+                Ok(facts) if !(recovered || value["commit_sha"].is_string()) || same_recovered_identity(&initial_identity, &facts) => {
+                    active_sync_proof = None;
+                    value["ci"] = facts;
+                }
+                Ok(facts)
+                    if facts["headRefOid"] != initial_identity["headRefOid"]
+                        && same_pr_non_head_identity(&initial_identity, &facts) =>
+                {
+                    let (Some(head_branch), Some(base_branch), Some(orig_sha), Some(obs_sha)) = (
+                        initial_identity["headRefName"].as_str(),
+                        initial_identity["baseRefName"].as_str(),
+                        initial_identity["headRefOid"].as_str(),
+                        facts["headRefOid"].as_str(),
+                    ) else {
+                        value["observation_error"] = json!("PR identity or queue protection changed");
+                        break;
+                    };
+                    let verified = verify_sync(
+                        ctx.cwd.clone(),
+                        number as i64,
+                        head_branch.to_owned(),
+                        base_branch.to_owned(),
+                        orig_sha.to_owned(),
+                        obs_sha.to_owned(),
+                    )
+                    .await;
+                    if !current().await {
+                        value["observation_error"] = json!("PR observation grant changed");
+                        break;
+                    }
+                    match verified {
+                        Ok(proof) => {
+                            let proof_ok = proof.is_valid_for(&initial_identity, &facts);
+                            let checks_fresh = facts["statusCheckRollup"].as_array().is_some_and(|cs| {
+                                cs.iter().all(|c| check_belongs_to_synced_head(c, &proof))
+                            });
+                            if !proof_ok || !checks_fresh {
+                                value["observation_error"] = json!("PR identity or queue protection changed");
+                                break;
+                            }
+                            active_sync_proof = Some(proof);
+                            value["ci"] = facts;
+                        }
+                        Err(SyncVerifyError::Deferred(err) | SyncVerifyError::Retryable(err)) => {
+                            value["observation_error"] = json!(err);
+                            break;
+                        }
+                        Err(SyncVerifyError::ObservationFailed(err)) => {
+                            tracing::warn!(%err, pr = number, "foreground base-sync verification failed");
+                            value["observation_error"] = json!("PR base-sync verification failed");
+                            break;
+                        }
+                        Err(SyncVerifyError::Rejected) => {
+                            value["observation_error"] = json!("PR identity or queue protection changed");
+                            break;
+                        }
+                    }
+                }
+                Ok(_) => {
                     value["observation_error"] = json!("PR identity or queue protection changed");
                     break;
                 }
-                Ok(facts) => value["ci"] = facts,
                 Err(error) => { value["observation_error"] = json!(error.to_string()); break; }
             },
             Err(error) => { value["observation_error"] = json!(error); break; }
+        }
+    }
+    if let Some(proof) = active_sync_proof {
+        if let Ok(serialized) = serde_json::to_value(proof) {
+            value["sync_proof"] = serialized;
         }
     }
     if value["ci"]["state"] == "OPEN" && value["ci"]["headRefOid"].as_str().is_some_and(|s| s.len()==40)
         && (value["observation_error"].is_null() || value["observation_error"].as_str().is_some_and(|error| {
             crate::util::github_cli::is_local_deferral(error) || (grant.is_some()
                 && ceiling == DeliveryCeiling::ThroughMerge
-                && (delivery::remote_error_is_rate_limited(error) || delivery::retryable_pr_read(error)))
+                && (delivery::remote_error_is_rate_limited(error) || is_retryable_git_fetch_error(error)))
         })) {
         value["local_observation_exhausted"] = json!(true);
     } else { value["state"] = json!("blocked"); }
