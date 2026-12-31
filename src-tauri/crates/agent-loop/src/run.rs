@@ -688,6 +688,25 @@ fn command_repair_code(result: &crate::tool::ToolInvocationResult) -> Option<&st
         .and_then(serde_json::Value::as_str)
 }
 
+// Only advise on fresh Python file writes. This is independent of command
+// classification, permission decisions and verification evidence.
+fn python_check_planning_applies(
+    name: &str,
+    args: &serde_json::Value,
+    result: &crate::tool::ToolInvocationResult,
+) -> bool {
+    matches!(name, "write_file" | "edit_file")
+        && result.status == crate::tool::ToolExecutionStatus::Done
+        && matches!(result.kind, codefactory_agent_core::ToolKind::Mutation)
+        && !result.is_error
+        && result.error.is_none()
+        && matches!(result.return_code, None | Some(0))
+        && !result.metadata.as_ref().is_some_and(|m| m["receipt_replayed"] == true)
+        && args["path"].as_str()
+            .and_then(|path| std::path::Path::new(path).extension())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(std::ffi::OsStr::new("py")))
+}
+
 // A quiet process is an observation, never proof that every case ran.
 // This hint cannot authorize a command, cache a result or advance the gate.
 fn quiet_assertion_result(result: &crate::tool::ToolInvocationResult) -> bool {
@@ -1092,6 +1111,7 @@ pub async fn run_agent_loop(
     let mut completed_tools = crate::transport::CompletedTools::default();
     let mut last_completion_nudge_sequence = None;
     let mut successful_local_verifications = BTreeSet::new();
+    let mut python_planning_note_sent = false;
     let mut quiet_check_noted = false;
     let mut progress_tracker = codefactory_agent_core::ProgressTracker::new(progress_window as u32);
     let mut finalization_pending = false;
@@ -3000,8 +3020,19 @@ pub async fn run_agent_loop(
                     });
                     completed_tools.remember(wire_call.as_ref().unwrap_or(tc), &args);
                 }
-                // Only the model sees this note, after recording the actual
-                // result. A later tool in the batch could invalidate it.
+                // Model-only notes follow persistence. Plan before the next
+                // request, including when a read follows the edit in this batch.
+                if !python_planning_note_sent
+                    && finalization != FinalizationPolicy::Benchmark
+                    && turn_capability != TurnCapability::ReviewOnly
+                    && python_check_planning_applies(&tc.function.name, &args, &output)
+                {
+                    output.content.push_str(
+                        "\n首次验证前，优先用项目已有测试。若需补充断言，把同一目标、同一权限范围的常规值、边界值和异常值放进一次检查，避免逐条请求审批。用户要求分步或存在先后依赖时分开验证。保留必要检查，失败修正后重测。",
+                    );
+                    python_planning_note_sent = true;
+                }
+                // A later tool in the batch could invalidate a quiet result.
                 if !quiet_check_noted
                     && finalization != FinalizationPolicy::Benchmark
                     && tc.function.name == "bash"
@@ -7915,6 +7946,30 @@ mod tests {
     }
 
     #[test]
+    fn dot048_python_plan_needs_a_fresh_successful_write() {
+        use crate::tool::ToolExecutionStatus;
+        let ok = ToolInvocationResult {
+            content: String::new(), is_error: false, status: ToolExecutionStatus::Done,
+            command: "write_file price.py".into(), kind: ToolKind::Mutation,
+            return_code: None, stdout: String::new(), stderr: String::new(),
+            error: None, metadata: None, next_working_directory: None, duration_ms: 1,
+        };
+        let py = serde_json::json!({"path":"src/price.PY"});
+        assert!(python_check_planning_applies("write_file", &py, &ok));
+        assert!(!python_check_planning_applies("read_file", &py, &ok));
+        assert!(!python_check_planning_applies("write_file", &serde_json::json!({"path":"price.py.md"}), &ok));
+        for result in [
+            ToolInvocationResult { status: ToolExecutionStatus::Error, ..ok.clone() },
+            ToolInvocationResult { is_error: true, ..ok.clone() },
+            ToolInvocationResult { error: Some("denied".into()), ..ok.clone() },
+            ToolInvocationResult { return_code: Some(1), ..ok.clone() },
+            ToolInvocationResult { metadata: Some(serde_json::json!({"receipt_replayed":true})), ..ok.clone() },
+        ] {
+            assert!(!python_check_planning_applies("edit_file", &py, &result));
+        }
+    }
+
+    #[test]
     fn dot048_quiet_check_note_rejects_missing_failed_replayed_or_noisy_receipts() {
         use crate::tool::{ToolExecutionStatus, ToolInvocationResult};
         let ok = ToolInvocationResult {
@@ -7939,6 +7994,51 @@ mod tests {
         ] {
             assert!(!quiet_assertion_result(&result), "{result:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn dot048_plan_before_first_check_once_without_changing_tool_receipts() {
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response("", vec![call("read", "read_file", serde_json::json!({"path":"price.py"}))], 0),
+            response("", vec![
+                call("edit", "edit_file", serde_json::json!({
+                    "path":"price.py","old_string":"return n","new_string":"return max(0, n-30)"
+                })),
+                call("read-again", "read_file", serde_json::json!({"path":"test_price.py"})),
+            ], 1),
+            response("", vec![call("write", "write_file", serde_json::json!({
+                "path":"test_price.py","content":"from price import charge"
+            }))], 2),
+            response("", vec![call("check", "bash", serde_json::json!({
+                "command":"python3 -c 'from price import charge; assert all(charge(i)==max(0,i-30) for i in range(100))'"
+            }))], 3),
+            response("已检查", vec![], 4),
+        ]));
+        let persistence = Arc::new(RecordingPersistence::default());
+        let tools = Arc::new(CountingTools::default());
+        let mut cfg = config();
+        cfg.max_iterations = 7;
+        let mut svc = services(transport.clone(), persistence.clone(), Arc::new(CollectingEventSink::new()));
+        svc.tools = tools.clone();
+        let outcome = run_agent_loop(inputs(), cfg, svc).await.unwrap();
+        let marker = "首次验证前";
+        let requests = transport.requests();
+        let hints = |turn: usize| {
+            requests[turn].iter().filter_map(|m| match &m.content {
+                MessageContent::Text(s) if m.role == "tool" && s.contains(marker) => m.tool_call_id.as_deref(),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        assert!(hints(1).is_empty());
+        assert_eq!(hints(2), ["edit"], "plan the checks before the model chooses any command");
+        assert_eq!(hints(3), ["edit"], "multiple writes must not repeat the note");
+        assert_eq!(hints(4), ["edit"]);
+        let plan = requests[2].iter().find(|m| m.tool_call_id.as_deref() == Some("edit")).unwrap();
+        let MessageContent::Text(text) = &plan.content else { panic!("missing plan") };
+        assert!(text.contains("用户要求分步") && text.contains("失败修正后重测"));
+        assert!(persistence.messages.lock().unwrap().iter().all(|(_, body, _)| !body.contains(marker)));
+        assert_eq!(tools.executed().len(), 5);
+        assert!(outcome.completion_evidence.last_successful_verification_sequence.is_none());
     }
 
     #[tokio::test]
