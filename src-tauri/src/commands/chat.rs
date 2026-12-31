@@ -6916,6 +6916,8 @@ async fn model_wake_connection(
     loop {
         match db.acquire().await {
             Err(sqlx::Error::PoolTimedOut) => {
+                #[cfg(test)]
+                restart_admission_tests::observe(restart_admission_tests::WakeStep::PoolTimeout);
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             result => return result,
@@ -6949,6 +6951,8 @@ async fn admit_due_wake(
         .await?;
         (wake, content.unwrap_or_default())
     };
+    #[cfg(test)]
+    restart_admission_tests::observe(restart_admission_tests::WakeStep::Selected);
     let guard = admit_selected_wake(db, runs, reserved, session_id, &wake, run_control).await?;
     Ok(guard.map(|guard| (guard, wake, content)))
 }
@@ -7313,6 +7317,20 @@ mod restart_admission_tests {
         guard.disarm();
     }
 
+    #[derive(Debug, PartialEq)]
+    pub(super) enum WakeStep {
+        PoolTimeout,
+        Selected,
+    }
+
+    tokio::task_local! {
+        static WAKE_STEPS: tokio::sync::mpsc::UnboundedSender<WakeStep>;
+    }
+
+    pub(super) fn observe(step: WakeStep) {
+        let _ = WAKE_STEPS.try_with(|tx| tx.send(step));
+    }
+
     #[tokio::test]
     async fn dot044_reserved_pool_timeout_does_not_consume_the_wake() {
         use std::time::Duration;
@@ -7331,23 +7349,36 @@ mod restart_admission_tests {
         let reserved = AtomicBool::new(true);
         let next = Arc::new(crate::ChatRunControl::pending());
         let held = db.acquire().await.unwrap();
-        let attempt = admit_due_wake(
-            &db, &runs, &reserved, session, next.clone(),
+        let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let attempt = WAKE_STEPS.scope(
+            tx,
+            admit_due_wake(&db, &runs, &reserved, session, next.clone()),
         );
-        tokio::pin!(attempt);
-        assert!(tokio::time::timeout(Duration::from_millis(300), &mut attempt).await.is_err(),
-            "connection timeout lost the original wake");
-        assert!(runs.try_lock().is_ok());
-        drop(held);
-        assert!(tokio::time::timeout(Duration::from_millis(600), &mut attempt).await.is_err());
-        let held = db.acquire().await.unwrap();
-        reserved.store(false, Ordering::SeqCst);
-        assert!(tokio::time::timeout(Duration::from_millis(850), &mut attempt).await.is_err(),
-            "connection timeout after release lost the original wake");
-        assert!(runs.try_lock().is_ok());
-        drop(held);
-        let (mut guard, wake, _) = tokio::time::timeout(Duration::from_secs(3), attempt)
-            .await.unwrap().unwrap().unwrap();
+
+        // Keep polling the wake while orchestrating contention. Parking it on
+        // a timer can strand the sole connection halfway through the SELECT.
+        let contention = async {
+            assert_eq!(events.recv().await, Some(WakeStep::PoolTimeout));
+            assert!(runs.try_lock().is_ok());
+            drop(held);
+            loop {
+                match events.recv().await.expect("wake ended before selection") {
+                    WakeStep::Selected => break,
+                    WakeStep::PoolTimeout => continue,
+                }
+            }
+            let held = db.acquire().await.unwrap();
+            reserved.store(false, Ordering::SeqCst);
+            assert_eq!(events.recv().await, Some(WakeStep::PoolTimeout));
+            assert!(runs.try_lock().is_ok());
+            drop(held);
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(attempt, contention)
+        })
+        .await
+        .expect("wake stalled during pool handoff");
+        let (mut guard, wake, _) = result.unwrap().expect("original wake was lost");
         assert_eq!(wake.root_turn_id, "root");
         clear_chat_running_if_current(&runs, session, &next).await;
         guard.disarm();

@@ -109,6 +109,13 @@ pub enum Request {
     Status { session_id: String },
     /// Current turn state only. No transcript, event cursor or delivery claim.
     StatusBatch { session_ids: Vec<String> },
+    /// Incremental turn-state delta with explicit resnapshot fallback on cursor
+    /// expiry, restart, or session-set change. Read-only; no transcript/paths.
+    StatusDelta {
+        session_ids: Vec<String>,
+        #[serde(default)]
+        cursor: Option<String>,
+    },
     /// Explicit acceptance; does not authorize execution or remote mutations.
     /// `objective_id` disambiguates a session that holds several merged
     /// objectives awaiting acceptance.
@@ -373,6 +380,24 @@ pub fn validate_request(request: &Request) -> Result<(), ErrorBody> {
                 require_non_empty("session_id", id)?;
             }
         }
+        Request::StatusDelta { session_ids, cursor } => {
+            if !(1..=200).contains(&session_ids.len()) {
+                return Err(ErrorBody::invalid("status_delta requires 1 to 200 session_ids"));
+            }
+            for id in session_ids {
+                require_non_empty("session_id", id)?;
+            }
+            if let Some(cursor) = cursor {
+                if cursor.is_empty()
+                    || cursor.len() > 128
+                    || !cursor.bytes().all(|b| b.is_ascii_graphic())
+                {
+                    return Err(ErrorBody::invalid(
+                        "cursor must be 1 to 128 printable non-whitespace ASCII characters",
+                    ));
+                }
+            }
+        }
         Request::SetModel { session_id, model } => {
             require_non_empty("model", model)?;
             if let Some(session_id) = session_id {
@@ -553,6 +578,13 @@ impl AuditEntry {
             Request::StatusBatch { session_ids } => {
                 entry.message = Some(format!("session_count={}", session_ids.len()));
             }
+            Request::StatusDelta { session_ids, cursor } => {
+                entry.message = Some(format!(
+                    "session_count={};cursor={}",
+                    session_ids.len(),
+                    if cursor.is_some() { "present" } else { "none" }
+                ));
+            }
             Request::GetUsageWindows {} => {}
             Request::SetUsageWindow { endpoint, model, rule } => {
                 entry.message = Some(format!("endpoint={endpoint}; model={}; rule={}", model.as_deref().unwrap_or("<endpoint>"), serde_json::to_string(rule).unwrap_or_default()));
@@ -587,6 +619,7 @@ pub fn operation_of(request: &Request) -> &'static str {
         Request::CloseObjective { .. } => "close_objective",
         Request::Status { .. } => "status",
         Request::StatusBatch { .. } => "status_batch",
+        Request::StatusDelta { .. } => "status_delta",
         Request::SetModel { .. } => "set_model",
         Request::SwitchSession { .. } => "switch_session",
         Request::Stop { .. } => "stop",
@@ -694,7 +727,7 @@ pub fn is_privileged_request(request: &Request) -> bool {
             *delivery_authorized || permission_mode.as_deref() == Some("trusted")
         }
         Request::Send { delivery_authorized, .. } => *delivery_authorized,
-        Request::Status { .. } | Request::StatusBatch { .. } | Request::ListApprovals {} | Request::ListQueuedMessages { .. }
+        Request::Status { .. } | Request::StatusBatch { .. } | Request::StatusDelta { .. } | Request::ListApprovals {} | Request::ListQueuedMessages { .. }
         | Request::GetUsageWindows {} | Request::GetQuota {} | Request::UsageStatus {}
         | Request::ListModels { .. } | Request::SwitchSession { .. }
         | Request::CloseObjective { .. } | Request::FocusMainDisplay {} | Request::CleanBuildCache {}
@@ -709,6 +742,7 @@ pub fn request_tier(request: &Request) -> &'static str {
         request,
         Request::Status { .. }
             | Request::StatusBatch { .. }
+            | Request::StatusDelta { .. }
             | Request::ListApprovals {}
             | Request::GetQuota {}
             | Request::UsageStatus {}
@@ -1601,6 +1635,13 @@ pub mod bridge {
                     crate::agent::turn_view::status_batch(&pool, session_ids).await
                         .map_err(|_| ErrorBody::internal("could not read the session snapshot"))
                 }),
+                Request::StatusDelta { session_ids, cursor } => tauri::async_runtime::block_on(async {
+                    let state = self.app.try_state::<crate::AppState>()
+                        .ok_or_else(|| ErrorBody::internal("session store is not ready"))?;
+                    let pool = state.db.read().await.clone();
+                    crate::agent::turn_view::status_delta(&pool, session_ids, cursor.as_deref()).await
+                        .map_err(|_| ErrorBody::internal("could not read the session status delta"))
+                }),
                 _ => self.ask_interface(request),
             }
         }
@@ -1842,6 +1883,236 @@ mod tests {
         assert!(!next.to_string().contains("private"));
         assert_eq!(next, turn_view::status_batch(&db, &ids).await.unwrap());
         db.close().await;
+    }
+
+    #[test]
+    fn status_delta_request_validation_enforces_bounds_and_tier_a() {
+        let initial = parse_request(r#"{"operation":"status_delta","session_ids":["b","a","b"]}"#).unwrap();
+        let with_null = parse_request(r#"{"operation":"status_delta","session_ids":["a"],"cursor":null}"#).unwrap();
+        let with_cursor = parse_request(r#"{"operation":"status_delta","session_ids":["a"],"cursor":"ep-1"}"#).unwrap();
+        let max_cursor_raw = serde_json::json!({"operation":"status_delta","session_ids":["a"],"cursor":"x".repeat(128)}).to_string();
+        let max_cursor = parse_request(&max_cursor_raw).unwrap();
+        let envelope = serde_json::json!({"auth":"fixture","request":with_cursor}).to_string();
+        assert_eq!(authenticate_line(&envelope, "invalid").unwrap_err().code, "unauthenticated");
+        assert_eq!(authenticate_line(&envelope, "fixture").unwrap(), with_cursor);
+        assert_eq!(operation_of(&initial), "status_delta");
+        assert_eq!(request_tier(&initial), "A");
+        assert!(!is_privileged_request(&initial));
+        assert_eq!(operation_of(&with_null), "status_delta");
+        assert_eq!(operation_of(&with_cursor), "status_delta");
+        assert_eq!(operation_of(&max_cursor), "status_delta");
+
+        let audit_none = AuditEntry::for_request(&initial, chrono::Utc::now());
+        assert_eq!(audit_none.message.as_deref(), Some("session_count=3;cursor=none"));
+        let audit_present = AuditEntry::for_request(&with_cursor, chrono::Utc::now());
+        assert_eq!(audit_present.message.as_deref(), Some("session_count=1;cursor=present"));
+        assert!(!audit_present.message.as_deref().unwrap().contains("ep-1"));
+
+        for count in [200, 201] {
+            let raw = serde_json::json!({"operation":"status_delta","session_ids":vec!["a";count]});
+            assert_eq!(parse_request(&raw.to_string()).is_ok(), count == 200);
+        }
+        let oversized = serde_json::json!({"operation":"status_delta","session_ids":["a"],"cursor":"x".repeat(129)}).to_string();
+        for bad in [
+            r#"{"operation":"status_delta","session_ids":[]}"#,
+            r#"{"operation":"status_delta","session_ids":["a"," "]}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":""}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":"   "}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":" ep-1 "}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":"ep 1"}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":"ep\n1"}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":"ep\t1"}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":"ep\u00001"}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":"ep\u001b1"}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":"游标"}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"cursor":1}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"delivery_authorized":true}"#,
+            r#"{"operation":"status_delta","session_ids":["a"],"extra":1}"#,
+            oversized.as_str(),
+        ] {
+            assert!(parse_request(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn status_delta_shrinks_unchanged_polls_and_handles_same_ms_replay_eviction_and_restart() {
+        use crate::agent::turn_view::{self, StatusDeltaStore};
+        use serde_json::json;
+
+        let path = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let db = crate::storage::db::connect_startup(path.to_str().unwrap()).await.unwrap();
+        let mut store = StatusDeltaStore::new("bootA", 4);
+
+        // 0. Empty DB safely reports not_found and deltas cleanly.
+        let empty_ids = vec!["missing-1".to_owned()];
+        let empty_snap = turn_view::status_delta_with_store(&db, &empty_ids, None, &mut store)
+            .await
+            .unwrap();
+        assert_eq!(empty_snap["mode"], "snapshot");
+        assert_eq!(empty_snap["items"], json!([{"session_id": "missing-1", "status": "not_found"}]));
+
+        // Insert 201 sessions so delta-0 starts outside the 200-session visibility window.
+        sqlx::raw_sql(
+            "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<200)
+             INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+               SELECT 'delta-'||i,'private title','/synthetic','model',1,i+10,'thin' FROM n;
+             WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<200)
+             INSERT INTO thin_session_state(session_id,state,reason,updated_at)
+               SELECT 'delta-'||i,'ended','private reply',100 FROM n;"
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+
+        let ids: Vec<String> = (0..200).map(|i| format!("delta-{i}")).collect();
+
+        // 1. Initial call returns authoritative snapshot and cursor (delta-0 outside 200-item window -> not_found).
+        let snap = turn_view::status_delta_with_store(&db, &ids, None, &mut store)
+            .await
+            .unwrap();
+        assert_eq!(snap["mode"], "snapshot");
+        assert_eq!(snap["resnapshot_reason"], "initial");
+        assert_eq!(snap["items"].as_array().unwrap().len(), 200);
+        assert_eq!(snap["items"][0], json!({"session_id": "delta-0", "status": "not_found"}));
+        let c1 = snap["cursor"].as_str().unwrap().to_owned();
+        let snap_bytes = serde_json::to_vec(&snap).unwrap().len();
+        assert!(snap_bytes > 5_000, "expected large 200-session snapshot, got {snap_bytes}");
+
+        // 2. Unchanged poll returns empty delta and reuses cursor without churning retention.
+        let idle = turn_view::status_delta_with_store(&db, &ids, Some(&c1), &mut store)
+            .await
+            .unwrap();
+        assert_eq!(idle, json!({"mode": "delta", "cursor": c1, "changed": []}));
+        let idle_bytes = serde_json::to_vec(&idle).unwrap().len();
+        assert!(idle_bytes < 128, "unchanged delta must stay tiny, got {idle_bytes}");
+
+        // 3. Visibility-window shift (delta-0 enters window, delta-1 drops out) + same-ms state change + live overlay + deletion.
+        sqlx::raw_sql(
+            "UPDATE sessions SET updated_at=999 WHERE id='delta-0';
+             INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at,delivery_mode)
+               VALUES ('delta-201','private title','/synthetic','model',1,998,'thin');
+             UPDATE thin_session_state SET state='waiting_user',question='private question' WHERE session_id='delta-0';
+             DELETE FROM sessions WHERE id='delta-2';"
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        let live = crate::ChatRunControl::pending();
+        crate::register_session_executor("delta-3", &live);
+        let d1 = turn_view::status_delta_with_store(&db, &ids, Some(&c1), &mut store)
+            .await
+            .unwrap();
+        crate::unregister_session_executor("delta-3", &live);
+
+        assert_eq!(d1["mode"], "delta");
+        let c2 = d1["cursor"].as_str().unwrap().to_owned();
+        assert_ne!(c2, c1);
+        let changed = d1["changed"].as_array().unwrap();
+        assert_eq!(changed.len(), 4);
+        assert_eq!(changed[0]["session_id"], "delta-0");
+        assert_eq!(changed[0]["status"], "waiting");
+        assert_eq!(changed[0]["actor"], "user");
+        assert_eq!(changed[1], json!({"session_id": "delta-1", "status": "not_found"}));
+        assert_eq!(changed[2], json!({"session_id": "delta-2", "status": "not_found"}));
+        assert_eq!(changed[3]["session_id"], "delta-3");
+        assert_eq!(changed[3]["status"], "running");
+        assert!(!d1.to_string().contains("private"));
+
+        // 4. Consumer crash-before-ack replay with c1 after another change returns all changes since c1.
+        sqlx::query("UPDATE thin_session_state SET state='waiting_user' WHERE session_id='delta-4'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let replay = turn_view::status_delta_with_store(&db, &ids, Some(&c1), &mut store)
+            .await
+            .unwrap();
+        assert_eq!(replay["mode"], "delta");
+        let replay_ids: Vec<&str> = replay["changed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["session_id"].as_str().unwrap())
+            .collect();
+        // delta-3 returned to ended after live executor unregistered; delta-0, delta-1, delta-2, delta-4 differ from c1.
+        assert_eq!(replay_ids, vec!["delta-0", "delta-1", "delta-2", "delta-4"]);
+
+        // 5. Duplicate session_ids with identical first-seen order match cleanly; reordered triggers session_set_changed.
+        let dup_a = vec!["delta-0".to_owned(), "delta-4".to_owned(), "delta-0".to_owned()];
+        let dup_b = vec!["delta-0".to_owned(), "delta-0".to_owned(), "delta-4".to_owned()];
+        let reordered = vec!["delta-4".to_owned(), "delta-0".to_owned()];
+        let dup_snap = turn_view::status_delta_with_store(&db, &dup_a, None, &mut store)
+            .await
+            .unwrap();
+        let c_dup = dup_snap["cursor"].as_str().unwrap().to_owned();
+        let dup_idle = turn_view::status_delta_with_store(&db, &dup_b, Some(&c_dup), &mut store)
+            .await
+            .unwrap();
+        assert_eq!(dup_idle, json!({"mode": "delta", "cursor": c_dup, "changed": []}));
+        let set_changed = turn_view::status_delta_with_store(&db, &reordered, Some(&c_dup), &mut store)
+            .await
+            .unwrap();
+        assert_eq!(set_changed["mode"], "snapshot");
+        assert_eq!(set_changed["resnapshot_reason"], "session_set_changed");
+        assert_eq!(set_changed["items"].as_array().unwrap().len(), 2);
+
+        // 6. Retention eviction forces explicit resnapshot instead of pretending unchanged.
+        for extra in 5..9 {
+            sqlx::query("UPDATE thin_session_state SET state='waiting_user' WHERE session_id=?")
+                .bind(format!("delta-{extra}"))
+                .execute(&db)
+                .await
+                .unwrap();
+            let _ = turn_view::status_delta_with_store(&db, &ids, None, &mut store)
+                .await
+                .unwrap();
+        }
+        let evicted = turn_view::status_delta_with_store(&db, &ids, Some(&c1), &mut store)
+            .await
+            .unwrap();
+        assert_eq!(evicted["mode"], "snapshot");
+        assert_eq!(evicted["resnapshot_reason"], "cursor_expired");
+        assert_eq!(evicted["items"].as_array().unwrap().len(), 200);
+
+        // 7. Sequence wrap (u64::MAX) rotates boot_epoch and drops prior cursors so cursors never collide.
+        let mut wrap_store = StatusDeltaStore::new("bootWrap", 4);
+        wrap_store.set_next_seq_for_test(u64::MAX - 1);
+        let before_wrap = turn_view::status_delta_with_store(&db, &reordered, None, &mut wrap_store)
+            .await
+            .unwrap();
+        let c_max = before_wrap["cursor"].as_str().unwrap().to_owned();
+        let after_wrap = turn_view::status_delta_with_store(&db, &reordered, None, &mut wrap_store)
+            .await
+            .unwrap();
+        let c_rotated = after_wrap["cursor"].as_str().unwrap().to_owned();
+        assert_ne!(c_rotated, c_max);
+        let stale_after_wrap = turn_view::status_delta_with_store(&db, &reordered, Some(&c_max), &mut wrap_store)
+            .await
+            .unwrap();
+        assert_eq!(stale_after_wrap["mode"], "snapshot");
+        assert_eq!(stale_after_wrap["resnapshot_reason"], "cursor_expired");
+
+        // 8. Process restart (new boot epoch) forces explicit resnapshot.
+        let mut restarted = StatusDeltaStore::new("bootB", 4);
+        let after_restart = turn_view::status_delta_with_store(&db, &ids, Some(&c2), &mut restarted)
+            .await
+            .unwrap();
+        assert_eq!(after_restart["mode"], "snapshot");
+        assert_eq!(after_restart["resnapshot_reason"], "cursor_expired");
+        assert_eq!(after_restart["items"].as_array().unwrap().len(), 200);
+
+        // 9. Production global status_delta entrypoint works on read-only SQLite (proves zero writes).
+        db.close().await;
+        let ro_db = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true),
+        )
+        .await
+        .unwrap();
+        let prod_snap = turn_view::status_delta(&ro_db, &reordered, None).await.unwrap();
+        assert_eq!(prod_snap["mode"], "snapshot");
+        let prod_cursor = prod_snap["cursor"].as_str().unwrap().to_owned();
+        let prod_idle = turn_view::status_delta(&ro_db, &reordered, Some(&prod_cursor)).await.unwrap();
+        assert_eq!(prod_idle, json!({"mode": "delta", "cursor": prod_cursor, "changed": []}));
+        ro_db.close().await;
     }
 
     fn send_json(message: &str, delivery: Option<bool>) -> String {

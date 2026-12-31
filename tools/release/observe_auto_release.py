@@ -25,6 +25,14 @@ NEW = re.compile(r"Dispatched Release for (v\d+\.\d+\.\d+) on the verified main 
                  r"([a-f0-9]{40}) \(no version PR\)")
 RECOVER = re.compile(r"Recovered Release dispatch for (v\d+\.\d+\.\d+) at ([a-f0-9]{40})")
 GUARDED = re.compile(r"(?:::warning::|##\[warning\])Release recovery deferred because the batch is guarded")
+DEFERRED_IN_PROGRESS = re.compile(
+    r"Deferred release cut because Release (v\d+\.\d+\.\d+) is still "
+    r"(?:requested|waiting|pending|queued|in_progress)"
+)
+DEFERRED_DUPLICATE = re.compile(
+    r"Deferred duplicate Release dispatch for (v\d+\.\d+\.\d+) at ([a-f0-9]{40}) "
+    r"\(prior Auto Release run [1-9]\d*: [a-z_]+\)"
+)
 
 
 def observe(snapshot, repo: str, sha: str, run_id: int, attempt: int, job_id: int) -> dict:
@@ -42,7 +50,8 @@ def observe(snapshot, repo: str, sha: str, run_id: int, attempt: int, job_id: in
             return unknown
     if (not isinstance(run.get("repository"), dict) or run["repository"].get("full_name") != repo
             or run.get("path") != ".github/workflows/auto-release.yml"
-            or run.get("head_branch") != "main" or run.get("event") != "workflow_dispatch"
+            or run.get("head_branch") != "main"
+            or run.get("event") not in ("workflow_dispatch", "schedule")
             or job.get("name") != "release" or type(job.get("run_id")) is not int
             or job["run_id"] != run_id
             or not isinstance(job.get("steps"), list)):
@@ -60,7 +69,7 @@ def observe(snapshot, repo: str, sha: str, run_id: int, attempt: int, job_id: in
     markers = []
     for line in snapshot["log"].splitlines():
         line = STAMP.sub("", line)
-        for pattern in (NEW, RECOVER, GUARDED):
+        for pattern in (NEW, RECOVER, GUARDED, DEFERRED_IN_PROGRESS, DEFERRED_DUPLICATE):
             if match := pattern.fullmatch(line):
                 markers.append(match)
     if len(markers) > 1:
@@ -72,6 +81,10 @@ def observe(snapshot, repo: str, sha: str, run_id: int, attempt: int, job_id: in
             return {"observation": "reconcile_only"}
         if marker.re is GUARDED:
             return {"observation": "guarded_recovery"}
+        if marker.re is DEFERRED_IN_PROGRESS:
+            return {"observation": "deferred_release_in_progress", "tag": marker[1]}
+        if marker.re is DEFERRED_DUPLICATE:
+            return {"observation": "deferred_duplicate_dispatch", "tag": marker[1], "tag_sha": marker[2]}
         if marker.re is RECOVER:
             kind = "recovery_request" if marker[2] == sha else "other_head_request"
             return {"observation": kind, "tag": marker[1]}
