@@ -87,6 +87,8 @@ if args[:2] == ["run", "view"]:
 
 if args[:1] == ["api"]:
     endpoint = args[-1].removeprefix("repos/BumStill/CodeFactory/")
+    if endpoint in state.get("api", {}):
+        sys.exit(emit(state["api"][endpoint]))
     kind, _, identifier = endpoint.rpartition("/")
     if kind == "actions/jobs":
         run_id = int(identifier) // 100
@@ -342,11 +344,46 @@ class ReleaseRecoveryTests(unittest.TestCase):
         stub.chmod(0o755)
 
     def run_recovery(self, jobs: list, attempt: int = 1) -> tuple[int, str, str]:
+        from datetime import datetime, timezone
+
         state_path = self.tmp / "state.json"
         log_path = self.tmp / "gh.log"
         log_path.write_text("", encoding="utf-8")
+        now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        run_doc = {
+            "id": 41669986868,
+            "path": ".github/workflows/release.yml",
+            "display_title": "Release v1.2.3",
+            "head_branch": "v1.2.3",
+            "head_sha": "a" * 40,
+            "event": "workflow_dispatch",
+            "status": "completed",
+            "conclusion": "failure",
+            "run_attempt": attempt,
+            "created_at": now_iso,
+            "updated_at": now_iso,
+        }
         state_path.write_text(
-            json.dumps({"run_view": {"41669986868": {"jobs": jobs}}}), encoding="utf-8"
+            json.dumps(
+                {
+                    "run_view": {"41669986868": {"jobs": jobs}},
+                    "api": {
+                        "actions/runs/41669986868": run_doc,
+                        "actions/runs/41669986868/jobs?per_page=100": {
+                            "total_count": len(jobs),
+                            "jobs": jobs,
+                        },
+                        "actions/workflows/release.yml/runs?per_page=30": {
+                            "workflow_runs": [run_doc]
+                        },
+                        "actions/workflows/auto-release.yml/runs?branch=main&per_page=10": {
+                            "workflow_runs": []
+                        },
+                        "git/matching-refs/tags/v": [{"ref": "refs/tags/v1.2.3"}],
+                    },
+                }
+            ),
+            encoding="utf-8",
         )
         harness = self.tmp / "harness.sh"
         harness.write_text(
@@ -367,6 +404,7 @@ class ReleaseRecoveryTests(unittest.TestCase):
                 "RUN_ATTEMPT": str(attempt),
                 "HEAD_BRANCH": "v1.2.3",
                 "MAX_ATTEMPTS": "3",
+                "MAX_AGE_HOURS": "24",
             }
         )
         result = subprocess_run(harness, REPO_ROOT, env)

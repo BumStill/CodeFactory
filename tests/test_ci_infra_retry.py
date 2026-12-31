@@ -287,6 +287,27 @@ class ClassifierDecisionTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1)
 
+    def test_release_artifact_verification_failure_is_not_retried(self) -> None:
+        for job_name, step_name in (
+            ("build-macos", "Verify installed macOS release artifact"),
+            ("verify-published-macos", "Verify published macOS release artifact"),
+        ):
+            with self.subTest(job_name=job_name, step_name=step_name):
+                status, decision = run_classifier(
+                    {
+                        "required": [job_name],
+                        "checks": [check(job_name, "FAILURE")],
+                        "runs": [run_view(999, [failed_job(job_name, [step_name])])],
+                        "retry_run_ids": [999],
+                        "infra_retries_used": 0,
+                        "max_infra_retries": 1,
+                    }
+                )
+                self.assertEqual(status, 0)
+                self.assertEqual(decision["decision"], "fail")
+                self.assertEqual(decision["checks"][job_name], "real")
+
+
 
 @unittest.skip("RF1-R1 removes the pre-release version PR; tag authorization is tested in test_release_from_tag")
 class AutoReleaseWiringTests(unittest.TestCase):
