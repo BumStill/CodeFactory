@@ -34,17 +34,27 @@ if str(SCRIPT_DIR) not in sys.path:
 import observe_auto_release  # noqa: E402
 
 
-ACTIVE_STATUSES = {"requested", "waiting", "pending", "queued", "in_progress"}
+IN_PROGRESS_STATUSES = {"in_progress"}
+QUEUED_STATUSES = {"requested", "waiting", "pending", "queued"}
+ACTIVE_STATUSES = IN_PROGRESS_STATUSES | QUEUED_STATUSES
 DISPATCH_OBSERVATIONS = {"new_tag_request", "recovery_request", "other_head_request"}
 DISPATCH_CAPABLE_STEPS = {
     "Reconcile interrupted version release",
     "Tag verified main and dispatch release build",
 }
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 TAG_RE = re.compile(r"^v\d+\.\d+\.\d+$")
 SHA_RE = re.compile(r"^[a-f0-9]{40}$")
 API_TIMEOUT_SECONDS = 20
 PER_PAGE = 100
 MAX_DETAIL_CHARS = 240
+
+
+def _valid_repo(repo: object) -> bool:
+    if not isinstance(repo, str) or not REPO_RE.fullmatch(repo):
+        return False
+    owner, name = repo.split("/", 1)
+    return owner not in (".", "..") and name not in (".", "..")
 
 
 def _parse_iso_utc(raw: object) -> datetime | None:
@@ -171,7 +181,7 @@ def evaluate(
     log_retries: int = 3,
     log_retry_delay: float = 1.0,
 ) -> tuple[int, dict]:
-    if not repo or not TAG_RE.fullmatch(tag) or not SHA_RE.fullmatch(tag_sha):
+    if not _valid_repo(repo) or not TAG_RE.fullmatch(tag) or not SHA_RE.fullmatch(tag_sha):
         return _err("invalid_arguments")
     if current_run_id < 1 or grace_seconds < 0:
         return _err("invalid_arguments")
@@ -205,7 +215,16 @@ def evaluate(
             continue
 
         status = run.get("status")
-        if status in ACTIVE_STATUSES:
+        if status in IN_PROGRESS_STATUSES:
+            return 0, {
+                "decision": "defer",
+                "prior_run_id": run_id,
+                "reason": "active_auto_release",
+            }
+        if status in QUEUED_STATUSES:
+            run_attempt = run.get("run_attempt")
+            if run_id > current_run_id and type(run_attempt) is int and run_attempt == 1:
+                continue
             return 0, {
                 "decision": "defer",
                 "prior_run_id": run_id,

@@ -269,6 +269,79 @@ class DuplicateDispatchGuardUnitTests(unittest.TestCase):
         self.assertEqual(payload["prior_run_id"], 88)
         self.assertEqual(payload["reason"], "active_auto_release")
 
+    def test_ignores_newer_queued_attempt_one_run_waiting_behind_current_run(self) -> None:
+        for queued_status in ("requested", "waiting", "pending", "queued"):
+            newer_queued = _make_auto_run(
+                105,
+                event="schedule",
+                status=queued_status,
+                conclusion="",
+                run_attempt=1,
+                updated_at="2026-12-30T10:01:55Z",
+            )
+            api = {
+                RUNS_ENDPOINT: {
+                    "total_count": 2,
+                    "workflow_runs": [
+                        newer_queued,
+                        _make_auto_run(99, status="in_progress", conclusion=""),
+                    ],
+                },
+            }
+            code, payload, stderr = self._run_guard(api, current_run_id=99)
+            self.assertEqual(code, 0, f"{queued_status}: {stderr}")
+            self.assertEqual(payload["decision"], "allow", queued_status)
+
+    def test_defers_for_newer_in_progress_or_older_or_rerun_queued_runs(self) -> None:
+        cases = [
+            ("newer_in_progress", _make_auto_run(105, status="in_progress", conclusion="", run_attempt=1)),
+            ("older_queued", _make_auto_run(88, status="queued", conclusion="", run_attempt=1)),
+            ("newer_queued_rerun", _make_auto_run(105, status="queued", conclusion="", run_attempt=2)),
+            ("newer_queued_missing_attempt", {**_make_auto_run(105, status="queued", conclusion=""), "run_attempt": None}),
+            ("newer_queued_bool_attempt", {**_make_auto_run(105, status="queued", conclusion=""), "run_attempt": True}),
+        ]
+        for label, other_run in cases:
+            api = {
+                RUNS_ENDPOINT: {
+                    "total_count": 2,
+                    "workflow_runs": [
+                        other_run,
+                        _make_auto_run(99, status="in_progress", conclusion=""),
+                    ],
+                },
+            }
+            code, payload, stderr = self._run_guard(api, current_run_id=99)
+            self.assertEqual(code, 0, f"{label}: {stderr}")
+            self.assertEqual(payload["decision"], "defer", label)
+            self.assertEqual(payload["prior_run_id"], other_run["id"], label)
+            self.assertEqual(payload["reason"], "active_auto_release", label)
+
+    def test_rejects_malformed_repo_argument(self) -> None:
+        for bad_repo in ("", "owner", "../evil", "owner/..", "./repo", "owner/repo/extra", "owner/repo?x=1", "owner/repo#frag"):
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(GUARD_SCRIPT),
+                    "--repo",
+                    bad_repo,
+                    "--tag",
+                    TAG,
+                    "--tag-sha",
+                    HEAD,
+                    "--current-run-id",
+                    "99",
+                    "--now",
+                    "2026-12-30T10:02:00Z",
+                ],
+                text=True,
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertNotEqual(proc.returncode, 0, bad_repo)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["decision"], "error", bad_repo)
+            self.assertEqual(payload["reason"], "invalid_arguments", bad_repo)
+
     def test_allows_recovery_when_prior_dispatch_is_outside_grace_window(self) -> None:
         old = _make_auto_run(40, updated_at="2026-12-30T09:50:00Z")
         api = {RUNS_ENDPOINT: {"total_count": 1, "workflow_runs": [old]}}
