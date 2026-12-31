@@ -1,0 +1,120 @@
+{
+  "input": {
+    "version": "1.0",
+    "now": 1000,
+    "issues": [
+      {
+        "repo": "demo/tasks",
+        "id": "1",
+        "level": 1,
+        "status": "In progress",
+        "boardStatus": "In Progress",
+        "member": true,
+        "criteria": "goal-check"
+      },
+      {
+        "repo": "demo/tasks",
+        "id": "2",
+        "level": 2,
+        "parent": [
+          "demo/tasks",
+          "1"
+        ],
+        "status": "In progress",
+        "boardStatus": "In progress",
+        "member": true,
+        "criteria": "feature-check"
+      },
+      {
+        "repo": "demo/tasks",
+        "id": "3",
+        "level": 3,
+        "parent": [
+          "demo/tasks",
+          "2"
+        ],
+        "status": "In progress",
+        "boardStatus": "In progress",
+        "member": true,
+        "scope": "active",
+        "criteria": "open-output",
+        "phase": "m1",
+        "run": {
+          "state": "等待",
+          "ref": "runner/7",
+          "at": 950
+        },
+        "parts": [
+          {
+            "revision": "r2",
+            "pr": "review/2",
+            "ci": [
+              "r2",
+              "ci/3"
+            ],
+            "merge": [
+              "r2",
+              "commit/4"
+            ],
+            "publish": [
+              "r2",
+              "build/5"
+            ]
+          }
+        ]
+      }
+    ],
+    "events": []
+  },
+  "expected": {
+    "version": "1.0",
+    "rows": [
+      {
+        "key": [
+          "demo/tasks",
+          "1"
+        ],
+        "stage": null,
+        "execution": "未知",
+        "complete": false,
+        "gaps": [],
+        "leaves": 1,
+        "verified": 0
+      },
+      {
+        "key": [
+          "demo/tasks",
+          "2"
+        ],
+        "stage": null,
+        "execution": "未知",
+        "complete": false,
+        "gaps": [],
+        "leaves": 1,
+        "verified": 0
+      },
+      {
+        "key": [
+          "demo/tasks",
+          "3"
+        ],
+        "stage": "已发待验",
+        "execution": "等待",
+        "complete": false,
+        "gaps": [],
+        "leaves": 1,
+        "verified": 0
+      }
+    ],
+    "preview": [],
+    "active": 1,
+    "boarded": 1,
+    "classified": 1,
+    "accepted": 0,
+    "samples": 0,
+    "p95": null,
+    "late": [],
+    "pending": 0,
+    "window": null
+  }
+}
