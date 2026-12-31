@@ -57,7 +57,7 @@ async fn stage_chat_documents(
     // First admission never copies in review mode. A later read-only
     // correction still needs the verified, read-only rendering of prior
     // documents. Entry::Resume cannot stage a missing copy.
-    if capability == crate::agent::TurnCapability::ReviewOnly
+    if capability.is_read_only()
         && handoff.entry == turn_directory::Entry::FirstAdmission {
         return Ok(history);
     }
@@ -363,7 +363,7 @@ pub(crate) mod turn_directory {
                     }
                 } else if old.execution != source
                     || (!router_chat
-                        && capability != TurnCapability::ReviewOnly
+                        && !capability.is_read_only()
                         && crate::agent::execution_workspace::is_git_repository(Path::new(path)))
                 {
                     return Err(conflict());
@@ -372,7 +372,7 @@ pub(crate) mod turn_directory {
                 // An earlier process may have stopped before its first tool.
                 // Only initial admission can bind an unverified path. A legacy
                 // read-only review may still use its independently checked tree.
-                if entry == Entry::Resume && (router_chat || capability != TurnCapability::ReviewOnly) {
+                if entry == Entry::Resume && (router_chat || !capability.is_read_only()) {
                     return Err(conflict());
                 }
                 let fresh: bool = sqlx::query_scalar(
@@ -1273,7 +1273,7 @@ async fn resolve_chat_execution_cwd<'a>(
     capability: crate::agent::TurnCapability,
 ) -> Result<PathBuf, AppError> {
     let source = PathBuf::from(source_cwd);
-    if capability == crate::agent::TurnCapability::ReviewOnly {
+    if capability.is_read_only() {
         return crate::agent::execution_workspace::review_current_workspace(
             db, objective_id, session_id, &source,
         )
@@ -3218,7 +3218,9 @@ fn chat_objective_kind(
 ) -> crate::agent::objective::ObjectiveKind {
     use crate::agent::objective::ObjectiveKind;
     match capability {
-        crate::agent::TurnCapability::ReviewOnly => ObjectiveKind::Informational,
+        crate::agent::TurnCapability::StrictReadOnly | crate::agent::TurnCapability::ReviewOnly => {
+            ObjectiveKind::Informational
+        }
         crate::agent::TurnCapability::Implement => ObjectiveKind::LocalMutation,
         crate::agent::TurnCapability::Deliver => {
             let explicit_live = explicitly_requests_live_acceptance(content);
@@ -5778,7 +5780,7 @@ async fn send_message_with_origin(
     // Best-effort: failures (non-git cwd, missing git binary, locked refs)
     // log and continue — we don't want to block the chat over a missing
     // safety net.
-    if !router_chat && contract.capability != crate::agent::TurnCapability::ReviewOnly {
+    if !router_chat && !contract.capability.is_read_only() {
         let label: String = content.chars().take(80).collect();
         match crate::agent::checkpoint::create(&effective_cwd, &label) {
             Ok(Some(sha)) => {
@@ -6359,7 +6361,7 @@ async fn restore_steer_limits(
             return Ok(None);
         };
         match kind.as_str() {
-            "applied_steer_review" => limit = ReviewOnly,
+            "applied_steer_review" => limit = limit.min_ceiling(ReviewOnly),
             "applied_steer_local" if limit == Deliver => limit = Implement,
             "applied_steer_local" | "applied_steer_delivery" => {}
             _ => return Ok(None),
@@ -7738,6 +7740,77 @@ mod restart_admission_tests {
         let root = history.iter().rev()
             .find(|m| m.role == "user" && m.completion_state.is_none()).unwrap();
         assert_eq!(root.id, "root");
+    }
+
+    #[tokio::test]
+    async fn thin_resume_preserves_strict_read_only_for_delegated_read_only_sub_sessions() {
+        use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly, StrictReadOnly};
+        let session = "delegated-strict-ro";
+        let (db, _, _) = interrupted_session("sqlite::memory:", session).await;
+        sqlx::query(
+            "INSERT INTO task_runs(id, session_id, title, description, status, cwd, sub_session_id, created_at, read_only)
+             VALUES ('task-ro-1', 'parent-session', '只读核查', '只读审查', 'running', '/tmp/proj', ?, '2026-12-30T00:00:00Z', 1)",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET delivery_authorized=1 WHERE id=?")
+            .bind(session)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let mut history = crate::storage::load_agent_history(&db, session).await.unwrap();
+        for ceiling in [Deliver, Implement, ReviewOnly, StrictReadOnly] {
+            let restored = thin_resume_contract(
+                &db,
+                session,
+                "root",
+                "先系统分析，不要修改代码",
+                &mut history,
+                ceiling,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(restored.capability, StrictReadOnly);
+            assert!(restored.grants.explicit_read_only);
+        }
+
+        // An applied_steer_review event must never relax StrictReadOnly into ReviewOnly.
+        sqlx::query(
+            "INSERT INTO messages(id, session_id, role, content, created_at)
+             VALUES ('steer-ro', ?, 'user', '继续只读分析', 3)",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO chat_run_controls(run_instance_id, session_id, root_turn_id, objective_id, objective_revision, status, created_process_instance, created_at, updated_at, settled_at)
+             SELECT 'run-ro', session_id, root_turn_id, objective_id, 1, 'completed', 'proc-ro', 1, 2, 2
+             FROM chat_turn_state WHERE session_id=? AND root_turn_id='root'",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO gate_events(id, session_id, kind, content, message_id, created_at)
+             VALUES ('ge-ro', ?, 'applied_steer_review', 'run-ro', 'steer-ro', 3)",
+        )
+        .bind(session)
+        .execute(&db)
+        .await
+        .unwrap();
+        let mut history_with_steer = crate::storage::load_agent_history(&db, session).await.unwrap();
+        assert_eq!(
+            restore_steer_limits(&db, session, "root", &mut history_with_steer, StrictReadOnly)
+                .await
+                .unwrap(),
+            Some(StrictReadOnly)
+        );
     }
 
     #[tokio::test]
@@ -9891,7 +9964,6 @@ async fn thin_resume_contract(
     history: &mut [crate::storage::Message],
     ceiling: crate::agent::TurnCapability,
 ) -> Result<Option<crate::agent::dispatch::ChatContract>, AppError> {
-    use crate::agent::TurnCapability::{Deliver, Implement, ReviewOnly};
     let structured_read_only = crate::storage::tasks::sub_session_read_only(db, session).await?;
     let system_wake: bool = if sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='thin_system_wake_roots')",
@@ -9912,16 +9984,12 @@ async fn thin_resume_contract(
         crate::agent::TurnIntent { structured_read_only },
         crate::agent::fetch_session_delivery_authorized(db, session).await,
     );
-    let limit = match (ceiling, contract.capability) {
-        (ReviewOnly, _) | (_, ReviewOnly) => ReviewOnly,
-        (Implement, _) | (_, Implement) => Implement,
-        (Deliver, Deliver) => Deliver,
-    };
+    let limit = ceiling.min_ceiling(contract.capability);
     let Some(limit) = restore_steer_limits(db, session, root, history, limit).await? else {
         return Ok(None);
     };
     contract.capability = limit;
-    if limit == ReviewOnly {
+    if limit.is_read_only() {
         contract.mode = crate::agent::AgentMode::Interactive;
         contract.grants.explicit_read_only = true;
     }
@@ -10088,7 +10156,7 @@ async fn resume_chat_objective_inner(
                 return Err(error);
             }
         };
-        let mode = if contract.capability == crate::agent::TurnCapability::ReviewOnly {
+        let mode = if contract.capability.is_read_only() {
             crate::agent::AgentMode::Interactive
         } else {
             mode
@@ -10104,8 +10172,8 @@ async fn resume_chat_objective_inner(
         );
         // Restore the original read-only ceiling before workspace resolution:
         // a review must never run writable reattachment or automatic repair.
-        let capability = if inferred.grants.explicit_read_only {
-            crate::agent::TurnCapability::ReviewOnly
+        let capability = if inferred.capability.is_read_only() {
+            capability.min_ceiling(inferred.capability)
         } else { capability };
         let limit = match restore_legacy_document_limits(
             &db, &session_id, &root_turn_id, &mut history, capability,
@@ -10116,7 +10184,7 @@ async fn resume_chat_objective_inner(
                 return Err(error);
             }
         };
-        let mode = if limit == crate::agent::TurnCapability::ReviewOnly {
+        let mode = if limit.is_read_only() {
             inferred.grants.explicit_read_only = true;
             crate::agent::AgentMode::Interactive
         } else { mode };

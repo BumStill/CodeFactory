@@ -395,9 +395,9 @@ pub(crate) enum PublishedSteer {
 }
 
 pub(crate) fn steer_marker(capability: crate::agent::TurnCapability) -> &'static str {
-    use crate::agent::TurnCapability::{ReviewOnly, Implement, Deliver};
+    use crate::agent::TurnCapability::{StrictReadOnly, ReviewOnly, Implement, Deliver};
     match capability {
-        ReviewOnly => "applied_steer_review",
+        StrictReadOnly | ReviewOnly => "applied_steer_review",
         Implement => "applied_steer_local",
         Deliver => "applied_steer_delivery",
     }
@@ -459,7 +459,7 @@ impl SteerBatch {
         } else {
             None
         };
-        if text_only || capability == crate::agent::TurnCapability::ReviewOnly {
+        if text_only || capability.is_read_only() {
             // A fresh message has no receipt of its own. Never borrow an
             // older message's copy by path or open a new upload in review.
             // Keep the verified owner for the atomic rejection transaction.

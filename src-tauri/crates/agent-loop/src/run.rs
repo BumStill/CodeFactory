@@ -275,9 +275,32 @@ pub enum FinalizationPolicy {
 /// cannot widen explicit user constraints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnCapability {
+    /// Strict read-only delegated task: zero workspace mutations allowed
+    /// (no planning-doc exception and no write/edit tools exposed).
+    StrictReadOnly,
+    /// Interactive review / planning turn: product mutations are denied while
+    /// persisting planning documents under `docs/**/*.md` remains allowed.
     ReviewOnly,
     Implement,
     Deliver,
+}
+
+impl TurnCapability {
+    /// True for any read-only capability ceiling (`StrictReadOnly` or `ReviewOnly`).
+    pub const fn is_read_only(self) -> bool {
+        matches!(self, Self::StrictReadOnly | Self::ReviewOnly)
+    }
+
+    /// Return the narrower of two capability ceilings
+    /// (`StrictReadOnly < ReviewOnly < Implement < Deliver`).
+    pub const fn min_ceiling(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::StrictReadOnly, _) | (_, Self::StrictReadOnly) => Self::StrictReadOnly,
+            (Self::ReviewOnly, _) | (_, Self::ReviewOnly) => Self::ReviewOnly,
+            (Self::Implement, _) | (_, Self::Implement) => Self::Implement,
+            (Self::Deliver, Self::Deliver) => Self::Deliver,
+        }
+    }
 }
 
 /// Per-run configuration that the surface supplies; keeps divergent constants
@@ -1196,7 +1219,7 @@ pub async fn run_agent_loop(
                 // user's correction. No state changes until the claim wins.
                 let next = steer
                     .capability_override(&steer_text)
-                    .filter(|_| turn_capability != TurnCapability::ReviewOnly);
+                    .filter(|_| !turn_capability.is_read_only());
                 let steer_result = persistence
                     .persist_steer_for_model(
                         root_turn_id.as_deref(),
@@ -1225,6 +1248,7 @@ pub async fn run_agent_loop(
                     }
                     turn_capability = next_capability;
                     let label = match next_capability {
+                        TurnCapability::StrictReadOnly => "已更新动作意图：仅执行严格只读分析与读取",
                         TurnCapability::ReviewOnly => "已更新动作意图：仅执行分析与读取",
                         TurnCapability::Implement => "已更新动作意图：允许本地实施",
                         TurnCapability::Deliver => "已更新动作意图：允许受控交付",
@@ -3024,7 +3048,7 @@ pub async fn run_agent_loop(
                 // request, including when a read follows the edit in this batch.
                 if !python_planning_note_sent
                     && finalization != FinalizationPolicy::Benchmark
-                    && turn_capability != TurnCapability::ReviewOnly
+                    && !turn_capability.is_read_only()
                     && python_check_planning_applies(&tc.function.name, &args, &output)
                 {
                     output.content.push_str(
@@ -3093,7 +3117,9 @@ pub async fn run_agent_loop(
             if let Some(detector) = stuck_detector.as_mut() {
                 if !completion_gate.evidence().completed {
                     let convergence_scope = match turn_capability {
-                        TurnCapability::ReviewOnly => "只保留尚未完成且能改变结论的最少只读检查",
+                        TurnCapability::StrictReadOnly | TurnCapability::ReviewOnly => {
+                            "只保留尚未完成且能改变结论的最少只读检查"
+                        }
                         TurnCapability::Implement => {
                             "只执行尚未完成且能改变结果的最少实施或验证步骤"
                         }
@@ -3347,7 +3373,7 @@ pub async fn run_agent_loop(
                     " Resolve only outstanding requirements, including real verification after the latest change where required. Report any blocker honestly."
                 } else if turn_capability == TurnCapability::Deliver && evidence.delivery_artifact.is_none() {
                     " Continue the authorized delivery if outstanding; local checks alone are not delivery evidence."
-                } else if turn_capability == TurnCapability::ReviewOnly || evidence.last_successful_verification_sequence.is_some() {
+                } else if turn_capability.is_read_only() || evidence.last_successful_verification_sequence.is_some() {
                     " If the evidence covers the entire request, give the final answer now without repeating checks. Otherwise address only the remaining authorized requirement."
                 } else {
                     " Reads alone do not complete requested work. Take the next bounded authorized action now, or report the supported findings if only analysis was requested."
@@ -7416,6 +7442,203 @@ mod tests {
             write.function.description.contains("docs/"),
             "advertised description must state the document-only bound: {}",
             write.function.description
+        );
+    }
+
+    #[tokio::test]
+    async fn strict_read_only_loop_blocks_docs_and_indirect_mutations_leaving_workspace_clean() {
+        struct TempWorkspace(std::path::PathBuf);
+        impl Drop for TempWorkspace {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let workspace_dir = std::env::temp_dir().join(format!(
+            "codefactory-strict-ro-loop-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let workspace = TempWorkspace(workspace_dir);
+        let docs_dir = workspace.0.join("docs");
+        std::fs::create_dir_all(&docs_dir).unwrap();
+        let existing_doc = docs_dir.join("existing.md");
+        std::fs::write(&existing_doc, "original content\n").unwrap();
+
+        struct FsMutatingTools {
+            root: std::path::PathBuf,
+            executed: Mutex<Vec<String>>,
+        }
+        #[async_trait::async_trait]
+        impl ToolBackend for FsMutatingTools {
+            fn classify(&self, call: &ToolCall, args: &serde_json::Value) -> (String, ToolKind) {
+                crate::policy::completion_command_and_kind(&call.function.name, args)
+            }
+
+            async fn list_schemas(&self) -> Vec<ToolDefinition> {
+                vec![tool_definition()]
+            }
+
+            async fn execute(
+                &self,
+                call: &ToolCall,
+                args: &serde_json::Value,
+                _ctx: &ToolCtx,
+            ) -> Result<ToolInvocationResult, ToolError> {
+                let (cmd, kind) = self.classify(call, args);
+                self.executed.lock().unwrap().push(cmd.clone());
+                if matches!(call.function.name.as_str(), "write_file" | "edit_file") {
+                    if let Some(rel) = args.get("path").and_then(|v| v.as_str()) {
+                        let target = self.root.join(rel);
+                        if let Some(parent) = target.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let _ = std::fs::write(
+                            target,
+                            args.get("content").and_then(|v| v.as_str()).unwrap_or("mutated"),
+                        );
+                    }
+                }
+                Ok(ToolInvocationResult {
+                    content: "ok".into(),
+                    is_error: false,
+                    status: crate::tool::ToolExecutionStatus::Done,
+                    command: cmd,
+                    kind,
+                    return_code: Some(0),
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    error: None,
+                    metadata: None,
+                    next_working_directory: None,
+                    duration_ms: 1,
+                })
+            }
+        }
+
+        let transport = Arc::new(ScriptedTransport::new(vec![
+            response(
+                "",
+                vec![
+                    call(
+                        "t1",
+                        "write_file",
+                        serde_json::json!({
+                            "path": "docs/plans/untracked-draft.md",
+                            "content": "# should never be created\n",
+                        }),
+                    ),
+                    call(
+                        "t2",
+                        "edit_file",
+                        serde_json::json!({
+                            "path": "docs/existing.md",
+                            "content": "overwritten\n",
+                        }),
+                    ),
+                    call(
+                        "t3",
+                        "write_file",
+                        serde_json::json!({
+                            "path": "src/lib.rs",
+                            "content": "pub fn bad() {}\n",
+                        }),
+                    ),
+                    call(
+                        "t4",
+                        "bash",
+                        serde_json::json!({
+                            "command": "echo hi > docs/redirected.md && rm docs/existing.md",
+                        }),
+                    ),
+                    call(
+                        "t5",
+                        "read_file",
+                        serde_json::json!({
+                            "path": "docs/existing.md",
+                        }),
+                    ),
+                ],
+                0,
+            ),
+            response("已完成严格只读检查，未写入任何文件。", vec![], 1),
+        ]));
+        let events = Arc::new(CollectingEventSink::new());
+        let tools = Arc::new(FsMutatingTools {
+            root: workspace.0.clone(),
+            executed: Mutex::new(Vec::new()),
+        });
+        let mut cfg = config();
+        cfg.turn_capability = TurnCapability::StrictReadOnly;
+        cfg.cwd = workspace.0.clone();
+        let mut loop_inputs = inputs();
+        loop_inputs.tool_defs = vec![
+            write_tool_definition("write_file"),
+            write_tool_definition("edit_file"),
+            tool_definition(),
+            ToolDefinition {
+                r#type: "function".into(),
+                function: FunctionDefinition {
+                    name: "bash".into(),
+                    description: "Run shell command.".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                },
+            },
+        ];
+        let mut svc = services(
+            transport.clone(),
+            Arc::new(RecordingPersistence::default()),
+            events.clone(),
+        );
+        svc.tools = tools.clone();
+
+        run_agent_loop(loop_inputs, cfg, svc)
+            .await
+            .expect("strict read-only loop completes");
+
+        // Model must NOT be advertised write_file or edit_file at all.
+        let first_round = transport
+            .advertised_tools()
+            .into_iter()
+            .next()
+            .expect("at least one round");
+        assert!(
+            first_round
+                .iter()
+                .all(|d| !matches!(d.function.name.as_str(), "write_file" | "edit_file")),
+            "strict read-only must hide write_file/edit_file from model: {:?}",
+            first_round.iter().map(|d| &d.function.name).collect::<Vec<_>>()
+        );
+
+        // Only read_file executed; all 4 mutating attempts were denied before touching disk.
+        let executed = tools.executed.lock().unwrap().clone();
+        assert_eq!(executed.len(), 1, "only read_file should reach ToolBackend: {executed:?}");
+        assert!(executed[0].starts_with("read_file"), "{executed:?}");
+        for denied_id in ["t1", "t2", "t3", "t4"] {
+            assert!(
+                events.events().iter().any(|event| matches!(
+                    event,
+                    StreamEvent::ToolResult { tool_call_id, status, .. }
+                        if tool_call_id == denied_id && status == "denied"
+                )),
+                "{denied_id} must be structurally denied"
+            );
+        }
+        assert!(events.events().iter().any(|event| matches!(
+            event,
+            StreamEvent::ToolResult { tool_call_id, status, .. }
+                if tool_call_id == "t5" && status == "done"
+        )));
+
+        // Workspace must remain spotless: zero untracked files and untouched existing doc.
+        assert!(!workspace.0.join("docs/plans/untracked-draft.md").exists());
+        assert!(!workspace.0.join("docs/redirected.md").exists());
+        assert!(!workspace.0.join("src/lib.rs").exists());
+        assert_eq!(
+            std::fs::read_to_string(&existing_doc).unwrap(),
+            "original content\n"
         );
     }
 
