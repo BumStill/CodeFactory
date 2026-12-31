@@ -54,8 +54,9 @@ pub struct SubagentBrief {
     pub acceptance_criteria: Option<String>,
     /// β (2026-09-28): the caller explicitly marked this task read-only. It is
     /// the ONLY structured source of a read-only turn — the subagent runs with
-    /// `TurnCapability::ReviewOnly`, so it may still read files and run project
-    /// tests but may not modify anything.
+    /// `TurnCapability::StrictReadOnly`, so it may still read files and run
+    /// read-only checks but may not create, overwrite, or delete any file
+    /// (including `docs/`).
     #[serde(default)]
     pub read_only: bool,
     /// Connector scope selected by the parent task. Persisted before execution
@@ -72,7 +73,7 @@ pub struct SubagentBrief {
 /// task silently runs write-capable.
 pub fn subagent_turn_capability(brief: &SubagentBrief) -> codefactory_agent_loop::run::TurnCapability {
     if brief.read_only {
-        codefactory_agent_loop::run::TurnCapability::ReviewOnly
+        codefactory_agent_loop::run::TurnCapability::StrictReadOnly
     } else {
         codefactory_agent_loop::run::TurnCapability::Implement
     }
@@ -370,7 +371,7 @@ async fn persist_child_brief(
                 continue;
             }
             if super::dispatch::steer_capability_override(&item.message)
-                == Some(crate::agent::TurnCapability::ReviewOnly)
+                .is_some_and(crate::agent::TurnCapability::is_read_only)
             {
                 brief.read_only = true;
             }
@@ -1046,8 +1047,19 @@ mod outcome_integrity_tests {
         };
         assert_eq!(
             subagent_turn_capability(&brief),
-            codefactory_agent_loop::run::TurnCapability::ReviewOnly,
-            "a read-only brief must run review-only"
+            codefactory_agent_loop::run::TurnCapability::StrictReadOnly,
+            "a read-only brief must run strict read-only (blocking even docs/ planning writes)"
+        );
+        assert!(
+            codefactory_agent_loop::policy::capability_denial(
+                subagent_turn_capability(&brief),
+                "write_file",
+                "write_file docs/plans/untracked-draft.md",
+                &codefactory_agent_core::ToolKind::Mutation,
+                &serde_json::json!({ "path": "docs/plans/untracked-draft.md", "content": "# draft\n" }),
+            )
+            .is_some(),
+            "delegated read-only subagent must deny creating docs/ planning drafts"
         );
         brief.read_only = false;
         assert_eq!(

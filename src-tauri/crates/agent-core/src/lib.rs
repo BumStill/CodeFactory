@@ -1001,22 +1001,45 @@ pub fn review_command_mutation(command: &str) -> Option<(String, &'static str)> 
     if has_opaque_executable_heredoc(command) {
         return Some((command.lines().next().unwrap_or(command).to_owned(), "执行脚本可能写入文件"));
     }
+    let has_output_redirect = |words: &[String]| {
+        words.iter().enumerate().any(|(i, word)| {
+            word == ">"
+                && words.get(i + 1).is_none_or(|target| {
+                    target != "/dev/null"
+                        && !target.strip_prefix('&').is_some_and(|fd| {
+                            fd == "-"
+                                || (!fd.is_empty() && fd.chars().all(|c| c.is_ascii_digit()))
+                        })
+                })
+        })
+    };
     for segment in split_shell_syntax(command, true) {
-        let payload = execution_payload(&segment);
-        if payload != segment.trim() && (payload.contains(';') || payload.contains('|') || payload.contains('\n')) {
-            if let Some(reason) = review_command_mutation(&payload) { return Some(reason); }
+        let trimmed_segment = segment.trim();
+        // Substitution executes even inside double quotes or variable prefixes.
+        // Keep it opaque rather than letting a query-shaped outer verb hide shell code.
+        if trimmed_segment.contains("$(") || trimmed_segment.contains('`') {
+            return Some((segment, "命令替换可能产生写入副作用"));
         }
-        // Substitution executes even inside double quotes. Keep it opaque rather
-        // than letting a query-shaped outer verb hide arbitrary shell code.
+        if has_output_redirect(&review_shell_words(trimmed_segment)) {
+            return Some((segment, "重定向会写入文件"));
+        }
+        let payload = execution_payload(&segment);
+        if payload != trimmed_segment && payload.len() < trimmed_segment.len() {
+            if let Some(reason) = review_command_mutation(&payload) {
+                return Some(reason);
+            }
+            continue;
+        }
         if payload.contains("$(") || payload.contains('`') {
             return Some((segment, "命令替换可能产生写入副作用"));
         }
         let words = review_shell_words(&payload);
         let Some(first) = words.first() else { continue; };
-        let binary = first.rsplit(['/', '\\']).next().unwrap_or(first).trim_end_matches(".exe");
+        let binary = normalize_shell_binary(first);
+        let binary = binary.as_str();
         let lower = words.iter().map(|word| word.to_ascii_lowercase()).collect::<Vec<_>>();
         let mut normalized = lower.clone();
-        normalized[0] = binary.to_ascii_lowercase();
+        normalized[0] = binary.to_owned();
         // Strip global git flags before inspecting the actual subcommand.
         if binary == "git" {
             let mut index = 1;
@@ -1028,20 +1051,26 @@ pub fn review_command_mutation(command: &str) -> Option<(String, &'static str)> 
             normalized = std::iter::once("git".to_owned()).chain(normalized.into_iter().skip(index)).collect();
         }
         let normalized_command = normalized.join(" ");
-        let redirect = words.iter().enumerate().any(|(i, word)| {
-            word == ">" && words.get(i + 1).is_none_or(|target| target != "/dev/null" && !target.starts_with('&'))
-        });
+        let redirect = has_output_redirect(&words);
         let reason = if redirect {
             Some("重定向会写入文件")
+        } else if matches!(binary, "bash" | "sh" | "zsh" | "dash" | "ksh" | "ash")
+            && lower.iter().skip(1).any(|word| {
+                word == "-c"
+                    || word == "--command"
+                    || (word.starts_with('-') && !word.starts_with("--") && word[1..].contains('c'))
+            })
+        {
+            Some("内联 Shell 命令无法确认只读")
         } else if (binary == "git" && review_git_writes_state(&normalized))
             || (binary != "git" && is_forge_mutation_segment(&normalized_command))
             || (binary == "glab" && lower.iter().skip(1).any(|word| matches!(word.as_str(), "create" | "merge" | "edit" | "close" | "delete" | "run" | "publish" | "upload")))
             || (binary == "git" && normalized.get(1).is_some_and(|verb| verb == "remote")
                 && normalized.get(2).is_some_and(|verb| !matches!(verb.as_str(), "-v" | "--verbose" | "show" | "get-url"))) {
             Some("Git 或 GitHub 操作会写入状态")
-        } else if matches!(binary, "rm" | "mv" | "cp" | "mkdir" | "touch" | "chmod" | "chown" | "tee" | "install" | "apply_patch")
+        } else if matches!(binary, "rm" | "mv" | "cp" | "mkdir" | "rmdir" | "unlink" | "truncate" | "dd" | "ln" | "touch" | "chmod" | "chown" | "tee" | "install" | "apply_patch")
             || (binary == "find" && lower.iter().any(|word| matches!(word.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir" | "-fprint" | "-fprintf" | "-fls")))
-            || (binary == "sed" && lower.iter().any(|word| word.starts_with("-i")))
+            || (binary == "sed" && lower.iter().any(|word| word.starts_with("-i") || word == "--in-place" || word.starts_with("--in-place=")))
             || (binary == "perl" && lower.iter().any(|word| word.starts_with('-') && word.contains('i')))
         {
             Some("命令会写入文件或产生副作用")
@@ -2381,10 +2410,14 @@ fn split_shell_syntax(command: &str, split_pipes: bool) -> Vec<String> {
             }
             ';' | '\n' if paren_depth == 0 => finish(&mut segments, &mut current),
             '&' if paren_depth == 0 => {
-                if characters.peek() == Some(&'&') {
-                    characters.next();
+                if current.ends_with('>') || current.ends_with('<') {
+                    current.push(character);
+                } else {
+                    if characters.peek() == Some(&'&') {
+                        characters.next();
+                    }
+                    finish(&mut segments, &mut current);
                 }
-                finish(&mut segments, &mut current);
             }
             '|' if paren_depth == 0 => {
                 let logical_or = characters.peek() == Some(&'|');
@@ -2404,6 +2437,56 @@ fn split_shell_syntax(command: &str, split_pipes: bool) -> Vec<String> {
     segments
 }
 
+fn normalize_shell_binary(token: &str) -> String {
+    let base = token
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(token)
+        .to_ascii_lowercase();
+    base.strip_suffix(".exe").unwrap_or(&base).to_owned()
+}
+
+fn extract_first_shell_word(input: &str) -> Option<String> {
+    let trimmed = input.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if escaped {
+            word.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        if quote == Some(ch) {
+            quote = None;
+            continue;
+        }
+        if quote.is_some() {
+            word.push(ch);
+            continue;
+        }
+        if matches!(ch, '\'' | '"') {
+            quote = Some(ch);
+            continue;
+        }
+        if ch.is_whitespace() {
+            break;
+        }
+        word.push(ch);
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    Some(word)
+}
+
 fn segment_after_execution_prefixes(mut segment: &str) -> &str {
     loop {
         segment = segment.trim_start_matches(['(', '{', ' ']);
@@ -2420,7 +2503,7 @@ fn segment_after_execution_prefixes(mut segment: &str) -> &str {
             segment = after_shell_word(segment);
             continue;
         }
-        match first {
+        match normalize_shell_binary(first).as_str() {
             "command" | "sudo" | "exec" | "env" => {
                 segment = after_shell_word(segment);
             }
@@ -2441,13 +2524,29 @@ fn after_shell_word(text: &str) -> &str {
 fn execution_payload(segment: &str) -> String {
     let executable = segment_after_execution_prefixes(segment);
     let first = executable.split_whitespace().next().unwrap_or("");
-    if matches!(first, "bash" | "sh" | "zsh") {
-        let option_and_payload = after_shell_word(executable);
-        let option = option_and_payload.split_whitespace().next().unwrap_or("");
-        if option.starts_with('-') && option.contains('c') {
-            return after_shell_word(option_and_payload)
-                .trim_matches(['\'', '"'])
-                .to_owned();
+    let binary = normalize_shell_binary(first);
+    if matches!(binary.as_str(), "bash" | "sh" | "zsh" | "dash" | "ksh" | "ash") {
+        let mut rest = after_shell_word(executable);
+        while !rest.is_empty() {
+            let option = rest.split_whitespace().next().unwrap_or("");
+            if option == "--" || option == "-" || (!option.starts_with('-') && !option.starts_with('+')) {
+                break;
+            }
+            if matches!(option, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+                rest = after_shell_word(after_shell_word(rest));
+                continue;
+            }
+            if (option.starts_with('-') && !option.starts_with("--") && option[1..].contains('c'))
+                || option == "--command"
+            {
+                let mut after_c = after_shell_word(rest);
+                if after_c.split_whitespace().next() == Some("--") {
+                    after_c = after_shell_word(after_c);
+                }
+                return extract_first_shell_word(after_c)
+                    .unwrap_or_else(|| after_c.trim_matches(['\'', '"']).to_owned());
+            }
+            rest = after_shell_word(rest);
         }
     }
     executable.to_owned()
@@ -10400,5 +10499,50 @@ gh pr view --json number,state,title 2>&1 | head -5";
         gate.record(&rerun);
 
         assert!(gate.evidence().completed, "{:?}", gate.evidence().blockers);
+    }
+
+    #[test]
+    fn review_command_mutation_blocks_wrapped_subshell_and_flag_bypasses() {
+        for mutating in [
+            r#"bash -c "git status && rm docs/existing.md""#,
+            r#"bash -c "echo ok && touch docs/plans/draft.md""#,
+            r#"(git status && rm docs/existing.md)"#,
+            r#"{ git status && rm docs/existing.md; }"#,
+            r#"/bin/sh -c "echo hi > docs/plans/draft.md""#,
+            r#"/bin/bash -c "rm docs/existing.md""#,
+            r#"bash -e -c "rm docs/existing.md""#,
+            r#"bash -o pipefail -eu -c 'git status && touch docs/plans/draft.md' _ arg1"#,
+            r#"bash -c -- "rm docs/existing.md""#,
+            r#"bash -c "git status" > docs/out.txt"#,
+            r#"git status >&docs/out.txt"#,
+            r#"FOO=$(touch docs/plans/draft.md) git status"#,
+            r#"RM docs/existing.md"#,
+            r#"TOUCH.EXE docs/plans/draft.md"#,
+            r#"sed --in-place 's/a/b/' docs/existing.md"#,
+            r#"sed --in-place=.bak 's/a/b/' docs/existing.md"#,
+            r#"rmdir docs/empty"#,
+            r#"unlink docs/existing.md"#,
+            r#"truncate -s 0 docs/existing.md"#,
+            r#"dd if=/dev/null of=docs/existing.md"#,
+            r#"ln -s a docs/link.md"#,
+        ] {
+            assert!(
+                review_command_mutation(mutating).is_some(),
+                "expected mutation to be blocked: {mutating}"
+            );
+        }
+
+        for read_only in [
+            r#"bash -c "git status""#,
+            r#"/bin/sh -c "git diff --stat" 2>/dev/null"#,
+            r#"bash -e -c "rg foo src/" >/dev/null 2>&1"#,
+            r#"sed -n '1,10p' docs/existing.md"#,
+        ] {
+            let result = review_command_mutation(read_only);
+            assert!(
+                result.is_none(),
+                "expected read-only command to remain allowed: {read_only}, got: {result:?}"
+            );
+        }
     }
 }

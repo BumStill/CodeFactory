@@ -980,11 +980,17 @@ fn review_only_denial(tool_name: &str) -> String {
     format!("当前是只读任务，已跳过 `{tool_name}`：该工具会写入或产生副作用；方案文档可用 write_file 写入 docs/。")
 }
 
+fn strict_read_only_denial(tool_name: &str) -> String {
+    format!("当前是严格只读任务，已跳过 `{tool_name}`：不得创建、修改或删除工作区内的任何文件（包括 docs/ 等文档目录），请直接在回复中返回只读分析结论。")
+}
+
 /// Appended to the write tools' schema on a review turn, so the model learns the
 /// bound from the tool description instead of from a denial after the fact.
 const REVIEW_WRITE_SCOPE_NOTE: &str = " On this review-only turn the path MUST be a planning or design document inside a documentation directory (for example `docs/plans/<slug>.md`), with a `.md`, `.markdown`, or `.txt` extension. Writes to code, config, tests, or agent-instruction files such as AGENTS.md, CLAUDE.md and README.md are rejected until the user asks for implementation.";
 
-fn is_review_safe_named_tool(tool_name: &str) -> bool {
+/// Tools that cannot write or mutate workspace files on their own (`bash` is
+/// additionally gated per-command by `review_command_mutation`).
+fn is_strict_read_only_named_tool(tool_name: &str) -> bool {
     matches!(
         tool_name,
         "read_file"
@@ -996,7 +1002,6 @@ fn is_review_safe_named_tool(tool_name: &str) -> bool {
             | "read_xlsx"
             | "skill_list"
             | "skill_search"
-            | "memory_save"
             | "bash"
             // M131b: reading a public page is the most common read-only
             // request there is. Leaving the page reader out of this list left
@@ -1005,17 +1010,26 @@ fn is_review_safe_named_tool(tool_name: &str) -> bool {
             // without ever fetching the page (session 357f833f, 2026-10-21).
             | "web_fetch"
             | "browser_session"
-            // Offered so a planning turn can persist its own document. The
-            // per-call path check in `capability_denial` is what keeps them
-            // narrow; without them here the tool is invisible and the model
-            // resorts to a shell heredoc that the gate then blocks anyway.
-            | "write_file"
-            | "edit_file"
     )
+}
+
+fn is_review_safe_named_tool(tool_name: &str) -> bool {
+    is_strict_read_only_named_tool(tool_name)
+        || matches!(
+            tool_name,
+            "memory_save"
+                // Offered so a planning turn can persist its own document. The
+                // per-call path check in `capability_denial` is what keeps them
+                // narrow; without them here the tool is invisible and the model
+                // resorts to a shell heredoc that the gate then blocks anyway.
+                | "write_file"
+                | "edit_file"
+        )
 }
 
 pub fn tool_visible_for_capability(capability: TurnCapability, tool_name: &str) -> bool {
     match capability {
+        TurnCapability::StrictReadOnly => is_strict_read_only_named_tool(tool_name),
         TurnCapability::ReviewOnly => is_review_safe_named_tool(tool_name),
         TurnCapability::Implement | TurnCapability::Deliver => true,
     }
@@ -1036,6 +1050,19 @@ pub fn capability_denial(
     args: &serde_json::Value,
 ) -> Option<String> {
     match capability {
+        TurnCapability::StrictReadOnly => {
+            if tool_name == "bash" {
+                return codefactory_agent_core::review_command_mutation(_command).map(|(segment, reason)| {
+                    format!("当前是严格只读任务，已跳过片段 `{segment}`：{reason}。")
+                });
+            }
+            let mutating = matches!(kind, ToolKind::Mutation | ToolKind::BackgroundServiceStart);
+            if mutating || !is_strict_read_only_named_tool(tool_name) {
+                Some(strict_read_only_denial(tool_name))
+            } else {
+                None
+            }
+        }
         TurnCapability::ReviewOnly => {
             // A planning document IS the deliverable of a review turn. Blocking
             // it forced the whole plan into the chat instead of onto disk.
@@ -1884,6 +1911,106 @@ mod tests {
         );
     }
 
+    #[test]
+    fn strict_read_only_hides_write_tools_and_blocks_all_docs_and_code_mutations() {
+        for forbidden in [
+            "write_file",
+            "edit_file",
+            "memory_save",
+            "apply_patch",
+            "delete_file",
+            "deliver_changes",
+            "delegate_tasks",
+        ] {
+            assert!(
+                !tool_visible_for_capability(TurnCapability::StrictReadOnly, forbidden),
+                "strict read-only must hide {forbidden}"
+            );
+        }
+        for allowed in ["read_file", "glob", "grep", "bash", "web_fetch"] {
+            assert!(
+                tool_visible_for_capability(TurnCapability::StrictReadOnly, allowed),
+                "strict read-only must still allow {allowed}"
+            );
+        }
+
+        let defs = vec![
+            definition("write_file", "Create or overwrite a file."),
+            definition("edit_file", "Edit an existing file."),
+            definition("memory_save", "Save a memory note."),
+            definition("read_file", "Read a file."),
+            definition("bash", "Run a shell command."),
+        ];
+        let advertised = active_tool_definitions_for_capability(
+            &defs,
+            false,
+            TurnCapability::StrictReadOnly,
+        );
+        let names: Vec<&str> = advertised.iter().map(|d| d.function.name.as_str()).collect();
+        assert_eq!(names, vec!["read_file", "bash"]);
+
+        // Even planning documents under docs/ are hard-denied in StrictReadOnly.
+        for path in [
+            "docs/plans/draft.md",
+            "docs/specs/feature-specs/example.md",
+            "docs/notes/scratch.txt",
+            "src/lib.rs",
+        ] {
+            for tool in ["write_file", "edit_file"] {
+                let denial = capability_denial(
+                    TurnCapability::StrictReadOnly,
+                    tool,
+                    &format!("{tool} {path}"),
+                    &ToolKind::Mutation,
+                    &serde_json::json!({ "path": path, "content": "# draft\n" }),
+                )
+                .unwrap_or_else(|| panic!("strict read-only must deny {tool} on {path}"));
+                assert!(
+                    !denial.contains("可用 write_file"),
+                    "strict read-only denial must never suggest writing docs/: {denial}"
+                );
+            }
+        }
+
+        // Indirect writes/deletes through bash are denied too.
+        for cmd in [
+            "echo '# draft' > docs/plans/draft.md",
+            "rm docs/existing.md",
+            "unlink docs/existing.md",
+            "truncate -s 0 docs/existing.md",
+            "rmdir docs/empty",
+            "ln -s /tmp/a docs/link",
+            "python3 -c \"open('docs/plans/draft.md','w').write('x')\"",
+        ] {
+            assert!(
+                capability_denial(
+                    TurnCapability::StrictReadOnly,
+                    "bash",
+                    cmd,
+                    &ToolKind::ReadOnly,
+                    &serde_json::json!({ "command": cmd }),
+                )
+                .is_some(),
+                "strict read-only must deny mutating bash command: {cmd}"
+            );
+        }
+
+        // Read-only probes and project tests remain permitted.
+        for cmd in ["git status --short", "cargo test --lib dispatch", "rg TurnCapability src-tauri/"] {
+            assert!(
+                capability_denial(
+                    TurnCapability::StrictReadOnly,
+                    "bash",
+                    cmd,
+                    &ToolKind::ReadOnly,
+                    &serde_json::json!({ "command": cmd }),
+                )
+                .is_none(),
+                "strict read-only must allow read-only probe/test command: {cmd}"
+            );
+        }
+    }
+
     fn definition(name: &str, description: &str) -> ToolDefinition {
         ToolDefinition {
             r#type: "function".into(),
@@ -2388,6 +2515,32 @@ mod tests {
         undelivered.blockers_structured = delivered.blockers_structured.clone();
         let plain = unverified_release_warning(&undelivered);
         assert!(plain.contains("本轮任务未完成"), "{plain}");
+    }
+
+    #[test]
+    fn strict_read_only_blocks_wrapped_and_flag_shell_mutations() {
+        for cmd in [
+            r#"bash -c "git status && rm docs/existing.md""#,
+            r#"(git status && rm docs/existing.md)"#,
+            r#"/bin/sh -c "echo hi > docs/plans/draft.md""#,
+            r#"bash -e -c "rm docs/existing.md""#,
+            r#"bash -c "git status" > docs/out.txt"#,
+            r#"RM docs/existing.md"#,
+            r#"sed --in-place 's/a/b/' docs/existing.md"#,
+        ] {
+            let kind = codefactory_agent_core::classify_command(cmd, 30_000);
+            let denial = capability_denial(
+                TurnCapability::StrictReadOnly,
+                "bash",
+                cmd,
+                &kind,
+                &serde_json::json!({ "command": cmd }),
+            );
+            assert!(
+                denial.is_some(),
+                "StrictReadOnly must deny indirect shell mutation: {cmd}"
+            );
+        }
     }
 }
 

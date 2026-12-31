@@ -1135,7 +1135,10 @@ pub fn with_persisted_delivery_authorization(
     // already-authorized delivery task. Only an explicit current constraint
     // ("只分析 / 不要修改") can pause mutations. This is an action-intent
     // decision, not a root-turn lock.
-    if delivery_authorized && !contract.grants.explicit_read_only {
+    if delivery_authorized
+        && !contract.grants.explicit_read_only
+        && !contract.capability.is_read_only()
+    {
         ChatContract {
             mode: AgentMode::Execute,
             capability: TurnCapability::Deliver,
@@ -1191,6 +1194,8 @@ pub fn resolve_turn_delivery_authorization(
         contract.mode = AgentMode::Execute;
         contract.capability = TurnCapability::Deliver;
         contract.grants.explicit_read_only = false;
+    } else if intent.structured_read_only {
+        contract.capability = TurnCapability::StrictReadOnly;
     } else if contract.grants.explicit_read_only {
         contract.capability = TurnCapability::ReviewOnly;
     } else {
@@ -1349,6 +1354,13 @@ pub fn decide_chat_contract_with_intent(
         browser_read: grants_browser_read(user_msg),
         explicit_read_only: read_only,
     };
+    if intent.structured_read_only {
+        return ChatContract {
+            mode: AgentMode::Interactive,
+            capability: TurnCapability::StrictReadOnly,
+            grants,
+        };
+    }
     if read_only {
         return ChatContract {
             mode: AgentMode::Interactive,
@@ -1481,7 +1493,7 @@ mod tests {
         let (review, _) = resolve_turn_delivery_authorization(None, "只读审查一下", TurnIntent::default(), false);
         assert_eq!(review.capability, TurnCapability::ReviewOnly);
         let (structured, _) = resolve_turn_delivery_authorization(None, message, TurnIntent { structured_read_only: true }, true);
-        assert_eq!(structured.capability, TurnCapability::ReviewOnly);
+        assert_eq!(structured.capability, TurnCapability::StrictReadOnly);
     }
 
     #[test]
@@ -1682,7 +1694,7 @@ mod tests {
                 }
             )
             .capability,
-            TurnCapability::ReviewOnly
+            TurnCapability::StrictReadOnly
         );
         assert_eq!(
             decide_chat_contract(None, "修复这个重复验证问题").capability,
@@ -1746,9 +1758,9 @@ mod tests {
                 structured_read_only: true,
             },
         );
-        assert_eq!(structured.capability, TurnCapability::ReviewOnly);
+        assert_eq!(structured.capability, TurnCapability::StrictReadOnly);
         let kept = with_persisted_delivery_authorization(structured, true);
-        assert_eq!(kept.capability, TurnCapability::ReviewOnly);
+        assert_eq!(kept.capability, TurnCapability::StrictReadOnly);
     }
 
     #[test]
@@ -1898,7 +1910,7 @@ mod tests {
             },
         );
         assert!(structured.grants.explicit_read_only);
-        assert_eq!(structured.capability, TurnCapability::ReviewOnly);
+        assert_eq!(structured.capability, TurnCapability::StrictReadOnly);
     }
 
     #[test]
@@ -1965,7 +1977,7 @@ mod tests {
                 structured_read_only: true,
             },
         );
-        assert_eq!(structured.capability, TurnCapability::ReviewOnly);
+        assert_eq!(structured.capability, TurnCapability::StrictReadOnly);
         assert!(structured.grants.explicit_read_only);
     }
 
@@ -2138,7 +2150,7 @@ mod tests {
                 structured_read_only: true,
             },
         );
-        assert_eq!(contract.capability, TurnCapability::ReviewOnly);
+        assert_eq!(contract.capability, TurnCapability::StrictReadOnly);
         assert!(contract.grants.explicit_read_only);
         // Reading and read-only shell probes still work…
         for (tool, kind, args) in [
@@ -2196,7 +2208,7 @@ mod tests {
                 structured_read_only: true,
             },
         );
-        assert_eq!(contract.capability, TurnCapability::ReviewOnly);
+        assert_eq!(contract.capability, TurnCapability::StrictReadOnly);
         for command in ["cargo test --lib dispatch", "pnpm test", "npm test"] {
             assert!(
                 capability_denial(
@@ -2543,7 +2555,73 @@ mod m200_receipt_tests {
                 structured_read_only: true,
             },
         );
-        assert_eq!(structured.capability, TurnCapability::ReviewOnly);
+        assert_eq!(structured.capability, TurnCapability::StrictReadOnly);
+    }
+
+    #[test]
+    fn delegated_strict_read_only_blocks_docs_writes_while_planning_review_only_still_allows_them() {
+        use codefactory_agent_core::ToolKind;
+        use codefactory_agent_loop::policy::capability_denial;
+
+        let doc_args = serde_json::json!({
+            "path": "docs/plans/review-draft.md",
+            "content": "# draft\n",
+        });
+
+        // Ordinary interactive planning turn -> ReviewOnly (docs/ planning writes allowed, code writes blocked).
+        let (planning, _) = resolve_turn_delivery_authorization(
+            None,
+            "先系统分析并给出方案，不要修改代码。",
+            TurnIntent {
+                structured_read_only: false,
+            },
+            false,
+        );
+        assert_eq!(planning.capability, TurnCapability::ReviewOnly);
+        assert!(
+            capability_denial(
+                planning.capability,
+                "write_file",
+                "write_file docs/plans/review-draft.md",
+                &ToolKind::Mutation,
+                &doc_args,
+            )
+            .is_none(),
+            "interactive planning turn must still allow writing docs/ plans"
+        );
+        assert!(
+            capability_denial(
+                planning.capability,
+                "write_file",
+                "write_file src/main.rs",
+                &ToolKind::Mutation,
+                &serde_json::json!({ "path": "src/main.rs", "content": "fn main() {}" }),
+            )
+            .is_some(),
+            "interactive planning turn must still deny code writes"
+        );
+
+        // Structured read-only delegated task -> StrictReadOnly even if session had delivery_authorized=true.
+        let (delegated, _) = resolve_turn_delivery_authorization(
+            None,
+            "先系统分析并给出方案，不要修改代码。",
+            TurnIntent {
+                structured_read_only: true,
+            },
+            true,
+        );
+        assert_eq!(delegated.capability, TurnCapability::StrictReadOnly);
+        assert!(
+            capability_denial(
+                delegated.capability,
+                "write_file",
+                "write_file docs/plans/review-draft.md",
+                &ToolKind::Mutation,
+                &doc_args,
+            )
+            .is_some(),
+            "delegated read-only task must deny creating/overwriting docs/ files"
+        );
     }
 
     /// A trigger is reported only when the turn really is read-only, so the
