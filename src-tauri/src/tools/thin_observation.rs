@@ -83,32 +83,291 @@ fn observation_origin(path: &Path) -> Option<String> {
     Some(format!("https://{host}/{repo}"))
 }
 
+const MAX_BASE_SYNC_STEPS: usize = 16;
+const BASE_SYNC_FIRST_PARENT_SCAN_LIMIT: &str = "5000";
+const SYNC_CHECK_CLOCK_SKEW_SECS: i64 = 5;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct BaseSyncStep {
+    commit_sha: String,
+    first_parent_sha: String,
+    base_parent_sha: String,
+    tree_sha: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct BaseSyncProof {
+    expected_head_sha: String,
+    observed_head_sha: String,
+    base_branch: String,
+    base_tip_sha: String,
+    observed_commit_ts: i64,
+    steps: Vec<BaseSyncStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SyncVerifyError {
+    Deferred(String),
+    Retryable(String),
+    ObservationFailed(String),
+    Rejected,
+}
+
+fn is_full_hex_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
+
+fn is_safe_git_ref_component(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.starts_with('/')
+        || name.ends_with('/')
+        || name.starts_with('.')
+        || name.ends_with('.')
+        || name.contains("..")
+        || name.contains("//")
+        || name.contains("@{")
+        || name.contains("/.")
+        || name.ends_with(".lock")
+        || name.contains(".lock/")
+        || name == "@"
+    {
+        return false;
+    }
+    !name.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, ':' | '*' | '?' | '[' | ']' | '~' | '^' | '\\')
+    })
+}
+
+fn same_pr_non_head_identity(expected: &Value, actual: &Value) -> bool {
+    let expected_sha = expected["headRefOid"].as_str().unwrap_or("");
+    let actual_sha = actual["headRefOid"].as_str().unwrap_or("");
+    let head_name = expected["headRefName"].as_str().unwrap_or("");
+    let base_name = expected["baseRefName"].as_str().unwrap_or("");
+    let number = expected["number"].as_i64().unwrap_or(0);
+    number > 0
+        && is_full_hex_sha(expected_sha)
+        && is_full_hex_sha(actual_sha)
+        && is_safe_git_ref_component(head_name)
+        && is_safe_git_ref_component(base_name)
+        && ["number", "url", "headRefName", "baseRefName"]
+            .iter()
+            .all(|key| actual[*key] == expected[*key])
+        && actual["isDraft"] == false
+        && actual["isCrossRepository"] == false
+        && actual["mergeable"] != "CONFLICTING"
+        && matches!(actual["state"].as_str(), Some("OPEN" | "MERGED"))
+        && actual["labels"].as_array().is_some_and(|labels| {
+            labels.iter().all(|l| {
+                l["name"]
+                    .as_str()
+                    .is_some_and(|s| !s.starts_with("merge-queue: blocked") && s != "merge-queue: hold")
+            })
+        })
+}
+
+impl BaseSyncProof {
+    fn is_valid_for(&self, expected: &Value, observed: &Value) -> bool {
+        let Some(expected_sha) = expected["headRefOid"].as_str() else {
+            return false;
+        };
+        let Some(observed_sha) = observed["headRefOid"].as_str() else {
+            return false;
+        };
+        let Some(base_branch) = expected["baseRefName"].as_str() else {
+            return false;
+        };
+        if !is_full_hex_sha(expected_sha)
+            || !is_full_hex_sha(observed_sha)
+            || !is_full_hex_sha(&self.base_tip_sha)
+            || expected_sha == observed_sha
+            || self.expected_head_sha != expected_sha
+            || self.observed_head_sha != observed_sha
+            || self.base_branch != base_branch
+            || !is_safe_git_ref_component(base_branch)
+            || self.observed_commit_ts <= 0
+            || self.steps.is_empty()
+            || self.steps.len() > MAX_BASE_SYNC_STEPS
+        {
+            return false;
+        }
+        let mut cursor = expected_sha;
+        let mut seen_commits = std::collections::HashSet::with_capacity(self.steps.len() + 1);
+        seen_commits.insert(expected_sha);
+        let mut seen_bases = std::collections::HashSet::with_capacity(self.steps.len());
+        for step in &self.steps {
+            if !is_full_hex_sha(&step.commit_sha)
+                || !is_full_hex_sha(&step.first_parent_sha)
+                || !is_full_hex_sha(&step.base_parent_sha)
+                || !is_full_hex_sha(&step.tree_sha)
+                || step.first_parent_sha != cursor
+                || step.commit_sha == step.first_parent_sha
+                || step.commit_sha == step.base_parent_sha
+                || step.first_parent_sha == step.base_parent_sha
+                || !seen_commits.insert(step.commit_sha.as_str())
+                || !seen_bases.insert(step.base_parent_sha.as_str())
+            {
+                return false;
+            }
+            cursor = step.commit_sha.as_str();
+        }
+        if cursor != observed_sha {
+            return false;
+        }
+        // Reject any base parent colliding with the candidate commit chain.
+        self.steps
+            .iter()
+            .all(|step| !seen_commits.contains(step.base_parent_sha.as_str()))
+    }
+}
+
+fn parse_positive_rfc3339_ts(raw: Option<&str>) -> Option<i64> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    chrono::DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|dt| dt.timestamp())
+        .filter(|ts| *ts > 0)
+}
+
+fn check_explicit_sha_matches(check: &Value, observed_sha: &str) -> Option<bool> {
+    check["headSha"]
+        .as_str()
+        .or_else(|| check["commitOid"].as_str())
+        .or_else(|| check["commit"]["oid"].as_str())
+        .map(|sha| sha == observed_sha)
+}
+
+fn check_belongs_to_synced_head(check: &Value, proof: &BaseSyncProof) -> bool {
+    if check_explicit_sha_matches(check, &proof.observed_head_sha) == Some(false) {
+        return false;
+    }
+    let min_ts = proof
+        .observed_commit_ts
+        .saturating_sub(SYNC_CHECK_CLOCK_SKEW_SECS);
+    for field in ["startedAt", "completedAt", "createdAt"] {
+        if let Some(ts) = parse_positive_rfc3339_ts(check[field].as_str()) {
+            if ts < min_ts {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_is_fresh_success_for_synced_head(check: &Value, proof: &BaseSyncProof) -> bool {
+    if check["conclusion"].as_str().or_else(|| check["state"].as_str()) != Some("SUCCESS") {
+        return false;
+    }
+    if !check_belongs_to_synced_head(check, proof) {
+        return false;
+    }
+    let has_matching_sha =
+        check_explicit_sha_matches(check, &proof.observed_head_sha) == Some(true);
+    let min_ts = proof
+        .observed_commit_ts
+        .saturating_sub(SYNC_CHECK_CLOCK_SKEW_SECS);
+    let has_fresh_ts = ["startedAt", "completedAt", "createdAt"]
+        .iter()
+        .filter_map(|field| parse_positive_rfc3339_ts(check[*field].as_str()))
+        .any(|ts| ts >= min_ts);
+    has_matching_sha || has_fresh_ts
+}
+
+fn check_has_failure(check: &Value, include_cancelled: bool) -> bool {
+    match check["conclusion"].as_str().or_else(|| check["state"].as_str()) {
+        Some(
+            "FAILURE"
+            | "ERROR"
+            | "TIMED_OUT"
+            | "ACTION_REQUIRED"
+            | "STARTUP_FAILURE"
+            | "STALE",
+        ) => true,
+        Some("CANCELLED") => include_cancelled,
+        _ => false,
+    }
+}
+
 fn observation_result(expected: &Value, facts: &Value) -> &'static str {
-    if !same_recovered_identity(expected, facts) || facts["mergeable"] == "CONFLICTING" {
+    observation_result_with_sync(expected, facts, None)
+}
+
+fn observation_result_with_sync(
+    expected: &Value,
+    facts: &Value,
+    sync_proof: Option<&BaseSyncProof>,
+) -> &'static str {
+    if expected["headRefOid"] == facts["headRefOid"] {
+        if sync_proof.is_some()
+            || !same_recovered_identity(expected, facts)
+            || facts["mergeable"] == "CONFLICTING"
+        {
+            return "identity_or_queue_changed";
+        }
+        // A completed merge is a durable fact even if an optional job was
+        // later cancelled. This does not certify that every CI job passed.
+        if facts["state"] == "MERGED" {
+            return "merged";
+        }
+        let Some(checks) = facts["statusCheckRollup"].as_array() else {
+            return "unknown";
+        };
+        if checks.iter().any(|c| check_has_failure(c, true)) {
+            return "ci_failed";
+        }
+        if facts["labels"]
+            .as_array()
+            .is_some_and(|ls| ls.iter().any(|l| l["name"] == "merge-queue: armed"))
+        {
+            return "open";
+        }
+        return "disarmed";
+    }
+
+    // Head changed: only a verified clean base-branch merge-sync chain for the
+    // exact same PR may continue read-only observation, and it must never
+    // inherit passing checks from the pre-sync commit.
+    let Some(proof) = sync_proof else {
+        return "identity_or_queue_changed";
+    };
+    if !same_pr_non_head_identity(expected, facts) || !proof.is_valid_for(expected, facts) {
         return "identity_or_queue_changed";
     }
-    // A completed merge is a durable fact even if an optional job was
-    // later cancelled. This does not certify that every CI job passed.
-    if facts["state"] == "MERGED" {
-        return "merged";
-    }
     let Some(checks) = facts["statusCheckRollup"].as_array() else {
-        return "unknown";
+        return if facts["state"] == "MERGED" {
+            "identity_or_queue_changed"
+        } else {
+            "unknown"
+        };
     };
-    if checks.iter().any(|c| {
-        matches!(
-            c["conclusion"].as_str().or_else(|| c["state"].as_str()),
-            Some(
-                "FAILURE"
-                    | "ERROR"
-                    | "TIMED_OUT"
-                    | "CANCELLED"
-                    | "ACTION_REQUIRED"
-                    | "STARTUP_FAILURE"
-                    | "STALE"
-            )
-        )
-    }) {
+    if !checks
+        .iter()
+        .all(|c| check_belongs_to_synced_head(c, proof))
+    {
+        return "identity_or_queue_changed";
+    }
+    // A completed merge on a synced head can still carry optional non-required
+    // check failures/cancellations once GitHub's ruleset merged it, but it must
+    // still present at least one fresh passing check belonging to the synced head.
+    if facts["state"] == "MERGED" {
+        return if checks
+            .iter()
+            .any(|c| check_is_fresh_success_for_synced_head(c, proof))
+        {
+            "merged"
+        } else {
+            "identity_or_queue_changed"
+        };
+    }
+    if checks.iter().any(|c| check_has_failure(c, true)) {
         return "ci_failed";
     }
     if facts["labels"]
@@ -118,6 +377,379 @@ fn observation_result(expected: &Value, facts: &Value) -> &'static str {
         return "open";
     }
     "disarmed"
+}
+
+fn git_in_bare_dir(git_dir: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = delivery::dev_command_in("git", git_dir);
+    cmd.current_dir(git_dir);
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd.env("GIT_NO_REPLACE_OBJECTS", "1");
+    for key in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_SHALLOW_FILE",
+        "GIT_NAMESPACE",
+        "GIT_REPLACE_REF_BASE",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.arg("--git-dir").arg(git_dir).args(args);
+    delivery::bounded_delivery_output(&mut cmd)
+}
+
+fn git_commit_timestamp(git_dir: &Path, commit_sha: &str) -> Result<i64, SyncVerifyError> {
+    git_in_bare_dir(git_dir, &["show", "-s", "--format=%ct", commit_sha])
+        .ok()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|ts| *ts > 0)
+        .ok_or(SyncVerifyError::Rejected)
+}
+
+fn is_retryable_git_fetch_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    if [
+        "authentication failed",
+        "returned error: 401",
+        "returned error: 403",
+        "returned error: 404",
+        "http 401",
+        "http 403",
+        "http 404",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return false;
+    }
+    if delivery::retryable_pr_read(error) {
+        return true;
+    }
+    [
+        "could not resolve host",
+        "failed to connect",
+        "connection was reset",
+        "the remote end hung up unexpectedly",
+        "network is unreachable",
+        "early eof",
+        "rpc failed",
+        "temporary failure in name resolution",
+        "gnutls_handshake",
+        "ssl_connect",
+        "operation timed out",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn verify_clean_base_sync_in_git_dir(
+    git_dir: &Path,
+    expected_head_sha: &str,
+    observed_head_sha: &str,
+    base_branch: &str,
+    base_ref: &str,
+) -> Result<BaseSyncProof, SyncVerifyError> {
+    if !is_full_hex_sha(expected_head_sha)
+        || !is_full_hex_sha(observed_head_sha)
+        || expected_head_sha == observed_head_sha
+        || !is_safe_git_ref_component(base_branch)
+    {
+        return Err(SyncVerifyError::Rejected);
+    }
+    let base_tip_sha = git_in_bare_dir(
+        git_dir,
+        &["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")],
+    )
+    .map_err(|_| SyncVerifyError::Rejected)?;
+    if !is_full_hex_sha(&base_tip_sha) {
+        return Err(SyncVerifyError::Rejected);
+    }
+    let resolved_expected = git_in_bare_dir(
+        git_dir,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{expected_head_sha}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| SyncVerifyError::Rejected)?;
+    let resolved_observed = git_in_bare_dir(
+        git_dir,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{observed_head_sha}^{{commit}}"),
+        ],
+    )
+    .map_err(|_| SyncVerifyError::Rejected)?;
+    if resolved_expected != expected_head_sha || resolved_observed != observed_head_sha {
+        return Err(SyncVerifyError::Rejected);
+    }
+    let observed_raw_ts = git_commit_timestamp(git_dir, observed_head_sha)?;
+
+    let mut cur = observed_head_sha.to_owned();
+    let mut base_upper = base_tip_sha.clone();
+    let mut prev_base_parent: Option<String> = None;
+    let mut next_step_ts: Option<i64> = None;
+    let mut latest_base_parent_ts: Option<i64> = None;
+    let mut visited = std::collections::HashSet::new();
+    let mut reversed_steps = Vec::new();
+
+    for _ in 0..MAX_BASE_SYNC_STEPS {
+        if !visited.insert(cur.clone()) {
+            return Err(SyncVerifyError::Rejected);
+        }
+        let step_ts = git_commit_timestamp(git_dir, &cur)?;
+        if let Some(later_ts) = next_step_ts {
+            // Require step committer timestamps to be non-decreasing across multi-step chains.
+            if step_ts > later_ts.saturating_add(SYNC_CHECK_CLOCK_SKEW_SECS) {
+                return Err(SyncVerifyError::Rejected);
+            }
+        }
+        let parents_line = git_in_bare_dir(git_dir, &["rev-list", "--parents", "-n", "1", &cur])
+            .map_err(|_| SyncVerifyError::Rejected)?;
+        let parts: Vec<&str> = parents_line.split_whitespace().collect();
+        if parts.len() != 3 || parts[0] != cur {
+            return Err(SyncVerifyError::Rejected);
+        }
+        let p1 = parts[1].to_owned();
+        let p2 = parts[2].to_owned();
+        if !is_full_hex_sha(&p1) || !is_full_hex_sha(&p2) || p1 == p2 {
+            return Err(SyncVerifyError::Rejected);
+        }
+        if prev_base_parent.as_deref() == Some(p2.as_str()) {
+            return Err(SyncVerifyError::Rejected);
+        }
+        // Defeat backdated committer timestamps: a merge commit cannot legitimately
+        // predate the server-created mainline snapshot it merged.
+        let p2_ts = git_commit_timestamp(git_dir, &p2)?;
+        if step_ts.saturating_add(SYNC_CHECK_CLOCK_SKEW_SECS) < p2_ts {
+            return Err(SyncVerifyError::Rejected);
+        }
+        if latest_base_parent_ts.is_none() {
+            latest_base_parent_ts = Some(p2_ts);
+        }
+        // Require p2 to be a mainline first-parent snapshot of base_branch that
+        // strictly advances beyond p1 (and strictly precedes any later sync's base).
+        let range = format!("{p1}..{base_upper}");
+        let mainline_snapshots = git_in_bare_dir(
+            git_dir,
+            &[
+                "rev-list",
+                "--first-parent",
+                "--max-count",
+                BASE_SYNC_FIRST_PARENT_SCAN_LIMIT,
+                &range,
+            ],
+        )
+        .map_err(|_| SyncVerifyError::Rejected)?;
+        if !mainline_snapshots.lines().any(|line| line.trim() == p2) {
+            return Err(SyncVerifyError::Rejected);
+        }
+        let actual_tree = git_in_bare_dir(
+            git_dir,
+            &["rev-parse", "--verify", &format!("{cur}^{{tree}}")],
+        )
+        .map_err(|_| SyncVerifyError::Rejected)?;
+        if !is_full_hex_sha(&actual_tree) {
+            return Err(SyncVerifyError::Rejected);
+        }
+        // `git merge-tree --write-tree` exits non-zero on any conflict, rejecting
+        // manual conflict resolution, and its tree OID rejects any extra edits.
+        let computed_out = git_in_bare_dir(
+            git_dir,
+            &["merge-tree", "--write-tree", "--no-messages", &p1, &p2],
+        )
+        .map_err(|_| SyncVerifyError::Rejected)?;
+        let computed_tree = computed_out.lines().next().unwrap_or("").trim();
+        if !is_full_hex_sha(computed_tree) || computed_tree != actual_tree {
+            return Err(SyncVerifyError::Rejected);
+        }
+        reversed_steps.push(BaseSyncStep {
+            commit_sha: cur,
+            first_parent_sha: p1.clone(),
+            base_parent_sha: p2.clone(),
+            tree_sha: actual_tree,
+        });
+        if p1 == expected_head_sha {
+            reversed_steps.reverse();
+            let observed_commit_ts = observed_raw_ts.max(latest_base_parent_ts.unwrap_or(0));
+            return Ok(BaseSyncProof {
+                expected_head_sha: expected_head_sha.to_owned(),
+                observed_head_sha: observed_head_sha.to_owned(),
+                base_branch: base_branch.to_owned(),
+                base_tip_sha,
+                observed_commit_ts,
+                steps: reversed_steps,
+            });
+        }
+        cur = p1;
+        next_step_ts = Some(step_ts);
+        prev_base_parent = Some(p2.clone());
+        base_upper = p2;
+    }
+
+    Err(SyncVerifyError::Rejected)
+}
+
+fn format_alternates_path(local_objects: &Path) -> Option<String> {
+    let raw = local_objects.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    let raw = raw
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&raw)
+        .replace('\\', "/");
+    if raw.is_empty() || raw.contains('\n') || raw.contains('\r') {
+        return None;
+    }
+    Some(raw)
+}
+
+fn verify_remote_base_sync_from_remote(
+    cwd: &Path,
+    remote_url: &str,
+    pr_number: i64,
+    head_branch: &str,
+    base_branch: &str,
+    expected_head_sha: &str,
+    observed_head_sha: &str,
+) -> Result<BaseSyncProof, SyncVerifyError> {
+    if pr_number <= 0
+        || remote_url.trim().is_empty()
+        || !is_safe_git_ref_component(head_branch)
+        || !is_safe_git_ref_component(base_branch)
+        || !is_full_hex_sha(expected_head_sha)
+        || !is_full_hex_sha(observed_head_sha)
+        || expected_head_sha == observed_head_sha
+    {
+        return Err(SyncVerifyError::Rejected);
+    }
+    let common_dir = delivery::git(cwd, &["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .or_else(|_| {
+            delivery::git(cwd, &["rev-parse", "--git-common-dir"]).map(|rel| {
+                let path = Path::new(&rel);
+                if path.is_absolute() {
+                    rel
+                } else {
+                    cwd.join(path).to_string_lossy().into_owned()
+                }
+            })
+        })
+        .map_err(SyncVerifyError::ObservationFailed)?;
+    let local_objects = std::path::PathBuf::from(common_dir).join("objects");
+    if !local_objects.is_dir() {
+        return Err(SyncVerifyError::ObservationFailed(
+            "local git objects directory unavailable".to_owned(),
+        ));
+    }
+    let alternates_str = format_alternates_path(&local_objects).ok_or_else(|| {
+        SyncVerifyError::ObservationFailed("invalid local git objects path".to_owned())
+    })?;
+    // Use an isolated disposable bare repo with read-only alternates pointing at
+    // the local object store so the user's worktree, refs, and .git stay untouched.
+    let temp = tempfile::Builder::new()
+        .prefix("cf-pr-sync-verify-")
+        .tempdir()
+        .map_err(|e| SyncVerifyError::ObservationFailed(e.to_string()))?;
+    git_in_bare_dir(temp.path(), &["init", "--bare", "--quiet"])
+        .map_err(SyncVerifyError::ObservationFailed)?;
+    std::fs::write(
+        temp.path().join("objects/info/alternates"),
+        format!("{alternates_str}\n"),
+    )
+    .map_err(|e| SyncVerifyError::ObservationFailed(e.to_string()))?;
+
+    let base_refspec = format!("+refs/heads/{base_branch}:refs/verify/base");
+    let pr_refspec = format!("+refs/pull/{pr_number}/head:refs/verify/pr_head");
+    let head_refspec = format!("+refs/heads/{head_branch}:refs/verify/pr_head");
+    let fetch_pair = |second: &str| {
+        git_in_bare_dir(
+            temp.path(),
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-write-fetch-head",
+                "--",
+                remote_url,
+                &base_refspec,
+                second,
+            ],
+        )
+    };
+    let fetch_result = match fetch_pair(&pr_refspec) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let lower = err.to_ascii_lowercase();
+            if lower.contains("couldn't find remote ref")
+                || lower.contains("not our ref")
+                || lower.contains("no matching remote head")
+            {
+                fetch_pair(&head_refspec).map(|_| ())
+            } else {
+                Err(err)
+            }
+        }
+    };
+    if let Err(err) = fetch_result {
+        if crate::util::github_cli::is_local_deferral(&err)
+            || delivery::remote_error_is_rate_limited(&err)
+        {
+            return Err(SyncVerifyError::Deferred(err));
+        }
+        if is_retryable_git_fetch_error(&err) {
+            return Err(SyncVerifyError::Retryable(err));
+        }
+        return Err(SyncVerifyError::ObservationFailed(err));
+    }
+    // Confirm the observed head commit actually belongs to this PR's remote head lineage.
+    git_in_bare_dir(
+        temp.path(),
+        &[
+            "merge-base",
+            "--is-ancestor",
+            observed_head_sha,
+            "refs/verify/pr_head",
+        ],
+    )
+    .map_err(|_| SyncVerifyError::Rejected)?;
+
+    verify_clean_base_sync_in_git_dir(
+        temp.path(),
+        expected_head_sha,
+        observed_head_sha,
+        base_branch,
+        "refs/verify/base",
+    )
+}
+
+async fn verify_remote_base_sync(
+    cwd: std::path::PathBuf,
+    pr_number: i64,
+    head_branch: String,
+    base_branch: String,
+    expected_head_sha: String,
+    observed_head_sha: String,
+) -> Result<BaseSyncProof, SyncVerifyError> {
+    tokio::task::spawn_blocking(move || {
+        let remote_url = delivery::git(&cwd, &["remote", "get-url", "origin"])
+            .map_err(SyncVerifyError::ObservationFailed)?;
+        verify_remote_base_sync_from_remote(
+            &cwd,
+            &remote_url,
+            pr_number,
+            &head_branch,
+            &base_branch,
+            &expected_head_sha,
+            &observed_head_sha,
+        )
+    })
+    .await
+    .map_err(|e| SyncVerifyError::ObservationFailed(e.to_string()))?
 }
 
 // All three operations (registration, claim, settlement) share the same fence.
@@ -196,12 +828,31 @@ async fn register_observation(
     let origin = observation_origin(&ctx.cwd)?;
     let facts = &v["ci"];
     let base = facts["baseRefName"].as_str().filter(|s| !s.is_empty())?;
-    recovered_open_pr(std::slice::from_ref(facts), branch, base, sha, &origin)?;
+    let number = v["pr_number"].as_i64().filter(|n| *n > 0)?;
+    let expected_url = format!("{origin}/pull/{number}");
     if facts["url"] != v["pr_url"]
-        || facts["number"] != v["pr_number"]
-        || observation_result(facts, facts) != "open"
+        || facts["url"] != expected_url
+        || facts["number"] != number
     {
         return None;
+    }
+    if facts["headRefOid"] == sha {
+        recovered_open_pr(std::slice::from_ref(facts), branch, base, sha, &origin)?;
+        if observation_result(facts, facts) != "open" {
+            return None;
+        }
+    } else {
+        let proof: BaseSyncProof = serde_json::from_value(v["sync_proof"].clone()).ok()?;
+        let expected = json!({
+            "url": expected_url,
+            "number": number,
+            "headRefOid": sha,
+            "headRefName": branch,
+            "baseRefName": base
+        });
+        if observation_result_with_sync(&expected, facts, Some(&proof)) != "open" {
+            return None;
+        }
     }
     use sha2::{Digest, Sha256};
     let binding = grant?;
@@ -276,6 +927,22 @@ where
     F: FnOnce(std::path::PathBuf, String) -> Fut,
     Fut: std::future::Future<Output = Result<String, String>>,
 {
+    observe_due_with_sync(db, allow_remote, clock, observe, verify_remote_base_sync).await
+}
+
+async fn observe_due_with_sync<F, Fut, S, SFut>(
+    db: &sqlx::SqlitePool,
+    allow_remote: bool,
+    clock: impl Fn() -> i64,
+    observe: F,
+    verify_sync: S,
+) -> Result<(), sqlx::Error>
+where
+    F: FnOnce(std::path::PathBuf, String) -> Fut,
+    Fut: std::future::Future<Output = Result<String, String>>,
+    S: FnOnce(std::path::PathBuf, i64, String, String, String, String) -> SFut,
+    SFut: std::future::Future<Output = Result<BaseSyncProof, SyncVerifyError>>,
+{
     if !has_observations(db, None).await? {
         return Ok(());
     }
@@ -331,6 +998,7 @@ where
         return Ok(());
     }
     let mut remote = Value::Null;
+    let mut sync_proof: Option<BaseSyncProof> = None;
     let result = if !local {
         "workspace_changed"
     } else {
@@ -338,7 +1006,58 @@ where
             _ if !local_ok() => "workspace_changed",
             Ok(raw) => {
                 remote = serde_json::from_str(&raw).unwrap_or(Value::Null);
-                observation_result(&expected, &remote)
+                let observed_sha = remote["headRefOid"].as_str().unwrap_or("");
+                if observed_sha != sha && same_pr_non_head_identity(&expected, &remote) {
+                    // Re-verify the live authorization fence before any remote git fetch.
+                    if !sqlx::query_scalar::<_, bool>(&format!(
+                        "SELECT EXISTS(SELECT 1 FROM delivery_runs r WHERE {fence})"
+                    ))
+                    .bind(&id)
+                    .bind(epoch)
+                    .bind(&owner)
+                    .bind(clock())
+                    .fetch_one(db)
+                    .await?
+                    {
+                        return Ok(());
+                    }
+                    match verify_sync(
+                        cwd.clone(),
+                        number,
+                        branch.clone(),
+                        base.clone(),
+                        sha.clone(),
+                        observed_sha.to_owned(),
+                    )
+                    .await
+                    {
+                        _ if !local_ok() => "workspace_changed",
+                        Ok(proof) => {
+                            let verdict =
+                                observation_result_with_sync(&expected, &remote, Some(&proof));
+                            sync_proof = Some(proof);
+                            verdict
+                        }
+                        Err(SyncVerifyError::Deferred(err)) => {
+                            tracing::warn!(%err, pr = number, "base-sync verification deferred");
+                            "deferred"
+                        }
+                        Err(SyncVerifyError::Retryable(err))
+                            if stage != "network_retry" || attempt < 2 =>
+                        {
+                            tracing::warn!(%err, pr = number, "base-sync verification retryable error");
+                            "network_retry"
+                        }
+                        Err(SyncVerifyError::Retryable(err))
+                        | Err(SyncVerifyError::ObservationFailed(err)) => {
+                            tracing::warn!(%err, pr = number, "base-sync verification failed");
+                            "observation_failed"
+                        }
+                        Err(SyncVerifyError::Rejected) => "identity_or_queue_changed",
+                    }
+                } else {
+                    observation_result(&expected, &remote)
+                }
             }
             Err(e)
                 if crate::util::github_cli::is_local_deferral(&e)
@@ -354,6 +1073,10 @@ where
             Err(_) => "observation_failed",
         }
     };
+    if matches!(result, "workspace_changed" | "observation_failed") {
+        remote = Value::Null;
+        sync_proof = None;
+    }
     let status = match result {
         "merged" => "completed",
         "open" | "deferred" | "network_retry" => "waiting",
@@ -373,8 +1096,12 @@ where
         .bind(result).bind(at).bind(at).bind(next).bind(prior+1).bind(&id).bind(epoch).bind(owner).bind(at).execute(&mut *tx).await?;
     if written.rows_affected() == 1 && status != "waiting" {
         let event = uuid::Uuid::new_v4().to_string();
+        let detail = match &sync_proof {
+            Some(proof) => json!({"expected":expected,"observed":remote,"sync_proof":proof}),
+            None => json!({"expected":expected,"observed":remote}),
+        };
         sqlx::query("INSERT INTO delivery_run_events(id,run_id,event_kind,stage,status,detail_json,process_instance,created_at) VALUES (?,?,'thin_pr_observed',?,?,?,?,?)")
-            .bind(&event).bind(&id).bind(result).bind(status).bind(json!({"expected":expected,"observed":remote}).to_string()).bind("observer").bind(at).execute(&mut *tx).await?;
+            .bind(&event).bind(&id).bind(result).bind(status).bind(detail.to_string()).bind("observer").bind(at).execute(&mut *tx).await?;
     }
     tx.commit().await?;
     Ok(())
@@ -787,9 +1514,15 @@ impl PendingObservation {
             | "workspace_changed" => "failed",
             _ => return None,
         };
+        let sync_proof = match facts.get("sync_proof") {
+            None | Some(Value::Null) => None,
+            Some(raw_proof) => Some(serde_json::from_value::<BaseSyncProof>(raw_proof.clone()).ok()?),
+        };
         let matches = match stage {
-            "workspace_changed" | "observation_failed" => observed.is_null(),
-            _ => observation_result(&expected, observed) == stage,
+            "workspace_changed" | "observation_failed" => {
+                observed.is_null() && sync_proof.is_none()
+            }
+            _ => observation_result_with_sync(&expected, observed, sync_proof.as_ref()) == stage,
         };
         (matches && self.event_status.as_deref() == Some(status)).then_some(stage)
     }
@@ -2329,3 +3062,1220 @@ async fn assert_expiry(db: &sqlx::SqlitePool, due: i64, owns_wait: bool) {
         assert_eq!(actual, ("waiting_wake".into(), "waiting".into(), None, 0));
     }
 }
+
+#[cfg(test)]
+fn run_git_checked(dir: &Path, args: &[&str]) -> String {
+    use crate::util::no_window::NoWindow;
+    let out = std::process::Command::new("git")
+        .no_window()
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .output()
+        .expect("spawn git");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: stdout={} stderr={}",
+        args,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+#[cfg(test)]
+fn git_commit_with_ts(dir: &Path, msg: &str, ts: i64) -> String {
+    use crate::util::no_window::NoWindow;
+    let date = format!("{ts} +0000");
+    let out = std::process::Command::new("git")
+        .no_window()
+        .current_dir(dir)
+        .env("GIT_AUTHOR_DATE", &date)
+        .env("GIT_COMMITTER_DATE", &date)
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-m",
+            msg,
+        ])
+        .output()
+        .expect("spawn git commit");
+    assert!(
+        out.status.success(),
+        "git commit failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    run_git_checked(dir, &["rev-parse", "HEAD"])
+}
+
+#[cfg(test)]
+fn collect_relative_paths(root: &Path) -> Vec<String> {
+    fn walk(base: &Path, cur: &Path, out: &mut Vec<String>) {
+        if let Ok(entries) = std::fs::read_dir(cur) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else if let Ok(rel) = path.strip_prefix(base) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let mut paths = Vec::new();
+    walk(root, root, &mut paths);
+    paths.sort();
+    paths
+}
+
+#[cfg(test)]
+#[test]
+fn base_sync_verifier_accepts_clean_single_and_multi_step_sync_and_rejects_mutations() {
+    let temp = tempfile::tempdir().unwrap();
+    let bare = temp.path().join("remote.git");
+    let author = temp.path().join("author");
+    let user_wt = temp.path().join("user_wt");
+    std::fs::create_dir(&bare).unwrap();
+    std::fs::create_dir(&author).unwrap();
+
+    run_git_checked(&bare, &["init", "--bare", "-b", "main"]);
+    run_git_checked(&author, &["init", "-b", "main"]);
+    run_git_checked(&author, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+    std::fs::write(author.join("shared.txt"), "base-line\n").unwrap();
+    std::fs::write(author.join("feature.txt"), "init\n").unwrap();
+    run_git_checked(&author, &["add", "."]);
+    let b0 = git_commit_with_ts(&author, "base0", 1_760_000_000);
+    run_git_checked(&author, &["push", "-u", "origin", "main"]);
+
+    // Original candidate S0 on branch `topic`.
+    run_git_checked(&author, &["checkout", "-b", "topic"]);
+    std::fs::write(author.join("feature.txt"), "candidate-change\n").unwrap();
+    run_git_checked(&author, &["add", "feature.txt"]);
+    let s0 = git_commit_with_ts(&author, "candidate s0", 1_760_000_100);
+    run_git_checked(&author, &["push", "-u", "origin", "topic"]);
+
+    // User's local worktree stays strictly pinned at S0.
+    run_git_checked(
+        temp.path(),
+        &[
+            "clone",
+            "--branch",
+            "topic",
+            bare.to_str().unwrap(),
+            user_wt.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(run_git_checked(&user_wt, &["rev-parse", "HEAD"]), s0);
+
+    // Advance main cleanly (disjoint file) -> B1.
+    run_git_checked(&author, &["checkout", "main"]);
+    std::fs::write(author.join("main_1.txt"), "from main 1\n").unwrap();
+    run_git_checked(&author, &["add", "main_1.txt"]);
+    let b1 = git_commit_with_ts(&author, "main b1", 1_760_000_200);
+    run_git_checked(&author, &["push", "origin", "main"]);
+
+    // Clean merge-queue sync #1: M1 = merge(S0, B1).
+    run_git_checked(&author, &["checkout", "topic"]);
+    let merge1_out = std::process::Command::new("git")
+        .current_dir(&author)
+        .env("GIT_AUTHOR_DATE", "1760000300 +0000")
+        .env("GIT_COMMITTER_DATE", "1760000300 +0000")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "merge",
+            "--no-ff",
+            "-m",
+            "Merge branch 'main' into topic",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert!(merge1_out.status.success());
+    let m1 = run_git_checked(&author, &["rev-parse", "HEAD"]);
+    run_git_checked(&author, &["push", "origin", "topic"]);
+    // Also publish refs/pull/42/head on the bare remote (matching GitHub).
+    run_git_checked(&bare, &["update-ref", "refs/pull/42/head", &m1]);
+
+    // Snapshot user worktree before read-only remote sync verification.
+    let wt_head_before = run_git_checked(&user_wt, &["rev-parse", "HEAD"]);
+    let wt_status_before = run_git_checked(&user_wt, &["status", "--porcelain"]);
+    let wt_objects_before = collect_relative_paths(&user_wt.join(".git/objects"));
+
+    let proof1 = verify_remote_base_sync_from_remote(
+        &user_wt,
+        bare.to_str().unwrap(),
+        42,
+        "topic",
+        "main",
+        &s0,
+        &m1,
+    )
+    .expect("clean single-step sync must verify");
+    assert_eq!(proof1.expected_head_sha, s0);
+    assert_eq!(proof1.observed_head_sha, m1);
+    assert_eq!(proof1.base_branch, "main");
+    assert_eq!(proof1.base_tip_sha, b1);
+    assert_eq!(proof1.observed_commit_ts, 1_760_000_300);
+    assert_eq!(proof1.steps.len(), 1);
+    assert_eq!(proof1.steps[0].first_parent_sha, s0);
+    assert_eq!(proof1.steps[0].base_parent_sha, b1);
+
+    // Verify user worktree and its .git/objects had ZERO mutations.
+    assert_eq!(run_git_checked(&user_wt, &["rev-parse", "HEAD"]), wt_head_before);
+    assert_eq!(run_git_checked(&user_wt, &["status", "--porcelain"]), wt_status_before);
+    assert_eq!(collect_relative_paths(&user_wt.join(".git/objects")), wt_objects_before);
+
+    // Advance main again -> B2, perform second clean sync -> M2, then squash-advance main -> B3.
+    run_git_checked(&author, &["checkout", "main"]);
+    std::fs::write(author.join("main_2.txt"), "from main 2\n").unwrap();
+    run_git_checked(&author, &["add", "main_2.txt"]);
+    let b2 = git_commit_with_ts(&author, "main b2", 1_760_000_400);
+    run_git_checked(&author, &["checkout", "topic"]);
+    let merge2_out = std::process::Command::new("git")
+        .current_dir(&author)
+        .env("GIT_AUTHOR_DATE", "1760000500 +0000")
+        .env("GIT_COMMITTER_DATE", "1760000500 +0000")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "merge",
+            "--no-ff",
+            "-m",
+            "Merge branch 'main' into topic (2)",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert!(merge2_out.status.success());
+    let m2 = run_git_checked(&author, &["rev-parse", "HEAD"]);
+    run_git_checked(&author, &["checkout", "main"]);
+    std::fs::write(author.join("main_3.txt"), "after merge\n").unwrap();
+    run_git_checked(&author, &["add", "main_3.txt"]);
+    let b3 = git_commit_with_ts(&author, "main b3", 1_760_000_600);
+    run_git_checked(&author, &["push", "origin", "main"]);
+    run_git_checked(&author, &["push", "origin", "topic"]);
+    // Delete refs/pull/42/head to also test fallback to refs/heads/topic.
+    run_git_checked(&bare, &["update-ref", "-d", "refs/pull/42/head"]);
+
+    let proof2 = verify_remote_base_sync_from_remote(
+        &user_wt,
+        bare.to_str().unwrap(),
+        42,
+        "topic",
+        "main",
+        &s0,
+        &m2,
+    )
+    .expect("clean two-step sync must verify even after main advances");
+    assert_eq!(proof2.steps.len(), 2);
+    assert_eq!(proof2.steps[0].commit_sha, m1);
+    assert_eq!(proof2.steps[0].base_parent_sha, b1);
+    assert_eq!(proof2.steps[1].commit_sha, m2);
+    assert_eq!(proof2.steps[1].base_parent_sha, b2);
+    assert_eq!(proof2.base_tip_sha, b3);
+    assert_eq!(collect_relative_paths(&user_wt.join(".git/objects")), wt_objects_before);
+
+    // Counterexample 1: Non-queue single-parent edit on top of M1.
+    run_git_checked(&author, &["checkout", "-b", "extra-edit", &m1]);
+    std::fs::write(author.join("sneaky.txt"), "extra\n").unwrap();
+    run_git_checked(&author, &["add", "sneaky.txt"]);
+    let extra_edit = git_commit_with_ts(&author, "non-queue edit", 1_760_000_700);
+    assert_eq!(
+        verify_clean_base_sync_in_git_dir(&author.join(".git"), &s0, &extra_edit, "main", "refs/heads/main"),
+        Err(SyncVerifyError::Rejected)
+    );
+
+    // Counterexample 2: Extra edit hidden inside a 2-parent merge commit [S0, B1].
+    run_git_checked(&author, &["checkout", "-b", "evil-merge", &s0]);
+    run_git_checked(&author, &["merge", "--no-commit", "--no-ff", &b1]);
+    std::fs::write(author.join("feature.txt"), "candidate-change + sneaky edit\n").unwrap();
+    run_git_checked(&author, &["add", "feature.txt"]);
+    let evil_merge = git_commit_with_ts(&author, "tampered merge", 1_760_000_800);
+    assert_eq!(
+        verify_clean_base_sync_in_git_dir(&author.join(".git"), &s0, &evil_merge, "main", "refs/heads/main"),
+        Err(SyncVerifyError::Rejected)
+    );
+
+    // Counterexample 3: Manual conflict resolution on conflicting main change.
+    run_git_checked(&author, &["checkout", "main"]);
+    std::fs::write(author.join("feature.txt"), "conflicting-main-change\n").unwrap();
+    run_git_checked(&author, &["add", "feature.txt"]);
+    let b_conflict = git_commit_with_ts(&author, "main conflict", 1_760_000_900);
+    run_git_checked(&author, &["checkout", "-b", "manual-resolve", &s0]);
+    let conflict_merge = std::process::Command::new("git")
+        .current_dir(&author)
+        .args(["merge", "--no-ff", &b_conflict])
+        .output()
+        .unwrap();
+    assert!(!conflict_merge.status.success(), "fixture must conflict");
+    std::fs::write(author.join("feature.txt"), "manually-resolved\n").unwrap();
+    run_git_checked(&author, &["add", "feature.txt"]);
+    let manual_resolved = git_commit_with_ts(&author, "manual conflict resolve", 1_760_001_000);
+    assert_eq!(
+        verify_clean_base_sync_in_git_dir(&author.join(".git"), &s0, &manual_resolved, "main", "refs/heads/main"),
+        Err(SyncVerifyError::Rejected)
+    );
+
+    // Counterexample 4: Clean merge with a rogue non-main side branch.
+    run_git_checked(&author, &["checkout", "-b", "rogue-side", &b0]);
+    std::fs::write(author.join("rogue.txt"), "not on main\n").unwrap();
+    run_git_checked(&author, &["add", "rogue.txt"]);
+    let rogue = git_commit_with_ts(&author, "rogue commit", 1_760_001_100);
+    run_git_checked(&author, &["checkout", "-b", "merge-rogue", &s0]);
+    let rogue_merge_out = std::process::Command::new("git")
+        .current_dir(&author)
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "merge",
+            "--no-ff",
+            "-m",
+            "merge rogue",
+            &rogue,
+        ])
+        .output()
+        .unwrap();
+    assert!(rogue_merge_out.status.success());
+    let merge_rogue = run_git_checked(&author, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        verify_clean_base_sync_in_git_dir(&author.join(".git"), &s0, &merge_rogue, "main", "refs/heads/main"),
+        Err(SyncVerifyError::Rejected)
+    );
+
+    // Counterexample 5: Branch replacement (unrelated commit not descending from S0).
+    run_git_checked(&author, &["checkout", "-b", "replaced", &b1]);
+    std::fs::write(author.join("feature.txt"), "candidate-change\n").unwrap();
+    run_git_checked(&author, &["add", "feature.txt"]);
+    let replaced = git_commit_with_ts(&author, "rebased replacement", 1_760_001_200);
+    assert_eq!(
+        verify_clean_base_sync_in_git_dir(&author.join(".git"), &s0, &replaced, "main", "refs/heads/main"),
+        Err(SyncVerifyError::Rejected)
+    );
+
+    // Counterexample 6: Post-edit clean sync (S0 -> E1 -> M_after_edit) must still reject.
+    run_git_checked(&author, &["checkout", "-b", "edit-then-sync", &s0]);
+    std::fs::write(author.join("extra_before_sync.txt"), "extra\n").unwrap();
+    run_git_checked(&author, &["add", "extra_before_sync.txt"]);
+    let _e1 = git_commit_with_ts(&author, "edit before sync", 1_760_001_300);
+    let after_edit_merge = std::process::Command::new("git")
+        .current_dir(&author)
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "merge",
+            "--no-ff",
+            "-m",
+            "sync after edit",
+            &b1,
+        ])
+        .output()
+        .unwrap();
+    assert!(after_edit_merge.status.success());
+    let m_after_edit = run_git_checked(&author, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        verify_clean_base_sync_in_git_dir(&author.join(".git"), &s0, &m_after_edit, "main", "refs/heads/main"),
+        Err(SyncVerifyError::Rejected)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn observation_result_with_sync_enforces_fresh_checks_and_identity() {
+    let s0 = "a".repeat(40);
+    let m1 = "b".repeat(40);
+    let b1 = "c".repeat(40);
+    let tree = "d".repeat(40);
+    let commit_ts = 1_760_000_300_i64;
+    let proof = BaseSyncProof {
+        expected_head_sha: s0.clone(),
+        observed_head_sha: m1.clone(),
+        base_branch: "main".to_owned(),
+        base_tip_sha: b1.clone(),
+        observed_commit_ts: commit_ts,
+        steps: vec![BaseSyncStep {
+            commit_sha: m1.clone(),
+            first_parent_sha: s0.clone(),
+            base_parent_sha: b1,
+            tree_sha: tree,
+        }],
+    };
+    let expected = json!({
+        "url": "https://github.com/example/synthetic/pull/42",
+        "number": 42,
+        "headRefOid": s0,
+        "headRefName": "topic",
+        "baseRefName": "main"
+    });
+    let mut synced = observation_facts(&m1);
+    // Without proof, changed head is strictly rejected.
+    assert_eq!(
+        observation_result_with_sync(&expected, &synced, None),
+        "identity_or_queue_changed"
+    );
+    // With valid proof, OPEN + armed + empty or fresh IN_PROGRESS (including Go zero completedAt) stays open.
+    synced["statusCheckRollup"] = json!([{
+        "__typename": "CheckRun",
+        "name": "check-rust",
+        "status": "IN_PROGRESS",
+        "conclusion": "",
+        "startedAt": "2025-10-09T08:58:30Z",
+        "completedAt": "0001-01-01T00:00:00Z"
+    }]);
+    assert_eq!(
+        observation_result_with_sync(&expected, &synced, Some(&proof)),
+        "open"
+    );
+    // Stale check predating M1 (08:58:20Z) is rejected (cannot inherit old green light).
+    synced["statusCheckRollup"] = json!([{
+        "__typename": "CheckRun",
+        "name": "check-rust",
+        "status": "COMPLETED",
+        "conclusion": "SUCCESS",
+        "startedAt": "2025-10-09T08:56:00Z",
+        "completedAt": "2025-10-09T08:57:00Z"
+    }]);
+    assert_eq!(
+        observation_result_with_sync(&expected, &synced, Some(&proof)),
+        "identity_or_queue_changed"
+    );
+    // Mismatched explicit headSha on check is rejected.
+    synced["statusCheckRollup"] = json!([{
+        "headSha": s0,
+        "conclusion": "SUCCESS",
+        "startedAt": "2025-10-09T08:58:30Z"
+    }]);
+    assert_eq!(
+        observation_result_with_sync(&expected, &synced, Some(&proof)),
+        "identity_or_queue_changed"
+    );
+    // Failing check on M1 fails with ci_failed.
+    synced["statusCheckRollup"] = json!([{
+        "conclusion": "FAILURE",
+        "status": "COMPLETED",
+        "startedAt": "2025-10-09T08:58:30Z",
+        "completedAt": "2025-10-09T08:59:00Z"
+    }]);
+    assert_eq!(
+        observation_result_with_sync(&expected, &synced, Some(&proof)),
+        "ci_failed"
+    );
+    // MERGED without fresh checks (empty rollup or untimed check) cannot inherit old green light.
+    synced["state"] = json!("MERGED");
+    synced["statusCheckRollup"] = json!([]);
+    assert_eq!(
+        observation_result_with_sync(&expected, &synced, Some(&proof)),
+        "identity_or_queue_changed"
+    );
+    synced["statusCheckRollup"] = json!([{"conclusion": "SUCCESS"}]);
+    assert_eq!(
+        observation_result_with_sync(&expected, &synced, Some(&proof)),
+        "identity_or_queue_changed"
+    );
+    // MERGED with fresh passing check for M1 succeeds (even if an optional check was skipped/cancelled).
+    synced["statusCheckRollup"] = json!([
+        {
+            "__typename": "CheckRun",
+            "name": "check-rust",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "2025-10-09T09:02:00Z"
+        },
+        {
+            "__typename": "CheckRun",
+            "name": "optional-job",
+            "status": "COMPLETED",
+            "conclusion": "CANCELLED",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "2025-10-09T09:02:05Z"
+        }
+    ]);
+    assert_eq!(
+        observation_result_with_sync(&expected, &synced, Some(&proof)),
+        "merged"
+    );
+    // Any branch/PR/queue identity swap is still rejected even with a valid sync proof.
+    for (field, bad) in [
+        ("headRefName", json!("other-branch")),
+        ("baseRefName", json!("release")),
+        ("number", json!(99)),
+        ("url", json!("https://github.com/other/repo/pull/42")),
+        ("isDraft", json!(true)),
+        ("isCrossRepository", json!(true)),
+        ("mergeable", json!("CONFLICTING")),
+        ("labels", json!([{"name": "merge-queue: hold"}])),
+        ("labels", json!([{"name": "merge-queue: blocked"}])),
+    ] {
+        let mut swapped = synced.clone();
+        swapped[field] = bad;
+        assert_eq!(
+            observation_result_with_sync(&expected, &swapped, Some(&proof)),
+            "identity_or_queue_changed",
+            "swapped {field} must reject"
+        );
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observation_merge_queue_sync_end_to_end_continuation_settlement_and_guards() {
+    use crate::agent::objective::{ObjectiveKind, ObjectiveStore};
+
+    async fn setup_sync_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        std::path::PathBuf,
+        String,
+        sqlx::SqlitePool,
+        i64,
+        String,
+        String,
+        String,
+        i64,
+    ) {
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("remote.git");
+        let author = temp.path().join("author");
+        let user_wt = temp.path().join("repo");
+        std::fs::create_dir(&bare).unwrap();
+        std::fs::create_dir(&author).unwrap();
+
+        run_git_checked(&bare, &["init", "--bare", "-b", "main"]);
+        run_git_checked(&author, &["init", "-b", "main"]);
+        run_git_checked(&author, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(author.join("base.txt"), "base\n").unwrap();
+        run_git_checked(&author, &["add", "."]);
+        let _b0 = git_commit_with_ts(&author, "b0", 1_760_000_000);
+        run_git_checked(&author, &["push", "-u", "origin", "main"]);
+
+        run_git_checked(&author, &["checkout", "-b", "topic"]);
+        std::fs::write(author.join("feat.txt"), "feat\n").unwrap();
+        run_git_checked(&author, &["add", "."]);
+        let s0 = git_commit_with_ts(&author, "s0", 1_760_000_100);
+        run_git_checked(&author, &["push", "-u", "origin", "topic"]);
+
+        run_git_checked(
+            temp.path(),
+            &[
+                "clone",
+                "--branch",
+                "topic",
+                bare.to_str().unwrap(),
+                user_wt.to_str().unwrap(),
+            ],
+        );
+        // Set origin URL to synthetic GitHub URL so observation_origin matches canonical_pr_url.
+        run_git_checked(
+            &user_wt,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/example/synthetic.git",
+            ],
+        );
+
+        // Advance main -> B1 and sync topic -> M1 on bare remote.
+        run_git_checked(&author, &["checkout", "main"]);
+        std::fs::write(author.join("main_sync.txt"), "main1\n").unwrap();
+        run_git_checked(&author, &["add", "."]);
+        let _b1 = git_commit_with_ts(&author, "b1", 1_760_000_200);
+        run_git_checked(&author, &["push", "origin", "main"]);
+
+        run_git_checked(&author, &["checkout", "topic"]);
+        let m1_ts = 1_760_000_300_i64;
+        let merge_out = std::process::Command::new("git")
+            .current_dir(&author)
+            .env("GIT_AUTHOR_DATE", format!("{m1_ts} +0000"))
+            .env("GIT_COMMITTER_DATE", format!("{m1_ts} +0000"))
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+                "merge",
+                "--no-ff",
+                "-m",
+                "Merge branch 'main' into topic",
+                "main",
+            ])
+            .output()
+            .unwrap();
+        assert!(merge_out.status.success());
+        let m1 = run_git_checked(&author, &["rev-parse", "HEAD"]);
+        run_git_checked(&author, &["push", "origin", "topic"]);
+        run_git_checked(&bare, &["update-ref", "refs/pull/42/head", &m1]);
+
+        let uri = format!(
+            "sqlite://{}?mode=rwc",
+            temp.path().join("sync.db").display()
+        );
+        let db = crate::storage::db::connect(&uri).await.unwrap();
+        sqlx::raw_sql("INSERT INTO sessions(id,title,cwd,model_id,created_at,updated_at) VALUES ('s','test','/synthetic','model',1,1); UPDATE sessions SET delivery_authorized=1, delivery_mode='thin' WHERE id='s'; INSERT INTO thin_delivery_refs(session_id,branch,pr_number,ceiling) VALUES ('s','topic',42,'ThroughMerge'); CREATE TABLE IF NOT EXISTS thin_delivery_heads(session_id TEXT PRIMARY KEY, branch TEXT NOT NULL, pr_number INTEGER NOT NULL, head_sha TEXT NOT NULL)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO thin_delivery_heads(session_id,branch,pr_number,head_sha) VALUES ('s','topic',42,?)").bind(&s0).execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO messages(id,session_id,role,content,created_at) VALUES ('turn','s','user','merge',1)").execute(&db).await.unwrap();
+        sqlx::query("INSERT INTO chat_turn_state(root_turn_id,session_id,phase,status,next_action,started_at,updated_at) VALUES ('turn','s','delivering','waiting_system','await_system_recovery',1,1)").execute(&db).await.unwrap();
+        crate::agent::thin_state::ensure(&db).await.unwrap();
+        crate::agent::thin_state::save(&db, "s", &crate::agent::thin_state::ThinState::running())
+            .await
+            .unwrap();
+        let store = ObjectiveStore::new(db.clone());
+        let created = store
+            .ensure_chat_objective("s", "turn", ObjectiveKind::Delivery, "merged")
+            .await
+            .unwrap();
+        let identity =
+            delivery::capture_delivery_identity(&delivery::resolve_repo(&user_wt, None).unwrap())
+                .unwrap();
+        sqlx::query("INSERT INTO execution_workspaces(id,objective_id,session_id,repo_identity,repo_root,git_common_dir,worktree_path,worktree_identity,branch_name,base_ref,base_sha,head_sha,state,created_at,updated_at) VALUES ('w',?,'s',?,?,?,?,?,'topic','main',?,?,'active',1,1)")
+            .bind(&created.id)
+            .bind(&identity.repo_identity)
+            .bind(user_wt.to_str())
+            .bind(user_wt.to_str())
+            .bind(user_wt.to_str())
+            .bind(&identity.worktree_identity)
+            .bind(&s0)
+            .bind(&s0)
+            .execute(&db)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO chat_run_controls(run_instance_id,session_id,root_turn_id,objective_id,objective_revision,status,created_process_instance,created_at,updated_at) VALUES ('run','s','turn',?,?,'active','fixture',1,1)")
+            .bind(&created.id)
+            .bind(created.revision)
+            .execute(&db)
+            .await
+            .unwrap();
+
+        let mut ctx = ExecCtx::new(user_wt.clone(), None);
+        ctx.db = Some(db.clone());
+        ctx.session_id = Some("s".into());
+        ctx.root_turn_id = Some("turn".into());
+        let grant = capture_observation_grant(&ctx).await.expect("valid grant");
+        let facts0 = observation_facts(&s0);
+        let registered = json!({
+            "state": "waiting",
+            "pr_number": 42,
+            "branch": "topic",
+            "commit_sha": s0,
+            "pr_url": facts0["url"],
+            "effective_ceiling": DeliveryCeiling::ThroughMerge.label(),
+            "ci": facts0
+        });
+        register_observation(&ctx, Some(&grant), DeliveryCeiling::ThroughMerge, &registered)
+            .await
+            .expect("register observation");
+        sqlx::query("UPDATE chat_turn_state SET terminal_reason='thin_pr_observation',recent_activity_kind='tool_recovery_waiting',status='waiting' WHERE root_turn_id='turn'")
+            .execute(&db)
+            .await
+            .unwrap();
+        park_pr_observation(&db, &created).await.unwrap();
+        sqlx::query("UPDATE chat_run_controls SET status='completed',settled_at=2 WHERE run_instance_id='run'")
+            .execute(&db)
+            .await
+            .unwrap();
+        let due: i64 = sqlx::query_scalar(
+            "SELECT lease_expires_at FROM delivery_runs WHERE session_id='s'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        (temp, bare, user_wt, uri, db, due, s0, m1, facts0["url"].as_str().unwrap().to_owned(), m1_ts)
+    }
+
+    // 1. Happy path: poll 1 sees clean sync OPEN (stays waiting, zero local writes);
+    //    poll 2 sees clean sync MERGED with fresh checks -> settles cleanly across restart.
+    {
+        let (_temp, bare, user_wt, uri, db, due, s0, m1, _url, _m1_ts) = setup_sync_fixture().await;
+        let wt_objects_before = collect_relative_paths(&user_wt.join(".git/objects"));
+
+        let mut open_synced = observation_facts(&m1);
+        open_synced["statusCheckRollup"] = json!([{
+            "__typename": "CheckRun",
+            "name": "check-rust",
+            "status": "IN_PROGRESS",
+            "conclusion": "",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "0001-01-01T00:00:00Z"
+        }]);
+        let bare_for_open = bare.clone();
+        observe_due_with_sync(
+            &db,
+            true,
+            || due,
+            |_, _| std::future::ready(Ok(open_synced.to_string())),
+            move |cwd, pr, head, base, exp, obs| async move {
+                verify_remote_base_sync_from_remote(
+                    &cwd,
+                    bare_for_open.to_str().unwrap(),
+                    pr,
+                    &head,
+                    &base,
+                    &exp,
+                    &obs,
+                )
+            },
+        )
+        .await
+        .unwrap();
+        let (stage, status, next_due): (String, String, Option<i64>) = sqlx::query_as(
+            "SELECT stage, status, lease_expires_at FROM delivery_runs WHERE session_id='s'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((stage.as_str(), status.as_str()), ("open", "waiting"));
+        let next_due = next_due.expect("must keep polling");
+        assert_eq!(run_git_checked(&user_wt, &["rev-parse", "HEAD"]), s0);
+        assert_eq!(collect_relative_paths(&user_wt.join(".git/objects")), wt_objects_before);
+
+        // Poll 2: PR merges on M1 with fresh passing check.
+        let mut merged_synced = observation_facts(&m1);
+        merged_synced["state"] = json!("MERGED");
+        merged_synced["statusCheckRollup"] = json!([{
+            "__typename": "CheckRun",
+            "name": "check-rust",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "2025-10-09T09:02:00Z"
+        }]);
+        let bare_for_merge = bare.clone();
+        observe_due_with_sync(
+            &db,
+            true,
+            || next_due,
+            |_, _| std::future::ready(Ok(merged_synced.to_string())),
+            move |cwd, pr, head, base, exp, obs| async move {
+                verify_remote_base_sync_from_remote(
+                    &cwd,
+                    bare_for_merge.to_str().unwrap(),
+                    pr,
+                    &head,
+                    &base,
+                    &exp,
+                    &obs,
+                )
+            },
+        )
+        .await
+        .unwrap();
+
+        // Simulate process restart and offline settlement (allow_remote = false).
+        db.close().await;
+        let db = crate::storage::db::connect(&uri).await.unwrap();
+        observe_due_with(
+            &db,
+            false,
+            || next_due + 1,
+            |_, _| async { panic!("settled synced PR must not poll GitHub again") },
+        )
+        .await
+        .unwrap();
+        let (state, turn, run, msg): (String, String, String, String) = sqlx::query_as(
+            "SELECT h.state, t.status, r.status, m.content FROM thin_session_state h
+              JOIN chat_turn_state t ON h.session_id=t.session_id
+              JOIN delivery_runs r ON r.root_turn_id=t.root_turn_id
+              JOIN messages m ON m.id=t.visible_final_message_id WHERE h.session_id='s'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((state.as_str(), turn.as_str(), run.as_str()), ("ended", "completed", "completed"));
+        assert!(msg.contains("已合并"), "{msg}");
+        db.close().await;
+    }
+
+    // 2. Stale pre-sync green check on MERGED synced PR must fail closed (cannot inherit old green).
+    {
+        let (_temp, bare, _user_wt, uri, db, due, _s0, m1, _url, _m1_ts) = setup_sync_fixture().await;
+        let mut stale_merged = observation_facts(&m1);
+        stale_merged["state"] = json!("MERGED");
+        stale_merged["statusCheckRollup"] = json!([{
+            "__typename": "CheckRun",
+            "name": "check-rust",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2025-10-09T08:56:00Z",
+            "completedAt": "2025-10-09T08:57:00Z"
+        }]);
+        let bare_clone = bare.clone();
+        observe_due_with_sync(
+            &db,
+            true,
+            || due,
+            |_, _| std::future::ready(Ok(stale_merged.to_string())),
+            move |cwd, pr, head, base, exp, obs| async move {
+                verify_remote_base_sync_from_remote(
+                    &cwd,
+                    bare_clone.to_str().unwrap(),
+                    pr,
+                    &head,
+                    &base,
+                    &exp,
+                    &obs,
+                )
+            },
+        )
+        .await
+        .unwrap();
+        db.close().await;
+        let db = crate::storage::db::connect(&uri).await.unwrap();
+        observe_due_with(&db, false, || due + 1, |_, _| async { panic!("offline settle") })
+            .await
+            .unwrap();
+        let (run_status, stage): (String, String) = sqlx::query_as(
+            "SELECT status, stage FROM delivery_runs WHERE session_id='s'",
+        )
+        .fetch_one(&db)
+        .await
+        .unwrap();
+        assert_eq!((run_status.as_str(), stage.as_str()), ("failed", "identity_or_queue_changed"));
+        db.close().await;
+    }
+
+    // 3. Stop fence / revocation mid-observation stops before verify_sync and never continues.
+    {
+        let (_temp, _bare, _user_wt, _uri, db, due, _s0, m1, _url, _m1_ts) = setup_sync_fixture().await;
+        let synced_open = observation_facts(&m1);
+        let db_for_observe = db.clone();
+        observe_due_with_sync(
+            &db,
+            true,
+            || due,
+            move |_, _| {
+                let payload = synced_open.to_string();
+                async move {
+                    crate::agent::stop_fence::record_stop(&db_for_observe, "s", "stopped", None)
+                        .await
+                        .unwrap();
+                    Ok(payload)
+                }
+            },
+            |_, _, _, _, _, _| async { panic!("revoked/stopped observation must not run sync verify") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM delivery_run_events WHERE event_kind='thin_pr_observed'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_expiry(&db, due, true).await;
+        db.close().await;
+    }
+
+    // 4. Tampered sync_proof in DB is rejected during local settlement.
+    {
+        let (_temp, bare, _user_wt, uri, db, due, _s0, m1, _url, _m1_ts) = setup_sync_fixture().await;
+        let mut merged_synced = observation_facts(&m1);
+        merged_synced["state"] = json!("MERGED");
+        merged_synced["statusCheckRollup"] = json!([{
+            "__typename": "CheckRun",
+            "name": "check-rust",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "2025-10-09T09:02:00Z"
+        }]);
+        let bare_clone = bare.clone();
+        observe_due_with_sync(
+            &db,
+            true,
+            || due,
+            |_, _| std::future::ready(Ok(merged_synced.to_string())),
+            move |cwd, pr, head, base, exp, obs| async move {
+                verify_remote_base_sync_from_remote(
+                    &cwd,
+                    bare_clone.to_str().unwrap(),
+                    pr,
+                    &head,
+                    &base,
+                    &exp,
+                    &obs,
+                )
+            },
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE delivery_run_events SET detail_json=json_set(detail_json,'$.sync_proof.steps[0].base_parent_sha','0000000000000000000000000000000000000000','$.sync_proof.steps[0].first_parent_sha','1111111111111111111111111111111111111111') WHERE event_kind='thin_pr_observed'",
+        )
+        .execute(&db)
+        .await
+        .unwrap();
+        db.close().await;
+        let db = crate::storage::db::connect(&uri).await.unwrap();
+        observe_due_with(&db, false, || due + 1, |_, _| async { panic!("offline") })
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT count(*) FROM delivery_run_events WHERE event_kind='thin_pr_settled'"
+            )
+            .fetch_one(&db)
+            .await
+            .unwrap(),
+            0
+        );
+        assert_expiry(&db, due, true).await;
+        db.close().await;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn base_sync_hardening_blocks_backdated_timestamps_refspec_injection_and_cyclic_proofs() {
+    // 1. Backdated committer timestamp on a clean 2-parent merge must be rejected.
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run_git_checked(&repo, &["init", "-b", "main"]);
+    std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+    run_git_checked(&repo, &["add", "."]);
+    let _b0 = git_commit_with_ts(&repo, "b0", 1_760_000_000);
+    run_git_checked(&repo, &["checkout", "-b", "topic"]);
+    std::fs::write(repo.join("feat.txt"), "feat\n").unwrap();
+    run_git_checked(&repo, &["add", "."]);
+    let s0 = git_commit_with_ts(&repo, "s0", 1_760_000_100);
+    run_git_checked(&repo, &["checkout", "main"]);
+    std::fs::write(repo.join("main1.txt"), "main1\n").unwrap();
+    run_git_checked(&repo, &["add", "."]);
+    let _b1 = git_commit_with_ts(&repo, "b1", 1_760_000_200);
+    run_git_checked(&repo, &["checkout", "topic"]);
+    let backdated_merge = std::process::Command::new("git")
+        .current_dir(&repo)
+        .env("GIT_AUTHOR_DATE", "1760000050 +0000")
+        .env("GIT_COMMITTER_DATE", "1760000050 +0000")
+        .args([
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.invalid",
+            "merge",
+            "--no-ff",
+            "-m",
+            "backdated sync",
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert!(backdated_merge.status.success());
+    let m_backdated = run_git_checked(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        verify_clean_base_sync_in_git_dir(&repo.join(".git"), &s0, &m_backdated, "main", "refs/heads/main"),
+        Err(SyncVerifyError::Rejected),
+        "backdated merge commit must not defeat fresh-check timestamp floor"
+    );
+
+    // 2. Refspec injection / invalid ref components and uppercase SHAs must be rejected.
+    for bad_ref in [
+        "",
+        "-flag",
+        "/leading",
+        "trailing/",
+        ".hidden",
+        "dot.",
+        "a..b",
+        "a//b",
+        "a@{0}",
+        "a/.b",
+        "branch.lock",
+        "dir.lock/sub",
+        "@",
+        "main:refs/heads/evil",
+        "feat/*",
+        "feat/?",
+        "feat/[a]",
+        "feat~1",
+        "feat^2",
+        r"feat\bar",
+        "feat bar",
+    ] {
+        assert!(!is_safe_git_ref_component(bad_ref), "must reject ref: {bad_ref}");
+    }
+    assert!(is_safe_git_ref_component("fix/pr-observation-sync_1.0"));
+    assert!(!is_full_hex_sha(&"A".repeat(40)));
+    assert!(is_full_hex_sha(&"a".repeat(40)));
+
+    // 3. Cyclic or colliding BaseSyncProof structures must be rejected.
+    let s0_hex = "a".repeat(40);
+    let x_hex = "b".repeat(40);
+    let m1_hex = "c".repeat(40);
+    let b1_hex = "d".repeat(40);
+    let b2_hex = "e".repeat(40);
+    let b3_hex = "f".repeat(40);
+    let tree_hex = "1".repeat(40);
+    let expected = json!({
+        "url": "https://github.com/example/synthetic/pull/42",
+        "number": 42,
+        "headRefOid": s0_hex,
+        "headRefName": "topic",
+        "baseRefName": "main"
+    });
+    let observed = observation_facts(&m1_hex);
+    let cyclic = BaseSyncProof {
+        expected_head_sha: s0_hex.clone(),
+        observed_head_sha: m1_hex.clone(),
+        base_branch: "main".to_owned(),
+        base_tip_sha: b3_hex.clone(),
+        observed_commit_ts: 1_760_000_300,
+        steps: vec![
+            BaseSyncStep {
+                commit_sha: x_hex.clone(),
+                first_parent_sha: s0_hex.clone(),
+                base_parent_sha: b1_hex.clone(),
+                tree_sha: tree_hex.clone(),
+            },
+            BaseSyncStep {
+                commit_sha: s0_hex.clone(),
+                first_parent_sha: x_hex.clone(),
+                base_parent_sha: b2_hex.clone(),
+                tree_sha: tree_hex.clone(),
+            },
+            BaseSyncStep {
+                commit_sha: m1_hex.clone(),
+                first_parent_sha: s0_hex.clone(),
+                base_parent_sha: b3_hex.clone(),
+                tree_sha: tree_hex.clone(),
+            },
+        ],
+    };
+    assert!(!cyclic.is_valid_for(&expected, &observed));
+
+    let colliding_base = BaseSyncProof {
+        expected_head_sha: s0_hex.clone(),
+        observed_head_sha: m1_hex.clone(),
+        base_branch: "main".to_owned(),
+        base_tip_sha: b2_hex.clone(),
+        observed_commit_ts: 1_760_000_300,
+        steps: vec![
+            BaseSyncStep {
+                commit_sha: x_hex.clone(),
+                first_parent_sha: s0_hex.clone(),
+                base_parent_sha: b1_hex.clone(),
+                tree_sha: tree_hex.clone(),
+            },
+            BaseSyncStep {
+                commit_sha: m1_hex.clone(),
+                first_parent_sha: x_hex.clone(),
+                base_parent_sha: s0_hex.clone(),
+                tree_sha: tree_hex.clone(),
+            },
+        ],
+    };
+    assert!(!colliding_base.is_valid_for(&expected, &observed));
+
+    // 4. Optional check failure on an already-MERGED synced PR still settles as merged
+    //    when a fresh passing check exists for the synced head.
+    let valid_proof = BaseSyncProof {
+        expected_head_sha: s0_hex.clone(),
+        observed_head_sha: m1_hex.clone(),
+        base_branch: "main".to_owned(),
+        base_tip_sha: b1_hex.clone(),
+        observed_commit_ts: 1_760_000_300,
+        steps: vec![BaseSyncStep {
+            commit_sha: m1_hex.clone(),
+            first_parent_sha: s0_hex,
+            base_parent_sha: b1_hex,
+            tree_sha: tree_hex,
+        }],
+    };
+    let mut merged_with_opt_fail = observed;
+    merged_with_opt_fail["state"] = json!("MERGED");
+    merged_with_opt_fail["statusCheckRollup"] = json!([
+        {
+            "__typename": "CheckRun",
+            "name": "check-rust",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "2025-10-09T09:02:00Z"
+        },
+        {
+            "__typename": "CheckRun",
+            "name": "optional-gui",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "2025-10-09T09:03:00Z"
+        }
+    ]);
+    assert_eq!(
+        observation_result_with_sync(&expected, &merged_with_opt_fail, Some(&valid_proof)),
+        "merged"
+    );
+
+    // 5. Git fetch transient error classifier catches common git transport failures.
+    for transient in [
+        "fatal: unable to access 'https://github.com/a/b.git/': Could not resolve host: github.com",
+        "fatal: unable to access: Failed to connect to github.com port 443",
+        "error: RPC failed; curl 56 Recv failure: Connection was reset",
+        "fatal: the remote end hung up unexpectedly",
+        "fatal: early EOF",
+    ] {
+        assert!(is_retryable_git_fetch_error(transient), "must retry: {transient}");
+    }
+    assert!(!is_retryable_git_fetch_error("fatal: Authentication failed for 'https://github.com/a/b.git/'"));
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn observation_foreground_polling_handles_clean_base_sync_and_hands_off_proof() {
+    let s0 = "a".repeat(40);
+    let m1 = "b".repeat(40);
+    let b1 = "c".repeat(40);
+    let tree = "d".repeat(40);
+    let proof = BaseSyncProof {
+        expected_head_sha: s0.clone(),
+        observed_head_sha: m1.clone(),
+        base_branch: "main".to_owned(),
+        base_tip_sha: b1.clone(),
+        observed_commit_ts: 1_760_000_300,
+        steps: vec![BaseSyncStep {
+            commit_sha: m1.clone(),
+            first_parent_sha: s0.clone(),
+            base_parent_sha: b1,
+            tree_sha: tree,
+        }],
+    };
+    let ctx = ExecCtx::new(".".into(), None);
+    let initial = observation_facts(&s0);
+    let input = json!({
+        "state": "waiting",
+        "pr_number": 42,
+        "pr_url": initial["url"],
+        "commit_sha": s0,
+        "branch": "topic",
+        "base_branch": "main",
+        "effective_ceiling": DeliveryCeiling::ThroughMerge.label(),
+        "ci": initial
+    });
+
+    // 1. Synced OPEN PR across foreground polling preserves sync_proof for background handoff.
+    let mut synced_open = observation_facts(&m1);
+    synced_open["statusCheckRollup"] = json!([{
+        "__typename": "CheckRun",
+        "name": "check-rust",
+        "status": "IN_PROGRESS",
+        "conclusion": "",
+        "startedAt": "2025-10-09T08:58:30Z",
+        "completedAt": "0001-01-01T00:00:00Z"
+    }]);
+    let proof_open = proof.clone();
+    let out_open = wait_for_delivery_result_with_sync(
+        Ok(input.clone()),
+        &ctx,
+        DeliveryCeiling::ThroughMerge,
+        None,
+        |_, _| std::future::ready(Ok(synced_open.to_string())),
+        move |_, _, _, _, _, _| std::future::ready(Ok(proof_open.clone())),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_open["state"], "waiting");
+    assert_eq!(out_open["local_observation_exhausted"], true);
+    assert_eq!(out_open["ci"]["headRefOid"], m1);
+    assert_eq!(
+        serde_json::from_value::<BaseSyncProof>(out_open["sync_proof"].clone()).unwrap(),
+        proof
+    );
+
+    // 2. Synced MERGED PR with optional check failure + fresh passing check delivers.
+    let mut synced_merged = observation_facts(&m1);
+    synced_merged["state"] = json!("MERGED");
+    synced_merged["statusCheckRollup"] = json!([
+        {
+            "__typename": "CheckRun",
+            "name": "check-rust",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "2025-10-09T09:02:00Z"
+        },
+        {
+            "__typename": "CheckRun",
+            "name": "optional-gui",
+            "status": "COMPLETED",
+            "conclusion": "FAILURE",
+            "startedAt": "2025-10-09T08:58:30Z",
+            "completedAt": "2025-10-09T09:02:30Z"
+        }
+    ]);
+    let proof_merged = proof.clone();
+    let out_merged = wait_for_delivery_result_with_sync(
+        Ok(input.clone()),
+        &ctx,
+        DeliveryCeiling::ThroughMerge,
+        None,
+        |_, _| std::future::ready(Ok(synced_merged.to_string())),
+        move |_, _, _, _, _, _| std::future::ready(Ok(proof_merged.clone())),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_merged["state"], "delivered");
+
+    // 3. Synced MERGED PR without fresh checks blocks (cannot inherit old green).
+    let mut synced_merged_no_checks = observation_facts(&m1);
+    synced_merged_no_checks["state"] = json!("MERGED");
+    synced_merged_no_checks["statusCheckRollup"] = json!([]);
+    let proof_no_checks = proof.clone();
+    let out_blocked = wait_for_delivery_result_with_sync(
+        Ok(input.clone()),
+        &ctx,
+        DeliveryCeiling::ThroughMerge,
+        None,
+        |_, _| std::future::ready(Ok(synced_merged_no_checks.to_string())),
+        move |_, _, _, _, _, _| std::future::ready(Ok(proof_no_checks.clone())),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out_blocked["state"], "blocked");
+
+    // 4. ThroughCiGreen must not inherit untimed/stale green checks on a synced head.
+    let mut synced_untimed_green = observation_facts(&m1);
+    synced_untimed_green["statusCheckRollup"] = json!([{"conclusion": "SUCCESS"}]);
+    let proof_ci = proof.clone();
+    let out_ci_untimed = wait_for_delivery_result_with_sync(
+        Ok(json!({
+            "state": "waiting",
+            "pr_number": 42,
+            "pr_url": initial["url"],
+            "commit_sha": s0,
+            "branch": "topic",
+            "base_branch": "main",
+            "effective_ceiling": DeliveryCeiling::ThroughCiGreen.label(),
+            "ci": initial
+        })),
+        &ctx,
+        DeliveryCeiling::ThroughCiGreen,
+        None,
+        |_, _| std::future::ready(Ok(synced_untimed_green.to_string())),
+        move |_, _, _, _, _, _| std::future::ready(Ok(proof_ci.clone())),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .unwrap();
+    assert_ne!(out_ci_untimed["state"], "delivered");
+}
+
+
