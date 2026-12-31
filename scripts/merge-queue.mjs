@@ -378,7 +378,7 @@ export function squashMessage(title, prBody, messages) {
   return { body: [prose, trailers.join('\n')].filter(Boolean).join('\n\n'), trailers };
 }
 
-/** M120: one deliberate dispatch per drain, pinned to its final merged head. */
+/** M120 + immediate handoff: one deliberate dispatch per drain, pinned to its final merged head. */
 export async function releaseMergedBatch(adapter, merged) {
   if (!merged.length) return;
   const immediate = [];
@@ -392,15 +392,34 @@ export async function releaseMergedBatch(adapter, merged) {
           && line.slice(colon + 1).trim().toLowerCase() === 'immediate';
       })) immediate.push(entry);
     }
-    if (!immediate.length) return;
+    if (!immediate.length && typeof adapter.releasePlan !== 'function') return;
     const head = merged.at(-1).sha;
     const plan = await adapter.releasePlan(head);
+    const hasPendingImmediate = Number(plan?.immediate ?? 0) > 0;
+    if (!immediate.length && !hasPendingImmediate) return;
     if (plan.hold > 0 || plan.invalid_urgency > 0) {
-      for (const entry of immediate) await adapter.comment(entry.number,
-        `Merge queue did not dispatch Auto Release: guarded batch at ${head} ` +
-        `contains ${plan.hold} hold and ${plan.invalid_urgency} invalid urgency trailer(s). ` +
-        'Review the complete batch before explicitly using allow_guarded_batch=true.');
+      for (const entry of immediate.length ? immediate : [merged.at(-1)]) {
+        await adapter.comment(entry.number,
+          `Merge queue did not dispatch Auto Release: guarded batch at ${head} ` +
+          `contains ${plan.hold} hold and ${plan.invalid_urgency} invalid urgency trailer(s). ` +
+          'Review the complete batch before explicitly using allow_guarded_batch=true.');
+      }
       return;
+    }
+    if (plan.skip === true) return;
+    if (typeof adapter.releaseDispatchState === 'function') {
+      const state = await adapter.releaseDispatchState(head);
+      if (!state || state.eligible !== true) {
+        if (state?.reason === 'main_moved') {
+          for (const entry of immediate.length ? immediate : [merged.at(-1)]) {
+            await adapter.comment(entry.number,
+              `Merge queue did not dispatch Auto Release for ${head}: ` +
+              `main already advanced to ${state.mainHead ?? 'a newer commit'}. ` +
+              'A fresh Auto Release must evaluate the newer main head.');
+          }
+        }
+        return;
+      }
     }
     await adapter.dispatchRelease(head);
   } catch (error) {
@@ -806,6 +825,34 @@ export function createGhAdapter({ repo, run = defaultRun } = {}) {
       const lastTag = run(['git', 'describe', '--tags', '--abbrev=0', sha]).trim();
       const raw = run(['python3', 'tools/release/plan_release.py', '--range', `${lastTag}..${sha}`]);
       return JSON.parse(raw);
+    },
+    async releaseDispatchState(sha) {
+      const refDoc = JSON.parse(run(['gh', 'api', `repos/${repo}/git/ref/heads/main`]));
+      const mainHead = String(refDoc?.object?.sha ?? '').trim();
+      if (!/^[0-9a-f]{40}$/i.test(mainHead)) {
+        throw Error('git/ref/heads/main response missing 40-hex commit sha');
+      }
+      if (mainHead !== sha) return { eligible: false, reason: 'main_moved', mainHead };
+      run(['git', 'fetch', '--tags', 'origin']);
+      const tagsAtHead = run(['git', 'tag', '--points-at', sha, 'v*'])
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((tag) => /^v\d+\.\d+\.\d+$/.test(tag));
+      if (tagsAtHead.length > 0) return { eligible: false, reason: 'already_tagged', tags: tagsAtHead };
+      const parsed = JSON.parse(run([
+        'gh', 'api', `repos/${repo}/actions/workflows/auto-release.yml/runs?branch=main&per_page=10`,
+      ]));
+      if (!Array.isArray(parsed?.workflow_runs)) {
+        throw Error('auto-release.yml runs response missing workflow_runs list');
+      }
+      const activeStatuses = new Set(['queued', 'in_progress', 'waiting', 'requested', 'pending']);
+      const activeSameHead = parsed.workflow_runs.find((item) => (
+        item && item.head_sha === sha && activeStatuses.has(String(item.status ?? ''))
+      ));
+      if (activeSameHead) {
+        return { eligible: false, reason: 'already_in_flight_for_head', runId: activeSameHead.id };
+      }
+      return { eligible: true, reason: 'ready' };
     },
     async dispatchRelease(sha) {
       run(['gh', 'workflow', 'run', 'auto-release.yml', '--repo', repo, '--ref', 'main',
