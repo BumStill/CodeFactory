@@ -1,6 +1,7 @@
 """Regression tests for the private project claim preflight. No network."""
 import json
 import io
+from pathlib import Path
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -9,6 +10,106 @@ if __package__:
     from . import check_task_claim as check
 else:
     import check_task_claim as check
+
+
+class MacSupplement(unittest.TestCase):
+    def setUp(self):
+        self.base, self.head = "a" * 40, "b" * 40
+        self.pr = dict(headRefName="fix/a", headRefOid=self.head, baseRefName="main",
+                       baseRefOid=self.base, isCrossRepository=False)
+        self.handoff = note(20, f"[mac-ppt] PASS | {self.base} | {self.head} | " + "c" * 64)
+
+    def test_enqueue_always_checks_exact_pr_before_accepting_any_evidence(self):
+        for platform in ("linux", "darwin"):
+            with patch.object(check.sys, "platform", platform), patch.object(check, "run") as run:
+                for prs in ([], [dict(self.pr, headRefOid="d" * 40)], [dict(self.pr, headRefName="other")],
+                            [dict(self.pr, baseRefName="release")], [dict(self.pr, baseRefOid="e" * 40)],
+                            [dict(self.pr, isCrossRepository=True)], [self.pr, self.pr]):
+                    with self.subTest(platform=platform, prs=prs), self.assertRaises(check.Conflict):
+                        check.mac_supplement(prs, "fix/a", [self.handoff], self.base, self.head, stage="enqueue")
+                with self.assertRaises(check.Conflict):
+                    check.mac_supplement([], "fix/a", [], self.base, self.base, stage="enqueue")
+                run.assert_not_called()
+
+    def test_mac_unavailable_allows_only_handoff_push(self):
+        with patch.object(check.sys, "platform", "darwin"), patch.object(check, "run", return_value="required") as run:
+            check.mac_supplement([], "fix/a", [], self.base, self.head, stage="push", mac_unavailable=True)
+            with self.assertRaises(check.Conflict):
+                check.mac_supplement([self.pr], "fix/a", [], self.base, self.head,
+                                     stage="enqueue", mac_unavailable=True)
+            check.mac_supplement([self.pr], "fix/a", [self.handoff], self.base, self.head, stage="enqueue")
+            self.assertTrue(all("--scope-only" in c.args for c in run.call_args_list))
+            run.side_effect = ["required", subprocess.CalledProcessError(1, "local")]
+            with self.assertRaises(check.Conflict):
+                check.mac_supplement([self.pr], "fix/a", [], self.base, self.head, stage="enqueue")
+
+    def test_no_candidate_or_no_scope_does_not_request_a_runner(self):
+        with patch.object(check, "run", return_value="unaffected") as runner:
+            check.mac_supplement([], 'fix/a', [], 'a'*40, 'a'*40)
+            runner.assert_not_called()
+            check.mac_supplement([self.pr], "fix/a", [], self.base, self.head, stage="enqueue")
+            self.assertEqual(runner.call_count, 1)
+            self.assertIn("--scope-only", runner.call_args.args)
+
+    def test_enqueue_cli_uses_only_this_issues_handoff(self):
+        args = ["--tracker", "o/t", "--project", "3", "--issue", "1", "--actor", "codex",
+                "--stage", "enqueue"]
+        project = dict(owner={"login": "o"}, number=3, public=False, closed=False)
+        row = dict(project=project, isArchived=False, fieldValueByName={"name": "In Progress"})
+        board = dict(nodes=[row], pageInfo={"hasNextPage": False})
+        for issue, expected in [(2, 1), (1, 0)]:
+            handoff = note(20, self.handoff["body"], issue)
+            replies = ['{"private": true, "full_name": "o/t"}', "fix/a", json.dumps([self.pr]),
+                       self.base, self.head, "required"]
+            with patch.object(check.sys, "platform", "linux"), patch.object(check, "run", side_effect=replies) as run, \
+                    patch.object(check, "pages", side_effect=[[card(1)], [FIRST, handoff], []]), \
+                    patch.object(check, "project_items", return_value=board), \
+                    patch.object(check, "changed_paths", return_value={"src/x.py"}), \
+                    patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+                self.assertEqual(check.main(args), expected)
+                self.assertIn("baseRefOid", run.call_args_list[2].args[-1].split(","))
+                self.assertIn("--scope-only", run.call_args.args)
+
+    def test_reject_fork_and_stale_private_receipt(self):
+        base, head, pr, note = self.base, self.head, self.pr, self.handoff
+        with patch.object(check.sys, 'platform', 'linux'), patch.object(check, 'run', return_value='required') as runner:
+            for notes in ([], [dict(note, author_association='NONE')], [dict(note, updated_at='later')],
+                          [dict(note, body=note['body'].replace(head, 'd'*40))],
+                          [dict(note, body=note['body'].replace(base, 'e'*40))]):
+                with self.assertRaises(check.Conflict):
+                    check.mac_supplement([pr], 'fix/a', notes, base, head, stage='enqueue')
+            check.mac_supplement([pr], 'fix/a', [note], base, head, stage='enqueue')
+            check.mac_supplement([], 'fix/a', [], base, head, stage='push')
+            with self.assertRaises(check.Conflict):
+                check.mac_supplement([dict(pr, isCrossRepository=True)], 'fix/a', [note], base, head)
+            self.assertTrue(all("--scope-only" in c.args for c in runner.call_args_list))
+
+    def test_windows_handoff_first_line_can_end_in_cr(self):
+        with patch.object(check.sys, "platform", "linux"), patch.object(check, "run", return_value="required"):
+            for ending in ("\r", "\r\nsource", "\nsource"):
+                note = dict(self.handoff, body=self.handoff["body"] + ending)
+                check.mac_supplement([self.pr], "fix/a", [note], self.base, self.head, stage="enqueue")
+            for suffix in (" extra\r", "\rtrailing", "0\r"):
+                note = dict(self.handoff, body=self.handoff["body"] + suffix)
+                with self.assertRaises(check.Conflict):
+                    check.mac_supplement([self.pr], "fix/a", [note], self.base, self.head, stage="enqueue")
+
+    def test_claim_entry_paths_are_independent_of_working_directory(self):
+        with patch.object(check.sys, "platform", "darwin"), patch.object(check, "run", return_value="required") as run:
+            check.mac_supplement([], "fix/a", [], self.base, self.head)
+            self.assertEqual(len(run.call_args_list), 2)
+            for call in run.call_args_list:
+                self.assertEqual(Path(call.args[2]), Path(check.__file__).resolve().parents[1] / "qa/local_dense_ppt.py")
+
+    def test_mac_verifies_only_never_executes_checks(self):
+        with patch.object(check.sys, 'platform', 'darwin'), patch.object(check, 'run', return_value='required') as run:
+            check.mac_supplement([], 'fix/a', [], 'a'*40, 'b'*40)
+            self.assertIn('--verify-only', run.call_args.args)
+            check.mac_supplement([self.pr], 'fix/a', [], self.base, self.head, stage='enqueue')
+            self.assertIn('--verify-only', run.call_args.args)
+            run.side_effect = ["required", subprocess.CalledProcessError(1, 'local')]
+            with self.assertRaises(check.Conflict):
+                check.mac_supplement([], 'fix/a', [], 'a'*40, 'b'*40)
 
 
 def card(number, owner="codex", **kw):
