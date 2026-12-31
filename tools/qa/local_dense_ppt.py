@@ -187,13 +187,15 @@ def local_check(head, base, verify_only, scope_only=False):
     info = dict(identity(head), base=base, runner_os='macOS', runner_arch='ARM64',
                 run_id='local-' + head, run_attempt='local')
     cache = Path(git("rev-parse", "--path-format=absolute", "--git-common-dir")) / 'ppt-dense-local'
-    out = cache / head
+    # A fast-forward of main can change the reviewed base without changing HEAD.
+    key = f"{base}-{head}"
+    out = cache / key
     if verify_only:
         verify_local(out, info)
         print(f"local macOS {head} 5/5 receipt-sha256 {sha(out / RECEIPT)}")
         return
     cache.mkdir(mode=0o700, exist_ok=True)
-    with (cache / (head + '.lock')).open('a') as lock:
+    with (cache / (key + '.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not out.exists():
             work = Path(tempfile.mkdtemp(dir=cache, prefix='attempt-'))

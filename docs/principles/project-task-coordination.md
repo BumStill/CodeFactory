@@ -52,7 +52,7 @@ python3 -IB tools/qa/local_dense_ppt.py --base "$base" --head "$head"
 python3 -IB tools/qa/local_dense_ppt.py --base "$base" --head "$head" --verify-only
 ```
 
-Mac 使用 Apple Silicon、LibreOffice 和 Poppler。每个提交在公用 Git 目录下按 SHA 记录五项测试及日志，复查只读取证据。基线、提交、工作树、程序、样例和日志必须一致。检查失败或缺少一端结果时暂缓合并。既有回执损坏先查原因，不能删除重跑冒充首次成功。只有本机无法执行时，才在已审查分支上手动触发 `ppt-dense-acceptance.yml`，指定原提交的完整 `head_sha`，只补 Mac。所有补充回执均与正式场景门禁分开。
+Mac 使用 Apple Silicon、LibreOffice 和 Poppler。五项测试的回执、日志和锁按基线与候选的完整 SHA 组合存放在公用 Git 目录下。相同组合复查时只读取证据。基线前移后使用新目录，保留旧回执。基线、提交、工作树、程序、样例和日志必须一致。检查失败或缺少一端结果时暂缓合并。既有回执损坏先查原因，不能删除重跑冒充首次成功。只有本机无法执行时，才在已审查分支上手动触发 `ppt-dense-acceptance.yml`，指定原提交的完整 `head_sha`，只补 Mac。所有补充回执均与正式场景门禁分开。
 
 Mac 推送前默认核对本机五项回执。只有本机无法执行、准备交接时，才在推送命令追加 `--mac-unavailable`。这与其他系统的推送一样，只允许先上传候选供验收。入队时禁止使用该参数。
 

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 FLOW = ROOT / ".github/workflows/ppt-dense-acceptance.yml"
@@ -58,28 +59,72 @@ class LocalMac(unittest.TestCase):
         self.assertFalse(ppt.in_scope(["docs/notes.md", "src-tauri/src/tools/pptx/nested.rs"]))
         self.assertFalse(ppt.in_scope(["src-tauri/crates/agent-core/src/lib.rs"]))
 
+    def write_receipt(self, out, expected):
+        versions = {n: dict(exit_code=0, version="synthetic")
+                    for n in ("soffice", "pdftoppm", "cargo", "rustc")}
+        (out / "runtime.json").write_text(json.dumps(versions))
+        rows = []
+        for i, (name, native) in enumerate(ppt.TESTS, 1):
+            log = ppt.log_path(out, i, name)
+            self.assertIn("--exact", ppt.args_for(name, native, True))
+            self.assertEqual("--ignored" in ppt.args_for(name, native, True), native)
+            self.assertEqual(ppt.args_for(name, native, True)[3:], ppt.args_for(name, native, False)[1:])
+            log.write_text(f"test {name} ... ok\n" + (
+                "ppt-native-acceptance: slides=1 native_elements=201 cached_partial=0 source_unchanged=true "
+                "structure_reread=true synthetic_provider=true real_gui=false renderer=libreoffice png_bytes=7100\n"
+                if native else "") + "test result: ok. 1 passed; 0 failed; 0 ignored;\n")
+            rows.append(dict(ppt.verdict(name, native, log, 0), command=ppt.args_for(name, native, True)))
+        file = out / ppt.RECEIPT
+        receipt = dict(expected, tests=rows, passed=True, runtime_sha256=ppt.sha(out/"runtime.json"),
+                       real_provider=False, real_powerpoint_gui=False)
+        file.write_text(json.dumps(receipt))
+        return receipt
+
+    def test_base_advance_keeps_both_receipts_and_reuses_only_matching_pair(self):
+        # Both main revisions are ancestors of the same reviewed head.
+        head, first, second = ("a"*40, "b"*40, "c"*40)
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp) / "ppt-dense-local"
+
+            def git(*args):
+                return {("rev-parse", "HEAD"): head, ("rev-parse", "origin/main"): base,
+                        ("merge-base", head, base): base, ("status", "--porcelain"): "",
+                        ("diff", "--name-only", "--no-renames", "-z", base, head):
+                            "tools/qa/local_dense_ppt.py",
+                        ("rev-parse", "--path-format=absolute", "--git-common-dir"): tmp}[args]
+
+            def run(out, info, local):
+                self.assertTrue(local)
+                self.write_receipt(out, info)
+
+            with (mock.patch.object(ppt, "git", side_effect=git),
+                  mock.patch.object(ppt, "identity", return_value={"head_sha": head}),
+                  mock.patch.object(ppt, "in_scope", return_value=True),
+                  mock.patch.object(ppt, "run_checks", side_effect=run) as checks,
+                  mock.patch.object(sys, "platform", "darwin"),
+                  mock.patch.object(ppt.platform, "machine", return_value="arm64"),
+                  mock.patch.dict(sys.modules, fcntl=mock.Mock()),
+                  mock.patch("builtins.print")):
+                base = first
+                ppt.local_check(head, first, False)
+                base = second
+                with self.assertRaises((FileNotFoundError, ValueError)):
+                    ppt.local_check(head, second, True)
+                ppt.local_check(head, second, False)
+                for base in (second, first):
+                    ppt.local_check(head, base, True)
+                    ppt.local_check(head, base, False)
+                self.assertEqual(checks.call_count, 2)
+                self.assertEqual(len(list(cache.glob("*.lock"))), 2)
+
     def test_local_receipt_must_match_and_never_stands_in_for_ci(self):
         expected = dict(head_sha="a" * 40, base="b" * 40, tree="c" * 40,
                         canonical_scenario_receipt=False, runner_os="macOS")
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp)
-            versions = {n: dict(exit_code=0, version="synthetic")
-                        for n in ("soffice", "pdftoppm", "cargo", "rustc")}
-            (out / "runtime.json").write_text(json.dumps(versions))
-            rows = []
-            for i, (name, native) in enumerate(ppt.TESTS, 1):
-                log = ppt.log_path(out, i, name)
-                self.assertIn("--exact", ppt.args_for(name, native, True))
-                self.assertEqual("--ignored" in ppt.args_for(name, native, True), native)
-                self.assertEqual(ppt.args_for(name, native, True)[3:], ppt.args_for(name, native, False)[1:])
-                log.write_text(f"test {name} ... ok\n" + (
-                    "ppt-native-acceptance: slides=1 native_elements=201 cached_partial=0 source_unchanged=true "
-                    "structure_reread=true synthetic_provider=true real_gui=false renderer=libreoffice png_bytes=7100\n"
-                    if native else "") + "test result: ok. 1 passed; 0 failed; 0 ignored;\n")
-                rows.append(dict(ppt.verdict(name, native, log, 0), command=ppt.args_for(name, native, True)))
-            file = out / ppt.RECEIPT
-            receipt = dict(expected, tests=rows, passed=True, runtime_sha256=ppt.sha(out/"runtime.json"),
-                           real_provider=False, real_powerpoint_gui=False)
+            receipt = self.write_receipt(out, expected)
+            versions = json.loads((out / "runtime.json").read_bytes())
+            rows, file = receipt["tests"], out / ppt.RECEIPT
             for change in (dict(head_sha='d'*40), dict(base="e"*40), dict(tree="f"*40),
                            dict(canonical_scenario_receipt=True), dict(passed=False),
                            dict(real_provider=True), dict(real_powerpoint_gui=True),
