@@ -43,8 +43,13 @@ on:
         type: boolean
         default: false
   workflow_run:
-    # React shortly after the required-check workflows finish.
-    workflows: [CI, governance-baseline, scenario-gate]
+    # React shortly after every required-check workflow finishes, including
+    # Lock-independent Desktop Acceptance (which owns `remote-real-app-gui`).
+    workflows:
+      - CI
+      - governance-baseline
+      - scenario-gate
+      - Lock-independent Desktop Acceptance
     types: [completed]
 
 # One queue run at a time. Never cancel an in-flight run: a cancelled run could

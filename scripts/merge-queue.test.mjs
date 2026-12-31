@@ -1825,3 +1825,190 @@ test('M147: with no better subject the candidate is kept instead of inventing on
   );
   assert.equal(resolveSquashSubject('', [], []), 'fix: synthetic change');
 });
+
+// ---------------------------------------------------------------------------
+// Required-check workflow_run wake coverage & recovery scenarios
+// ---------------------------------------------------------------------------
+
+function parseWorkflowRunWorkflows(workflowText) {
+  const lines = workflowText.split(/\r?\n/);
+  const start = lines.findIndex((line) => /^\s*workflow_run:\s*$/.test(line));
+  assert.notEqual(start, -1, 'merge-queue.yml must declare a workflow_run trigger');
+  const triggerIndent = lines[start].match(/^(\s*)/)[1].length;
+  for (let i = start + 1; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim() || /^\s*#/.test(line)) continue;
+    const indent = line.match(/^(\s*)/)[1].length;
+    if (indent <= triggerIndent) break;
+    const inline = line.match(/^\s*workflows:\s*\[([^\]]*)\]\s*$/);
+    if (inline) {
+      return inline[1]
+        .split(',')
+        .map((item) => item.trim().replace(/^['"]|['"]$/g, ''))
+        .filter(Boolean);
+    }
+    if (/^\s*workflows:\s*$/.test(line)) {
+      const listIndent = indent;
+      const items = [];
+      for (let j = i + 1; j < lines.length; j++) {
+        const sub = lines[j];
+        if (!sub.trim() || /^\s*#/.test(sub)) continue;
+        const subIndent = sub.match(/^(\s*)/)[1].length;
+        if (subIndent <= listIndent) break;
+        const entry = sub.match(/^\s*-\s*(.+?)\s*$/);
+        if (entry) items.push(entry[1].replace(/^['"]|['"]$/g, ''));
+      }
+      return items;
+    }
+  }
+  return [];
+}
+
+test('merge-queue workflow_run subscribes to every workflow producing a required ruleset check', () => {
+  const ruleset = JSON.parse(
+    readFileSync(new URL('../.github/rulesets/main.json', import.meta.url), 'utf8'),
+  );
+  const reqRule = ruleset.ruleset.rules.find((r) => r.type === 'required_status_checks');
+  assert.equal(reqRule.parameters.strict_required_status_checks_policy, true);
+  const requiredContexts = reqRule.parameters.required_status_checks.map((c) => c.context).sort();
+  assert.deepEqual(requiredContexts, [...REQUIRED_CHECKS].sort(), 'all six required checks must match ruleset');
+
+  // Map every required check context to the workflow file that defines its job.
+  const workflowFiles = [
+    '../.github/workflows/ci.yml',
+    '../.github/workflows/governance-baseline.yml',
+    '../.github/workflows/scenario-gate.yml',
+    '../.github/workflows/lock-independent-desktop-acceptance.yml',
+  ];
+  const expectedWorkflows = new Set();
+  for (const context of requiredContexts) {
+    let matchedName = null;
+    for (const rel of workflowFiles) {
+      const text = readFileSync(new URL(rel, import.meta.url), 'utf8');
+      const nameMatch = text.match(/^name:\s*(.+?)\s*$/m);
+      const jobPattern = new RegExp(`^  ${context.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}:\\s*$`, 'm');
+      if (nameMatch && jobPattern.test(text)) {
+        matchedName = nameMatch[1].replace(/^['"]|['"]$/g, '');
+        break;
+      }
+    }
+    assert.ok(matchedName, `required check "${context}" must map to a known workflow`);
+    expectedWorkflows.add(matchedName);
+  }
+
+  const mergeQueueYml = readFileSync(new URL('../.github/workflows/merge-queue.yml', import.meta.url), 'utf8');
+  const subscribed = new Set(parseWorkflowRunWorkflows(mergeQueueYml));
+  for (const wfName of expectedWorkflows) {
+    assert.ok(
+      subscribed.has(wfName),
+      `merge-queue.yml workflow_run.workflows must include "${wfName}" (got: ${[...subscribed].join(', ')})`,
+    );
+  }
+  assert.ok(
+    subscribed.has('Lock-independent Desktop Acceptance'),
+    'Mac desktop check recovery must wake merge-queue via workflow_run',
+  );
+  assert.match(mergeQueueYml, /workflow_run:[\s\S]*?types:\s*\[completed\]/);
+});
+
+test('desktop check recovery wakes queue: same-head recovery, head-change, real failure, hold, sequential order, and duplicate events', async () => {
+  // 1. workflow_run event always wakes the queue.
+  assert.equal(resolveWake('workflow_run', '').run, true);
+
+  // 2. Same-head recovery: remote-real-app-gui cancelled then rerun green on SHA_A -> unblock + merge once.
+  const recoveredChecks = [
+    ...greenChecks(SHA_A).filter((c) => c.name !== 'remote-real-app-gui'),
+    { name: 'remote-real-app-gui', status: 'completed', conclusion: 'cancelled', headSha: SHA_A, completedAt: '2026-12-26T06:50:00Z' },
+    { name: 'remote-real-app-gui', status: 'completed', conclusion: 'success', headSha: SHA_A, completedAt: '2026-12-26T07:05:54Z' },
+  ];
+  const sameHeadPr = pr({
+    number: 1329,
+    headSha: SHA_A,
+    labels: [ARM_LABEL, BLOCKED_LABEL_PREFIX],
+    blocked: { headSha: SHA_A, at: Date.parse('2026-12-26T06:51:00Z'), check: 'remote-real-app-gui' },
+    checks: recoveredChecks,
+  });
+  const adapter1 = fakeAdapter([sameHeadPr]);
+  await runQueue(adapter1, {});
+  assert.deepEqual(adapter1.calls.unblocked, [1329]);
+  assert.deepEqual(adapter1.calls.merge.map((m) => [m.number, m.expectedHead]), [[1329, SHA_A]]);
+
+  // 3. Duplicate workflow_run event on the same state after merge -> zero extra merges/unblocks/blocks.
+  await runQueue(adapter1, {});
+  assert.equal(adapter1.calls.merge.length, 1);
+  assert.equal(adapter1.calls.unblocked.length, 1);
+  assert.equal(adapter1.calls.blocked.length, 0);
+
+  // 4. Sequential merge preserved: recovered #1329 merges first, then #1335 updates onto new main and merges second.
+  const followerPr = pr({
+    number: 1335,
+    headSha: SHA_A,
+    labels: [ARM_LABEL],
+    checks: greenChecks(SHA_A),
+  });
+  const adapterSeq = fakeAdapter([sameHeadPr, followerPr]);
+  await runQueue(adapterSeq, {});
+  assert.deepEqual(adapterSeq.calls.unblocked, [1329]);
+  assert.deepEqual(adapterSeq.calls.update, [1335]);
+  assert.deepEqual(
+    adapterSeq.calls.merge.map((m) => [m.number, m.expectedHead]),
+    [[1329, SHA_A], [1335, SHA_B]],
+  );
+
+  // 5. Head changed after block: old SHA_A never merged; pending SHA_B waits, green SHA_B unblocks & merges with SHA_B.
+  const headChangedPending = pr({
+    number: 1330,
+    headSha: SHA_B,
+    labels: [ARM_LABEL, BLOCKED_LABEL_PREFIX],
+    blocked: { headSha: SHA_A, at: Date.parse('2026-12-26T06:51:00Z'), check: 'remote-real-app-gui' },
+    checks: greenChecks(SHA_B).map((c) =>
+      c.name === 'remote-real-app-gui' ? { ...c, status: 'in_progress', conclusion: null } : c,
+    ),
+  });
+  const adapterHeadPending = fakeAdapter([headChangedPending]);
+  await runQueue(adapterHeadPending, {});
+  assert.equal(adapterHeadPending.calls.merge.length, 0);
+  assert.equal(adapterHeadPending.calls.blocked.length, 0);
+
+  const headChangedGreen = pr({
+    number: 1330,
+    headSha: SHA_B,
+    labels: [ARM_LABEL, BLOCKED_LABEL_PREFIX],
+    blocked: { headSha: SHA_A, at: Date.parse('2026-12-26T06:51:00Z'), check: 'remote-real-app-gui' },
+    checks: greenChecks(SHA_B),
+  });
+  const adapterHeadGreen = fakeAdapter([headChangedGreen]);
+  await runQueue(adapterHeadGreen, {});
+  assert.deepEqual(adapterHeadGreen.calls.unblocked, [1330]);
+  assert.deepEqual(adapterHeadGreen.calls.merge.map((m) => [m.number, m.expectedHead]), [[1330, SHA_B]]);
+
+  // 6. Real failure on remote-real-app-gui -> remains blocked and never merges.
+  const realFailurePr = pr({
+    number: 1331,
+    headSha: SHA_A,
+    labels: [ARM_LABEL, BLOCKED_LABEL_PREFIX],
+    blocked: { headSha: SHA_A, at: Date.parse('2026-12-26T06:51:00Z'), check: 'remote-real-app-gui' },
+    checks: greenChecks(SHA_A).map((c) =>
+      c.name === 'remote-real-app-gui' ? { ...c, conclusion: 'failure' } : c,
+    ),
+  });
+  const adapterFail = fakeAdapter([realFailurePr]);
+  await runQueue(adapterFail, {});
+  assert.equal(adapterFail.calls.merge.length, 0);
+  assert.equal(adapterFail.calls.unblocked.length, 0);
+  assert.equal(adapterFail.calls.blocked.length, 0);
+
+  // 7. Hold label overrides recovery -> never unblocks or merges even when all 6 checks are green.
+  const heldPr = pr({
+    number: 1332,
+    headSha: SHA_A,
+    labels: [ARM_LABEL, BLOCKED_LABEL_PREFIX, HOLD_LABEL],
+    blocked: { headSha: SHA_A, at: Date.parse('2026-12-26T06:51:00Z'), check: 'remote-real-app-gui' },
+    checks: recoveredChecks,
+  });
+  const adapterHold = fakeAdapter([heldPr]);
+  await runQueue(adapterHold, {});
+  assert.equal(adapterHold.calls.merge.length, 0);
+  assert.equal(adapterHold.calls.unblocked.length, 0);
+  assert.equal(adapterHold.calls.blocked.length, 0);
+});
