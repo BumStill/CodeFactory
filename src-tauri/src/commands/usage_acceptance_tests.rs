@@ -872,3 +872,94 @@ async fn budget_threshold_receipts_are_exact_once_across_repeated_queries() {
             .unwrap();
     assert_eq!(daily_receipts, 3);
 }
+
+#[tokio::test]
+async fn parsed_deepseek_cache_hits_and_absent_vs_zero_preserve_usage_accounting() {
+    let (_dir, pool) = migrated_pool().await;
+
+    let deepseek_chunk: crate::openrouter::types::StreamChunk = serde_json::from_value(serde_json::json!({
+        "choices": [],
+        "usage": {
+            "prompt_tokens": 2_000_000,
+            "completion_tokens": 300_000,
+            "total_tokens": 2_300_000,
+            "prompt_cache_hit_tokens": 500_000,
+            "prompt_cache_miss_tokens": 1_500_000
+        }
+    }))
+    .expect("deserialize DeepSeek usage chunk");
+    let ds_usage = deepseek_chunk.usage.expect("DeepSeek usage");
+    let mut ds_event = usage_event(
+        "cache-parse-deepseek",
+        "cache-parse-session",
+        "interactive",
+        "2026-10-31T02:00:00Z",
+        ds_usage.prompt_tokens as i64,
+        ds_usage.completion_tokens as i64,
+    );
+    ds_event.endpoint = "deepseek-cache-parse".into();
+    ds_event.cached_tokens = ds_usage
+        .prompt_tokens_details
+        .as_ref()
+        .map_or(0, |d| d.cached_tokens as i64);
+    assert!(record_usage_event(&pool, ds_event).await.unwrap());
+
+    let (stored_cached, stored_cny): (i64, Option<f64>) = sqlx::query_as(
+        "SELECT cached_tokens, estimated_cost_cny FROM model_usage_events WHERE request_id = 'cache-parse-deepseek'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored_cached, 500_000);
+    assert!(
+        (stored_cny.expect("DeepSeek CNY estimate") - 1.85).abs() < 1e-9,
+        "parsed prompt_cache_hit_tokens must yield identical discounted DeepSeek cost"
+    );
+
+    // Absent vs explicit zero preserve identical persisted zero and cost estimate.
+    let absent_usage: crate::openrouter::types::Usage = serde_json::from_value(serde_json::json!({
+        "prompt_tokens": 2_000_000,
+        "completion_tokens": 300_000,
+        "total_tokens": 2_300_000,
+        "prompt_tokens_details": {}
+    }))
+    .unwrap();
+    let zero_usage: crate::openrouter::types::Usage = serde_json::from_value(serde_json::json!({
+        "prompt_tokens": 2_000_000,
+        "completion_tokens": 300_000,
+        "total_tokens": 2_300_000,
+        "prompt_tokens_details": { "cached_tokens": 0 }
+    }))
+    .unwrap();
+    assert!(absent_usage.prompt_tokens_details.is_none());
+    assert_eq!(
+        zero_usage.prompt_tokens_details.as_ref().map(|d| d.cached_tokens),
+        Some(0)
+    );
+
+    for (req_id, parsed) in [("cache-absent", absent_usage), ("cache-zero", zero_usage)] {
+        let mut ev = usage_event(
+            req_id,
+            "cache-parse-session",
+            "interactive",
+            "2026-10-31T02:00:00Z",
+            parsed.prompt_tokens as i64,
+            parsed.completion_tokens as i64,
+        );
+        ev.endpoint = "deepseek-cache-parse".into();
+        ev.cached_tokens = parsed
+            .prompt_tokens_details
+            .as_ref()
+            .map_or(0, |d| d.cached_tokens as i64);
+        assert!(record_usage_event(&pool, ev).await.unwrap());
+    }
+    let costs: Vec<(i64, Option<f64>)> = sqlx::query_as(
+        "SELECT cached_tokens, estimated_cost_cny FROM model_usage_events WHERE request_id IN ('cache-absent', 'cache-zero') ORDER BY request_id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(costs.len(), 2);
+    assert_eq!(costs[0], costs[1]);
+    assert_eq!(costs[0].0, 0);
+}
