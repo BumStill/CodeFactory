@@ -207,10 +207,10 @@ pub(crate) async fn read(db: &SqlitePool, session: &str) -> sqlx::Result<TurnVie
     Ok(live_view(session).unwrap_or(fallback))
 }
 
-/// A single SQLite read for the requested visible sessions, followed by the
-/// current executor overlay. Never infer event continuity or deletion from a
-/// missing row. The scheduler gets no message, path, tool text or wait reason.
-pub(crate) async fn status_batch(db: &SqlitePool, ids: &[String]) -> sqlx::Result<serde_json::Value> {
+async fn read_status_items(
+    db: &SqlitePool,
+    ids: &[String],
+) -> sqlx::Result<Vec<(String, serde_json::Value)>> {
     use super::thin_state::SessionState;
     use serde_json::json;
     use sqlx::Row;
@@ -226,12 +226,14 @@ pub(crate) async fn status_batch(db: &SqlitePool, ids: &[String]) -> sqlx::Resul
         crate::commands::session::LIST_SESSIONS_SQL,
     ))
     .bind(sqlx::types::Json(ids))
-    .fetch_all(db).await?;
+    .fetch_all(db)
+    .await?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         let session: String = row.try_get("id")?;
         if !row.try_get::<bool, _>("present")? {
-            items.push(json!({"session_id":session,"status":"not_found"}));
+            let item = json!({"session_id": &session, "status": "not_found"});
+            items.push((session, item));
             continue;
         }
         let state = row.try_get::<Option<&str>, _>("state")?.and_then(SessionState::parse);
@@ -240,23 +242,239 @@ pub(crate) async fn status_batch(db: &SqlitePool, ids: &[String]) -> sqlx::Resul
         } else if let Some(state) = state {
             let model = row.try_get::<bool, _>("model")?;
             if state == SessionState::Running && !model {
-                items.push(json!({"session_id":session,"status":"unknown"}));
+                let item = json!({"session_id": &session, "status": "unknown"});
+                items.push((session, item));
                 continue;
             }
             let wait = if model { Some((String::new(), row.try_get("resume_at_ms")?)) } else { None };
             stored_view(state, row.try_get("updated_at")?, None, wait)
         } else {
-            items.push(json!({"session_id":session,"status":"unknown"}));
+            let item = json!({"session_id": &session, "status": "unknown"});
+            items.push((session, item));
             continue;
         };
-        items.push(match view {
-            TurnView::Running { started_at, .. } => json!({"session_id":session,"status":"running","started_at":started_at}),
-            TurnView::Waiting(wait) => json!({"session_id":session,"status":"waiting","actor":wait.actor,
-                "until":wait.until,"kind":wait.kind,"started_at":wait.started_at}),
-            TurnView::Ended { .. } => json!({"session_id":session,"status":"ended"}),
-        });
+        let item = match view {
+            TurnView::Running { started_at, .. } => {
+                json!({"session_id": &session, "status": "running", "started_at": started_at})
+            }
+            TurnView::Waiting(wait) => json!({
+                "session_id": &session,
+                "status": "waiting",
+                "actor": wait.actor,
+                "until": wait.until,
+                "kind": wait.kind,
+                "started_at": wait.started_at
+            }),
+            TurnView::Ended { .. } => json!({"session_id": &session, "status": "ended"}),
+        };
+        items.push((session, item));
     }
-    Ok(json!({"mode":"snapshot","items":items}))
+    Ok(items)
+}
+
+/// A single SQLite read for the requested visible sessions, followed by the
+/// current executor overlay. Never infer event continuity or deletion from a
+/// missing row. The scheduler gets no message, path, tool text or wait reason.
+pub(crate) async fn status_batch(db: &SqlitePool, ids: &[String]) -> sqlx::Result<serde_json::Value> {
+    let items: Vec<serde_json::Value> = read_status_items(db, ids)
+        .await?
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect();
+    Ok(serde_json::json!({"mode": "snapshot", "items": items}))
+}
+
+#[cfg(any(unix, test))]
+const STATUS_DELTA_RETENTION_CAPACITY: usize = 128;
+
+#[cfg(any(unix, test))]
+struct RetainedStatusSnapshot {
+    cursor: String,
+    session_ids: Vec<String>,
+    items: Vec<serde_json::Value>,
+}
+
+/// Bounded in-memory retention store for incremental batch status cursors.
+///
+/// Each process boot starts with a fresh `boot_epoch`, so any cursor from a
+/// previous process or evicted past the retention window forces an explicit
+/// authoritative `snapshot` response (`resnapshot_reason: "cursor_expired"`).
+/// Diffing canonical item snapshots catches same-millisecond transitions,
+/// live-executor overlays, visibility-window misses, and deleted sessions
+/// without relying on monotonically increasing timestamps.
+#[cfg(any(unix, test))]
+pub(crate) struct StatusDeltaStore {
+    boot_epoch: String,
+    next_seq: u64,
+    capacity: usize,
+    entries: std::collections::VecDeque<RetainedStatusSnapshot>,
+}
+
+#[cfg(any(unix, test))]
+impl StatusDeltaStore {
+    pub(crate) fn new(boot_epoch: impl Into<String>, capacity: usize) -> Self {
+        Self {
+            boot_epoch: boot_epoch.into(),
+            next_seq: 0,
+            capacity: capacity.max(1),
+            entries: std::collections::VecDeque::new(),
+        }
+    }
+
+    fn fresh_epoch() -> String {
+        let epoch = uuid::Uuid::new_v4().simple().to_string();
+        epoch[..12].to_owned()
+    }
+
+    fn reset_fail_closed(&mut self) {
+        self.boot_epoch = Self::fresh_epoch();
+        self.next_seq = 0;
+        self.entries.clear();
+    }
+
+    fn record_snapshot(
+        &mut self,
+        session_ids: Vec<String>,
+        items: Vec<serde_json::Value>,
+    ) -> String {
+        match self.next_seq.checked_add(1) {
+            Some(next) => self.next_seq = next,
+            None => {
+                // Fail closed on sequence wrap: rotate epoch and drop old
+                // baselines so no two snapshots can ever share a cursor token.
+                self.reset_fail_closed();
+                self.next_seq = 1;
+            }
+        }
+        let cursor = format!("{}-{}", self.boot_epoch, self.next_seq);
+        while self.entries.len() >= self.capacity {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(RetainedStatusSnapshot {
+            cursor: cursor.clone(),
+            session_ids,
+            items,
+        });
+        cursor
+    }
+
+    pub(crate) fn diff(
+        &mut self,
+        current: Vec<(String, serde_json::Value)>,
+        cursor: Option<&str>,
+    ) -> serde_json::Value {
+        let mut session_ids = Vec::with_capacity(current.len());
+        let mut items = Vec::with_capacity(current.len());
+        for (id, item) in current {
+            session_ids.push(id);
+            items.push(item);
+        }
+
+        let Some(req_cursor) = cursor else {
+            let next_cursor = self.record_snapshot(session_ids, items.clone());
+            return serde_json::json!({
+                "mode": "snapshot",
+                "resnapshot_reason": "initial",
+                "cursor": next_cursor,
+                "items": items
+            });
+        };
+
+        let Some(pos) = self.entries.iter().position(|e| e.cursor == req_cursor) else {
+            let next_cursor = self.record_snapshot(session_ids, items.clone());
+            return serde_json::json!({
+                "mode": "snapshot",
+                "resnapshot_reason": "cursor_expired",
+                "cursor": next_cursor,
+                "items": items
+            });
+        };
+
+        if self.entries[pos].session_ids != session_ids {
+            let next_cursor = self.record_snapshot(session_ids, items.clone());
+            return serde_json::json!({
+                "mode": "snapshot",
+                "resnapshot_reason": "session_set_changed",
+                "cursor": next_cursor,
+                "items": items
+            });
+        }
+
+        let changed: Vec<serde_json::Value> = items
+            .iter()
+            .zip(self.entries[pos].items.iter())
+            .filter(|(now, prev)| now != prev)
+            .map(|(now, _)| now.clone())
+            .collect();
+
+        if changed.is_empty() {
+            // Refresh recency without churning the retention ring.
+            if let Some(entry) = self.entries.remove(pos) {
+                self.entries.push_back(entry);
+            }
+            return serde_json::json!({
+                "mode": "delta",
+                "cursor": req_cursor,
+                "changed": []
+            });
+        }
+
+        // Retain the previous baseline so a consumer retrying after a pre-ack
+        // crash still receives an idempotent delta (or resnapshot if evicted).
+        let next_cursor = self.record_snapshot(session_ids, items);
+        serde_json::json!({
+            "mode": "delta",
+            "cursor": next_cursor,
+            "changed": changed
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_next_seq_for_test(&mut self, next_seq: u64) {
+        self.next_seq = next_seq;
+    }
+}
+
+#[cfg(any(unix, test))]
+static STATUS_DELTA_STORE: std::sync::LazyLock<std::sync::Mutex<StatusDeltaStore>> =
+    std::sync::LazyLock::new(|| {
+        std::sync::Mutex::new(StatusDeltaStore::new(
+            StatusDeltaStore::fresh_epoch(),
+            STATUS_DELTA_RETENTION_CAPACITY,
+        ))
+    });
+
+#[cfg(test)]
+pub(crate) async fn status_delta_with_store(
+    db: &SqlitePool,
+    ids: &[String],
+    cursor: Option<&str>,
+    store: &mut StatusDeltaStore,
+) -> sqlx::Result<serde_json::Value> {
+    let current = read_status_items(db, ids).await?;
+    Ok(store.diff(current, cursor))
+}
+
+#[cfg(any(unix, test))]
+pub(crate) async fn status_delta(
+    db: &SqlitePool,
+    ids: &[String],
+    cursor: Option<&str>,
+) -> sqlx::Result<serde_json::Value> {
+    let current = read_status_items(db, ids).await?;
+    let mut store = match STATUS_DELTA_STORE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => {
+            let mut guard = poisoned.into_inner();
+            // Fail closed on lock poison: rotate epoch & clear retained state so
+            // callers resnapshot from authoritative storage instead of diffing
+            // against potentially inconsistent in-memory baselines.
+            guard.reset_fail_closed();
+            STATUS_DELTA_STORE.clear_poison();
+            guard
+        }
+    };
+    Ok(store.diff(current, cursor))
 }
 
 /// Retire old projection rows only after restart admission has had its chance.

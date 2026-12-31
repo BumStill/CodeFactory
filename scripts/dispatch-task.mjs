@@ -23,6 +23,7 @@ const OPERATIONS = new Set([
   "set_permission",
   "status",
   "status_batch",
+  "status_delta",
   "set_model",
   "switch_session",
   "stop",
@@ -65,6 +66,19 @@ function validate(request) {
         ids.some((id) => typeof id !== "string" || !id.trim()) ||
         Object.keys(request).some((key) => !["operation", "session_ids"].includes(key))) {
       fail("invalid_request", "status_batch requires only 1 to 200 explicit session_ids");
+    }
+  }
+  if (operation === "status_delta") {
+    const ids = request.session_ids;
+    if (!Array.isArray(ids) || !ids.length || ids.length > 200 ||
+        ids.some((id) => typeof id !== "string" || !id.trim()) ||
+        Object.keys(request).some((key) => !["operation", "session_ids", "cursor"].includes(key))) {
+      fail("invalid_request", "status_delta requires 1 to 200 explicit session_ids and optional cursor");
+    }
+    if (request.cursor !== undefined && request.cursor !== null) {
+      if (typeof request.cursor !== "string" || !/^[\x21-\x7e]{1,128}$/.test(request.cursor)) {
+        fail("invalid_request", "cursor must be 1 to 128 printable non-whitespace ASCII characters");
+      }
     }
   }
   if (MESSAGE_OPERATIONS.has(operation)) {
